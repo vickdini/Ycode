@@ -1,3 +1,5 @@
+mod simulator;
+
 use std::{
     env,
     ffi::OsString,
@@ -6,7 +8,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const USAGE: &str = "Usage: ycode <doctor|build> <project-path>\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
+const USAGE: &str = "Usage: ycode <doctor|build> <project-path>\n    ycode simulate <freestanding-mach-o>\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
     .NET MAUI: pass the app's .csproj to check support.\n\n    Set YCODE_XCROSS to the path of an xcross executable to override PATH.";
 
 fn main() -> ExitCode {
@@ -25,15 +27,18 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         println!("{USAGE}");
         return Ok(ExitCode::SUCCESS);
     }
+    let path = PathBuf::from(args.next().ok_or(USAGE)?);
+    if args.next().is_some() {
+        return Err(USAGE.into());
+    }
+    if action == "simulate" {
+        return simulator::run(&path);
+    }
     let command: &[&str] = match action.to_str() {
         Some("doctor") => &["flutter", "doctor"],
         Some("build") => &["flutter", "build", "--release", "--ipa"],
         _ => return Err(USAGE.into()),
     };
-    let path = PathBuf::from(args.next().ok_or(USAGE)?);
-    if args.next().is_some() {
-        return Err(USAGE.into());
-    }
     let project = fs::canonicalize(&path)
         .map_err(|error| format!("Could not open {}: {error}", path.display()))?;
     if project.join("src-tauri/Cargo.toml").is_file()

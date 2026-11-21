@@ -48,3 +48,16 @@ A local MAUI iOS backend is still missing. Passing a MAUI app's `.csproj` report
 ## Verification
 
 The Rust launcher can be tested independently of the iOS toolchain. Real IPA builds require a compatible iOS SDK, a configured backend, and a compatible input project.
+
+## Experimental iOS compatibility runtime
+
+The primary host targets are x86-64 Windows and Linux. Build Ycode for the host and the test executable for the ARM64 iOS simulator target. Ycode decodes the guest instructions in software, so an x86-64 host does not need an ARM CPU. The CI workflow builds and runs the ARM64 guest fixture tests on both x86-64 host targets.
+
+`ycode simulate <mach-o>` runs the entry point of a thin ARM64 Mach-O built for the iOS simulator platform. Give it the executable inside a simulator bundle, or a standalone fixture. The current interpreter only implements MOVZ, NOP, immediate B, and RET X30. It reads the executable segment and executes guest instructions in Rust. It does not launch the Mach-O as a host process or load Apple frameworks.
+
+```sh
+cargo run --locked -- simulate /path/to/arm64-simulator-executable
+cargo test --locked
+```
+
+The runtime milestone is execution of freestanding code. Framework-dependent apps still need guest memory and stack support, a dynamic loader and imports, core Darwin and Objective-C services, then UIKit rendering and input. Ycode's existing Flutter and Tauri IPA build commands target devices and produce a different artifact.
