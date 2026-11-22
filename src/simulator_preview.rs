@@ -1,5 +1,7 @@
 use crate::{
-    simulator::{SimulatorCommand, TouchEvent, run_app_with_channels, run_preview_event},
+    simulator::{
+        SimulatorCommand, TextInputEvent, TouchEvent, run_app_with_channels, run_preview_event,
+    },
     simulator_canvas::RenderedFrame,
     simulator_fixture::counter_fixture,
 };
@@ -265,6 +267,34 @@ impl eframe::App for AppSimulatorWindow {
                                 let _ = self
                                     .commands
                                     .send(SimulatorCommand::Touch(TouchEvent::Ended { x, y }));
+                            }
+                            let text_events: Vec<TextInputEvent> = ctx.input(|input| {
+                                if !input.focused {
+                                    return Vec::new();
+                                }
+                                input
+                                    .events
+                                    .iter()
+                                    .filter_map(|event| match event {
+                                        egui::Event::Text(text) if !text.is_empty() => {
+                                            Some(TextInputEvent::Insert(text.clone()))
+                                        }
+                                        egui::Event::Key {
+                                            key: egui::Key::Backspace,
+                                            pressed: true,
+                                            ..
+                                        } => Some(TextInputEvent::DeleteBackward),
+                                        egui::Event::Key {
+                                            key: egui::Key::Enter,
+                                            pressed: true,
+                                            ..
+                                        } => Some(TextInputEvent::Insert("\n".to_owned())),
+                                        _ => None,
+                                    })
+                                    .collect()
+                            });
+                            for event in text_events {
+                                let _ = self.commands.send(SimulatorCommand::Text(event));
                             }
                         }
                     });

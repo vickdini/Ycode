@@ -133,9 +133,16 @@ pub enum TouchEvent {
     Cancelled { x: f64, y: f64 },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
+pub enum TextInputEvent {
+    Insert(String),
+    DeleteBackward,
+}
+
+#[derive(Clone, Debug)]
 pub enum SimulatorCommand {
     Touch(TouchEvent),
+    Text(TextInputEvent),
     Stop,
 }
 
@@ -200,6 +207,7 @@ struct InteractiveIo<'a> {
     commands: Option<&'a mpsc::Receiver<SimulatorCommand>>,
     on_frame: Box<dyn FnMut(RenderedFrame, bool) -> bool + 'a>,
     pending_taps: VecDeque<TouchEvent>,
+    pending_text: VecDeque<TextInputEvent>,
 }
 
 fn parse_touch_point(point: &str) -> Option<(f64, f64)> {
@@ -249,10 +257,12 @@ pub fn run(path: &Path) -> Result<ExitCode, String> {
     let mut rendered: Option<RenderedFrame> = None;
     let tap_spec = std::env::var("YCODE_TAP").ok();
     let drag_spec = std::env::var("YCODE_DRAG").ok();
+    let text_spec = std::env::var("YCODE_TEXT").ok().filter(|s| !s.is_empty());
     let screenshot_path = std::env::var("YCODE_SCREENSHOT_PPM").ok();
     let frame1_screenshot_path = std::env::var("YCODE_SCREENSHOT_FRAME1_PPM").ok();
     let mut target_frames = 1;
     let mut queued_taps = VecDeque::new();
+    let mut queued_text = VecDeque::new();
     let mut tap_count = 0_u64;
     if let Some(spec) = tap_spec {
         for pair in spec.split(';') {
@@ -268,6 +278,10 @@ pub fn run(path: &Path) -> Result<ExitCode, String> {
     }
     if let Some(spec) = &drag_spec {
         queue_drag(spec, &mut queued_taps)?;
+        target_frames += 1;
+    }
+    if let Some(spec) = &text_spec {
+        queued_text.push_back(TextInputEvent::Insert(spec.clone()));
         target_frames += 1;
     }
     if let Some(override_frames) = std::env::var("YCODE_TARGET_FRAMES")
@@ -296,11 +310,12 @@ pub fn run(path: &Path) -> Result<ExitCode, String> {
                     let _ = fs::write(out, frame.to_ppm());
                 }
                 let done = frame.frame_number >= target_frames
-                    && (drag_spec.is_none() || input_complete);
+                    && ((drag_spec.is_none() && text_spec.is_none()) || input_complete);
                 rendered = Some(frame);
                 done
             }),
             pending_taps: queued_taps,
+            pending_text: queued_text,
         };
         execute_with_io(
             &loaded,
@@ -354,6 +369,7 @@ pub fn run_app_with_channels(
         commands: Some(&commands),
         on_frame: Box::new(move |frame, _| frames.send(frame).is_err()),
         pending_taps: VecDeque::new(),
+        pending_text: VecDeque::new(),
     };
     let _ = execute_with_io(
         &loaded,
@@ -394,6 +410,7 @@ pub fn run_app_capture_frames(
                 done
             }),
             pending_taps,
+            pending_text: VecDeque::new(),
         };
         let _ = execute_with_io(
             &loaded,
@@ -2779,6 +2796,7 @@ fn execute_with_io(
     let mut thread_errno_addrs: BTreeMap<usize, u64> = BTreeMap::new();
     let mut root_view_controller: Option<u64> = None;
     let mut root_controller_view: u64 = 0;
+    let mut first_responder: Option<u64> = None;
     let mut root_view_lifecycle = ROOT_VIEW_LIFECYCLE.iter();
     let mut guest_views = BTreeMap::<u64, GuestViewProperties>::new();
     let mut view_hierarchy = ViewHierarchy::default();
@@ -2876,14 +2894,17 @@ fn execute_with_io(
                     loop {
                         match rx.try_recv() {
                             Ok(SimulatorCommand::Touch(touch)) => io.pending_taps.push_back(touch),
+                            Ok(SimulatorCommand::Text(text)) => io.pending_text.push_back(text),
                             Ok(SimulatorCommand::Stop)
                             | Err(mpsc::TryRecvError::Disconnected) => return Ok(0),
                             Err(mpsc::TryRecvError::Empty) => break,
                         }
                     }
                 }
-                if rendered_frame_count > last_touch_frame
-                    && !io.pending_taps.is_empty()
+                let has_ready_text =
+                    io.pending_taps.is_empty() && !io.pending_text.is_empty() && first_responder.is_some();
+                if ((rendered_frame_count > last_touch_frame && !io.pending_taps.is_empty())
+                    || (rendered_frame_count >= 1 && has_ready_text))
                     && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
                 {
                     threads[0].state = ThreadState::Runnable;
@@ -2895,6 +2916,7 @@ fn execute_with_io(
                 && io.commands.is_some()
                 && rendered_frame_count >= 1
                 && io.pending_taps.is_empty()
+                && (io.pending_text.is_empty() || first_responder.is_none())
                 && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
             {
                 std::thread::sleep(std::time::Duration::from_millis(4));
@@ -2902,13 +2924,16 @@ fn execute_with_io(
                     loop {
                         match rx.try_recv() {
                             Ok(SimulatorCommand::Touch(touch)) => io.pending_taps.push_back(touch),
+                            Ok(SimulatorCommand::Text(text)) => io.pending_text.push_back(text),
                             Ok(SimulatorCommand::Stop)
                             | Err(mpsc::TryRecvError::Disconnected) => return Ok(0),
                             Err(mpsc::TryRecvError::Empty) => break,
                         }
                     }
                 }
-                if !io.pending_taps.is_empty() {
+                if !io.pending_taps.is_empty()
+                    || (!io.pending_text.is_empty() && first_responder.is_some())
+                {
                     threads[0].state = ThreadState::Runnable;
                     next_tid = Some(0);
                 }
@@ -3280,7 +3305,7 @@ fn execute_with_io(
                 rendered_frame_count += 1;
                 let frame = canvas.into_frame(rendered_frame_count);
                 if let Some(io) = interactive.as_deref_mut()
-                    && (io.on_frame)(frame, io.pending_taps.is_empty())
+                    && (io.on_frame)(frame, io.pending_taps.is_empty() && io.pending_text.is_empty())
                 {
                     return Ok(0);
                 }
@@ -4559,6 +4584,66 @@ fn execute_with_io(
                     registers[1] = selector;
                     registers[2] = touches_set;
                     registers[3] = event_obj;
+                    registers[30] = MAIN_EVENT_LOOP_RETURN;
+                    pc = method;
+                }
+            } else if let Some(responder) = (rendered_frame_count >= 1).then_some(first_responder).flatten()
+                && let Some(&(resp_class, _)) = objects.live.get(&responder)
+                && let Some(text_event) = interactive
+                    .as_deref_mut()
+                    .filter(|io| io.pending_taps.is_empty())
+                    .and_then(|io| io.pending_text.pop_front())
+            {
+                let (selector_name, arg) = match text_event {
+                    TextInputEvent::Insert(text) => (
+                        b"insertText:".as_slice(),
+                        Some(intern_nsstring(text.as_bytes(), &mut object_strings, &mut data)?),
+                    ),
+                    TextInputEvent::DeleteBackward => (b"deleteBackward".as_slice(), None),
+                };
+                let memory = |address| {
+                    guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                };
+                let mut found_method = None;
+                let mut class = resp_class;
+                for _ in 0..256 {
+                    let Some(record) = classes.get(&class) else {
+                        break;
+                    };
+                    if let Some(found) = guest_class_method(record, selector_name, memory)? {
+                        found_method = Some(found);
+                        break;
+                    }
+                    let slot = class
+                        .checked_add(8)
+                        .ok_or("Objective-C superclass address overflow.")?;
+                    class = if let Some(symbol) = pointer_imports.get(&slot) {
+                        let Some(parent) =
+                            bound_export(slot, symbol, &binding_libraries, &libraries)?
+                        else {
+                            break;
+                        };
+                        parent
+                    } else {
+                        u64_at(
+                            memory(slot).ok_or("Unmapped Objective-C superclass field.")?,
+                            0,
+                        )?
+                    };
+                }
+                if let Some((selector, method)) = found_method {
+                    if trace_flutter && trace_budget > 0 {
+                        trace_budget -= 1;
+                        eprintln!(
+                            "[ycode-trace] TextInput responder={responder:#x} sel={}",
+                            String::from_utf8_lossy(selector_name)
+                        );
+                    }
+                    registers[0] = responder;
+                    registers[1] = selector;
+                    if let Some(arg) = arg {
+                        registers[2] = arg;
+                    }
                     registers[30] = MAIN_EVENT_LOOP_RETURN;
                     pc = method;
                 }
@@ -9645,10 +9730,18 @@ fn execute_with_io(
                                     Some(receiver) == root_view_controller
                                         && root_controller_view != 0,
                                 ),
-                                b"canBecomeFirstResponder"
-                                | b"becomeFirstResponder"
-                                | b"resignFirstResponder"
-                                | b"isUserInteractionEnabled" => 1,
+                                b"canBecomeFirstResponder" | b"isUserInteractionEnabled" => 1,
+                                b"becomeFirstResponder" => {
+                                    first_responder = Some(receiver);
+                                    1
+                                }
+                                b"resignFirstResponder" => {
+                                    if first_responder == Some(receiver) {
+                                        first_responder = None;
+                                    }
+                                    1
+                                }
+                                b"isFirstResponder" => u64::from(first_responder == Some(receiver)),
                                 b"copy"
                                 | b"copyWithZone:"
                                 | b"mutableCopy"
@@ -9778,6 +9871,30 @@ fn execute_with_io(
                                 .or_default()
                                 .accessibility_container = registers[2];
                             registers[0] = 0;
+                            pc = registers[30];
+                            continue;
+                        }
+                        if selector == b"becomeFirstResponder" {
+                            first_responder = Some(receiver);
+                            registers[0] = 1;
+                            pc = registers[30];
+                            continue;
+                        }
+                        if selector == b"resignFirstResponder" {
+                            if first_responder == Some(receiver) {
+                                first_responder = None;
+                            }
+                            registers[0] = 1;
+                            pc = registers[30];
+                            continue;
+                        }
+                        if selector == b"isFirstResponder" {
+                            registers[0] = u64::from(first_responder == Some(receiver));
+                            pc = registers[30];
+                            continue;
+                        }
+                        if selector == b"canBecomeFirstResponder" {
+                            registers[0] = 1;
                             pc = registers[30];
                             continue;
                         }
