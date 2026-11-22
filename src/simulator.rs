@@ -34,7 +34,10 @@ const GUEST_ARGV_SIZE: usize = 1024;
 const STRING_BASE: u64 = GUEST_ARGV + GUEST_ARGV_SIZE as u64;
 const STRING_SLOT_BYTES: u64 = 8192;
 const MAX_GUEST_STRINGS: usize = 64;
-const RESERVED_END: u64 = STRING_BASE + STRING_SLOT_BYTES * MAX_GUEST_STRINGS as u64;
+const DELEGATE_BASE: u64 = STRING_BASE + STRING_SLOT_BYTES * MAX_GUEST_STRINGS as u64;
+const MAX_DELEGATE_BYTES: usize = 64 * 1024;
+const RESERVED_END: u64 = DELEGATE_BASE + MAX_DELEGATE_BYTES as u64;
+const DELEGATE_INIT_RETURN: u64 = u64::MAX - 1;
 const STACK_GUARD_VALUE: u64 = 0x2e64_09d1_3bfa_a900;
 const STACK_BASE: u64 = STACK_TOP - STACK_SIZE as u64;
 const MAX_DATA_BYTES: usize = 128 * 1024 * 1024;
@@ -58,6 +61,8 @@ struct Executable<'a> {
     exports: &'a [u8],
     rebases: Vec<u64>,
     rpaths: Vec<&'a str>,
+    dependencies: Vec<&'a str>,
+    binding_ordinals: BTreeMap<u64, usize>,
 }
 
 pub fn run(path: &Path) -> Result<ExitCode, String> {
@@ -212,6 +217,7 @@ fn load_image(image: &[u8], file_type: u32) -> Result<Executable<'_>, String> {
     let mut legacy_exports = &image[..0];
     let mut exports = None;
     let mut rpaths = Vec::new();
+    let mut dependencies = Vec::new();
 
     for _ in 0..command_count {
         let header = range(commands, offset, 8)?;
@@ -252,6 +258,20 @@ fn load_image(image: &[u8], file_type: u32) -> Result<Executable<'_>, String> {
                     u32_at(command, 8)? as usize,
                     u32_at(command, 12)? as usize,
                 )?);
+            }
+            // LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB,
+            // LC_LAZY_LOAD_DYLIB, and LC_LOAD_UPWARD_DYLIB carry ordinals.
+            0x0c | 0x8000_0018 | 0x8000_001f | 0x20 | 0x8000_0023 => {
+                let offset = u32_at(command, 8)? as usize;
+                let name = command
+                    .get(offset..)
+                    .filter(|_| offset >= 24)
+                    .and_then(|bytes| bytes.split_inclusive(|byte| *byte == 0).next())
+                    .and_then(|bytes| bytes.strip_suffix(&[0]))
+                    .ok_or("Invalid Mach-O dependency name.")?;
+                dependencies.push(
+                    std::str::from_utf8(name).map_err(|_| "Non-UTF-8 Mach-O dependency name.")?,
+                );
             }
             LC_RPATH => {
                 let offset = u32_at(command, 8)? as usize;
@@ -358,7 +378,18 @@ fn load_image(image: &[u8], file_type: u32) -> Result<Executable<'_>, String> {
             pointer_imports.insert(slot, name);
         }
     }
-    for (slot, name) in simulator_rebase::bindings(bind_stream, &segments)? {
+    let mut binding_ordinals = BTreeMap::new();
+    for (slot, name, ordinal) in simulator_rebase::bindings(bind_stream, &segments)? {
+        if ordinal > 0 {
+            let index =
+                usize::try_from(ordinal - 1).map_err(|_| "Invalid Mach-O dependency ordinal.")?;
+            if index >= dependencies.len() {
+                return Err(format!(
+                    "Mach-O binding {name} refers to a missing dependency ordinal {ordinal}."
+                ));
+            }
+            binding_ordinals.insert(slot, index);
+        }
         if let Some(old) = pointer_imports.insert(slot, name)
             && old != name
         {
@@ -371,6 +402,8 @@ fn load_image(image: &[u8], file_type: u32) -> Result<Executable<'_>, String> {
         exports: exports.unwrap_or(legacy_exports),
         rebases: simulator_rebase::locations(rebase_stream, &segments)?,
         rpaths,
+        dependencies,
+        binding_ordinals,
         text_base,
         entry: text_base + entry as u64,
         data,
@@ -637,6 +670,7 @@ fn readable_regions<'a>(
 struct GuestClass {
     name: Vec<u8>,
     name_address: u64,
+    read_only: u64,
 }
 
 fn register_image_classes(
@@ -692,11 +726,71 @@ fn register_image_classes(
                 if name.is_empty() {
                     return Err("Objective-C class name is empty.".into());
                 }
-                classes.insert(class, GuestClass { name, name_address });
+                classes.insert(
+                    class,
+                    GuestClass {
+                        name,
+                        name_address,
+                        read_only,
+                    },
+                );
             }
         }
     }
     Ok(())
+}
+
+fn guest_class_method<'a>(
+    class: &GuestClass,
+    selector: &[u8],
+    memory: impl Fn(u64) -> Option<&'a [u8]>,
+) -> Result<Option<(u64, u64)>, String> {
+    let record = memory(class.read_only).ok_or("Unmapped Objective-C class record.")?;
+    let methods = u64_at(record, 32)?;
+    if methods == 0 {
+        return Ok(None);
+    }
+    let list = memory(methods).ok_or("Unmapped Objective-C method list.")?;
+    let flags = u32_at(list, 0)?;
+    let relative = flags & 0x8000_0000 != 0;
+    let direct = flags & 0x4000_0000 != 0;
+    let stride = (flags & 0x0000_fffc) as usize;
+    let count = u32_at(list, 4)?;
+    if stride < if relative { 12 } else { 24 } || count > 65_536 {
+        return Err("Invalid Objective-C method list layout.".into());
+    }
+    for (index, entry) in table(list, 8, count, stride)?.chunks(stride).enumerate() {
+        let address = methods
+            .checked_add(8 + (index * stride) as u64)
+            .ok_or("Objective-C method address overflow.")?;
+        let relative_field = |offset: usize| -> Result<u64, String> {
+            address
+                .checked_add(offset as u64)
+                .and_then(|field| {
+                    field.checked_add_signed(i64::from(u32_at(entry, offset).ok()? as i32))
+                })
+                .ok_or_else(|| "Invalid relative Objective-C method field.".into())
+        };
+        let (name, code) = if relative {
+            let reference = relative_field(0)?;
+            let name = if direct {
+                reference
+            } else {
+                u64_at(
+                    memory(reference).ok_or("Unmapped Objective-C selector reference.")?,
+                    0,
+                )?
+            };
+            (name, relative_field(8)?)
+        } else {
+            (u64_at(entry, 0)?, u64_at(entry, 16)?)
+        };
+        let bytes = memory(name).ok_or("Unmapped Objective-C selector string.")?;
+        if bytes.get(..selector.len()) == Some(selector) && bytes.get(selector.len()) == Some(&0) {
+            return Ok(Some((name, code)));
+        }
+    }
+    Ok(None)
 }
 
 fn execute_with_path(
@@ -748,7 +842,16 @@ fn execute_with_path(
     let mut flags = Flags::default();
     registers[..arguments.len()].copy_from_slice(&arguments);
     registers[30] = HOST_RETURN;
+    let mut binding_libraries = BTreeMap::<u64, PathBuf>::new();
+    let mut delegate_started = false;
     for _ in 0..MAX_STEPS {
+        if pc == DELEGATE_INIT_RETURN {
+            return Err(if registers[0] == 0 {
+                "The guest application delegate initializer returned nil.".into()
+            } else {
+                "The guest application delegate initialized. The UIKit launch callback is not implemented.".into()
+            });
+        }
         let import = imports.get(&pc).or_else(|| {
             pointer_imports
                 .get(&pc)
@@ -891,13 +994,17 @@ fn execute_with_path(
                         (-5_i64) as u64
                     } else {
                         let requested = std::str::from_utf8(guest_string(registers[0])?)
-                            .map_err(|_| "Guest library path is not UTF-8.")?;
+                            .map_err(|_| "Guest library path is not UTF-8.")?
+                            .to_owned();
                         let executable =
                             executable.ok_or("Guest library lookup needs an executable path.")?;
-                        let path = resolve_guest_library(executable, &image.rpaths, requested)?;
-                        if let Some(library) = libraries.iter().find(|lib| lib.path == path) {
-                            library.base
-                        } else {
+                        let path = resolve_guest_library(executable, &image.rpaths, &requested)?;
+                        let requested_path = path.clone();
+                        let mut pending = vec![path];
+                        while let Some(path) = pending.pop() {
+                            if libraries.iter().any(|lib| lib.path == path) {
+                                continue;
+                            }
                             let stride = 256 * 1024 * 1024;
                             if libraries.len() >= 32 {
                                 return Err(
@@ -996,13 +1103,32 @@ fn execute_with_path(
                             for (address, name) in library.pointer_imports {
                                 pointer_imports.insert(relocate(address, 8)?, name.to_owned());
                             }
+                            let mut search_paths = library.rpaths.clone();
+                            search_paths.extend_from_slice(&image.rpaths);
+                            let dependency_paths: Vec<_> = library
+                                .dependencies
+                                .iter()
+                                .map(|name| {
+                                    resolve_guest_library(executable, &search_paths, name).ok()
+                                })
+                                .collect();
+                            for (address, dependency) in &library.binding_ordinals {
+                                if let Some(path) = &dependency_paths[*dependency] {
+                                    binding_libraries.insert(relocate(*address, 8)?, path.clone());
+                                }
+                            }
+                            pending.extend(dependency_paths.into_iter().rev().flatten());
                             libraries.push(Library {
                                 path,
                                 base,
                                 exports: library.exports.to_vec(),
                             });
-                            base
                         }
+                        libraries
+                            .iter()
+                            .find(|lib| lib.path == requested_path)
+                            .ok_or("Requested guest library was not mapped.")?
+                            .base
                     }
                 }
                 "_$ss11CommandLineO10unsafeArgvSpySpys4Int8VGSgGvgZ" => GUEST_ARGV,
@@ -1071,10 +1197,102 @@ fn execute_with_path(
                     let label = guest_bytes_at(address, readable_regions(&text, &stack, &data))
                         .and_then(|bytes| bytes.get(..length))
                         .ok_or("Invalid UIApplicationMain delegate class name.")?;
-                    return Err(format!(
-                        "UIKit application lifecycle is not implemented for delegate {}.",
-                        String::from_utf8_lossy(label)
-                    ));
+                    if delegate_started {
+                        return Err("Recursive UIApplicationMain call.".into());
+                    }
+                    let (&class_address, class) = classes
+                        .iter()
+                        .find(|(_, class)| {
+                            simulator_strings::display_class_name(&class.name) == label
+                        })
+                        .ok_or_else(|| {
+                            format!(
+                                "UIApplicationMain delegate {} is not registered.",
+                                String::from_utf8_lossy(label)
+                            )
+                        })?;
+                    let memory =
+                        |address| guest_bytes_at(address, readable_regions(&text, &stack, &data));
+                    let (selector, method) = guest_class_method(class, b"init", memory)?
+                        .ok_or("UIApplicationMain delegate has no guest initializer.")?;
+                    let record =
+                        memory(class.read_only).ok_or("Unmapped Objective-C class record.")?;
+                    let size = (u32_at(record, 8)? as usize).max(8);
+                    if size > MAX_DELEGATE_BYTES {
+                        return Err(
+                            "Guest application delegate exceeds the allocation budget.".into()
+                        );
+                    }
+                    let mut bytes = vec![0; size];
+                    bytes[..8].copy_from_slice(&class_address.to_le_bytes());
+                    data.push(MappedData {
+                        address: DELEGATE_BASE,
+                        writable: true,
+                        bytes,
+                    });
+                    delegate_started = true;
+                    registers[0] = DELEGATE_BASE;
+                    registers[1] = selector;
+                    registers[30] = DELEGATE_INIT_RETURN;
+                    pc = method;
+                    continue;
+                }
+                "_objc_msgSendSuper2" => {
+                    let memory =
+                        |address| guest_bytes_at(address, readable_regions(&text, &stack, &data));
+                    let descriptor =
+                        memory(registers[0]).ok_or("Unmapped Objective-C super descriptor.")?;
+                    let receiver = u64_at(descriptor, 0)?;
+                    let mut class = u64_at(descriptor, 8)?;
+                    let selector = guest_string(registers[1])?;
+                    let mut method = None;
+                    for _ in 0..256 {
+                        let slot = class
+                            .checked_add(8)
+                            .ok_or("Objective-C superclass address overflow.")?;
+                        class = if let Some(symbol) = pointer_imports.get(&slot) {
+                            let dependency = binding_libraries
+                                .get(&slot)
+                                .and_then(|path| libraries.iter().find(|lib| &lib.path == path));
+                            let resolved = if let Some(library) = dependency {
+                                simulator_exports::lookup(&library.exports, symbol.as_bytes())?
+                                    .and_then(|offset| library.base.checked_add(offset))
+                            } else {
+                                None
+                            };
+                            resolved.ok_or_else(|| {
+                                format!(
+                                    "Unresolved Objective-C superclass {symbol} for selector {}.",
+                                    String::from_utf8_lossy(selector)
+                                )
+                            })?
+                        } else {
+                            u64_at(
+                                memory(slot).ok_or("Unmapped Objective-C superclass field.")?,
+                                0,
+                            )?
+                        };
+                        if class == 0 {
+                            break;
+                        }
+                        let superclass = classes
+                            .get(&class)
+                            .ok_or("Objective-C superclass is not registered.")?;
+                        if let Some((_, entry)) = guest_class_method(superclass, selector, memory)?
+                        {
+                            method = Some(entry);
+                            break;
+                        }
+                    }
+                    let entry = method.ok_or_else(|| {
+                        format!(
+                            "No guest superclass method for selector {}.",
+                            String::from_utf8_lossy(selector)
+                        )
+                    })?;
+                    registers[0] = receiver;
+                    pc = entry;
+                    continue;
                 }
                 "_objc_opt_self" => {
                     let value = registers[0];
@@ -1627,6 +1845,8 @@ mod tests {
             exports: &[],
             rebases: Vec::new(),
             rpaths: Vec::new(),
+            dependencies: Vec::new(),
+            binding_ordinals: BTreeMap::new(),
             pointer_imports: BTreeMap::from([(0x1000, "___stack_chk_guard"), (0x1008, "_abs")]),
         };
         let expected = call_import("_abs", STACK_GUARD_VALUE).unwrap();
@@ -1681,6 +1901,8 @@ mod tests {
             exports: &[],
             rebases: Vec::new(),
             rpaths: Vec::new(),
+            dependencies: Vec::new(),
+            binding_ordinals: BTreeMap::new(),
             pointer_imports: BTreeMap::new(),
         };
         assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 0);
@@ -1690,6 +1912,29 @@ mod tests {
                 .unwrap_err()
                 .contains("Unterminated guest string")
         );
+    }
+
+    #[test]
+    fn resolves_relative_objective_c_method_using_selector_indirection() {
+        let mut memory = [0; 128];
+        memory[32..40].copy_from_slice(&48_u64.to_le_bytes());
+        memory[48..52].copy_from_slice(&0x8000_000c_u32.to_le_bytes());
+        memory[52..56].copy_from_slice(&1_u32.to_le_bytes());
+        memory[56..60].copy_from_slice(&24_i32.to_le_bytes());
+        memory[64..68].copy_from_slice(&(-24_i32).to_le_bytes());
+        memory[80..88].copy_from_slice(&104_u64.to_le_bytes());
+        memory[104..109].copy_from_slice(b"init\0");
+        let class = GuestClass {
+            name: b"Fixture".to_vec(),
+            name_address: 0,
+            read_only: 0,
+        };
+        let read = |address| memory.get(address as usize..);
+        assert_eq!(
+            guest_class_method(&class, b"init", read).unwrap(),
+            Some((104, 40))
+        );
+        assert_eq!(guest_class_method(&class, b"other", read).unwrap(), None);
     }
 
     #[test]
@@ -1865,6 +2110,8 @@ mod tests {
                 exports: &[],
                 rebases: Vec::new(),
                 rpaths: Vec::new(),
+                dependencies: Vec::new(),
+                binding_ordinals: BTreeMap::new(),
                 pointer_imports: BTreeMap::new(),
             })
             .unwrap_err(),
@@ -1880,6 +2127,8 @@ mod tests {
                 exports: &[],
                 rebases: Vec::new(),
                 rpaths: Vec::new(),
+                dependencies: Vec::new(),
+                binding_ordinals: BTreeMap::new(),
                 pointer_imports: BTreeMap::new(),
             })
             .unwrap_err()

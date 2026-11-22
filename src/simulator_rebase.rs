@@ -113,13 +113,14 @@ mod tests {
 pub fn bindings<'a>(
     mut stream: &'a [u8],
     segments: &[(u64, u64)],
-) -> Result<Vec<(u64, &'a str)>, String> {
+) -> Result<Vec<(u64, &'a str, i64)>, String> {
     let mut pointer_type = true;
     let mut segment = None;
     let mut offset = 0_u64;
     let mut symbol = None;
     let mut bindings = Vec::new();
     let mut addend = 0;
+    let mut ordinal = 0_i64;
     let advance = |offset: &mut u64, delta| -> Result<(), String> {
         *offset = offset
             .checked_add_signed(delta as i64)
@@ -136,9 +137,17 @@ pub fn bindings<'a>(
                 }
                 break;
             }
-            0x10 | 0x30 => continue, // Skip the encoded library ordinal until dependency linking is implemented.
+            0x10 => {
+                ordinal = operand as i64;
+                continue;
+            }
             0x20 => {
-                uleb(&mut stream)?;
+                ordinal = i64::try_from(uleb(&mut stream)?)
+                    .map_err(|_| "Mach-O library ordinal overflow.")?;
+                continue;
+            }
+            0x30 => {
+                ordinal = if operand == 0 { 0 } else { operand as i64 - 16 };
                 continue;
             }
             0x40 => {
@@ -197,6 +206,7 @@ pub fn bindings<'a>(
                 base.checked_add(offset)
                     .ok_or("Mach-O bind address overflow.")?,
                 symbol,
+                ordinal,
             ));
             advance(&mut offset, 8)?;
             advance(&mut offset, skip)?;
@@ -216,7 +226,7 @@ mod bind_tests {
         stream.extend_from_slice(&[0x40, b'_', b'b', 0, 0x90, 0]);
         assert_eq!(
             bindings(&stream, &[(0x1000, 32)]).unwrap(),
-            [(0x1018, "_a"), (0x1010, "_b")]
+            [(0x1018, "_a", 1), (0x1010, "_b", 1)]
         );
     }
 }
