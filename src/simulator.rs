@@ -1,4 +1,5 @@
 use crate::{
+    simulator_bitmap::{Bitmap, MAX_BITMAP_BYTES},
     simulator_canvas::{
         self, Affine2D, DrawStyle, FillRule, Gradient, GradientGeometry, Path2D, Rect,
         RenderedFrame, RgbaColor, RoundRect, SoftwareCanvas, TileMode,
@@ -87,11 +88,14 @@ const FLUTTER_BUILD_DL_RETURN: u64 = u64::MAX - 13;
 const FLUTTER_DISPATCH_DL_RETURN: u64 = u64::MAX - 14;
 const FLUTTER_NESTED_DL_RETURN: u64 = u64::MAX - 15;
 const FLUTTER_DISPATCH_PATH_RETURN: u64 = u64::MAX - 16;
+const FLUTTER_IMAGE_DECODE_RETURN: u64 = u64::MAX - 17;
 const DL_OP_TRAP_COUNT: u64 = 54;
 const DL_OP_TRAP_BASE: u64 = u64::MAX - 512;
 const DL_PATH_TRAP_COUNT: u64 = 12;
 const DL_PATH_TRAP_BASE: u64 = u64::MAX - 768;
-const SENTINEL_PC_MIN: u64 = DL_PATH_TRAP_BASE;
+const DL_IMAGE_TRAP_COUNT: u64 = 14;
+const DL_IMAGE_TRAP_BASE: u64 = u64::MAX - 1024;
+const SENTINEL_PC_MIN: u64 = DL_IMAGE_TRAP_BASE;
 const BLOCK_NEEDS_FREE: u32 = 1 << 24;
 const BLOCK_HAS_COPY_DISPOSE: u32 = 1 << 25;
 const DEFAULT_LOCALE: &[u8] = b"en_US";
@@ -148,6 +152,8 @@ struct FlutterHooks {
     trace_animator_render: Option<u64>,
     trace_rasterizer_draw: Option<u64>,
     gradient_vtables: [Option<u64>; 3],
+    image_decode: Option<u64>,
+    single_frame_callback: Option<u64>,
 }
 
 impl FlutterHooks {
@@ -795,10 +801,52 @@ fn scan_flutter_hooks(image: &[u8], symbols: Option<&[u8]>) -> Result<FlutterHoo
             b"__ZTVN7flutter26DlSweepGradientColorSourceE" => {
                 hooks.gradient_vtables[2] = value.checked_add(16)
             }
+            b"__ZN7flutter20ImageDecoderImpeller6DecodeEN3fml6RefPtrINS_15ImageDescriptorEEEjjRKNSt3_fl8functionIFv5sk_spINS_7DlImageEENS5_12basic_stringIcNS5_11char_traitsIcEENS5_9allocatorIcEEEEEEE" => {
+                hooks.image_decode = Some(value)
+            }
+            b"__ZNSt3_fl10__function6__funcIZN7flutter16SingleFrameCodec12getNextFrameEP12_Dart_HandleE3$_0NS_9allocatorIS6_EEFv5sk_spINS2_7DlImageEENS_12basic_stringIcNS_11char_traitsIcEENS7_IcEEEEEEclEOSB_OSG_" => {
+                hooks.single_frame_callback = Some(value)
+            }
             _ => {}
         }
     }
     Ok(hooks)
+}
+
+fn decode_flutter_bitmap<'a>(
+    descriptor: &[u8],
+    read: impl Fn(u64) -> Option<&'a [u8]>,
+    target_width: u32,
+    target_height: u32,
+) -> Option<Bitmap> {
+    // ImageDescriptor contains the SkData reference before the image
+    // generator and SkImageInfo. Raw descriptors carry an optional stride.
+    let data = read(u64_at(descriptor, 0x28).ok()?)?;
+    let size = usize::try_from(u64_at(data, 0x20).ok()?).ok()?;
+    if size > MAX_BITMAP_BYTES {
+        return None;
+    }
+    let input = read(u64_at(data, 0x18).ok()?)?.get(..size)?;
+    let bitmap = if u64_at(descriptor, 0x30).ok()? != 0 {
+        Bitmap::decode(input)?
+    } else {
+        let width = u32_at(descriptor, 0x50).ok()?;
+        let height = u32_at(descriptor, 0x54).ok()?;
+        let bgra = match u32_at(descriptor, 0x48).ok()? {
+            4 => false,
+            6 => true,
+            _ => return None,
+        };
+        let stride = if *descriptor.get(0x60)? != 0 {
+            usize::try_from(u64_at(descriptor, 0x58).ok()?).ok()?
+        } else {
+            (width as usize).checked_mul(4)?
+        };
+        Bitmap::from_raw(width, height, stride, input, bgra)?
+    };
+    let width = if target_width > 0 { target_width } else { bitmap.width };
+    let height = if target_height > 0 { target_height } else { bitmap.height };
+    bitmap.resize(width, height)
 }
 
 fn read_flutter_gradient(bytes: &[u8], vtables: &[Option<u64>; 3]) -> Option<Gradient> {
@@ -989,6 +1037,10 @@ fn is_callable_pointer(name: &str) -> bool {
                 | "_strcmp"
                 | "_memcmp"
                 | "_qsort"
+                | "_setjmp"
+                | "__setjmp"
+                | "_longjmp"
+                | "__longjmp"
                 | "_CFRetain"
                 | "_CFRelease"
                 | "_pthread_mutex_lock"
@@ -1768,6 +1820,12 @@ fn load_library_tree(
         }
         if let Some(addr) = library.flutter_hooks.trace_rasterizer_draw {
             flutter_hooks.trace_rasterizer_draw = Some(relocate(addr, 4)?);
+        }
+        if let Some(addr) = library.flutter_hooks.image_decode {
+            flutter_hooks.image_decode = Some(relocate(addr, 4)?);
+        }
+        if let Some(addr) = library.flutter_hooks.single_frame_callback {
+            flutter_hooks.single_frame_callback = Some(relocate(addr, 4)?);
         }
         for (target, source) in flutter_hooks
             .gradient_vtables
@@ -2663,6 +2721,10 @@ fn execute_with_io(
     }
     let dl_path_receiver_addr = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
     global_bytes.extend_from_slice(&dl_path_vtable_addr.to_le_bytes());
+    let dl_image_vtable_addr = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
+    for slot in 0..DL_IMAGE_TRAP_COUNT {
+        global_bytes.extend_from_slice(&(DL_IMAGE_TRAP_BASE + slot * 8).to_le_bytes());
+    }
     assert!(
         global_bytes.len() <= 0x1000,
         "Synthetic global table overflowed its 4 KiB page."
@@ -2750,6 +2812,8 @@ fn execute_with_io(
         eprintln!("[ycode-trace] flutter_hooks={flutter_hooks:?}");
     }
     let mut trace_budget: u32 = 80;
+    let mut bitmaps = BTreeMap::<u64, Bitmap>::new();
+    let mut bitmap_bytes = 0usize;
     let mut objects = GuestObjects::default();
     let mut block_references = BTreeMap::<u64, usize>::new();
     let mut block_helpers = BTreeMap::<usize, Vec<(u64, BlockHelperResult)>>::new();
@@ -2898,6 +2962,64 @@ fn execute_with_io(
                 eprintln!("[ycode-trace] {label} tid={}", threads[current_tid].name);
             }
         }
+        if flutter_hooks.image_decode == Some(pc)
+            && let Some(callback) = flutter_hooks.single_frame_callback
+        {
+            let read = |addr| guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data));
+            let word = |addr| u64_at(read(addr)?, 0).ok();
+            // libc++'s std::function wraps a polymorphic callable. Only
+            // invoke the known single-frame callback with this convention.
+            let functor = word(registers[4].wrapping_add(24)).unwrap_or(0);
+            let invoke = word(functor).and_then(|vtable| word(vtable.wrapping_add(48)));
+            if trace_flutter {
+                eprintln!(
+                    "[ycode-trace] image decoder callback recognized={}",
+                    invoke == Some(callback)
+                );
+            }
+            if invoke == Some(callback) {
+                let bitmap = word(registers[1])
+                    .and_then(read)
+                    .and_then(|descriptor| {
+                        decode_flutter_bitmap(
+                            descriptor,
+                            read,
+                            registers[2] as u32,
+                            registers[3] as u32,
+                        )
+                    });
+                let mut image = 0;
+                if let Some(bitmap) = bitmap {
+                    let bytes = Bitmap::byte_len(bitmap.width, bitmap.height).unwrap();
+                    if bitmap_bytes + bytes <= MAX_BITMAP_BYTES {
+                        image = heap.alloc(16, 16, true)?;
+                        let object = writable_slice(image, 16, &mut threads, &mut heap, &mut data)
+                            .ok_or("Could not write the Flutter bitmap object.")?;
+                        object[..8].copy_from_slice(&dl_image_vtable_addr.to_le_bytes());
+                        object[8..12].copy_from_slice(&1_u32.to_le_bytes());
+                        bitmaps.insert(image, bitmap);
+                        bitmap_bytes += bytes;
+                    }
+                }
+                if trace_flutter {
+                    eprintln!("[ycode-trace] software image object={image:#x}");
+                }
+                // The callback moves the sk_sp and std::string out of these
+                // temporary argument objects before returning.
+                sp = sp.checked_sub(48).ok_or("Flutter image callback stack overflow.")?;
+                let args = writable_slice(sp, 48, &mut threads, &mut heap, &mut data)
+                    .ok_or("Unwritable Flutter image callback stack.")?;
+                args.fill(0);
+                args[..8].copy_from_slice(&image.to_le_bytes());
+                args[32..40].copy_from_slice(&registers[30].to_le_bytes());
+                registers[0] = functor;
+                registers[1] = sp;
+                registers[2] = sp + 8;
+                registers[30] = FLUTTER_IMAGE_DECODE_RETURN;
+                pc = callback;
+                continue;
+            }
+        }
         if flutter_hooks.is_ready()
             && Some(pc) == flutter_hooks.surface_frame_submit
             && !flutter_captures.contains_key(&current_tid)
@@ -2968,6 +3090,54 @@ fn execute_with_io(
             }
         }
         if pc >= SENTINEL_PC_MIN {
+        if pc == FLUTTER_IMAGE_DECODE_RETURN {
+            pc = guest_bytes_at(sp + 32, readable_regions(&text, &threads, &heap, &data))
+                .and_then(|bytes| u64_at(bytes, 0).ok())
+                .ok_or("Missing Flutter image callback return address.")?;
+            sp += 48;
+            registers[30] = pc;
+            continue;
+        }
+        if (DL_IMAGE_TRAP_BASE..DL_IMAGE_TRAP_BASE + DL_IMAGE_TRAP_COUNT * 8).contains(&pc)
+            && (pc - DL_IMAGE_TRAP_BASE).is_multiple_of(8)
+        {
+            let slot = (pc - DL_IMAGE_TRAP_BASE) / 8;
+            let addr = registers[0];
+            let bitmap = bitmaps.get(&addr).ok_or("Unknown Flutter bitmap object.")?;
+            let result = match slot {
+                // Destructor, deleting destructor, and SkRefCnt's dispose.
+                0..=2 => {
+                    bitmap_bytes -= Bitmap::byte_len(bitmap.width, bitmap.height).unwrap();
+                    bitmaps.remove(&addr);
+                    heap.free(addr)?;
+                    0
+                }
+                // Empty skia_image, impeller_texture, and optional error.
+                3 | 4 | 12 => {
+                    let size = match slot {
+                        3 => 8,
+                        4 => 16,
+                        _ => 32,
+                    };
+                    writable_slice(registers[8], size, &mut threads, &mut heap, &mut data)
+                        .ok_or("Unwritable Flutter bitmap virtual result.")?
+                        .fill(0);
+                    0
+                }
+                5 => u64::from(bitmap.opaque),
+                7 | 11 => 1, // isUIThreadSafe / owning_context (IO)
+                8 => u64::from(bitmap.width) | (u64::from(bitmap.height) << 32),
+                9 => {
+                    registers[1] = u64::from(bitmap.height);
+                    u64::from(bitmap.width)
+                }
+                10 => Bitmap::byte_len(bitmap.width, bitmap.height).unwrap() as u64,
+                _ => 0, // isTextureBacked / IsFakeImage
+            };
+            registers[0] = result;
+            pc = registers[30];
+            continue;
+        }
         if pc == FLUTTER_BUILD_DL_RETURN {
             let dl_ptr = flutter_captures
                 .get(&current_tid)
@@ -3542,6 +3712,48 @@ fn execute_with_io(
                             .and_then(|c| c.canvas.as_mut())
                     {
                         canvas.draw_arc(oval, f_arg(0), f_arg(1), (registers[2] & 1) != 0);
+                    }
+                }
+                45 | 46 => {
+                    // drawImage / drawImageRect pass the sk_sp by address.
+                    let image = guest_bytes_at(
+                        registers[1],
+                        readable_regions(&text, &threads, &heap, &data),
+                    )
+                    .and_then(|bytes| u64_at(bytes, 0).ok());
+                    if let Some(bitmap) = image.and_then(|image| bitmaps.get(&image))
+                        && let Some(canvas) = flutter_captures
+                            .get_mut(&current_tid)
+                            .and_then(|capture| capture.canvas.as_mut())
+                    {
+                        if slot == 45 {
+                            if let Some(point) = regions_read_f32s(registers[2], 2) {
+                                canvas.draw_bitmap(
+                                    bitmap,
+                                    bitmap.bounds(),
+                                    Rect {
+                                        left: point[0],
+                                        top: point[1],
+                                        right: point[0] + bitmap.width as f32,
+                                        bottom: point[1] + bitmap.height as f32,
+                                    },
+                                    registers[3] as u32 != 0,
+                                    false,
+                                    registers[4] & 1 != 0,
+                                );
+                            }
+                        } else if let (Some(src), Some(dst)) =
+                            (read_rect_f(registers[2]), read_rect_f(registers[3]))
+                        {
+                            canvas.draw_bitmap(
+                                bitmap,
+                                src,
+                                dst,
+                                registers[4] as u32 != 0,
+                                registers[6] as u32 == 0,
+                                registers[5] & 1 != 0,
+                            );
+                        }
                     }
                 }
                 49 => {

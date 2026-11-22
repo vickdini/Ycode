@@ -5,6 +5,7 @@
 //! `ttf-parser` vector glyph outlines) into a cross-platform RGBA framebuffer
 //! with zero OS graphics dependencies.
 
+use crate::simulator_bitmap::Bitmap;
 use std::collections::BTreeMap;
 
 use crate::simulator_fonts::FontDescriptor;
@@ -792,6 +793,62 @@ impl SoftwareCanvas {
         let (x0, y0, x1, y1) = self.clip_pixel_bounds();
         for y in y0..y1 {
             for x in x0..x1 {
+                self.blend_pixel(x, y, color, 1.0, blend_mode);
+            }
+        }
+    }
+
+    pub fn draw_bitmap(
+        &mut self,
+        bitmap: &Bitmap,
+        src: Rect,
+        dst: Rect,
+        linear: bool,
+        strict: bool,
+        with_attributes: bool,
+    ) {
+        let source_bounds = src.intersect(bitmap.bounds());
+        if source_bounds.width() == 0.0
+            || source_bounds.height() == 0.0
+            || dst.width() == 0.0
+            || dst.height() == 0.0
+        {
+            return;
+        }
+        let Some(inverse) = self.transform.inverse() else {
+            return;
+        };
+        let sampling_bounds = if strict {
+            source_bounds
+        } else {
+            bitmap.bounds()
+        };
+        let (opacity, blend_mode) = if with_attributes {
+            (self.paint.color.a, self.paint.blend_mode)
+        } else {
+            (1.0, 3)
+        };
+        self.draw_ops += 1;
+        let mapped = self.map_rect_bounds(dst).intersect(self.clip);
+        let x0 = mapped.left.floor() as u32;
+        let y0 = mapped.top.floor() as u32;
+        let x1 = (mapped.right.ceil() as u32).min(self.width);
+        let y1 = (mapped.bottom.ceil() as u32).min(self.height);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let (dx, dy) = inverse.map_point(x as f32 + 0.5, y as f32 + 0.5);
+                if !(dst.left..dst.right).contains(&dx) || !(dst.top..dst.bottom).contains(&dy) {
+                    continue;
+                }
+                let sx = src.left + (dx - dst.left) / dst.width() * src.width();
+                let sy = src.top + (dy - dst.top) / dst.height() * src.height();
+                if !(source_bounds.left..source_bounds.right).contains(&sx)
+                    || !(source_bounds.top..source_bounds.bottom).contains(&sy)
+                {
+                    continue;
+                }
+                let mut color = bitmap.sample(sx, sy, linear, sampling_bounds);
+                color.a *= opacity;
                 self.blend_pixel(x, y, color, 1.0, blend_mode);
             }
         }

@@ -11,6 +11,10 @@ on:
         description: Also test the Flutter gradient fixture
         default: false
         type: boolean
+      bitmaps:
+        description: Also test the Flutter bitmap fixture
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -62,6 +66,18 @@ jobs:
       - name: Render the Flutter gradient fixture
         if: inputs.gradients
         run: python tests/flutter_gradients.py target/${{ matrix.target }}/release/${{ matrix.executable }} gradient-fixture/Runner.app frames/gradients.ppm
+      - name: Download the bitmap fixture
+        if: inputs.bitmaps
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_TAG: ${{ inputs.fixture_tag }}
+        shell: bash
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern flutter-bitmaps.zip -- "$FIXTURE_TAG"
+          python -m zipfile -e flutter-bitmaps.zip bitmap-fixture
+      - name: Render the Flutter bitmap fixture
+        if: inputs.bitmaps
+        run: python tests/flutter_bitmaps.py target/${{ matrix.target }}/release/${{ matrix.executable }} bitmap-fixture/Runner.app frames/bitmaps.ppm
       - uses: actions/upload-artifact@v4
         if: always()
         with:

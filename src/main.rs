@@ -1,5 +1,6 @@
 mod desktop;
 mod simulator;
+mod simulator_bitmap;
 mod simulator_canvas;
 mod simulator_darwin;
 mod simulator_exports;
