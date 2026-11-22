@@ -45,13 +45,17 @@ COUNTER_MASKS = (
 )
 
 
-def verify_counter(path, digit):
+def read_frame(path):
     magic, size, levels, pixels = path.read_bytes().split(b"\n", 3)
     if (magic, size, levels) != (b"P6", f"{WIDTH} {HEIGHT}".encode(), b"255"):
         raise ValueError(f"{path}: unexpected screenshot format or dimensions")
     if len(pixels) != WIDTH * HEIGHT * 3:
         raise ValueError(f"{path}: unexpected pixel data length")
+    return pixels
 
+
+def verify_counter(path, digit):
+    pixels = read_frame(path)
     # The title spans the center of the AppBar, left of the DEBUG ribbon.
     # Check several sections so a small artifact cannot stand in for the title.
     for left, right in ((185, 455), (455, 725), (725, 995)):

@@ -108,6 +108,25 @@ impl Affine2D {
         (self.a * x + self.c * y + self.tx, self.b * x + self.d * y + self.ty)
     }
 
+    fn inverse(self) -> Option<Self> {
+        let determinant = self.a * self.d - self.b * self.c;
+        if determinant == 0.0 || !determinant.is_finite() {
+            return None;
+        }
+        let a = self.d / determinant;
+        let b = -self.b / determinant;
+        let c = -self.c / determinant;
+        let d = self.a / determinant;
+        Some(Self {
+            a,
+            b,
+            c,
+            d,
+            tx: -(a * self.tx + c * self.ty),
+            ty: -(b * self.tx + d * self.ty),
+        })
+    }
+
     pub fn avg_scale(self) -> f32 {
         let sx = (self.a * self.a + self.b * self.b).sqrt();
         let sy = (self.c * self.c + self.d * self.d).sqrt();
@@ -140,6 +159,13 @@ pub struct RgbaColor {
 }
 
 impl RgbaColor {
+    const TRANSPARENT: Self = Self {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
+
     pub const BLACK: Self = Self {
         r: 0.0,
         g: 0.0,
@@ -153,6 +179,91 @@ impl RgbaColor {
             g: g.clamp(0.0, 1.0),
             b: b.clamp(0.0, 1.0),
             a: a.clamp(0.0, 1.0),
+        }
+    }
+
+    fn interpolate(self, next: Self, t: f32) -> Self {
+        let mix = |a, b| a + (b - a) * t;
+        Self {
+            r: mix(self.r, next.r),
+            g: mix(self.g, next.g),
+            b: mix(self.b, next.b),
+            a: mix(self.a, next.a),
+        }
+    }
+}
+
+pub enum GradientGeometry {
+    Linear {
+        start: (f32, f32),
+        end: (f32, f32),
+    },
+    Radial {
+        center: (f32, f32),
+        radius: f32,
+    },
+    Sweep {
+        center: (f32, f32),
+        start: f32,
+        end: f32,
+    },
+}
+
+pub enum TileMode {
+    Clamp,
+    Repeat,
+    Mirror,
+    Decal,
+}
+
+pub struct Gradient {
+    pub geometry: GradientGeometry,
+    pub transform: Affine2D,
+    pub tile_mode: TileMode,
+    pub stops: Vec<(f32, RgbaColor)>,
+}
+
+impl Gradient {
+    fn sample(&self, x: f32, y: f32) -> RgbaColor {
+        let t = match self.geometry {
+            GradientGeometry::Linear {
+                start: (sx, sy),
+                end: (ex, ey),
+            } => {
+                let dx = ex - sx;
+                let dy = ey - sy;
+                ((x - sx) * dx + (y - sy) * dy) / (dx * dx + dy * dy)
+            }
+            GradientGeometry::Radial {
+                center: (cx, cy),
+                radius,
+            } => (x - cx).hypot(y - cy) / radius,
+            GradientGeometry::Sweep {
+                center: (cx, cy),
+                start,
+                end,
+            } => {
+                let degrees = (y - cy).atan2(x - cx).to_degrees().rem_euclid(360.0);
+                (degrees - start) / (end - start)
+            }
+        };
+        let t = match self.tile_mode {
+            TileMode::Decal if !(0.0..=1.0).contains(&t) => return RgbaColor::TRANSPARENT,
+            _ if !t.is_finite() => 1.0,
+            TileMode::Repeat => t.rem_euclid(1.0),
+            TileMode::Mirror => 1.0 - (t.rem_euclid(2.0) - 1.0).abs(),
+            _ => t.clamp(0.0, 1.0),
+        };
+        let index = self.stops.partition_point(|(stop, _)| *stop <= t);
+        match (
+            index.checked_sub(1).and_then(|i| self.stops.get(i)),
+            self.stops.get(index),
+        ) {
+            (Some(&(low, from)), Some(&(high, to))) => {
+                from.interpolate(to, (t - low) / (high - low))
+            }
+            (Some(&(_, color)), None) | (None, Some(&(_, color))) => color,
+            (None, None) => RgbaColor::TRANSPARENT,
         }
     }
 }
@@ -374,12 +485,12 @@ fn flatten_cubic(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
 struct PaintState {
     color: RgbaColor,
     style: DrawStyle,
     stroke_width: f32,
     blend_mode: u8,
+    gradient: Option<Gradient>,
 }
 
 impl Default for PaintState {
@@ -389,6 +500,7 @@ impl Default for PaintState {
             style: DrawStyle::Fill,
             stroke_width: 1.0,
             blend_mode: 3, // SrcOver
+            gradient: None,
         }
     }
 }
@@ -414,6 +526,7 @@ pub struct SoftwareCanvas {
     height: u32,
     pixels: Vec<u8>,
     paint: PaintState,
+    gradient_mapping: Option<Affine2D>,
     transform: Affine2D,
     base_transform: Affine2D,
     clip: Rect,
@@ -441,6 +554,7 @@ impl SoftwareCanvas {
             height: h,
             pixels,
             paint: PaintState::default(),
+            gradient_mapping: None,
             transform: Affine2D::IDENTITY,
             base_transform: Affine2D::IDENTITY,
             clip: Rect {
@@ -473,6 +587,19 @@ impl SoftwareCanvas {
 
     pub fn set_color(&mut self, color: RgbaColor) {
         self.paint.color = color;
+    }
+
+    pub fn set_gradient(&mut self, gradient: Option<Gradient>) {
+        self.paint.gradient = gradient;
+        self.update_gradient_mapping();
+    }
+
+    fn update_gradient_mapping(&mut self) {
+        self.gradient_mapping = self
+            .paint
+            .gradient
+            .as_ref()
+            .and_then(|gradient| self.transform.concat(gradient.transform).inverse());
     }
 
     pub fn set_draw_style(&mut self, style: DrawStyle) {
@@ -543,6 +670,7 @@ impl SoftwareCanvas {
     pub fn restore(&mut self) {
         if let Some(saved) = self.stack.pop() {
             self.transform = saved.transform;
+            self.update_gradient_mapping();
             self.clip = saved.clip;
             if let Some(layer) = saved.layer {
                 let pixels = std::mem::replace(&mut self.pixels, layer.parent_pixels);
@@ -576,10 +704,13 @@ impl SoftwareCanvas {
         } else {
             self.save();
         }
-        self.nested_stack
-            .push((self.paint, self.base_transform, save_depth));
+        self.nested_stack.push((
+            std::mem::take(&mut self.paint),
+            self.base_transform,
+            save_depth,
+        ));
         self.base_transform = self.transform;
-        self.paint = PaintState::default();
+        self.gradient_mapping = None;
         Ok(())
     }
 
@@ -589,12 +720,13 @@ impl SoftwareCanvas {
                 self.restore();
             }
             self.paint = paint;
+            self.update_gradient_mapping();
             self.base_transform = base_transform;
         }
     }
 
     pub fn translate(&mut self, tx: f32, ty: f32) {
-        self.transform = self.transform.concat(Affine2D {
+        self.concat_transform(Affine2D {
             tx,
             ty,
             ..Affine2D::IDENTITY
@@ -602,7 +734,7 @@ impl SoftwareCanvas {
     }
 
     pub fn scale(&mut self, sx: f32, sy: f32) {
-        self.transform = self.transform.concat(Affine2D {
+        self.concat_transform(Affine2D {
             a: sx,
             d: sy,
             ..Affine2D::IDENTITY
@@ -612,7 +744,7 @@ impl SoftwareCanvas {
     pub fn rotate(&mut self, degrees: f32) {
         let rad = degrees.to_radians();
         let (s, c) = rad.sin_cos();
-        self.transform = self.transform.concat(Affine2D {
+        self.concat_transform(Affine2D {
             a: c,
             b: s,
             c: -s,
@@ -623,7 +755,7 @@ impl SoftwareCanvas {
     }
 
     pub fn skew(&mut self, sx: f32, sy: f32) {
-        self.transform = self.transform.concat(Affine2D {
+        self.concat_transform(Affine2D {
             a: 1.0,
             b: sy,
             c: sx,
@@ -634,18 +766,17 @@ impl SoftwareCanvas {
     }
 
     pub fn transform_2d_affine(&mut self, a: f32, c: f32, tx: f32, b: f32, d: f32, ty: f32) {
-        self.transform = self.transform.concat(Affine2D {
-            a,
-            b,
-            c,
-            d,
-            tx,
-            ty,
-        });
+        self.concat_transform(Affine2D { a, b, c, d, tx, ty });
+    }
+
+    fn concat_transform(&mut self, transform: Affine2D) {
+        self.transform = self.transform.concat(transform);
+        self.update_gradient_mapping();
     }
 
     pub fn transform_reset(&mut self) {
         self.transform = self.base_transform;
+        self.update_gradient_mapping();
     }
 
     pub fn clip_rect(&mut self, rect: Rect, is_difference: bool) {
@@ -667,7 +798,13 @@ impl SoftwareCanvas {
     }
 
     pub fn draw_paint(&mut self) {
-        self.draw_color(self.paint.color, self.paint.blend_mode);
+        self.draw_ops += 1;
+        let (x0, y0, x1, y1) = self.clip_pixel_bounds();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                self.blend_paint_pixel(x, y, 1.0);
+            }
+        }
     }
 
     pub fn draw_rect(&mut self, rect: Rect) {
@@ -704,7 +841,7 @@ impl SoftwareCanvas {
                     let cov_x = (cx - mapped.left).min(mapped.right - cx).clamp(0.0, 1.0);
                     let cov = (cov_x * cov_y).min(1.0);
                     if cov > 0.0 {
-                        self.blend_pixel(x, y, color, cov, self.paint.blend_mode);
+                        self.blend_paint_pixel(x, y, cov);
                     }
                 }
             }
@@ -716,7 +853,7 @@ impl SoftwareCanvas {
         path.line_to(rect.right, rect.bottom);
         path.line_to(rect.left, rect.bottom);
         path.close();
-        self.fill_path(&path, self.paint.color);
+        self.fill_path(&path, None);
     }
 
     pub fn draw_round_rect(&mut self, rrect: RoundRect) {
@@ -750,7 +887,7 @@ impl SoftwareCanvas {
                     let px = x as f32 + 0.5;
                     let cov = rrect_coverage(px, py, mapped, tl, tr, bl, br);
                     if cov > 0.0 {
-                        self.blend_pixel(x, y, color, cov, self.paint.blend_mode);
+                        self.blend_paint_pixel(x, y, cov);
                     }
                 }
             }
@@ -797,8 +934,7 @@ impl SoftwareCanvas {
         let p0 = self.transform.map_point(x0, y0);
         let p1 = self.transform.map_point(x1, y1);
         let width = (self.paint.stroke_width * self.transform.avg_scale()).max(1.0);
-        let color = self.paint.color;
-        self.stroke_segment(p0, p1, width, color);
+        self.stroke_segment(p0, p1, width);
     }
 
     pub fn draw_arc(&mut self, oval: Rect, start_deg: f32, sweep_deg: f32, use_center: bool) {
@@ -847,7 +983,7 @@ impl SoftwareCanvas {
         }
         let saved = self.transform;
         self.transform.ty += offset_y;
-        self.fill_path(path, shadow_color);
+        self.fill_path(path, Some(shadow_color));
         self.transform = saved;
     }
 
@@ -886,17 +1022,13 @@ impl SoftwareCanvas {
         if outlined && !path.segments.is_empty() {
             self.text_glyphs += 1;
             self.draw_ops += 1;
-            let color = self.paint.color;
-            self.fill_path(&path, color);
+            self.fill_path(&path, None);
         }
     }
 
     fn draw_path_internal(&mut self, path: &Path2D) {
         match self.paint.style {
-            DrawStyle::Fill => {
-                let color = self.paint.color;
-                self.fill_path(path, color);
-            }
+            DrawStyle::Fill => self.fill_path(path, None),
             DrawStyle::Stroke => self.stroke_path(path),
         }
     }
@@ -904,16 +1036,15 @@ impl SoftwareCanvas {
     fn stroke_path(&mut self, path: &Path2D) {
         let contours = path.flatten(self.transform);
         let width = (self.paint.stroke_width * self.transform.avg_scale()).max(1.0);
-        let color = self.paint.color;
         for contour in contours {
             for seg in contour.windows(2) {
-                self.stroke_segment(seg[0], seg[1], width, color);
+                self.stroke_segment(seg[0], seg[1], width);
             }
         }
     }
 
-    fn stroke_segment(&mut self, p0: (f32, f32), p1: (f32, f32), width: f32, color: RgbaColor) {
-        if color.a <= 0.0 && self.paint.blend_mode == 3 {
+    fn stroke_segment(&mut self, p0: (f32, f32), p1: (f32, f32), width: f32) {
+        if self.paint.color.a <= 0.0 && self.paint.blend_mode == 3 {
             return;
         }
         let half = (width * 0.5).max(0.5);
@@ -946,14 +1077,14 @@ impl SoftwareCanvas {
                 let dist = (px - cx).hypot(py - cy);
                 let cov = (half + 0.5 - dist).clamp(0.0, 1.0);
                 if cov > 0.0 {
-                    self.blend_pixel(x, y, color, cov, self.paint.blend_mode);
+                    self.blend_paint_pixel(x, y, cov);
                 }
             }
         }
     }
 
-    fn fill_path(&mut self, path: &Path2D, color: RgbaColor) {
-        if color.a <= 0.0 && self.paint.blend_mode == 3 {
+    fn fill_path(&mut self, path: &Path2D, color: Option<RgbaColor>) {
+        if color.unwrap_or(self.paint.color).a <= 0.0 && self.paint.blend_mode == 3 {
             return;
         }
         let contours = path.flatten(self.transform);
@@ -1049,7 +1180,13 @@ impl SoftwareCanvas {
             }
             for (i, &cov) in coverage.iter().enumerate() {
                 if cov > 0.0 {
-                    self.blend_pixel(x0 + i as u32, y, color, cov.min(1.0), self.paint.blend_mode);
+                    let x = x0 + i as u32;
+                    let cov = cov.min(1.0);
+                    if let Some(color) = color {
+                        self.blend_pixel(x, y, color, cov, self.paint.blend_mode);
+                    } else {
+                        self.blend_paint_pixel(x, y, cov);
+                    }
                 }
             }
         }
@@ -1074,6 +1211,17 @@ impl SoftwareCanvas {
         let x1 = (self.clip.right.ceil() as i32).clamp(0, self.width as i32) as u32;
         let y1 = (self.clip.bottom.ceil() as i32).clamp(0, self.height as i32) as u32;
         (x0, y0, x1, y1)
+    }
+
+    #[inline]
+    fn blend_paint_pixel(&mut self, x: u32, y: u32, coverage: f32) {
+        let mut color = self.paint.color;
+        if let (Some(gradient), Some(mapping)) = (&self.paint.gradient, self.gradient_mapping) {
+            let (local_x, local_y) = mapping.map_point(x as f32 + 0.5, y as f32 + 0.5);
+            color = gradient.sample(local_x, local_y);
+            color.a *= self.paint.color.a;
+        }
+        self.blend_pixel(x, y, color, coverage, self.paint.blend_mode);
     }
 
     #[inline]
@@ -1317,6 +1465,85 @@ impl ttf_parser::OutlineBuilder for GlyphPathBuilder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gradient_paint_combines_canvas_and_shader_transforms_and_survives_nested_lists() {
+        let mut canvas = SoftwareCanvas::new(8, 2);
+        let red = RgbaColor::from_dl_argb_f32(1.0, 1.0, 0.0, 0.0);
+        let blue = RgbaColor::from_dl_argb_f32(1.0, 0.0, 0.0, 1.0);
+        canvas.set_gradient(Some(Gradient {
+            geometry: GradientGeometry::Linear {
+                start: (0.5, 0.5),
+                end: (4.5, 0.5),
+            },
+            transform: Affine2D {
+                tx: 1.0,
+                ..Affine2D::IDENTITY
+            },
+            tile_mode: TileMode::Clamp,
+            stops: vec![(0.0, red), (1.0, blue)],
+        }));
+        canvas.translate(1.0, 0.0);
+        canvas.draw_paint();
+
+        canvas.begin_nested_display_list(1.0).unwrap();
+        canvas.clip_rect(
+            Rect {
+                left: 0.0,
+                top: 1.0,
+                right: 7.0,
+                bottom: 2.0,
+            },
+            false,
+        );
+        canvas.draw_paint();
+        canvas.end_nested_display_list();
+        canvas.clip_rect(
+            Rect {
+                left: 1.0,
+                top: 1.0,
+                right: 2.0,
+                bottom: 2.0,
+            },
+            false,
+        );
+        canvas.draw_paint();
+
+        let frame = canvas.into_frame(1);
+        assert_eq!(frame.pixel(2, 0), Some([255, 0, 0, 255]));
+        assert_eq!(frame.pixel(4, 0), Some([128, 0, 128, 255]));
+        assert_eq!(frame.pixel(6, 0), Some([0, 0, 255, 255]));
+        assert_eq!(frame.pixel(2, 1), frame.pixel(2, 0));
+        assert_eq!(frame.pixel(4, 1), Some([0, 0, 0, 255]));
+    }
+
+    #[test]
+    fn radial_and_sweep_gradients_sample_tiled_angles_and_distances() {
+        let stops = vec![
+            (0.0, RgbaColor::BLACK),
+            (1.0, RgbaColor::from_dl_argb_f32(1.0, 1.0, 1.0, 1.0)),
+        ];
+        let mut gradient = Gradient {
+            geometry: GradientGeometry::Radial {
+                center: (0.0, 0.0),
+                radius: 2.0,
+            },
+            transform: Affine2D::IDENTITY,
+            tile_mode: TileMode::Repeat,
+            stops,
+        };
+        assert_eq!(gradient.sample(2.5, 0.0).r, 0.25);
+        gradient.tile_mode = TileMode::Mirror;
+        assert_eq!(gradient.sample(2.5, 0.0).r, 0.75);
+        gradient.geometry = GradientGeometry::Sweep {
+            center: (0.0, 0.0),
+            start: 0.0,
+            end: 180.0,
+        };
+        gradient.tile_mode = TileMode::Decal;
+        assert_eq!(gradient.sample(0.0, 2.0).r, 0.5);
+        assert_eq!(gradient.sample(0.0, -2.0).a, 0.0);
+    }
 
     #[test]
     fn composites_a_clipped_layer_once_using_saved_paint_alpha() {

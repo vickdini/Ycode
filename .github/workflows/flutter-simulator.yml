@@ -7,6 +7,10 @@ on:
         description: Release tag holding the Flutter counter fixture
         required: true
         type: string
+      gradients:
+        description: Also test the Flutter gradient fixture
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -46,6 +50,18 @@ jobs:
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Render and tap the Flutter counter
         run: python tests/flutter_counter.py target/${{ matrix.target }}/release/${{ matrix.executable }} fixture/Runner.app frames
+      - name: Download the gradient fixture
+        if: inputs.gradients
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_TAG: ${{ inputs.fixture_tag }}
+        shell: bash
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern flutter-gradients.zip -- "$FIXTURE_TAG"
+          python -m zipfile -e flutter-gradients.zip gradient-fixture
+      - name: Render the Flutter gradient fixture
+        if: inputs.gradients
+        run: python tests/flutter_gradients.py target/${{ matrix.target }}/release/${{ matrix.executable }} gradient-fixture/Runner.app frames/gradients.ppm
       - uses: actions/upload-artifact@v4
         if: always()
         with:

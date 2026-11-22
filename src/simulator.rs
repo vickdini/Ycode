@@ -1,7 +1,7 @@
 use crate::{
     simulator_canvas::{
-        self, DrawStyle, FillRule, Path2D, Rect, RenderedFrame, RgbaColor, RoundRect,
-        SoftwareCanvas,
+        self, Affine2D, DrawStyle, FillRule, Gradient, GradientGeometry, Path2D, Rect,
+        RenderedFrame, RgbaColor, RoundRect, SoftwareCanvas, TileMode,
     },
     simulator_darwin::{
         self, FoundationState, GuestFdKind, GuestHeap, GuestVfs, KEVENT_BYTES,
@@ -147,6 +147,7 @@ struct FlutterHooks {
     trace_animator_begin_frame: Option<u64>,
     trace_animator_render: Option<u64>,
     trace_rasterizer_draw: Option<u64>,
+    gradient_vtables: [Option<u64>; 3],
 }
 
 impl FlutterHooks {
@@ -748,7 +749,7 @@ fn scan_flutter_hooks(image: &[u8], symbols: Option<&[u8]>) -> Result<FlutterHoo
         let Some(rest) = strings.get(name_start..) else {
             continue;
         };
-        if !rest.starts_with(b"__ZN") {
+        if !rest.starts_with(b"__ZN") && !rest.starts_with(b"__ZTVN7flutter2") {
             continue;
         }
         let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
@@ -783,10 +784,98 @@ fn scan_flutter_hooks(image: &[u8], symbols: Option<&[u8]>) -> Result<FlutterHoo
             b"__ZN7flutter10Rasterizer4DrawERKNSt3_fl10shared_ptrINS_8PipelineINS_9FrameItemEEEEE" => {
                 hooks.trace_rasterizer_draw = Some(value)
             }
+            // The Itanium ABI stores the offset-to-top and RTTI before the
+            // address point stored in each of these objects.
+            b"__ZTVN7flutter27DlLinearGradientColorSourceE" => {
+                hooks.gradient_vtables[0] = value.checked_add(16)
+            }
+            b"__ZTVN7flutter27DlRadialGradientColorSourceE" => {
+                hooks.gradient_vtables[1] = value.checked_add(16)
+            }
+            b"__ZTVN7flutter26DlSweepGradientColorSourceE" => {
+                hooks.gradient_vtables[2] = value.checked_add(16)
+            }
             _ => {}
         }
     }
     Ok(hooks)
+}
+
+fn read_flutter_gradient(bytes: &[u8], vtables: &[Option<u64>; 3]) -> Option<Gradient> {
+    // Flutter 3.32 ARM64 stores a vptr, a column-major matrix, tile mode,
+    // stop count and gradient geometry, followed by the colors and stops.
+    const HEADER: usize = 0x60;
+    const COLOR_SIZE: usize = 20;
+    let vptr = u64_at(bytes, 0).ok()?;
+    let kind = vtables.iter().position(|&address| address == Some(vptr))?;
+    let scalar = |offset| {
+        let value = f32::from_bits(u32_at(bytes, offset).ok()?);
+        value.is_finite().then_some(value)
+    };
+    let mut matrix = [0.0; 16];
+    for (index, entry) in matrix.iter_mut().enumerate() {
+        *entry = scalar(8 + 4 * index)?;
+    }
+    if matrix[3] != 0.0 || matrix[7] != 0.0 || matrix[15] != 1.0 {
+        return None;
+    }
+    let transform = Affine2D {
+        a: matrix[0],
+        b: matrix[1],
+        c: matrix[4],
+        d: matrix[5],
+        tx: matrix[12],
+        ty: matrix[13],
+    };
+    let tile_mode = match u32_at(bytes, 0x48).ok()? {
+        0 => TileMode::Clamp,
+        1 => TileMode::Repeat,
+        2 => TileMode::Mirror,
+        3 => TileMode::Decal,
+        _ => return None,
+    };
+    let count = u32_at(bytes, 0x4c).ok()? as usize;
+    if !(1..=4096).contains(&count) || bytes.len() < HEADER + count * (COLOR_SIZE + 4) {
+        return None;
+    }
+    let origin = (scalar(0x50)?, scalar(0x54)?);
+    let third = scalar(0x58)?;
+    let geometry = match kind {
+        0 => GradientGeometry::Linear {
+            start: origin,
+            end: (third, scalar(0x5c)?),
+        },
+        1 => GradientGeometry::Radial {
+            center: origin,
+            radius: third,
+        },
+        _ => GradientGeometry::Sweep {
+            center: origin,
+            start: third,
+            end: scalar(0x5c)?,
+        },
+    };
+    let mut stops = Vec::with_capacity(count);
+    for i in 0..count {
+        let color = HEADER + i * COLOR_SIZE;
+        let stop = scalar(HEADER + count * COLOR_SIZE + i * 4)?;
+        if stops.last().is_some_and(|(previous, _)| *previous > stop) {
+            return None;
+        }
+        let rgba = RgbaColor::from_dl_argb_f32(
+            scalar(color)?,
+            scalar(color + 4)?,
+            scalar(color + 8)?,
+            scalar(color + 12)?,
+        );
+        stops.push((stop, rgba));
+    }
+    Some(Gradient {
+        geometry,
+        transform,
+        tile_mode,
+        stops,
+    })
 }
 
 fn load_imports<'a>(
@@ -1679,6 +1768,15 @@ fn load_library_tree(
         }
         if let Some(addr) = library.flutter_hooks.trace_rasterizer_draw {
             flutter_hooks.trace_rasterizer_draw = Some(relocate(addr, 4)?);
+        }
+        for (target, source) in flutter_hooks
+            .gradient_vtables
+            .iter_mut()
+            .zip(library.flutter_hooks.gradient_vtables)
+        {
+            if let Some(address) = source {
+                *target = Some(relocate(address, 8)?);
+            }
         }
         register_image_classes(
             &library,
@@ -3158,6 +3256,20 @@ fn execute_with_io(
                         .and_then(|c| c.canvas.as_mut())
                     {
                         canvas.set_blend_mode(registers[1] as u8);
+                    }
+                }
+                7 => {
+                    // setColorSource(const DlColorSource*)
+                    let gradient = guest_bytes_at(
+                        registers[1],
+                        readable_regions(&text, &threads, &heap, &data),
+                    )
+                    .and_then(|bytes| read_flutter_gradient(bytes, &flutter_hooks.gradient_vtables));
+                    if let Some(canvas) = flutter_captures
+                        .get_mut(&current_tid)
+                        .and_then(|capture| capture.canvas.as_mut())
+                    {
+                        canvas.set_gradient(gradient);
                     }
                 }
                 13 | 14 => {
