@@ -1,7 +1,8 @@
 use crate::{
     simulator_darwin::{
-        self, FoundationState, GuestFdKind, GuestHeap, GuestVfs, NotificationObserver,
-        RUNE_LOCALE_SIZE, SYNTHETIC_STRING_GLOBALS, SyntheticClass, SyntheticObjectKind,
+        self, FoundationState, GuestFdKind, GuestHeap, GuestVfs, KEVENT_BYTES,
+        NotificationObserver, RUNE_LOCALE_SIZE, SYNTHETIC_STRING_GLOBALS, SyntheticClass,
+        SyntheticObjectKind,
     },
     simulator_exports, simulator_json, simulator_nib, simulator_rebase, simulator_strings,
     simulator_threads::{
@@ -35,6 +36,7 @@ const MH_EXECUTE: u32 = 2;
 const MH_DYLIB: u32 = 6;
 const LC_MAIN: u32 = 0x8000_0028;
 const MAX_STEPS: u64 = 20_000_000;
+const MAX_APP_STEPS: u64 = 120_000_000;
 #[cfg(test)]
 const TEST_MAX_STEPS: u64 = 200_000;
 const STACK_SIZE: usize = THREAD_STACK_SIZE;
@@ -71,6 +73,7 @@ const THREAD_EXIT_RETURN: u64 = u64::MAX - 6;
 const QSORT_COMPARE_RETURN: u64 = u64::MAX - 7;
 const CF_ARRAY_CALLBACK_RETURN: u64 = u64::MAX - 8;
 const BLOCK_HELPER_RETURN: u64 = u64::MAX - 9;
+const ROOT_VIEW_LIFECYCLE_RETURN: u64 = u64::MAX - 10;
 const BLOCK_NEEDS_FREE: u32 = 1 << 24;
 const BLOCK_HAS_COPY_DISPOSE: u32 = 1 << 25;
 const DEFAULT_LOCALE: &[u8] = b"en_US";
@@ -78,6 +81,15 @@ const DEFAULT_LANGUAGE: &[u8] = b"en-US";
 const SCREEN_SIZE: [f64; 2] = [390.0, 844.0];
 const SCREEN_SCALE: f64 = 3.0;
 const SCREEN_FPS: u64 = 60;
+const ROOT_VIEW_LIFECYCLE: &[&[u8]] = &[
+    b"awakeFromNib",
+    b"loadView",
+    b"viewDidLoad",
+    b"viewWillAppear:",
+    b"viewWillLayoutSubviews",
+    b"viewDidLayoutSubviews",
+    b"viewDidAppear:",
+];
 const STACK_GUARD_VALUE: u64 = 0x2e64_09d1_3bfa_a900;
 const STACK_BASE: u64 = STACK_TOP - (MAX_GUEST_THREADS as u64 * THREAD_STACK_STRIDE);
 const MAX_DATA_BYTES: usize = 128 * 1024 * 1024;
@@ -1333,12 +1345,181 @@ struct CfArrayCallback {
     return_pc: u64,
 }
 
+#[derive(Default)]
+struct GuestViewProperties {
+    frame: [u64; 4],
+    bounds: [u64; 4],
+    layer: Option<u64>,
+    autoresizing_mask: u64,
+    multiple_touch: bool,
+}
+
+impl GuestViewProperties {
+    fn set_frame(&mut self, frame: [u64; 4]) {
+        self.frame = frame;
+        self.bounds[2..].copy_from_slice(&frame[2..]);
+    }
+}
+
+#[derive(Default)]
+struct ViewHierarchy {
+    children: BTreeMap<u64, Vec<u64>>,
+    parents: BTreeMap<u64, u64>,
+}
+
+impl ViewHierarchy {
+    // A parent owns its subviews. Reparenting transfers that ownership.
+    fn add(&mut self, parent: u64, child: u64) -> Result<bool, String> {
+        let mut ancestor = Some(parent);
+        while let Some(view) = ancestor {
+            if view == child {
+                return Err("UIView cannot add itself or an ancestor as a subview.".into());
+            }
+            ancestor = self.parents.get(&view).copied();
+        }
+        let attached = self.detach(child);
+        self.children.entry(parent).or_default().push(child);
+        self.parents.insert(child, parent);
+        Ok(!attached)
+    }
+
+    fn detach(&mut self, child: u64) -> bool {
+        let Some(parent) = self.parents.remove(&child) else {
+            return false;
+        };
+        if let Some(children) = self.children.get_mut(&parent) {
+            children.retain(|&view| view != child);
+        }
+        true
+    }
+
+    fn remove_children(&mut self, parent: u64) -> Vec<u64> {
+        let children = self.children.remove(&parent).unwrap_or_default();
+        for child in &children {
+            self.parents.remove(child);
+        }
+        children
+    }
+}
+
+fn retain_subview(
+    parent: u64,
+    child: u64,
+    hierarchy: &mut ViewHierarchy,
+    objects: &mut GuestObjects,
+    foundation: &mut FoundationState,
+) -> Result<(), String> {
+    if !objects.live.contains_key(&child)
+        && !foundation
+            .objects
+            .get(&child)
+            .is_some_and(|object| matches!(object.kind, SyntheticObjectKind::View { .. }))
+    {
+        return Err(format!(
+            "UIView addSubview: received an unknown view at {child:#x}."
+        ));
+    }
+    if hierarchy.add(parent, child)? {
+        if let Some((_, count)) = objects.live.get_mut(&child) {
+            *count = count
+                .checked_add(1)
+                .ok_or("Guest Objective-C reference count overflow.")?;
+        } else {
+            foundation.retain(child);
+        }
+    }
+    Ok(())
+}
+
+fn release_managed_reference(
+    view: u64,
+    hierarchy: &mut ViewHierarchy,
+    guest_views: &mut BTreeMap<u64, GuestViewProperties>,
+    objects: &mut GuestObjects,
+    foundation: &mut FoundationState,
+    heap: &mut GuestHeap,
+) -> Result<(), String> {
+    let mut pending = vec![view];
+    while let Some(view) = pending.pop() {
+        if let Some((_, count)) = objects.live.get_mut(&view) {
+            if *count > 1 {
+                *count -= 1;
+                continue;
+            }
+            objects.live.remove(&view);
+            if let Some(layer) = guest_views.remove(&view).and_then(|view| view.layer) {
+                release_foundation_object(layer, foundation, heap)?;
+            }
+        } else {
+            if let Some(object) = foundation.objects.get_mut(&view)
+                && object.refcount == 1
+                && !object.immortal
+                && let SyntheticObjectKind::CfDictionary {
+                    entries,
+                    retains_keys,
+                    retains_values,
+                } = &mut object.kind
+            {
+                for (key, value) in std::mem::take(entries) {
+                    if *retains_keys {
+                        pending.push(key);
+                    }
+                    if *retains_values {
+                        pending.push(value);
+                    }
+                }
+            }
+            release_foundation_object(view, foundation, heap)?;
+            if foundation.objects.contains_key(&view) {
+                continue;
+            }
+        }
+        hierarchy.detach(view);
+        pending.extend(hierarchy.remove_children(view));
+    }
+    Ok(())
+}
+
+fn wake_kqueue_waiters(threads: &mut [GuestThread], vfs: &GuestVfs, now: u64) {
+    for thread in threads {
+        if let ThreadState::BlockedOnKqueue { queue } = thread.state
+            && (thread
+                .kevent_deadline
+                .is_some_and(|deadline| deadline <= now)
+                || vfs
+                    .kqueue_read_events(queue)
+                    .is_ok_and(|mut events| events.next().is_some())
+                || !matches!(vfs.extra_fds.get(&queue), Some(GuestFdKind::Kqueue(_))))
+        {
+            thread.state = ThreadState::Runnable;
+        }
+    }
+}
+
+fn read_rect(vectors: &[[u8; 16]; 32]) -> [u64; 4] {
+    std::array::from_fn(|i| u64::from_le_bytes(vectors[i][..8].try_into().unwrap()))
+}
+
+fn return_rect(vectors: &mut [[u8; 16]; 32], rect: [u64; 4]) {
+    for (vector, component) in vectors.iter_mut().zip(rect) {
+        *vector = [0; 16];
+        vector[..8].copy_from_slice(&component.to_le_bytes());
+    }
+}
+
 enum BlockHelperResult {
     Copy {
         block: u64,
         destination: Option<u64>,
     },
     Dispose(u64),
+}
+
+struct GuestJumpBuffer {
+    sp: u64,
+    nonvolatile_registers: [u64; 12],
+    nonvolatile_vectors: [[u8; 8]; 8],
+    continuation_depths: [usize; 4],
 }
 
 fn store_block_capture(
@@ -1376,6 +1557,43 @@ fn locale_component<'a>(identifier: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
         }
         b"localeIdentifier" => Some(identifier),
         _ => None,
+    }
+}
+
+fn cf_equal(
+    foundation: &FoundationState,
+    left: u64,
+    right: u64,
+    read_string: impl Fn(u64) -> Result<Vec<u8>, String>,
+) -> bool {
+    if left == right {
+        return left != 0;
+    }
+    let kind = |address| foundation.objects.get(&address).map(|object| &object.kind);
+    use SyntheticObjectKind::{Font, NumberBool, NumberFloat, NumberInt};
+    match (kind(left), kind(right)) {
+        (Some(NumberInt(x)), Some(NumberInt(y))) => x == y,
+        (Some(NumberBool(x)), Some(NumberBool(y))) => x == y,
+        (Some(NumberFloat(x)), Some(NumberFloat(y))) => x == y || (x.is_nan() && y.is_nan()),
+        (Some(NumberInt(x)), Some(NumberFloat(y))) | (Some(NumberFloat(y)), Some(NumberInt(x))) => {
+            y.fract() == 0.0 && *y >= i64::MIN as f64 && *y < i64::MAX as f64 && *x == *y as i64
+        }
+        (
+            Some(Font {
+                index: x,
+                size: xs,
+                variations: xv,
+            }),
+            Some(Font {
+                index: y,
+                size: ys,
+                variations: yv,
+            }),
+        ) => x == y && xs == ys && xv == yv,
+        (None, None) => {
+            read_string(left).is_ok_and(|left| read_string(right).is_ok_and(|right| left == right))
+        }
+        _ => false,
     }
 }
 
@@ -1418,7 +1636,16 @@ fn execute_with_path(
     host_call: impl FnMut(&str, u64) -> Result<u64, String>,
     executable: Option<&Path>,
 ) -> Result<u64, String> {
-    execute_with_limit(image, arguments, host_call, executable, MAX_STEPS)
+    let is_app_bundle = executable
+        .and_then(Path::parent)
+        .and_then(Path::extension)
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("app"));
+    let steps = if is_app_bundle {
+        MAX_APP_STEPS
+    } else {
+        MAX_STEPS
+    };
+    execute_with_limit(image, arguments, host_call, executable, steps)
 }
 
 fn execute_with_limit(
@@ -1514,6 +1741,22 @@ fn execute_with_limit(
         global_bytes.extend_from_slice(&string_address.to_le_bytes());
         synthetic_globals.insert(symbol, cell_address);
     }
+    for symbol in [
+        "_UIAccessibilityBoldTextStatusDidChangeNotification",
+        "_UIAccessibilityDarkerSystemColorsStatusDidChangeNotification",
+        "_UIAccessibilityInvertColorsStatusDidChangeNotification",
+        "_UIAccessibilityOnOffSwitchLabelsDidChangeNotification",
+        "_UIAccessibilityReduceMotionStatusDidChangeNotification",
+        "_UIAccessibilitySpeakScreenStatusDidChangeNotification",
+        "_UIAccessibilitySwitchControlStatusDidChangeNotification",
+        "_UIAccessibilityVoiceOverStatusDidChangeNotification",
+        "_UIContentSizeCategoryDidChangeNotification",
+    ] {
+        let address = intern_nsstring(&symbol.as_bytes()[1..], &mut object_strings, &mut data)?;
+        let slot = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
+        global_bytes.extend_from_slice(&address.to_le_bytes());
+        synthetic_globals.insert(symbol, slot);
+    }
     // Block ISA symbols denote distinct opaque runtime class objects.
     for symbol in [
         "__NSConcreteStackBlock",
@@ -1529,6 +1772,15 @@ fn execute_with_limit(
     synthetic_globals.insert("_UIBackgroundTaskInvalid", bg_task_address);
     synthetic_globals.insert("_kCFTypeSetCallBacks", bg_task_address);
     synthetic_globals.insert("_kCFTypeArrayCallBacks", bg_task_address);
+    synthetic_globals.insert("_kIOMasterPortDefault", bg_task_address);
+    for (symbol, size) in [
+        ("_kCFTypeDictionaryKeyCallBacks", 48),
+        ("_kCFTypeDictionaryValueCallBacks", 40),
+    ] {
+        let address = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
+        global_bytes.resize(global_bytes.len() + size, 0);
+        synthetic_globals.insert(symbol, address);
+    }
     synthetic_globals.insert("_kCFAllocatorDefault", bg_task_address);
     synthetic_globals.insert("___stdinp", bg_task_address);
     synthetic_globals.insert("___stderrp", bg_task_address);
@@ -1570,6 +1822,12 @@ fn execute_with_limit(
     let mut total_mmap_bytes: usize = 0;
     let mut thread_errno_addrs: BTreeMap<usize, u64> = BTreeMap::new();
     let mut root_view_controller: Option<u64> = None;
+    let mut root_controller_view: u64 = 0;
+    let mut root_view_lifecycle = ROOT_VIEW_LIFECYCLE.iter();
+    let mut guest_views = BTreeMap::<u64, GuestViewProperties>::new();
+    let mut view_hierarchy = ViewHierarchy::default();
+    let mut io_iterators = BTreeSet::new();
+    let mut next_io_iterator = 0x4950_0000_u32;
     let mut guest_time_ns: u64 = 1_000_000_000;
     let mut rng_state: u64 = 0x5eed_cafe_1234_5678;
     let mut last_log = String::new();
@@ -1620,6 +1878,7 @@ fn execute_with_limit(
     let mut objects = GuestObjects::default();
     let mut block_references = BTreeMap::<u64, usize>::new();
     let mut block_helpers = BTreeMap::<usize, Vec<(u64, BlockHelperResult)>>::new();
+    let mut jump_buffers = BTreeMap::<(usize, u64), GuestJumpBuffer>::new();
     let mut delegate_started = false;
     let mut slice_steps: u64 = 0;
     macro_rules! yield_to_next_thread {
@@ -1630,7 +1889,21 @@ fn execute_with_limit(
             threads[current_tid].vectors = vectors;
             threads[current_tid].flags = flags;
             threads[current_tid].cxx_frames = cxx_frames;
-            let Some(next_tid) = SyncState::next_runnable(&threads, current_tid) else {
+            guest_time_ns = guest_time_ns.saturating_add(slice_steps * 1000);
+            wake_kqueue_waiters(&mut threads, &vfs, guest_time_ns);
+            let mut next_tid = SyncState::next_runnable(&threads, current_tid);
+            if next_tid.is_none()
+                && let Some(deadline) = threads
+                    .iter()
+                    .filter(|thread| matches!(thread.state, ThreadState::BlockedOnKqueue { .. }))
+                    .filter_map(|thread| thread.kevent_deadline)
+                    .min()
+            {
+                guest_time_ns = guest_time_ns.max(deadline);
+                wake_kqueue_waiters(&mut threads, &vfs, guest_time_ns);
+                next_tid = SyncState::next_runnable(&threads, current_tid);
+            }
+            let Some(next_tid) = next_tid else {
                 let summary: Vec<_> = threads
                     .iter()
                     .map(|t| format!("{}={:?}", t.name, t.state))
@@ -1655,10 +1928,12 @@ fn execute_with_limit(
             yield_to_next_thread!();
         }
         slice_steps += 1;
+        threads[current_tid].executed_steps += 1;
         if pc == THREAD_EXIT_RETURN {
             let exit_val = registers[0];
             let finished_handle = threads[current_tid].handle;
             threads[current_tid].state = ThreadState::Exited(exit_val);
+            jump_buffers.retain(|(id, _), _| *id != current_tid);
             let mut join_writes = Vec::new();
             for thread in &mut threads {
                 if let ThreadState::BlockedOnJoin {
@@ -1942,21 +2217,53 @@ fn execute_with_limit(
                 return Err("Storyboard view controller initWithCoder: returned nil.".into());
             }
             root_view_controller = Some(vc_address);
-            let (vc_class, _) = objects.live[&vc_address];
+            pc = ROOT_VIEW_LIFECYCLE_RETURN;
+        }
+        if pc == ROOT_VIEW_LIFECYCLE_RETURN {
+            let vc_address = root_view_controller.ok_or("Missing storyboard view controller.")?;
+            let (vc_class, _) = *objects
+                .live
+                .get(&vc_address)
+                .ok_or("Storyboard view controller was deallocated during launch.")?;
             let memory =
                 |address| guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data));
-            if let Some((awake_sel, awake_method)) =
-                guest_class_method(&classes[&vc_class], b"awakeFromNib", memory)?
-            {
-                registers[0] = vc_address;
-                registers[1] = awake_sel;
-                registers[30] = HOST_RETURN;
-                pc = awake_method;
-                continue;
+            'lifecycle: for callback in root_view_lifecycle.by_ref() {
+                let mut class = vc_class;
+                for _ in 0..256 {
+                    let Some(record) = classes.get(&class) else {
+                        break;
+                    };
+                    if let Some((selector, method)) = guest_class_method(record, callback, memory)?
+                    {
+                        registers[0] = vc_address;
+                        registers[1] = selector;
+                        registers[2] = 0; // Initial appearance is not animated by the simulator.
+                        registers[30] = ROOT_VIEW_LIFECYCLE_RETURN;
+                        pc = method;
+                        break 'lifecycle;
+                    }
+                    let slot = class
+                        .checked_add(8)
+                        .ok_or("Objective-C superclass address overflow.")?;
+                    class = if let Some(symbol) = pointer_imports.get(&slot) {
+                        let Some(parent) =
+                            bound_export(slot, symbol, &binding_libraries, &libraries)?
+                        else {
+                            break;
+                        };
+                        parent
+                    } else {
+                        u64_at(
+                            memory(slot).ok_or("Unmapped Objective-C superclass field.")?,
+                            0,
+                        )?
+                    };
+                }
             }
-            return Err(
-                "Storyboard view controller initialized, ready for view presentation.".into(),
-            );
+            if pc == ROOT_VIEW_LIFECYCLE_RETURN {
+                return Err("Storyboard view lifecycle finished. The application event loop is not connected yet.".into());
+            }
+            continue;
         }
         let import = imports.get(&pc).or_else(|| {
             pointer_imports
@@ -1980,6 +2287,74 @@ fn execute_with_limit(
                 Ok((value != 0).then_some(value))
             };
             registers[0] = match name.as_str() {
+                "_setjmp" | "__setjmp" => {
+                    let buffer = registers[0];
+                    if jump_buffers.len() >= 4096
+                        && !jump_buffers.contains_key(&(current_tid, buffer))
+                    {
+                        return Err("Guest jump buffer budget exceeded.".into());
+                    }
+                    writable_slice(buffer, 8, &mut threads, &mut heap, &mut data)
+                        .ok_or("Unwritable guest jump buffer.")?
+                        .copy_from_slice(&buffer.to_le_bytes());
+                    jump_buffers.insert(
+                        (current_tid, buffer),
+                        GuestJumpBuffer {
+                            sp,
+                            nonvolatile_registers: registers[19..31].try_into().unwrap(),
+                            nonvolatile_vectors: std::array::from_fn(|i| {
+                                vectors[8 + i][..8].try_into().unwrap()
+                            }),
+                            continuation_depths: [
+                                cxx_frames.len(),
+                                threads[current_tid].qsort_frames.len(),
+                                array_callbacks.get(&current_tid).map_or(0, Vec::len),
+                                block_helpers.get(&current_tid).map_or(0, Vec::len),
+                            ],
+                        },
+                    );
+                    0
+                }
+                "_longjmp" | "__longjmp" => {
+                    let buffer = registers[0];
+                    let saved = jump_buffers
+                        .get(&(current_tid, buffer))
+                        .ok_or("No matching setjmp call for this guest thread.")?;
+                    let cookie =
+                        guest_bytes_at(buffer, readable_regions(&text, &threads, &heap, &data))
+                            .and_then(|bytes| u64_at(bytes, 0).ok());
+                    let [cxx, qsort, array, block] = saved.continuation_depths;
+                    if sp > saved.sp
+                        || cookie != Some(buffer)
+                        || cxx > cxx_frames.len()
+                        || qsort > threads[current_tid].qsort_frames.len()
+                        || array > array_callbacks.get(&current_tid).map_or(0, Vec::len)
+                        || block > block_helpers.get(&current_tid).map_or(0, Vec::len)
+                    {
+                        return Err("Guest longjmp references an inactive stack frame.".into());
+                    }
+                    cxx_frames.truncate(cxx);
+                    threads[current_tid].qsort_frames.truncate(qsort);
+                    if let Some(callbacks) = array_callbacks.get_mut(&current_tid) {
+                        callbacks.truncate(array);
+                    }
+                    if let Some(helpers) = block_helpers.get_mut(&current_tid) {
+                        helpers.truncate(block);
+                    }
+                    sp = saved.sp;
+                    registers[19..31].copy_from_slice(&saved.nonvolatile_registers);
+                    for (vector, low_bits) in
+                        vectors[8..16].iter_mut().zip(saved.nonvolatile_vectors)
+                    {
+                        vector[..8].copy_from_slice(&low_bits);
+                    }
+                    registers[0] = match registers[1] as u32 {
+                        0 => 1,
+                        value => u64::from(value),
+                    };
+                    pc = registers[30];
+                    continue;
+                }
                 "___isPlatformVersionAtLeast" => {
                     let major = registers[0] as i32;
                     let minor = registers[1] as i32;
@@ -2008,6 +2383,12 @@ fn execute_with_limit(
                 }
                 "_NSLog" | "_vsyslog" | "_printf" | "_fprintf" | "_vfprintf" | "_puts"
                 | "_fputs" | "_fflush" => 0,
+                "_UIAccessibilityDarkerSystemColorsEnabled"
+                | "_UIAccessibilityIsBoldTextEnabled"
+                | "_UIAccessibilityIsInvertColorsEnabled"
+                | "_UIAccessibilityIsOnOffSwitchLabelsEnabled"
+                | "_UIAccessibilityIsReduceMotionEnabled"
+                | "_UIAccessibilityIsVoiceOverRunning" => 0,
                 "_os_log_create" => {
                     let subsystem = guest_string(registers[0])?.to_vec();
                     let category = guest_string(registers[1])?.to_vec();
@@ -2357,22 +2738,26 @@ fn execute_with_limit(
                             | "_swift_unknownObjectRetain"
                             | "__Block_object_assign"
                     );
-                    if let Some((_, count)) = objects.live.get_mut(&value) {
-                        if is_release {
-                            if *count <= 1 {
-                                objects.live.remove(&value);
-                            } else {
-                                *count -= 1;
-                            }
-                        } else if is_retain {
+                    if is_release
+                        && (objects.live.contains_key(&value)
+                            || foundation.objects.contains_key(&value))
+                    {
+                        release_managed_reference(
+                            value,
+                            &mut view_hierarchy,
+                            &mut guest_views,
+                            &mut objects,
+                            &mut foundation,
+                            &mut heap,
+                        )?;
+                    } else if let Some((_, count)) = objects.live.get_mut(&value) {
+                        if is_retain {
                             *count = count
                                 .checked_add(1)
                                 .ok_or("Guest Objective-C reference count overflow.")?;
                         }
                     } else if foundation.objects.contains_key(&value) {
-                        if is_release {
-                            release_foundation_object(value, &mut foundation, &mut heap)?;
-                        } else if is_retain {
+                        if is_retain {
                             foundation.retain(value);
                         }
                     } else if let Some(count) = block_references.get_mut(&value) {
@@ -2615,14 +3000,8 @@ fn execute_with_limit(
                             SyntheticClass::CaLayer => {
                                 foundation.alloc(SyntheticObjectKind::Layer, false)?
                             }
-                            SyntheticClass::UiView => foundation.alloc(
-                                SyntheticObjectKind::View {
-                                    frame: [0; 4],
-                                    bounds: [0; 4],
-                                    layer: None,
-                                },
-                                false,
-                            )?,
+                            SyntheticClass::UiView | SyntheticClass::UiScrollView => foundation
+                                .alloc_view([0; 4], synth == SyntheticClass::UiScrollView)?,
                             SyntheticClass::NsDictionary => foundation.alloc(
                                 SyntheticObjectKind::Dictionary {
                                     entries: plist::Dictionary::new(),
@@ -3093,6 +3472,13 @@ fn execute_with_limit(
                                     foundation
                                         .alloc(SyntheticObjectKind::Locale { identifier }, false)?
                                 }
+                                (
+                                    SyntheticClass::UiColor,
+                                    b"whiteColor" | b"systemBackgroundColor",
+                                ) => foundation.singleton(
+                                    |s| &mut s.white_color,
+                                    SyntheticObjectKind::Color,
+                                )?,
                                 (SyntheticClass::NsNull, b"null") => foundation
                                     .singleton(|s| &mut s.null, SyntheticObjectKind::Null)?,
                                 (
@@ -3191,6 +3577,49 @@ fn execute_with_limit(
                                         },
                                         false,
                                     )?,
+                                (SyntheticClass::UiStoryboard, b"storyboardWithName:bundle:") => {
+                                    let memory = |address| {
+                                        guest_bytes_at(
+                                            address,
+                                            readable_regions(&text, &threads, &heap, &data),
+                                        )
+                                    };
+                                    let name = read_nsstring(
+                                        registers[2],
+                                        &object_strings,
+                                        &pointer_imports,
+                                        memory,
+                                    )?;
+                                    let name = std::str::from_utf8(&name)
+                                        .map_err(|_| "Invalid storyboard resource name.")?;
+                                    let bundle = if registers[3] == 0 {
+                                        app_bundle_dir.as_deref()
+                                    } else {
+                                        let Some(SyntheticObjectKind::Bundle { dir, .. }) =
+                                            foundation
+                                                .objects
+                                                .get(&registers[3])
+                                                .map(|object| &object.kind)
+                                        else {
+                                            return Err(
+                                                "UIStoryboard requires a guest bundle.".into()
+                                            );
+                                        };
+                                        dir.as_deref()
+                                    }
+                                    .ok_or("UIStoryboard could not find a bundle directory.")?;
+                                    let root_class =
+                                        simulator_nib::storyboard_controller_class(bundle, name)?
+                                            .ok_or_else(|| {
+                                            format!(
+                                                "Storyboard {name} has no root view controller."
+                                            )
+                                        })?;
+                                    foundation.alloc(
+                                        SyntheticObjectKind::Storyboard { root_class },
+                                        false,
+                                    )?
+                                }
                                 (SyntheticClass::NsMutableArray, b"array") => foundation.alloc(
                                     SyntheticObjectKind::Array { items: Vec::new() },
                                     false,
@@ -3712,9 +4141,7 @@ fn execute_with_limit(
                                     b"init" | b"initWithCapacity:",
                                 ) => receiver,
                                 (SyntheticObjectKind::View { .. }, b"initWithFrame:" | b"setFrame:" | b"setBounds:") => {
-                                    let geometry: [u64; 4] = std::array::from_fn(|i| {
-                                        u64::from_le_bytes(vectors[i][..8].try_into().unwrap())
-                                    });
+                                    let geometry = read_rect(&vectors);
                                     if let Some(SyntheticObjectKind::View { frame, bounds, .. }) =
                                         foundation.objects.get_mut(&receiver).map(|object| &mut object.kind)
                                     {
@@ -3729,11 +4156,66 @@ fn execute_with_limit(
                                 }
                                 (SyntheticObjectKind::View { frame, bounds, .. }, b"frame" | b"bounds") => {
                                     let geometry = if selector == b"frame" { frame } else { bounds };
-                                    for (vector, component) in vectors.iter_mut().zip(geometry) {
-                                        *vector = [0; 16];
-                                        vector[..8].copy_from_slice(&component.to_le_bytes());
+                                    return_rect(&mut vectors, geometry);
+                                    0
+                                }
+                                (SyntheticObjectKind::View { autoresizing_mask, .. }, b"autoresizingMask") => autoresizing_mask,
+                                (SyntheticObjectKind::View { .. }, b"setAutoresizingMask:") => {
+                                    if let Some(SyntheticObjectKind::View { autoresizing_mask, .. }) =
+                                        foundation.objects.get_mut(&receiver).map(|object| &mut object.kind)
+                                    {
+                                        *autoresizing_mask = registers[2];
                                     }
                                     0
+                                }
+                                (SyntheticObjectKind::View { .. }, b"addSubview:") => {
+                                    retain_subview(receiver, registers[2], &mut view_hierarchy, &mut objects, &mut foundation)?;
+                                    0
+                                }
+                                (SyntheticObjectKind::View { .. }, b"superview") =>
+                                    view_hierarchy.parents.get(&receiver).copied().unwrap_or(0),
+                                (SyntheticObjectKind::View { .. }, b"removeFromSuperview") => {
+                                    if view_hierarchy.detach(receiver) {
+                                        release_managed_reference(receiver, &mut view_hierarchy, &mut guest_views, &mut objects, &mut foundation, &mut heap)?;
+                                    }
+                                    0
+                                }
+                                (SyntheticObjectKind::View { background_color, .. }, b"backgroundColor") => background_color,
+                                (SyntheticObjectKind::View { background_color, .. }, b"setBackgroundColor:") => {
+                                    let color = registers[2];
+                                    if color != background_color {
+                                        if color != 0 && !foundation.retain(color) {
+                                            return Err(format!("UIView background color {color:#x} is unknown."));
+                                        }
+                                        if let Some(SyntheticObjectKind::View { background_color: stored, .. }) =
+                                            foundation.objects.get_mut(&receiver).map(|object| &mut object.kind)
+                                        {
+                                            *stored = color;
+                                        }
+                                        release_foundation_object(background_color, &mut foundation, &mut heap)?;
+                                    }
+                                    0
+                                }
+                                (SyntheticObjectKind::View { scroll: Some(scroll), .. }, b"contentSize" | b"contentOffset") => {
+                                    let pair = if selector == b"contentSize" { scroll.size } else { scroll.offset };
+                                    return_rect(&mut vectors, [pair[0], pair[1], 0, 0]);
+                                    0
+                                }
+                                (SyntheticObjectKind::View { scroll: Some(_), .. }, b"setContentSize:" | b"setContentOffset:" | b"setDelegate:") => {
+                                    if let Some(SyntheticObjectKind::View { scroll: Some(scroll), .. }) =
+                                        foundation.objects.get_mut(&receiver).map(|object| &mut object.kind)
+                                    {
+                                        let [x, y, ..] = read_rect(&vectors);
+                                        match selector.as_slice() {
+                                            b"setContentSize:" => scroll.size = [x, y],
+                                            b"setContentOffset:" => scroll.offset = [x, y],
+                                            _ => scroll.delegate = registers[2],
+                                        }
+                                    }
+                                    0
+                                }
+                                (SyntheticObjectKind::View { scroll: Some(scroll), .. }, b"delegate") => {
+                                    if objects.live.contains_key(&scroll.delegate) || foundation.objects.contains_key(&scroll.delegate) { scroll.delegate } else { 0 }
                                 }
                                 (SyntheticObjectKind::View { layer, .. }, b"layer") => {
                                     if let Some(layer) = layer {
@@ -3853,12 +4335,18 @@ fn execute_with_limit(
                                 (SyntheticObjectKind::Screen, b"bounds" | b"nativeBounds") => {
                                     let scale = if selector == b"nativeBounds" { SCREEN_SCALE } else { 1.0 };
                                     let rect = [0.0, 0.0, SCREEN_SIZE[0] * scale, SCREEN_SIZE[1] * scale];
-                                    for (vector, component) in vectors.iter_mut().zip(rect) {
-                                        *vector = [0; 16];
-                                        vector[..8].copy_from_slice(&component.to_le_bytes());
-                                    }
+                                    return_rect(&mut vectors, rect.map(f64::to_bits));
                                     0
                                 }
+                                (SyntheticObjectKind::Storyboard { root_class }, b"instantiateInitialViewController") => {
+                                    if root_class != "UIViewController" {
+                                        return Err(format!("Unsupported custom storyboard root class {root_class}."));
+                                    }
+                                    let geometry = [0.0, 0.0, SCREEN_SIZE[0], SCREEN_SIZE[1]].map(f64::to_bits);
+                                    let view = foundation.alloc_view(geometry, false)?;
+                                    foundation.alloc(SyntheticObjectKind::ViewController { view }, false)?
+                                }
+                                (SyntheticObjectKind::ViewController { view }, b"view") => view,
                                 (SyntheticObjectKind::Data { address, .. }, b"bytes") => address,
                                 (SyntheticObjectKind::Data { length, .. }, b"length") => length as u64,
                                 (SyntheticObjectKind::Data { address, length }, b"subdataWithRange:") => {
@@ -4216,9 +4704,138 @@ fn execute_with_limit(
                             }
                             match selector.as_slice() {
                                 b"class" => *class,
+                                b"view" | b"viewIfLoaded"
+                                    if root_view_controller == Some(receiver) =>
+                                {
+                                    root_controller_view
+                                }
+                                b"isViewLoaded" if root_view_controller == Some(receiver) => {
+                                    u64::from(root_controller_view != 0)
+                                }
+                                b"isBeingPresented" | b"isMovingToParentViewController"
+                                    if root_view_controller == Some(receiver) =>
+                                {
+                                    0
+                                }
+                                b"setView:" if root_view_controller == Some(receiver) => {
+                                    let view = registers[2];
+                                    if view != root_controller_view {
+                                        if let Some((_, count)) = objects.live.get_mut(&view) {
+                                            *count = count.checked_add(1).ok_or(
+                                                "Guest Objective-C reference count overflow.",
+                                            )?;
+                                        } else if view != 0 && !foundation.retain(view) {
+                                            return Err(format!(
+                                                "UIViewController setView: received an unknown view at {view:#x}."
+                                            ));
+                                        }
+                                        if root_controller_view != 0 {
+                                            release_managed_reference(
+                                                root_controller_view,
+                                                &mut view_hierarchy,
+                                                &mut guest_views,
+                                                &mut objects,
+                                                &mut foundation,
+                                                &mut heap,
+                                            )?;
+                                        }
+                                        root_controller_view = view;
+                                        let screen = [0.0, 0.0, SCREEN_SIZE[0], SCREEN_SIZE[1]]
+                                            .map(f64::to_bits);
+                                        if objects.live.contains_key(&view) {
+                                            guest_views.entry(view).or_default().set_frame(screen);
+                                        } else if let Some(SyntheticObjectKind::View {
+                                            frame,
+                                            bounds,
+                                            ..
+                                        }) = foundation
+                                            .objects
+                                            .get_mut(&view)
+                                            .map(|object| &mut object.kind)
+                                        {
+                                            *frame = screen;
+                                            bounds[2..].copy_from_slice(&screen[2..]);
+                                        }
+                                    }
+                                    0
+                                }
                                 b"restorationIdentifier" => 0,
+                                b"addSubview:" => {
+                                    retain_subview(
+                                        receiver,
+                                        registers[2],
+                                        &mut view_hierarchy,
+                                        &mut objects,
+                                        &mut foundation,
+                                    )?;
+                                    0
+                                }
+                                b"superview" => {
+                                    view_hierarchy.parents.get(&receiver).copied().unwrap_or(0)
+                                }
+                                b"removeFromSuperview" => {
+                                    if view_hierarchy.detach(receiver) {
+                                        release_managed_reference(
+                                            receiver,
+                                            &mut view_hierarchy,
+                                            &mut guest_views,
+                                            &mut objects,
+                                            &mut foundation,
+                                            &mut heap,
+                                        )?;
+                                    }
+                                    0
+                                }
                                 b"init" => receiver,
-                                b"layer" => foundation.alloc(SyntheticObjectKind::Layer, false)?,
+                                b"layer" => {
+                                    let view = guest_views.entry(receiver).or_default();
+                                    if let Some(layer) = view.layer {
+                                        layer
+                                    } else {
+                                        let layer =
+                                            foundation.alloc(SyntheticObjectKind::Layer, false)?;
+                                        view.layer = Some(layer);
+                                        layer
+                                    }
+                                }
+                                b"frame" | b"bounds" => {
+                                    let view = guest_views.entry(receiver).or_default();
+                                    let rect = if selector == b"frame" {
+                                        view.frame
+                                    } else {
+                                        view.bounds
+                                    };
+                                    return_rect(&mut vectors, rect);
+                                    0
+                                }
+                                b"setFrame:" | b"setBounds:" => {
+                                    let view = guest_views.entry(receiver).or_default();
+                                    let rect = read_rect(&vectors);
+                                    if selector == b"setFrame:" {
+                                        view.set_frame(rect);
+                                    } else {
+                                        view.bounds = rect;
+                                    }
+                                    0
+                                }
+                                b"autoresizingMask" => {
+                                    guest_views.entry(receiver).or_default().autoresizing_mask
+                                }
+                                b"setAutoresizingMask:" => {
+                                    guest_views.entry(receiver).or_default().autoresizing_mask =
+                                        registers[2];
+                                    0
+                                }
+                                b"isMultipleTouchEnabled" => u64::from(
+                                    guest_views
+                                        .get(&receiver)
+                                        .is_some_and(|view| view.multiple_touch),
+                                ),
+                                b"setMultipleTouchEnabled:" => {
+                                    guest_views.entry(receiver).or_default().multiple_touch =
+                                        registers[2] & 0xff != 0;
+                                    0
+                                }
                                 b"setOpaque:"
                                 | b"setBackgroundColor:"
                                 | b"setContentScaleFactor:" => 0,
@@ -4317,11 +4934,26 @@ fn execute_with_limit(
                             | b"initWithCoder:"
                             | b"initWithNibName:bundle:"
                             | b"initWithFrame:" => {
+                                if selector == b"initWithFrame:"
+                                    && super_symbol.is_some_and(|s| s == "_OBJC_CLASS_$_UIView")
+                                {
+                                    guest_views
+                                        .entry(receiver)
+                                        .or_default()
+                                        .set_frame(read_rect(&vectors));
+                                }
                                 registers[0] = receiver;
                                 pc = registers[30];
                                 continue;
                             }
-                            b"awakeFromNib" | b"viewDidLoad" | b"loadView" | b"dealloc" => {
+                            b"awakeFromNib"
+                            | b"viewDidLoad"
+                            | b"loadView"
+                            | b"viewWillAppear:"
+                            | b"viewWillLayoutSubviews"
+                            | b"viewDidLayoutSubviews"
+                            | b"viewDidAppear:"
+                            | b"dealloc" => {
                                 registers[0] = 0;
                                 pc = registers[30];
                                 continue;
@@ -4816,9 +5448,456 @@ fn execute_with_limit(
                         }
                     }
                 }
+                "_CFEqual" => {
+                    let memory = |address| {
+                        guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                    };
+                    u64::from(cf_equal(
+                        &foundation,
+                        registers[0],
+                        registers[1],
+                        |address| read_nsstring(address, &object_strings, &pointer_imports, memory),
+                    ))
+                }
+                "_CFNumberCreate" => {
+                    let bytes = guest_bytes_at(
+                        registers[2],
+                        readable_regions(&text, &threads, &heap, &data),
+                    )
+                    .ok_or("Unmapped CFNumber value.")?;
+                    let number = match registers[1] {
+                        1 | 7 => SyntheticObjectKind::NumberInt(i64::from(
+                            *bytes.first().ok_or("Truncated CFNumber value.")? as i8,
+                        )),
+                        2 | 8 => {
+                            let bits = bytes
+                                .first_chunk::<2>()
+                                .ok_or("Truncated CFNumber value.")?;
+                            SyntheticObjectKind::NumberInt(i64::from(i16::from_le_bytes(*bits)))
+                        }
+                        3 | 9 => {
+                            SyntheticObjectKind::NumberInt(i64::from(u32_at(bytes, 0)? as i32))
+                        }
+                        4 | 10 | 11 | 14 | 15 => {
+                            SyntheticObjectKind::NumberInt(u64_at(bytes, 0)? as i64)
+                        }
+                        5 | 12 => SyntheticObjectKind::NumberFloat(f64::from(f32::from_bits(
+                            u32_at(bytes, 0)?,
+                        ))),
+                        6 | 13 | 16 => {
+                            SyntheticObjectKind::NumberFloat(f64::from_bits(u64_at(bytes, 0)?))
+                        }
+                        ty => return Err(format!("Unsupported CFNumber type {ty}.")),
+                    };
+                    foundation.alloc(number, false)?
+                }
+                "_CFDictionaryCreateMutable" => {
+                    let key_callbacks = registers[2];
+                    let value_callbacks = registers[3];
+                    if (key_callbacks != 0
+                        && key_callbacks != synthetic_globals["_kCFTypeDictionaryKeyCallBacks"])
+                        || (value_callbacks != 0
+                            && value_callbacks
+                                != synthetic_globals["_kCFTypeDictionaryValueCallBacks"])
+                    {
+                        return Err("Custom CFDictionary callbacks are unsupported.".into());
+                    }
+                    foundation.alloc(
+                        SyntheticObjectKind::CfDictionary {
+                            entries: Vec::new(),
+                            retains_keys: key_callbacks != 0,
+                            retains_values: value_callbacks != 0,
+                        },
+                        false,
+                    )?
+                }
+                "_CFDictionaryAddValue"
+                | "_CFDictionarySetValue"
+                | "_CFDictionaryGetValue"
+                | "_CFDictionaryGetValueIfPresent"
+                | "_CFDictionaryGetCount" => {
+                    let dictionary = registers[0];
+                    let key = registers[1];
+                    let arg = registers[2];
+                    let Some(SyntheticObjectKind::CfDictionary {
+                        entries,
+                        retains_keys,
+                        retains_values,
+                    }) = foundation
+                        .objects
+                        .get(&dictionary)
+                        .map(|object| &object.kind)
+                    else {
+                        return Err("Invalid CoreFoundation dictionary.".into());
+                    };
+                    if name == "_CFDictionaryGetCount" {
+                        entries.len() as u64
+                    } else {
+                        let memory = |address| {
+                            guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                        };
+                        let matches_key = |candidate| {
+                            candidate == key
+                                || (*retains_keys
+                                    && cf_equal(&foundation, candidate, key, |address| {
+                                        read_nsstring(
+                                            address,
+                                            &object_strings,
+                                            &pointer_imports,
+                                            memory,
+                                        )
+                                    }))
+                        };
+                        let hit = entries
+                            .iter()
+                            .position(|&(candidate, _)| matches_key(candidate));
+                        let old = hit.map(|index| entries[index].1);
+                        match name.as_str() {
+                            "_CFDictionaryGetValue" => old.unwrap_or(0),
+                            "_CFDictionaryGetValueIfPresent" => {
+                                if let Some(value) = old {
+                                    if arg != 0 {
+                                        writable_slice(arg, 8, &mut threads, &mut heap, &mut data)
+                                            .ok_or(
+                                                "Unwritable CFDictionaryGetValueIfPresent result.",
+                                            )?
+                                            .copy_from_slice(&value.to_le_bytes());
+                                    }
+                                    1
+                                } else {
+                                    0
+                                }
+                            }
+                            "_CFDictionaryAddValue" if old.is_some() => 0,
+                            _ => {
+                                let retain_key = *retains_keys && hit.is_none();
+                                let retain_value = *retains_values;
+                                let Some(SyntheticObjectKind::CfDictionary { entries, .. }) =
+                                    foundation
+                                        .objects
+                                        .get_mut(&dictionary)
+                                        .map(|object| &mut object.kind)
+                                else {
+                                    unreachable!();
+                                };
+                                if let Some(index) = hit {
+                                    entries[index].1 = arg;
+                                } else {
+                                    if entries.len() >= 4096 {
+                                        return Err(
+                                            "Guest CFDictionary entry budget exceeded.".into()
+                                        );
+                                    }
+                                    entries.push((key, arg));
+                                }
+                                for owned in
+                                    [retain_key.then_some(key), retain_value.then_some(arg)]
+                                        .into_iter()
+                                        .flatten()
+                                {
+                                    if let Some((_, count)) = objects.live.get_mut(&owned) {
+                                        *count = count
+                                            .checked_add(1)
+                                            .ok_or("Guest Objective-C reference count overflow.")?;
+                                    } else {
+                                        foundation.retain(owned);
+                                    }
+                                }
+                                if let Some(old) = old.filter(|_| retain_value) {
+                                    release_managed_reference(
+                                        old,
+                                        &mut view_hierarchy,
+                                        &mut guest_views,
+                                        &mut objects,
+                                        &mut foundation,
+                                        &mut heap,
+                                    )?;
+                                }
+                                0
+                            }
+                        }
+                    }
+                }
                 "_CTFontCollectionCreateFromAvailableFonts" => {
                     fonts.get_or_insert_with(crate::simulator_fonts::discover);
                     foundation.alloc(SyntheticObjectKind::FontCollection, false)?
+                }
+                "_CTFontDescriptorCreateWithAttributes" => {
+                    let Some(SyntheticObjectKind::CfDictionary { entries, .. }) = foundation
+                        .objects
+                        .get(&registers[0])
+                        .map(|object| &object.kind)
+                    else {
+                        return Err(
+                            "CoreText font descriptor requires a guest attributes dictionary."
+                                .into(),
+                        );
+                    };
+                    let memory = |address| {
+                        guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                    };
+                    let string =
+                        |address| read_nsstring(address, &object_strings, &pointer_imports, memory);
+                    let mut family = None;
+                    let mut postscript_name = None;
+                    let mut variations = BTreeMap::new();
+                    for &(key, value) in entries {
+                        match string(key)?.as_slice() {
+                            b"NSFontFamilyAttribute" => family = Some(string(value)?),
+                            b"NSFontNameAttribute" => postscript_name = Some(string(value)?),
+                            b"NSFontVariationAttribute" => {
+                                let Some(SyntheticObjectKind::CfDictionary { entries, .. }) =
+                                    foundation.objects.get(&value).map(|object| &object.kind)
+                                else {
+                                    return Err(
+                                        "CoreText variations require a guest dictionary.".into()
+                                    );
+                                };
+                                for &(key, value) in entries {
+                                    let Some(SyntheticObjectKind::NumberInt(tag)) =
+                                        foundation.objects.get(&key).map(|object| &object.kind)
+                                    else {
+                                        return Err(
+                                            "CoreText variation axes require numeric tags.".into(),
+                                        );
+                                    };
+                                    let axis =
+                                        match foundation
+                                            .objects
+                                            .get(&value)
+                                            .map(|object| &object.kind)
+                                        {
+                                            Some(SyntheticObjectKind::NumberFloat(value)) => *value,
+                                            Some(SyntheticObjectKind::NumberInt(value)) => {
+                                                *value as f64
+                                            }
+                                            _ => return Err(
+                                                "CoreText variation coordinates require numbers."
+                                                    .into(),
+                                            ),
+                                        };
+                                    if !axis.is_finite() {
+                                        return Err("Invalid CoreText variation coordinate.".into());
+                                    }
+                                    variations.insert(*tag as u32, axis);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    foundation.alloc(
+                        SyntheticObjectKind::FontAttributes {
+                            family,
+                            postscript_name,
+                            variations,
+                        },
+                        false,
+                    )?
+                }
+                "_CTFontCreateUIFontForLanguage"
+                | "_CTFontCreateWithFontDescriptor"
+                | "_CTFontCreateCopyWithAttributes" => {
+                    let size = f64::from_bits(read_rect(&vectors)[0]);
+                    if !size.is_finite() || size < 0.0 {
+                        return Err("Invalid CoreText font size.".into());
+                    }
+                    let catalog = fonts.get_or_insert_with(crate::simulator_fonts::discover);
+                    if catalog.is_empty() {
+                        return Err(
+                            "The CoreText font catalog contains no system fallback font.".into(),
+                        );
+                    }
+                    let mut index = 0;
+                    let mut default_size = 17.0;
+                    let mut variations = BTreeMap::new();
+                    let descriptor = match name.as_str() {
+                        "_CTFontCreateUIFontForLanguage" => 0,
+                        "_CTFontCreateWithFontDescriptor" => registers[0],
+                        _ => {
+                            let Some(SyntheticObjectKind::Font {
+                                index: original,
+                                size,
+                                variations: settings,
+                            }) = foundation
+                                .objects
+                                .get(&registers[0])
+                                .map(|object| &object.kind)
+                            else {
+                                return Err("Invalid CoreText font.".into());
+                            };
+                            index = *original;
+                            default_size = *size;
+                            variations.clone_from(settings);
+                            registers[2]
+                        }
+                    };
+                    if name != "_CTFontCreateUIFontForLanguage" && registers[1] != 0 {
+                        return Err("CoreText font descriptor transforms are unsupported.".into());
+                    }
+                    if descriptor != 0 {
+                        match foundation
+                            .objects
+                            .get(&descriptor)
+                            .map(|object| &object.kind)
+                        {
+                            Some(SyntheticObjectKind::FontDescriptor { index: selected }) => {
+                                index = *selected
+                            }
+                            Some(SyntheticObjectKind::FontAttributes {
+                                family,
+                                postscript_name,
+                                variations: settings,
+                            }) => {
+                                if family.is_some() || postscript_name.is_some() {
+                                    index = catalog
+                                        .iter()
+                                        .position(|face| {
+                                            family.as_ref().is_none_or(|name| {
+                                                face.family.as_bytes().eq_ignore_ascii_case(name)
+                                            }) && postscript_name.as_ref().is_none_or(|name| {
+                                                face.postscript_name
+                                                    .as_bytes()
+                                                    .eq_ignore_ascii_case(name)
+                                            })
+                                        })
+                                        .unwrap_or(index);
+                                }
+                                variations
+                                    .extend(settings.iter().map(|(&tag, &value)| (tag, value)));
+                            }
+                            _ => return Err("Invalid CoreText font descriptor.".into()),
+                        }
+                    }
+                    variations.retain(|&tag, value| {
+                        if let Some(axis) =
+                            catalog[index].axes.iter().find(|axis| axis.tag.0 == tag)
+                        {
+                            *value =
+                                value.clamp(f64::from(axis.min_value), f64::from(axis.max_value));
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    let size = if size == 0.0 { default_size } else { size };
+                    foundation.alloc(
+                        SyntheticObjectKind::Font {
+                            index,
+                            size,
+                            variations,
+                        },
+                        false,
+                    )?
+                }
+                "_CTFontCopyFamilyName"
+                | "_CTFontCopyFullName"
+                | "_CTFontCopyPostScriptName"
+                | "_CTFontCopyFontDescriptor"
+                | "_CTFontGetSize" => {
+                    let Some(SyntheticObjectKind::Font { index, size, .. }) = foundation
+                        .objects
+                        .get(&registers[0])
+                        .map(|object| &object.kind)
+                    else {
+                        return Err("Invalid CoreText font.".into());
+                    };
+                    if name == "_CTFontGetSize" {
+                        vectors[0] = [0; 16];
+                        vectors[0][..8].copy_from_slice(&size.to_le_bytes());
+                        0
+                    } else if name == "_CTFontCopyFontDescriptor" {
+                        foundation
+                            .alloc(SyntheticObjectKind::FontDescriptor { index: *index }, false)?
+                    } else {
+                        let descriptor = &fonts
+                            .as_ref()
+                            .ok_or("CoreText catalog is not initialized.")?[*index];
+                        let value = match name.as_str() {
+                            "_CTFontCopyFamilyName" => &descriptor.family,
+                            "_CTFontCopyFullName" => &descriptor.full_name,
+                            _ => &descriptor.postscript_name,
+                        };
+                        intern_nsstring(value.as_bytes(), &mut object_strings, &mut data)?
+                    }
+                }
+                "_CTFontGetSymbolicTraits"
+                | "_CTFontGetGlyphCount"
+                | "_CTFontGetUnitsPerEm"
+                | "_CTFontGetAscent"
+                | "_CTFontGetDescent"
+                | "_CTFontGetLeading"
+                | "_CTFontGetCapHeight"
+                | "_CTFontGetXHeight"
+                | "_CTFontGetSlantAngle"
+                | "_CTFontGetUnderlinePosition"
+                | "_CTFontGetUnderlineThickness"
+                | "_CTFontGetBoundingBox" => {
+                    let Some(SyntheticObjectKind::Font {
+                        index,
+                        size,
+                        variations,
+                    }) = foundation
+                        .objects
+                        .get(&registers[0])
+                        .map(|object| &object.kind)
+                    else {
+                        return Err("Invalid CoreText font.".into());
+                    };
+                    let catalog = fonts
+                        .as_ref()
+                        .ok_or("CoreText catalog is not initialized.")?;
+                    catalog[*index].with_face(variations, |face| {
+                        let scale = *size / f64::from(face.units_per_em());
+                        let metric = match name.as_str() {
+                            "_CTFontGetUnitsPerEm" => return u64::from(face.units_per_em()),
+                            "_CTFontGetGlyphCount" => return u64::from(face.number_of_glyphs()),
+                            "_CTFontGetSymbolicTraits" => {
+                                let width = face.width().to_number();
+                                let color = [b"sbix", b"COLR", b"SVG "].iter().any(|tag| {
+                                    face.raw_face()
+                                        .table(ttf_parser::Tag::from_bytes(tag))
+                                        .is_some()
+                                });
+                                return u64::from(face.is_italic() || face.is_oblique())
+                                    | (u64::from(face.is_bold()) << 1)
+                                    | (u64::from(width > 5) << 5)
+                                    | (u64::from(width < 5) << 6)
+                                    | (u64::from(face.is_monospaced()) << 10)
+                                    | (u64::from(color) << 13);
+                            }
+                            "_CTFontGetBoundingBox" => {
+                                let rect = face.global_bounding_box();
+                                let geometry = [
+                                    f64::from(rect.x_min),
+                                    f64::from(rect.y_min),
+                                    f64::from(rect.x_max) - f64::from(rect.x_min),
+                                    f64::from(rect.y_max) - f64::from(rect.y_min),
+                                ];
+                                return_rect(
+                                    &mut vectors,
+                                    geometry.map(|value| (value * scale).to_bits()),
+                                );
+                                return 0;
+                            }
+                            "_CTFontGetSlantAngle" => f64::from(face.italic_angle()),
+                            "_CTFontGetAscent" => f64::from(face.ascender()) * scale,
+                            "_CTFontGetDescent" => -f64::from(face.descender()) * scale,
+                            "_CTFontGetLeading" => f64::from(face.line_gap()) * scale,
+                            "_CTFontGetCapHeight" => {
+                                f64::from(face.capital_height().unwrap_or(0)) * scale
+                            }
+                            "_CTFontGetXHeight" => f64::from(face.x_height().unwrap_or(0)) * scale,
+                            "_CTFontGetUnderlinePosition" => face
+                                .underline_metrics()
+                                .map_or(0.0, |line| f64::from(line.position) * scale),
+                            _ => face
+                                .underline_metrics()
+                                .map_or(0.0, |line| f64::from(line.thickness) * scale),
+                        };
+                        vectors[0] = [0; 16];
+                        vectors[0][..8].copy_from_slice(&metric.to_le_bytes());
+                        0
+                    })?
                 }
                 "_CTFontCollectionCreateMatchingFontDescriptors" => {
                     if !matches!(
@@ -4875,7 +5954,14 @@ fn execute_with_limit(
                     let value = registers[0];
                     if value != 0 {
                         if name == "_CFRelease" {
-                            release_foundation_object(value, &mut foundation, &mut heap)?;
+                            release_managed_reference(
+                                value,
+                                &mut view_hierarchy,
+                                &mut guest_views,
+                                &mut objects,
+                                &mut foundation,
+                                &mut heap,
+                            )?;
                         } else {
                             foundation.retain(value);
                         }
@@ -5048,6 +6134,214 @@ fn execute_with_limit(
                     0
                 }
                 "_pthread_self" => threads[current_tid].handle,
+                "_task_threads" => {
+                    let port_out = registers[1];
+                    let count_out = registers[2];
+                    if registers[0] != 1 {
+                        4 // KERN_INVALID_ARGUMENT
+                    } else {
+                        let ports: Vec<_> = threads
+                            .iter()
+                            .filter(|thread| !matches!(thread.state, ThreadState::Exited(_)))
+                            .map(|thread| thread.mach_port as u32)
+                            .collect();
+                        let bytes_len = (ports.len() * 4).next_multiple_of(4096);
+                        if total_mmap_bytes
+                            .checked_add(bytes_len)
+                            .is_none_or(|size| size > GUEST_MMAP_LIMIT)
+                        {
+                            return Err(
+                                "Guest task_threads allocation exceeds the mapping budget.".into(),
+                            );
+                        }
+                        if writable_slice(port_out, 8, &mut threads, &mut heap, &mut data).is_none()
+                            || writable_slice(count_out, 4, &mut threads, &mut heap, &mut data)
+                                .is_none()
+                        {
+                            return Err("Unwritable guest task_threads output.".into());
+                        }
+                        let address = next_mmap_addr;
+                        let mut bytes = vec![0_u8; bytes_len];
+                        for (slot, port) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&ports) {
+                            *slot = port.to_le_bytes();
+                        }
+                        writable_slice(port_out, 8, &mut threads, &mut heap, &mut data)
+                            .unwrap()
+                            .copy_from_slice(&address.to_le_bytes());
+                        writable_slice(count_out, 4, &mut threads, &mut heap, &mut data)
+                            .unwrap()
+                            .copy_from_slice(&(ports.len() as u32).to_le_bytes());
+                        next_mmap_addr += bytes_len as u64 + 4096;
+                        total_mmap_bytes += bytes_len;
+                        data.push(MappedData {
+                            address,
+                            writable: true,
+                            executable: false,
+                            bytes,
+                        });
+                        0
+                    }
+                }
+                "_thread_info" => {
+                    let out = registers[2];
+                    let count_out = registers[3];
+                    let info = threads.iter().find(|thread| {
+                        thread.mach_port == registers[0]
+                            && !matches!(thread.state, ThreadState::Exited(_))
+                    });
+                    if let (Some(thread), 3) = (info, registers[1]) {
+                        let capacity = u32_at(
+                            guest_bytes_at(
+                                count_out,
+                                readable_regions(&text, &threads, &heap, &data),
+                            )
+                            .ok_or("Unmapped guest thread_info count.")?,
+                            0,
+                        )?;
+                        let run_state = if matches!(thread.state, ThreadState::Runnable) {
+                            1
+                        } else {
+                            3
+                        };
+                        let steps = thread.executed_steps;
+                        let total_steps = threads
+                            .iter()
+                            .map(|thread| thread.executed_steps)
+                            .sum::<u64>();
+                        let cpu_share = (1000 * steps / total_steps.max(1)) as u32;
+                        // Report virtual CPU time at one microsecond per interpreter step.
+                        let basic = [
+                            (steps / 1_000_000) as u32,
+                            (steps % 1_000_000) as u32,
+                            0,
+                            0,
+                            cpu_share,
+                            1,
+                            run_state,
+                            0,
+                            0,
+                            0,
+                        ];
+                        if capacity < basic.len() as u32 {
+                            4
+                        } else {
+                            let buffer = writable_slice(
+                                out,
+                                basic.len() * 4,
+                                &mut threads,
+                                &mut heap,
+                                &mut data,
+                            )
+                            .ok_or("Unwritable guest thread_info result.")?;
+                            for (word, value) in buffer.as_chunks_mut::<4>().0.iter_mut().zip(basic)
+                            {
+                                *word = value.to_le_bytes();
+                            }
+                            writable_slice(count_out, 4, &mut threads, &mut heap, &mut data)
+                                .ok_or("Unwritable guest thread_info count.")?
+                                .copy_from_slice(&(basic.len() as u32).to_le_bytes());
+                            0
+                        }
+                    } else {
+                        4
+                    }
+                }
+                "_task_info" => {
+                    let out = registers[2];
+                    let count_out = registers[3];
+                    let flavor = registers[1];
+                    let capacity = u32_at(
+                        guest_bytes_at(count_out, readable_regions(&text, &threads, &heap, &data))
+                            .ok_or("Unmapped guest task_info count.")?,
+                        0,
+                    )?;
+                    let bytes_len = match (registers[0], flavor, capacity) {
+                        (1, 20, 12..) => 48,  // MACH_TASK_BASIC_INFO
+                        (1, 22, 42..) => 168, // TASK_VM_INFO revision 2
+                        (1, 22, 38..) => 152,
+                        (1, 22, 36..) => 144,
+                        _ => 0,
+                    };
+                    if bytes_len == 0 {
+                        4 // KERN_INVALID_ARGUMENT
+                    } else {
+                        let regions = readable_regions(&text, &threads, &heap, &data)
+                            .filter(|(_, bytes)| !bytes.is_empty());
+                        let (size, count, min_addr, max_addr) = regions.fold(
+                            (0_u64, 0_u32, u64::MAX, 0_u64),
+                            |(size, count, low, high), (start, bytes)| {
+                                let end = start + bytes.len() as u64;
+                                (
+                                    size + bytes.len() as u64,
+                                    count + 1,
+                                    low.min(start),
+                                    high.max(end),
+                                )
+                            },
+                        );
+                        let mut bytes = [0_u8; 168];
+                        bytes[..8].copy_from_slice(&size.to_le_bytes());
+                        if flavor == 20 {
+                            bytes[8..16].copy_from_slice(&size.to_le_bytes());
+                            bytes[16..24].copy_from_slice(&size.to_le_bytes());
+                            bytes[40..44].copy_from_slice(&1_u32.to_le_bytes());
+                        } else {
+                            bytes[8..12].copy_from_slice(&count.to_le_bytes());
+                            bytes[12..16].copy_from_slice(&4096_u32.to_le_bytes());
+                            bytes[16..24].copy_from_slice(&size.to_le_bytes());
+                            bytes[24..32].copy_from_slice(&size.to_le_bytes());
+                            bytes[144..152].copy_from_slice(&size.to_le_bytes());
+                            bytes[152..160].copy_from_slice(&min_addr.to_le_bytes());
+                            bytes[160..168].copy_from_slice(&max_addr.to_le_bytes());
+                        }
+                        writable_slice(out, bytes_len, &mut threads, &mut heap, &mut data)
+                            .ok_or("Unwritable guest task_info result.")?
+                            .copy_from_slice(&bytes[..bytes_len]);
+                        writable_slice(count_out, 4, &mut threads, &mut heap, &mut data)
+                            .ok_or("Unwritable guest task_info count.")?
+                            .copy_from_slice(&((bytes_len / 4) as u32).to_le_bytes());
+                        0
+                    }
+                }
+                "_IOServiceNameMatching" => {
+                    let name = guest_string(registers[0])?.to_vec();
+                    let value = intern_nsstring(&name, &mut object_strings, &mut data)?;
+                    foundation.alloc(
+                        SyntheticObjectKind::MutableDictionary {
+                            entries: [(b"IONameMatch".to_vec(), value)].into(),
+                        },
+                        false,
+                    )?
+                }
+                "_IOServiceGetMatchingServices" => {
+                    let dictionary = registers[1];
+                    let output = registers[2];
+                    let valid = matches!(foundation.objects.get(&dictionary).map(|object| &object.kind),
+                        Some(SyntheticObjectKind::MutableDictionary { entries }) if entries.contains_key(b"IONameMatch".as_slice()));
+                    release_foundation_object(dictionary, &mut foundation, &mut heap)?;
+                    if registers[0] != 0 || !valid {
+                        0xe000_02c2 // kIOReturnBadArgument
+                    } else {
+                        let slot = writable_slice(output, 4, &mut threads, &mut heap, &mut data)
+                            .ok_or("Unwritable IOKit matching iterator result.")?;
+                        // The guest I/O registry has no attached hardware services.
+                        slot.copy_from_slice(&next_io_iterator.to_le_bytes());
+                        io_iterators.insert(next_io_iterator);
+                        next_io_iterator = next_io_iterator
+                            .checked_add(1)
+                            .ok_or("Guest IOKit iterator overflow.")?;
+                        0
+                    }
+                }
+                "_IOIteratorNext" => 0,
+                "_IOObjectRelease" => {
+                    if io_iterators.remove(&(registers[0] as u32)) {
+                        0
+                    } else {
+                        0xe000_02c2
+                    }
+                }
+                "_IORegistryEntryCreateCFProperties" => 0xe000_02c2,
                 "_pthread_mach_thread_np" => threads
                     .iter()
                     .find(|t| t.handle == registers[0])
@@ -5425,6 +6719,27 @@ fn execute_with_limit(
                         .unwrap_or(limit.min(bytes.len())) as u64
                 }
                 "____mb_cur_max_l" => 1,
+                "___tolower" | "___toupper" => {
+                    let character = registers[0] as u32;
+                    let mapped = match u8::try_from(character) {
+                        Ok(byte) if name == "___tolower" => u32::from(byte.to_ascii_lowercase()),
+                        Ok(byte) => u32::from(byte.to_ascii_uppercase()),
+                        Err(_) => character,
+                    };
+                    u64::from(mapped)
+                }
+                "___maskrune_l" => {
+                    let character = registers[0] as u32;
+                    if character >= 256 {
+                        0
+                    } else {
+                        let slot = GUEST_DEFAULT_RUNE_LOCALE + 60 + u64::from(character) * 4;
+                        let flags =
+                            guest_bytes_at(slot, readable_regions(&text, &threads, &heap, &data))
+                                .ok_or("Unmapped C locale rune table.")?;
+                        u64::from(u32_at(flags, 0)? & registers[1] as u32)
+                    }
+                }
                 "_newlocale" => 1,
                 "_freelocale" => 0,
                 "_mbtowc_l" => {
@@ -5838,8 +7153,93 @@ fn execute_with_limit(
                 }
                 "_kqueue" => vfs.alloc_kqueue() as u64,
                 "_kevent" => {
-                    // Non-blocking / immediate poll: return 0 events if no pipe bytes are ready.
-                    0
+                    let queue = registers[0] as i32;
+                    let changes = registers[2] as i32;
+                    let limit = registers[4] as i32;
+                    let mut error: i32 = 0;
+                    if !(0..=4096).contains(&changes) || !(0..=4096).contains(&limit) {
+                        error = 22;
+                    } else if !matches!(vfs.extra_fds.get(&queue), Some(GuestFdKind::Kqueue(_))) {
+                        error = 9;
+                    } else if changes > 0 {
+                        let list = guest_bytes_at(
+                            registers[1],
+                            readable_regions(&text, &threads, &heap, &data),
+                        )
+                        .and_then(|bytes| bytes.get(..changes as usize * KEVENT_BYTES))
+                        .ok_or("Unmapped guest kevent changelist.")?;
+                        for change in list.as_chunks::<KEVENT_BYTES>().0 {
+                            if let Err(code) = vfs.update_kqueue(queue, change) {
+                                error = code;
+                                break;
+                            }
+                        }
+                    }
+                    if error != 0 {
+                        threads[current_tid].kevent_deadline = None;
+                        let location = if let Some(&location) = thread_errno_addrs.get(&current_tid)
+                        {
+                            location
+                        } else {
+                            let location = heap.alloc(16, 16, true)?;
+                            thread_errno_addrs.insert(current_tid, location);
+                            location
+                        };
+                        writable_slice(location, 4, &mut threads, &mut heap, &mut data)
+                            .ok_or("Unwritable guest errno.")?
+                            .copy_from_slice(&error.to_le_bytes());
+                        u64::MAX
+                    } else if limit == 0 {
+                        0
+                    } else {
+                        let events: Vec<_> = vfs
+                            .kqueue_read_events(queue)
+                            .map_err(|_| "Unmapped guest kqueue.")?
+                            .take(limit as usize)
+                            .collect();
+                        if events.is_empty() {
+                            let deadline = match threads[current_tid].kevent_deadline {
+                                Some(deadline) => Some(deadline),
+                                None if registers[5] == 0 => None,
+                                None => {
+                                    let timeout = guest_bytes_at(
+                                        registers[5],
+                                        readable_regions(&text, &threads, &heap, &data),
+                                    )
+                                    .ok_or("Unmapped guest kevent timeout.")?;
+                                    let seconds = u64_at(timeout, 0)?;
+                                    let nanoseconds = u64_at(timeout, 8)?;
+                                    if seconds > i64::MAX as u64 || nanoseconds >= 1_000_000_000 {
+                                        return Err("Invalid guest kevent timeout.".into());
+                                    }
+                                    Some(
+                                        guest_time_ns
+                                            .saturating_add(seconds.saturating_mul(1_000_000_000))
+                                            .saturating_add(nanoseconds),
+                                    )
+                                }
+                            };
+                            if deadline.is_none_or(|deadline| deadline > guest_time_ns) {
+                                threads[current_tid].kevent_deadline = deadline;
+                                threads[current_tid].state = ThreadState::BlockedOnKqueue { queue };
+                                registers[2] = 0; // Changes have already been applied.
+                                yield_to_next_thread!();
+                                continue;
+                            }
+                        } else {
+                            let bytes = writable_slice(
+                                registers[3],
+                                events.len() * KEVENT_BYTES,
+                                &mut threads,
+                                &mut heap,
+                                &mut data,
+                            )
+                            .ok_or("Unwritable guest kevent result.")?;
+                            bytes.copy_from_slice(events.as_flattened());
+                        }
+                        threads[current_tid].kevent_deadline = None;
+                        events.len() as u64
+                    }
                 }
                 "_write" => {
                     let fd = registers[0] as i32;
@@ -7777,29 +9177,147 @@ fn execute_with_limit(
                     }
                 }
             }
-            // MOVI Vd.8B / Vd.16B / Vd.2D.
+            // XTN writes the low bits of each source lane into either half of the destination.
+            instruction if instruction & 0xbf3f_fc00 == 0x0e21_2800 => {
+                let size = (instruction >> 22) & 3;
+                if size == 3 {
+                    return Err(format!("Invalid ARM64 SIMD narrow at {current_pc:#x}."));
+                }
+                let lane_bytes = 1_usize << size;
+                let input = vectors[source];
+                let half = if instruction & (1 << 30) != 0 { 8 } else { 0 };
+                if half == 0 {
+                    vectors[destination][8..].fill(0);
+                }
+                for offset in (0..8).step_by(lane_bytes) {
+                    vectors[destination][half + offset..half + offset + lane_bytes]
+                        .copy_from_slice(&input[2 * offset..2 * offset + lane_bytes]);
+                }
+            }
+            // SSHLL/USHLL widen lanes from the lower or upper half of the source vector.
             instruction
-                if matches!(
-                    instruction & 0xfff8_fc00,
-                    0x0f00_e400 | 0x4f00_e400 | 0x6f00_e400
-                ) =>
+                if instruction & 0x9f80_fc00 == 0x0f00_a400 && instruction & 0x0078_0000 != 0 =>
             {
-                let immediate = (((instruction >> 16) & 7) << 5 | ((instruction >> 5) & 31)) as u8;
-                let op = (instruction >> 29) & 1;
-                let q = (instruction >> 30) & 1;
-                vectors[destination] = [0; 16];
-                if op == 1 {
-                    for (index, byte) in vectors[destination].iter_mut().enumerate() {
-                        *byte = if immediate & (1 << (index % 8)) == 0 {
-                            0
+                let encoded = (instruction >> 16) & 0x7f;
+                let bits = match encoded {
+                    8..=15 => 8,
+                    16..=31 => 16,
+                    32..=63 => 32,
+                    _ => {
+                        return Err(format!(
+                            "Invalid ARM64 SIMD widening shift at {current_pc:#x}."
+                        ));
+                    }
+                };
+                let shift = encoded - bits;
+                let lane_bytes = (bits / 8) as usize;
+                let half = if instruction & (1 << 30) != 0 { 8 } else { 0 };
+                let unsigned = instruction & (1 << 29) != 0;
+                let input = vectors[source];
+                for offset in (0..8).step_by(lane_bytes) {
+                    let raw = load_word(&input, half + offset, lane_bytes)?;
+                    let extended = if unsigned {
+                        raw
+                    } else {
+                        (((raw << (64 - bits)) as i64) >> (64 - bits)) as u64
+                    };
+                    let widened = (extended << shift).to_le_bytes();
+                    vectors[destination][2 * offset..2 * (offset + lane_bytes)]
+                        .copy_from_slice(&widened[..2 * lane_bytes]);
+                }
+            }
+            // SCVTF/UCVTF with an integer source in a SIMD register.
+            instruction if instruction & 0x8fbf_fc00 == 0x0e21_d800 => {
+                let scalar = instruction & (1 << 28) != 0;
+                let wide = instruction & (1 << 30) != 0;
+                let unsigned = instruction & (1 << 29) != 0;
+                let doubles = instruction & (1 << 22) != 0;
+                if !wide && (scalar || doubles) {
+                    return Err(format!(
+                        "Invalid ARM64 SIMD integer conversion {instruction:#010x} at {current_pc:#x}."
+                    ));
+                }
+                let source_vector = vectors[source];
+                let mut result = [0_u8; 16];
+                if doubles {
+                    let width = if scalar { 8 } else { 16 };
+                    for (out, input) in result[..width]
+                        .as_chunks_mut::<8>()
+                        .0
+                        .iter_mut()
+                        .zip(source_vector.as_chunks::<8>().0)
+                    {
+                        let bits = u64::from_le_bytes(*input);
+                        let value = if unsigned {
+                            bits as f64
                         } else {
-                            0xff
+                            (bits as i64) as f64
                         };
+                        *out = value.to_le_bytes();
                     }
                 } else {
-                    let lanes = if q == 1 { 16 } else { 8 };
-                    vectors[destination][..lanes].fill(immediate);
+                    let width = if scalar {
+                        4
+                    } else if wide {
+                        16
+                    } else {
+                        8
+                    };
+                    for (out, input) in result[..width]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(source_vector.as_chunks::<4>().0)
+                    {
+                        let bits = u32::from_le_bytes(*input);
+                        let value = if unsigned {
+                            bits as f32
+                        } else {
+                            (bits as i32) as f32
+                        };
+                        *out = value.to_le_bytes();
+                    }
                 }
+                vectors[destination] = result;
+            }
+            // Advanced SIMD integer MOVI, MVNI, ORR, and BIC with modified immediates.
+            instruction
+                if instruction & 0x9ff8_0c00 == 0x0f00_0400 && (instruction >> 12) & 15 != 15 =>
+            {
+                let immediate =
+                    u64::from(((instruction >> 16) & 7) << 5 | ((instruction >> 5) & 31));
+                let mode = (instruction >> 12) & 15;
+                let invert = instruction & (1 << 29) != 0;
+                let width = if instruction & (1 << 30) != 0 { 16 } else { 8 };
+                let expanded = match mode {
+                    0..=7 => (immediate << (mode / 2 * 8)) * 0x0000_0001_0000_0001,
+                    8..=11 => (immediate << ((mode - 8) / 2 * 8)) * 0x0001_0001_0001_0001,
+                    12 | 13 => {
+                        let shift = (mode - 11) * 8;
+                        ((immediate << shift) | ((1 << shift) - 1)) * 0x0000_0001_0000_0001
+                    }
+                    14 if invert => u64::from_le_bytes(std::array::from_fn(|index| {
+                        if immediate & (1 << index) != 0 {
+                            0xff
+                        } else {
+                            0
+                        }
+                    })),
+                    _ => u64::from_le_bytes([immediate as u8; 8]),
+                };
+                let vector = &mut vectors[destination];
+                let combine = mode < 12 && mode & 1 != 0;
+                for lane in vector[..width].as_chunks_mut::<8>().0 {
+                    let previous = u64::from_le_bytes(*lane);
+                    let result = match (combine, invert && mode != 14) {
+                        (true, true) => previous & !expanded,
+                        (true, false) => previous | expanded,
+                        (false, true) => !expanded,
+                        (false, false) => expanded,
+                    };
+                    *lane = result.to_le_bytes();
+                }
+                vector[width..].fill(0);
             }
             // Vector integer ADD / SUB (.8B/.16B/.4H/.8H/.2S/.4S/.2D).
             instruction if instruction & 0x9f20_fc00 == 0x0e20_8400 => {
@@ -7869,17 +9387,27 @@ fn execute_with_limit(
                 vectors[destination][..out_bytes]
                     .copy_from_slice(&result.to_le_bytes()[..out_bytes]);
             }
-            // Vector CMEQ (8B/16B, 4H/8H, 2S/4S, 2D).
-            instruction if instruction & 0xbf20_fc00 == 0x2e20_8c00 => {
+            // Vector CMTST and CMEQ (8B/16B, 4H/8H, 2S/4S, 2D).
+            instruction if instruction & 0x9f20_fc00 == 0x0e20_8c00 => {
                 let q = (instruction >> 30) & 1;
                 let size = (instruction >> 22) & 3;
+                let equals = instruction & (1 << 29) != 0;
+                if q == 0 && size == 3 {
+                    return Err(format!("Invalid ARM64 SIMD comparison at {current_pc:#x}."));
+                }
                 let rm = ((instruction >> 16) & 31) as usize;
                 let lane_bytes = 1_usize << size;
                 let total_bytes = if q == 1 { 16 } else { 8 };
                 let mut out = [0_u8; 16];
                 for off in (0..total_bytes).step_by(lane_bytes) {
-                    if vectors[source][off..off + lane_bytes] == vectors[rm][off..off + lane_bytes]
-                    {
+                    let left = &vectors[source][off..off + lane_bytes];
+                    let right = &vectors[rm][off..off + lane_bytes];
+                    let matches = if equals {
+                        left == right
+                    } else {
+                        left.iter().zip(right).any(|(a, b)| a & b != 0)
+                    };
+                    if matches {
                         out[off..off + lane_bytes].fill(0xff);
                     }
                 }
@@ -8236,7 +9764,21 @@ fn execute_with_limit(
             }
         }
     }
-    Err("Simulator instruction budget exhausted.".into())
+    let state = threads
+        .iter()
+        .enumerate()
+        .map(|(id, thread)| {
+            let address = if id == current_tid { pc } else { thread.pc };
+            format!(
+                "{} {:?} at {address:#x} ({} steps)",
+                thread.name, thread.state, thread.executed_steps
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "Simulator instruction budget exhausted after {step_limit} steps. Guest threads: {state}."
+    ))
 }
 
 fn decode_bitmask(n: u32, imms: u32, immr: u32, wide: bool) -> Option<u64> {
@@ -8503,6 +10045,94 @@ mod tests {
     }
 
     #[test]
+    fn neon_cmtst_sets_all_bits_for_overlapping_lanes() {
+        let image = fixture(
+            PLATFORM_IOS_SIMULATOR,
+            &[
+                0x4f00_0464, // movi v4.4s, #3
+                0x4f00_0425, // movi v5.4s, #1
+                0x4ee5_8c84, // cmtst v4.2d, v4.2d, v5.2d
+                0x9e66_0080, // fmov x0, d4
+                0xd65f_03c0, // ret
+            ],
+        );
+        assert_eq!(execute(load_executable(&image).unwrap()).unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn narrows_neon_halfwords_to_bytes_without_saturation() {
+        let image = fixture(
+            PLATFORM_IOS_SIMULATOR,
+            &[
+                0x4f05_a540, // movi v0.8h, #0xaa, lsl #8
+                0x4f02_96a0, // orr v0.8h, #0x55
+                0x0e21_2800, // xtn v0.8b, v0.8h
+                0x9e66_0000, // fmov x0, d0
+                0xd65f_03c0, // ret
+            ],
+        );
+        assert_eq!(
+            execute(load_executable(&image).unwrap()).unwrap(),
+            0x5555_5555_5555_5555
+        );
+    }
+
+    #[test]
+    fn widens_unsigned_neon_byte_lanes() {
+        let image = fixture(
+            PLATFORM_IOS_SIMULATOR,
+            &[
+                0x0f05_e540, // movi v0.8b, #0xaa
+                0x2f08_a400, // ushll v0.8h, v0.8b, #0
+                0x9e66_0000, // fmov x0, d0
+                0xd65f_03c0, // ret
+            ],
+        );
+        assert_eq!(
+            execute(load_executable(&image).unwrap()).unwrap(),
+            0x00aa_00aa_00aa_00aa
+        );
+    }
+
+    #[test]
+    fn converts_a_signed_integer_in_a_simd_register_to_float() {
+        let image = fixture(
+            PLATFORM_IOS_SIMULATOR,
+            &[
+                0x2f00_0401, // mvni v1.2s, #0
+                0x5e21_d820, // scvtf s0, s1
+                0x9e66_0000, // fmov x0, d0
+                0xd65f_03c0, // ret
+            ],
+        );
+        assert_eq!(
+            execute(load_executable(&image).unwrap()).unwrap(),
+            u64::from((-1.0_f32).to_bits())
+        );
+    }
+
+    #[test]
+    fn broadcasts_a_simd_immediate_and_clears_the_upper_half() {
+        let image = fixture(
+            PLATFORM_IOS_SIMULATOR,
+            &[
+                0xd100_43ff, // sub sp, sp, #16
+                0x6f07_e7e0, // movi v0.2d, #0xffffffffffffffff
+                0x0f00_0420, // movi v0.2s, #1
+                0x3d80_03e0, // str q0, [sp]
+                0xa940_07e0, // ldp x0, x1, [sp]
+                0xaa01_0000, // orr x0, x0, x1
+                0x9100_43ff, // add sp, sp, #16
+                0xd65f_03c0, // ret
+            ],
+        );
+        assert_eq!(
+            execute(load_executable(&image).unwrap()).unwrap(),
+            0x0000_0001_0000_0001
+        );
+    }
+
+    #[test]
     fn copies_simd_lane_data_and_preserves_guest_stack_alignment() {
         let image = fixture(
             PLATFORM_IOS_SIMULATOR,
@@ -8557,6 +10187,61 @@ mod tests {
         assert_eq!(image.bytes.len(), 32);
         assert_eq!(u64_at(&image.bytes, 0).unwrap(), 0x100);
         assert_eq!(objects.live[&image.address], (0x100, 1));
+    }
+
+    #[test]
+    fn keeps_view_parent_and_order_consistent_when_reattaching() {
+        let mut hierarchy = ViewHierarchy::default();
+        assert!(hierarchy.add(1, 2).unwrap());
+        assert!(hierarchy.add(1, 3).unwrap());
+        assert!(!hierarchy.add(1, 2).unwrap());
+        assert_eq!(hierarchy.children[&1], [3, 2]);
+        assert!(hierarchy.add(2, 1).is_err());
+        assert!(!hierarchy.add(3, 2).unwrap());
+        assert_eq!(hierarchy.children[&1], [3]);
+        assert_eq!(hierarchy.parents[&2], 3);
+        assert_eq!(hierarchy.remove_children(3), [2]);
+        assert!(hierarchy.detach(3));
+        assert!(hierarchy.parents.is_empty());
+    }
+
+    #[test]
+    fn restores_guest_stack_and_registers_with_longjmp() {
+        let code: Vec<_> = [
+            0xa9b8_7bf3_u32,
+            0xd280_0553,
+            0x9100_43e0,
+            0x9400_000b,
+            0x3500_00e0, // cbnz w0, done
+            0xd280_00f3,
+            0xd100_83ff,
+            0x9100_c3e0,
+            0x5280_0001,
+            0x9400_0006,
+            0xd420_0000, // longjmp never returns here
+            0x8b13_0000,
+            0xa8c8_7bf3,
+            0xd65f_03c0,
+            0xd503_201f,
+            0xd503_201f,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let image = Executable {
+            text: &code,
+            text_base: 0,
+            entry: 0,
+            imports: BTreeMap::from([(0x38, "__setjmp"), (0x3c, "__longjmp")]),
+            data: Vec::new(),
+            exports: &[],
+            rebases: Vec::new(),
+            rpaths: Vec::new(),
+            dependencies: Vec::new(),
+            binding_ordinals: BTreeMap::new(),
+            pointer_imports: BTreeMap::new(),
+        };
+        assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 43);
     }
 
     #[test]
@@ -9209,7 +10894,7 @@ mod tests {
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect();
-        assert_eq!(
+        assert!(
             execute(Executable {
                 text: &code,
                 text_base: 0,
@@ -9223,8 +10908,8 @@ mod tests {
                 binding_ordinals: BTreeMap::new(),
                 pointer_imports: BTreeMap::new(),
             })
-            .unwrap_err(),
-            "Simulator instruction budget exhausted."
+            .unwrap_err()
+            .starts_with("Simulator instruction budget exhausted after 200000 steps. Guest threads: main Runnable")
         );
         assert!(
             execute(Executable {

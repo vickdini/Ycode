@@ -47,6 +47,10 @@ pub enum SyntheticClass {
     NsJsonSerialization = 30,
     NsData = 31,
     NsNull = 32,
+    UiStoryboard = 33,
+    UiScrollView = 34,
+    UiColor = 35,
+    CtFont = 36,
 }
 
 impl SyntheticClass {
@@ -81,6 +85,9 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_NSJSONSerialization" => Some(Self::NsJsonSerialization),
             "_OBJC_CLASS_$_NSData" => Some(Self::NsData),
             "_OBJC_CLASS_$_NSNull" => Some(Self::NsNull),
+            "_OBJC_CLASS_$_UIStoryboard" => Some(Self::UiStoryboard),
+            "_OBJC_CLASS_$_UIScrollView" => Some(Self::UiScrollView),
+            "_OBJC_CLASS_$_UIColor" => Some(Self::UiColor),
             _ => None,
         }
     }
@@ -128,9 +135,20 @@ impl SyntheticClass {
             30 => Some(Self::NsJsonSerialization),
             31 => Some(Self::NsData),
             32 => Some(Self::NsNull),
+            33 => Some(Self::UiStoryboard),
+            34 => Some(Self::UiScrollView),
+            35 => Some(Self::UiColor),
+            36 => Some(Self::CtFont),
             _ => None,
         }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ScrollViewProperties {
+    pub size: [u64; 2],
+    pub offset: [u64; 2],
+    pub delegate: u64,
 }
 
 /// Payload for a synthetic Foundation/UIKit object instance.
@@ -158,6 +176,11 @@ pub enum SyntheticObjectKind {
     MutableDictionary {
         entries: BTreeMap<Vec<u8>, u64>,
     },
+    CfDictionary {
+        entries: Vec<(u64, u64)>,
+        retains_keys: bool,
+        retains_values: bool,
+    },
     MutableSet {
         items: Vec<u64>,
     },
@@ -166,10 +189,30 @@ pub enum SyntheticObjectKind {
         frame: [u64; 4],
         bounds: [u64; 4],
         layer: Option<u64>,
+        autoresizing_mask: u64,
+        background_color: u64,
+        scroll: Option<ScrollViewProperties>,
+    },
+    Color,
+    ViewController {
+        view: u64,
+    },
+    Storyboard {
+        root_class: String,
     },
     FontCollection,
     FontDescriptor {
         index: usize,
+    },
+    FontAttributes {
+        family: Option<Vec<u8>>,
+        postscript_name: Option<Vec<u8>>,
+        variations: BTreeMap<u32, f64>,
+    },
+    Font {
+        index: usize,
+        size: f64,
+        variations: BTreeMap<u32, f64>,
     },
     DisplayLink {
         target: u64,
@@ -218,12 +261,23 @@ impl SyntheticObjectKind {
             Self::Null => SyntheticClass::NsNull,
             Self::Bundle { .. } => SyntheticClass::NsBundle,
             Self::Dictionary { .. } => SyntheticClass::NsDictionary,
-            Self::MutableDictionary { .. } => SyntheticClass::NsMutableDictionary,
+            Self::MutableDictionary { .. } | Self::CfDictionary { .. } => {
+                SyntheticClass::NsMutableDictionary
+            }
             Self::MutableSet { .. } => SyntheticClass::NsMutableSet,
             Self::FontCollection => SyntheticClass::CtFontCollection,
-            Self::FontDescriptor { .. } => SyntheticClass::CtFontDescriptor,
+            Self::FontDescriptor { .. } | Self::FontAttributes { .. } => {
+                SyntheticClass::CtFontDescriptor
+            }
+            Self::Font { .. } => SyntheticClass::CtFont,
             Self::Layer => SyntheticClass::CaLayer,
+            Self::View {
+                scroll: Some(_), ..
+            } => SyntheticClass::UiScrollView,
             Self::View { .. } => SyntheticClass::UiView,
+            Self::Color => SyntheticClass::UiColor,
+            Self::ViewController { .. } => SyntheticClass::UiViewController,
+            Self::Storyboard { .. } => SyntheticClass::UiStoryboard,
             Self::DisplayLink { .. } => SyntheticClass::CaDisplayLink,
             Self::RunLoop => SyntheticClass::CfRunLoop,
             Self::RunLoopTimer { .. } => SyntheticClass::CfRunLoopTimer,
@@ -275,6 +329,7 @@ pub struct FoundationState {
     pub main_screen: Option<u64>,
     pub current_locale: Option<u64>,
     pub null: Option<u64>,
+    pub white_color: Option<u64>,
 }
 
 impl FoundationState {
@@ -293,6 +348,7 @@ impl FoundationState {
             main_screen: None,
             current_locale: None,
             null: None,
+            white_color: None,
         }
     }
 
@@ -326,6 +382,20 @@ impl FoundationState {
         Ok(address)
     }
 
+    pub fn alloc_view(&mut self, frame: [u64; 4], is_scroll_view: bool) -> Result<u64, String> {
+        self.alloc(
+            SyntheticObjectKind::View {
+                frame,
+                bounds: [0, 0, frame[2], frame[3]],
+                layer: None,
+                autoresizing_mask: 0,
+                background_color: 0,
+                scroll: is_scroll_view.then(ScrollViewProperties::default),
+            },
+            false,
+        )
+    }
+
     pub fn retain(&mut self, address: u64) -> bool {
         let Some(object) = self.objects.get_mut(&address) else {
             return false;
@@ -342,13 +412,18 @@ impl FoundationState {
         };
         if !object.immortal {
             if object.refcount <= 1 {
-                let layer = match object.kind {
-                    SyntheticObjectKind::View { layer, .. } => layer,
-                    _ => None,
+                let children = match object.kind {
+                    SyntheticObjectKind::View {
+                        layer,
+                        background_color,
+                        ..
+                    } => [layer.unwrap_or(0), background_color],
+                    SyntheticObjectKind::ViewController { view } => [view, 0],
+                    _ => [0, 0],
                 };
                 self.objects.remove(&address);
-                if let Some(layer) = layer {
-                    self.release(layer);
+                for child in children.into_iter().filter(|&child| child != 0) {
+                    self.release(child);
                 }
             } else {
                 object.refcount -= 1;
@@ -437,6 +512,34 @@ pub const SYNTHETIC_STRING_GLOBALS: &[(&str, &[u8])] = &[
         b"UISceneDidEnterBackgroundNotification",
     ),
     ("_kCTFontFamilyNameAttribute", b"NSFontFamilyAttribute"),
+    ("_kCTFontFamilyNameKey", b"NSFontFamilyAttribute"),
+    ("_kCTFontStyleNameAttribute", b"NSFontStyleNameAttribute"),
+    ("_kCTFontFormatAttribute", b"NSFontFormatAttribute"),
+    ("_kCTFontTraitsAttribute", b"NSFontTraitsAttribute"),
+    ("_kCTFontWeightTrait", b"NSCTFontWeightTrait"),
+    ("_kCTFontWidthTrait", b"NSCTFontWidthTrait"),
+    ("_kCTFontSlantTrait", b"NSCTFontSlantTrait"),
+    ("_kCTFontVariationAttribute", b"NSFontVariationAttribute"),
+    (
+        "_kCTFontVariationAxesAttribute",
+        b"NSFontVariationAxesAttribute",
+    ),
+    (
+        "_kCTFontVariationAxisIdentifierKey",
+        b"CTFontVariationAxisIdentifier",
+    ),
+    (
+        "_kCTFontVariationAxisDefaultValueKey",
+        b"CTFontVariationAxisDefaultValue",
+    ),
+    (
+        "_kCTFontVariationAxisMinimumValueKey",
+        b"CTFontVariationAxisMinimumValue",
+    ),
+    (
+        "_kCTFontVariationAxisMaximumValueKey",
+        b"CTFontVariationAxisMaximumValue",
+    ),
     (
         "_kCTFontDisplayNameAttribute",
         b"NSFontDisplayNameAttribute",
@@ -639,8 +742,15 @@ pub struct GuestFile {
 pub enum GuestFdKind {
     PipeRead(usize),
     PipeWrite(usize),
-    Kqueue,
+    Kqueue(BTreeMap<i32, KqueueReadWatch>),
 }
+
+pub struct KqueueReadWatch {
+    enabled: bool,
+    user_data: u64,
+}
+
+pub const KEVENT_BYTES: usize = 32;
 
 #[derive(Default)]
 pub struct GuestVfs {
@@ -674,13 +784,88 @@ impl GuestVfs {
     pub fn alloc_kqueue(&mut self) -> i32 {
         let fd = self.next_fd;
         self.next_fd += 1;
-        self.extra_fds.insert(fd, GuestFdKind::Kqueue);
+        self.extra_fds
+            .insert(fd, GuestFdKind::Kqueue(BTreeMap::new()));
         fd
     }
 
     pub fn close_fd(&mut self, fd: i32) {
         self.files.remove(&fd);
         self.extra_fds.remove(&fd);
+        for entry in self.extra_fds.values_mut() {
+            if let GuestFdKind::Kqueue(watches) = entry {
+                watches.remove(&fd);
+            }
+        }
+    }
+
+    pub fn update_kqueue(&mut self, queue: i32, change: &[u8; KEVENT_BYTES]) -> Result<(), i32> {
+        let ident = u64::from_le_bytes(change[..8].try_into().unwrap());
+        let fd = i32::try_from(ident).map_err(|_| 9)?;
+        let filter = i16::from_le_bytes(change[8..10].try_into().unwrap());
+        let flags = u16::from_le_bytes(change[10..12].try_into().unwrap());
+        if filter != -1 || flags & !0x000f != 0 {
+            return Err(22); // EINVAL
+        }
+        if !matches!(self.extra_fds.get(&fd), Some(GuestFdKind::PipeRead(_))) {
+            return Err(9); // EBADF
+        }
+        let Some(GuestFdKind::Kqueue(watches)) = self.extra_fds.get_mut(&queue) else {
+            return Err(9);
+        };
+        if flags & 2 != 0 {
+            watches.remove(&fd).ok_or(2)?;
+            return Ok(());
+        }
+        if flags & 1 != 0 {
+            let user_data = u64::from_le_bytes(change[24..32].try_into().unwrap());
+            watches.insert(
+                fd,
+                KqueueReadWatch {
+                    enabled: true,
+                    user_data,
+                },
+            );
+        }
+        let watch = watches.get_mut(&fd).ok_or(2)?;
+        if flags & 0x000c != 0 {
+            watch.enabled = flags & 8 == 0;
+        }
+        Ok(())
+    }
+
+    pub fn kqueue_read_events(
+        &self,
+        queue: i32,
+    ) -> Result<impl Iterator<Item = [u8; KEVENT_BYTES]>, i32> {
+        let Some(GuestFdKind::Kqueue(watches)) = self.extra_fds.get(&queue) else {
+            return Err(9);
+        };
+        Ok(watches.iter().filter_map(|(&fd, watch)| {
+            if !watch.enabled {
+                return None;
+            }
+            let Some(GuestFdKind::PipeRead(pipe)) = self.extra_fds.get(&fd) else {
+                return None;
+            };
+            let bytes = self.pipes[*pipe].len();
+            let closed = !self
+                .extra_fds
+                .values()
+                .any(|entry| matches!(entry, GuestFdKind::PipeWrite(other) if other == pipe));
+            if bytes == 0 && !closed {
+                return None;
+            }
+            let mut event = [0; KEVENT_BYTES];
+            event[..8].copy_from_slice(&(fd as u64).to_le_bytes());
+            event[8..10].copy_from_slice(&(-1_i16).to_le_bytes());
+            if closed {
+                event[10..12].copy_from_slice(&0x8000_u16.to_le_bytes());
+            } // EV_EOF
+            event[16..24].copy_from_slice(&(bytes as u64).to_le_bytes());
+            event[24..32].copy_from_slice(&watch.user_data.to_le_bytes());
+            Some(event)
+        }))
     }
 
     pub fn open_at(
@@ -862,6 +1047,33 @@ impl GuestHeap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_pipe_bytes_and_eof_as_kqueue_read_events() {
+        let mut vfs = GuestVfs::new();
+        let (read, write) = vfs.alloc_pipe();
+        let queue = vfs.alloc_kqueue();
+        let mut change = [0; KEVENT_BYTES];
+        change[..8].copy_from_slice(&(read as u64).to_le_bytes());
+        change[8..10].copy_from_slice(&(-1_i16).to_le_bytes());
+        change[10..12].copy_from_slice(&1_u16.to_le_bytes());
+        change[24..32].copy_from_slice(&42_u64.to_le_bytes());
+        vfs.update_kqueue(queue, &change).unwrap();
+        assert!(vfs.kqueue_read_events(queue).unwrap().next().is_none());
+
+        vfs.pipes[0].extend(b"abc");
+        let event = vfs.kqueue_read_events(queue).unwrap().next().unwrap();
+        assert_eq!(u64::from_le_bytes(event[16..24].try_into().unwrap()), 3);
+        assert_eq!(u64::from_le_bytes(event[24..32].try_into().unwrap()), 42);
+
+        vfs.pipes[0].clear();
+        vfs.close_fd(write);
+        let event = vfs.kqueue_read_events(queue).unwrap().next().unwrap();
+        assert_eq!(
+            u16::from_le_bytes(event[10..12].try_into().unwrap()),
+            0x8000
+        );
+    }
 
     #[test]
     fn builds_darwin_c_rune_locale_table() {

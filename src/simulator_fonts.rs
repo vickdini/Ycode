@@ -1,6 +1,6 @@
 //! Portable CoreText font discovery backed by host and open-licensed fonts.
 
-use std::{collections::BTreeSet, fs, path::PathBuf};
+use std::{borrow::Cow, collections::BTreeSet, fs, path::PathBuf};
 
 const MAX_FACES: usize = 128;
 const MAX_FONT_BYTES: u64 = 32 * 1024 * 1024;
@@ -10,9 +10,51 @@ pub struct FontDescriptor {
     pub family: String,
     pub full_name: String,
     pub postscript_name: String,
+    pub axes: Vec<ttf_parser::VariationAxis>,
+    source: FontSource,
+    face_index: u32,
 }
 
-fn font_names(bytes: &[u8], face_index: u32) -> Option<FontDescriptor> {
+#[derive(Clone, Debug)]
+enum FontSource {
+    Embedded(&'static [u8]),
+    File(PathBuf),
+}
+
+impl FontDescriptor {
+    pub fn with_face<T>(
+        &self,
+        variations: &std::collections::BTreeMap<u32, f64>,
+        use_face: impl FnOnce(&ttf_parser::Face<'_>) -> T,
+    ) -> Result<T, String> {
+        let bytes = match &self.source {
+            FontSource::Embedded(bytes) => Cow::Borrowed(*bytes),
+            FontSource::File(path) => {
+                Cow::Owned(read_font_file(path).ok_or("Installed font is unavailable.")?)
+            }
+        };
+        let mut face = ttf_parser::Face::parse(&bytes, self.face_index)
+            .map_err(|error| format!("Could not parse the selected font: {error}."))?;
+        for (&tag, &value) in variations {
+            face.set_variation(ttf_parser::Tag(tag), value as f32);
+        }
+        Ok(use_face(&face))
+    }
+}
+
+fn read_font_file(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = fs::File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    if length > MAX_FONT_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.take(MAX_FONT_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= MAX_FONT_BYTES as usize).then_some(bytes)
+}
+
+fn font_names(bytes: &[u8], face_index: u32, source: FontSource) -> Option<FontDescriptor> {
     let face = ttf_parser::Face::parse(bytes, face_index).ok()?;
     let name = |id| {
         face.names()
@@ -27,18 +69,24 @@ fn font_names(bytes: &[u8], face_index: u32) -> Option<FontDescriptor> {
         postscript_name: name(ttf_parser::name_id::POST_SCRIPT_NAME)
             .unwrap_or_else(|| family.clone()),
         family,
+        axes: face.variation_axes().into_iter().collect(),
+        source,
+        face_index,
     })
 }
 
 pub fn discover() -> Vec<FontDescriptor> {
     let mut catalog = Vec::new();
     let mut seen = BTreeSet::new();
-    let append = |bytes: &[u8], catalog: &mut Vec<FontDescriptor>, seen: &mut BTreeSet<String>| {
+    let append = |bytes: &[u8],
+                  source: FontSource,
+                  catalog: &mut Vec<FontDescriptor>,
+                  seen: &mut BTreeSet<String>| {
         for face in 0..ttf_parser::fonts_in_collection(bytes).unwrap_or(1).min(64) {
             if catalog.len() >= MAX_FACES {
                 break;
             }
-            if let Some(font) = font_names(bytes, face)
+            if let Some(font) = font_names(bytes, face, source.clone())
                 && seen.insert(font.postscript_name.clone())
             {
                 catalog.push(font);
@@ -51,7 +99,7 @@ pub fn discover() -> Vec<FontDescriptor> {
         epaint_default_fonts::HACK_REGULAR,
         epaint_default_fonts::NOTO_EMOJI_REGULAR,
     ] {
-        append(bytes, &mut catalog, &mut seen);
+        append(bytes, FontSource::Embedded(bytes), &mut catalog, &mut seen);
     }
     let mut dirs: Vec<PathBuf> = if cfg!(target_os = "windows") {
         std::env::var_os("WINDIR")
@@ -93,13 +141,9 @@ pub fn discover() -> Vec<FontDescriptor> {
                             .iter()
                             .any(|valid| ext.eq_ignore_ascii_case(valid))
                     })
-                && entry
-                    .metadata()
-                    .is_ok_and(|metadata| metadata.len() <= MAX_FONT_BYTES)
-                && let Ok(bytes) = fs::read(path)
-                && bytes.len() as u64 <= MAX_FONT_BYTES
+                && let Some(bytes) = read_font_file(&path)
             {
-                append(&bytes, &mut catalog, &mut seen);
+                append(&bytes, FontSource::File(path), &mut catalog, &mut seen);
             }
         }
     }
@@ -111,7 +155,8 @@ mod tests {
     use super::*;
     #[test]
     fn extracts_metadata_from_a_real_open_font() {
-        let font = font_names(epaint_default_fonts::UBUNTU_LIGHT, 0).unwrap();
+        let bytes = epaint_default_fonts::UBUNTU_LIGHT;
+        let font = font_names(bytes, 0, FontSource::Embedded(bytes)).unwrap();
         assert!(font.family.contains("Ubuntu"));
         assert!(font.postscript_name.contains("Ubuntu"));
     }

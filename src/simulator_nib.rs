@@ -217,11 +217,18 @@ pub fn main_storyboard_controller_class(
     else {
         return Ok(None);
     };
+    storyboard_controller_class(bundle_dir, storyboard_name)
+}
+
+pub fn storyboard_controller_class(
+    bundle_dir: &Path,
+    storyboard_name: &str,
+) -> Result<Option<String>, String> {
     let simple_name = |name: &str| {
         !name.is_empty() && !matches!(name, "." | "..") && !name.contains(['/', '\\', ':'])
     };
     if !simple_name(storyboard_name) {
-        return Err("Invalid main storyboard resource name.".into());
+        return Err("Invalid storyboard resource name.".into());
     }
     let root = fs::canonicalize(bundle_dir)
         .map_err(|error| format!("Could not resolve storyboard bundle: {error}"))?;

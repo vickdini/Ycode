@@ -72,6 +72,9 @@ pub enum ThreadState {
         run_loop: u64,
         return_pc: u64,
     },
+    BlockedOnKqueue {
+        queue: i32,
+    },
     BlockedOnSemaphore {
         semaphore: u64,
         return_pc: u64,
@@ -216,6 +219,8 @@ impl QsortFrame {
 pub struct GuestThread {
     pub handle: u64,
     pub mach_port: u64,
+    pub executed_steps: u64,
+    pub kevent_deadline: Option<u64>,
     pub pc: u64,
     pub sp: u64,
     pub stack_base: u64,
@@ -250,6 +255,8 @@ impl GuestThread {
         Self {
             handle,
             mach_port: (id + 1) as u64,
+            executed_steps: 0,
+            kevent_deadline: None,
             pc: entry_pc,
             sp: stack_top,
             stack_base: stack_top - stack_size as u64,
