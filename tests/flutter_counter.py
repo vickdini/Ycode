@@ -52,6 +52,17 @@ def verify_counter(path, digit):
     if len(pixels) != WIDTH * HEIGHT * 3:
         raise ValueError(f"{path}: unexpected pixel data length")
 
+    # The title spans the center of the AppBar, left of the DEBUG ribbon.
+    # Check several sections so a small artifact cannot stand in for the title.
+    for left, right in ((185, 455), (455, 725), (725, 995)):
+        ink = 0
+        for y in range(24, 145):
+            for x in range(left, right):
+                offset = 3 * (y * WIDTH + x)
+                ink += max(pixels[offset : offset + 3]) < 120
+        if ink < 100:
+            raise ValueError(f"{path}: missing AppBar title ink at x={left}–{right}")
+
     # Sample the counter glyph rather than matching the entire frame. Allow a
     # few edge pixels to vary with rasterization across host platforms.
     rows = []
@@ -95,7 +106,7 @@ def main():
     )
     verify_counter(first, 0)
     verify_counter(second, 1)
-    print("Flutter counter rendered 0 before touch and 1 after touch.")
+    print("Flutter rendered the AppBar title and the counter changed from 0 to 1.")
 
 
 if __name__ == "__main__":

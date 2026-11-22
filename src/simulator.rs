@@ -3281,7 +3281,8 @@ fn execute_with_io(
                 }
                 26 | 27 => {
                     // clipRect / clipOval
-                    let is_diff = (registers[2] as u32) == 1;
+                    // Flutter DlClipOp defines Difference as 0 and Intersect as 1.
+                    let is_diff = (registers[2] as u32) == 0;
                     if let Some(rect) = read_rect_f(registers[1])
                         && let Some(canvas) = flutter_captures
                             .get_mut(&current_tid)
@@ -3292,7 +3293,7 @@ fn execute_with_io(
                 }
                 28 | 29 => {
                     // clipRoundRect / clipRoundSuperellipse
-                    let is_diff = (registers[2] as u32) == 1;
+                    let is_diff = (registers[2] as u32) == 0;
                     if let Some(rect) = read_rect_f(registers[1])
                         && let Some(canvas) = flutter_captures
                             .get_mut(&current_tid)
@@ -3311,7 +3312,7 @@ fn execute_with_io(
                         cap.pending_path = Some(PendingPathOp {
                             saved_lr: registers[30],
                             action: PendingPathAction::ClipPath {
-                                is_difference: (registers[2] as u32) == 1,
+                                is_difference: (registers[2] as u32) == 0,
                             },
                         });
                         registers[0] = registers[1];
@@ -17209,7 +17210,7 @@ fn execute_with_io(
             // Vector integer comparisons against zero: CMGT, CMGE, CMEQ, CMLE, CMLT (#0).
             instruction
                 if matches!(
-                    instruction & 0x9f3f_fc00,
+                    instruction & 0xbf3f_fc00,
                     0x0e20_8800 | 0x2e20_8800 | 0x0e20_9800 | 0x2e20_9800 | 0x0e20_a800
                 ) =>
             {
@@ -17219,7 +17220,7 @@ fn execute_with_io(
                 if size == 3 && width == 8 {
                     return Err(format!("Invalid ARM64 SIMD comparison at {current_pc:#x}."));
                 }
-                let kind = instruction & 0x9f3f_fc00;
+                let kind = instruction & 0xbf3f_fc00;
                 let input = vectors[source];
                 let mut result = [0; 16];
                 for offset in (0..width).step_by(lane_bytes) {
@@ -18374,6 +18375,28 @@ mod tests {
             execute(load_executable(&image).unwrap()).unwrap(),
             u64::MAX - 1
         );
+    }
+
+    #[test]
+    fn neon_signed_inclusive_comparisons_against_zero_keep_the_opcode_bit() {
+        for (compare, input, expected) in [
+            (0x6ea0_8800, 0xffff_ffff_0000_0000, 0x0000_0000_ffff_ffff), // cmge
+            (0x6ea0_9800, 0x0000_0000_ffff_ffff, u64::MAX), // cmle
+        ] {
+            let image = fixture(
+                PLATFORM_IOS_SIMULATOR,
+                &[
+                    0x4e08_0c00, // dup v0.2d, x0
+                    compare,     // cmge/cmle v0.4s, v0.4s, #0
+                    0x9e66_0000, // fmov x0, d0
+                    0xd65f_03c0, // ret
+                ],
+            );
+            assert_eq!(
+                execute_entry(&load_executable(&image).unwrap(), [input, 0], call_import).unwrap(),
+                expected,
+            );
+        }
     }
 
     #[test]
