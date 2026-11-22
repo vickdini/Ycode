@@ -198,8 +198,31 @@ struct FlutterFrameCapture {
 
 struct InteractiveIo<'a> {
     commands: Option<&'a mpsc::Receiver<SimulatorCommand>>,
-    on_frame: Box<dyn FnMut(RenderedFrame) -> bool + 'a>,
+    on_frame: Box<dyn FnMut(RenderedFrame, bool) -> bool + 'a>,
     pending_taps: VecDeque<TouchEvent>,
+}
+
+fn parse_touch_point(point: &str) -> Option<(f64, f64)> {
+    let (x, y) = point.split_once(',')?;
+    let (x, y) = (x.trim().parse::<f64>().ok()?, y.trim().parse::<f64>().ok()?);
+    (x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
+fn queue_drag(spec: &str, events: &mut VecDeque<TouchEvent>) -> Result<(), String> {
+    let points = spec
+        .split(';')
+        .map(parse_touch_point)
+        .collect::<Option<Vec<_>>>()
+        .filter(|points| points.len() >= 2)
+        .ok_or("YCODE_DRAG needs at least two finite x,y points separated by semicolons.")?;
+    let (x, y) = points[0];
+    events.push_back(TouchEvent::Began { x, y });
+    for &(x, y) in &points[1..] {
+        events.push_back(TouchEvent::Moved { x, y });
+    }
+    let (x, y) = *points.last().unwrap();
+    events.push_back(TouchEvent::Ended { x, y });
+    Ok(())
 }
 
 struct Executable<'a> {
@@ -225,6 +248,7 @@ pub fn run(path: &Path) -> Result<ExitCode, String> {
     let is_app_bundle = path.is_dir();
     let mut rendered: Option<RenderedFrame> = None;
     let tap_spec = std::env::var("YCODE_TAP").ok();
+    let drag_spec = std::env::var("YCODE_DRAG").ok();
     let screenshot_path = std::env::var("YCODE_SCREENSHOT_PPM").ok();
     let frame1_screenshot_path = std::env::var("YCODE_SCREENSHOT_FRAME1_PPM").ok();
     let mut target_frames = 1;
@@ -232,10 +256,7 @@ pub fn run(path: &Path) -> Result<ExitCode, String> {
     let mut tap_count = 0_u64;
     if let Some(spec) = tap_spec {
         for pair in spec.split(';') {
-            let Some((xs, ys)) = pair.split_once(',') else {
-                continue;
-            };
-            if let (Ok(x), Ok(y)) = (xs.trim().parse::<f64>(), ys.trim().parse::<f64>()) {
+            if let Some((x, y)) = parse_touch_point(pair) {
                 queued_taps.push_back(TouchEvent::Began { x, y });
                 queued_taps.push_back(TouchEvent::Ended { x, y });
                 tap_count += 1;
@@ -244,6 +265,10 @@ pub fn run(path: &Path) -> Result<ExitCode, String> {
         if tap_count > 0 {
             target_frames = 1 + tap_count;
         }
+    }
+    if let Some(spec) = &drag_spec {
+        queue_drag(spec, &mut queued_taps)?;
+        target_frames += 1;
     }
     if let Some(override_frames) = std::env::var("YCODE_TARGET_FRAMES")
         .ok()
@@ -264,13 +289,14 @@ pub fn run(path: &Path) -> Result<ExitCode, String> {
     let value = if is_app_bundle {
         let mut io = InteractiveIo {
             commands: None,
-            on_frame: Box::new(|frame| {
+            on_frame: Box::new(|frame, input_complete| {
                 if frame.frame_number == 1
                     && let Some(out) = &frame1_screenshot_path
                 {
                     let _ = fs::write(out, frame.to_ppm());
                 }
-                let done = frame.frame_number >= target_frames;
+                let done = frame.frame_number >= target_frames
+                    && (drag_spec.is_none() || input_complete);
                 rendered = Some(frame);
                 done
             }),
@@ -326,7 +352,7 @@ pub fn run_app_with_channels(
     let loaded = load_executable(&image)?;
     let mut io = InteractiveIo {
         commands: Some(&commands),
-        on_frame: Box::new(move |frame| frames.send(frame).is_err()),
+        on_frame: Box::new(move |frame, _| frames.send(frame).is_err()),
         pending_taps: VecDeque::new(),
     };
     let _ = execute_with_io(
@@ -362,7 +388,7 @@ pub fn run_app_capture_frames(
     {
         let mut io = InteractiveIo {
             commands: None,
-            on_frame: Box::new(|frame| {
+            on_frame: Box::new(|frame, _| {
                 let done = frame.frame_number >= target_frames;
                 captured.push(frame);
                 done
@@ -3254,7 +3280,7 @@ fn execute_with_io(
                 rendered_frame_count += 1;
                 let frame = canvas.into_frame(rendered_frame_count);
                 if let Some(io) = interactive.as_deref_mut()
-                    && (io.on_frame)(frame)
+                    && (io.on_frame)(frame, io.pending_taps.is_empty())
                 {
                     return Ok(0);
                 }

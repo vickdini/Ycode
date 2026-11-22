@@ -19,6 +19,10 @@ on:
         description: Also test nine-patches and texture atlases
         default: false
         type: boolean
+      scroll:
+        description: Also test touch dragging a Flutter list
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -36,7 +40,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             executable: ycode.exe
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
@@ -94,6 +98,18 @@ jobs:
       - name: Render Flutter nine-patches and atlas sprites
         if: inputs.slices
         run: python tests/flutter_slices.py target/${{ matrix.target }}/release/${{ matrix.executable }} slice-fixture/Runner.app frames/slices.ppm
+      - name: Download the scroll fixture
+        if: inputs.scroll
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_TAG: ${{ inputs.fixture_tag }}
+        shell: bash
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern flutter-scroll.zip -- "$FIXTURE_TAG"
+          python -m zipfile -e flutter-scroll.zip scroll-fixture
+      - name: Drag a Flutter list
+        if: inputs.scroll
+        run: python tests/flutter_scroll.py target/${{ matrix.target }}/release/${{ matrix.executable }} scroll-fixture/Runner.app frames
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -96,6 +96,7 @@ def main():
         screenshot.unlink(missing_ok=True)
     env = os.environ.copy()
     env.pop("YCODE_MAX_STEPS", None)
+    env.pop("YCODE_DRAG", None)
     env.update(
         YCODE_TAP="346,800",
         YCODE_TARGET_FRAMES="2",

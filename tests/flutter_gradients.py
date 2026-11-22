@@ -21,6 +21,7 @@ def main():
     env.pop("YCODE_SCREENSHOT_FRAME1_PPM", None)
     env.pop("YCODE_MAX_STEPS", None)
     env.pop("YCODE_TAP", None)
+    env.pop("YCODE_DRAG", None)
     subprocess.run(
         [args.ycode.resolve(), "simulate", args.bundle.resolve()],
         env=env,

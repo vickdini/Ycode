@@ -13,7 +13,7 @@ def render_frame(ycode, bundle, frame):
     frame.parent.mkdir(parents=True, exist_ok=True)
     frame.unlink(missing_ok=True)
     env = dict(os.environ, YCODE_TARGET_FRAMES="1", YCODE_SCREENSHOT_PPM=str(frame))
-    for key in ("YCODE_SCREENSHOT_FRAME1_PPM", "YCODE_MAX_STEPS", "YCODE_TAP"):
+    for key in ("YCODE_SCREENSHOT_FRAME1_PPM", "YCODE_MAX_STEPS", "YCODE_TAP", "YCODE_DRAG"):
         env.pop(key, None)
     subprocess.run(
         [ycode.resolve(), "simulate", bundle.resolve()],

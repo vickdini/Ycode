@@ -67,7 +67,6 @@ struct AppSimulatorWindow {
     frame_number: u64,
     draw_ops: u64,
     text_glyphs: u64,
-    pointer_down: bool,
     last_logical_pos: Option<(f64, f64)>,
     error: Option<String>,
     finished: bool,
@@ -96,7 +95,6 @@ impl AppSimulatorWindow {
             frame_number: 0,
             draw_ops: 0,
             text_glyphs: 0,
-            pointer_down: false,
             last_logical_pos: None,
             error: None,
             finished: false,
@@ -227,35 +225,46 @@ impl eframe::App for AppSimulatorWindow {
                         }
 
                         if !self.finished {
-                            let interact_pos = response.interact_pointer_pos();
-                            if response.is_pointer_button_down_on() {
-                                if let Some(pos) = interact_pos {
-                                    let (x, y) = screen_point_to_logical(rect, pos);
-                                    self.last_logical_pos = Some((x, y));
-                                    if !self.pointer_down {
-                                        self.pointer_down = true;
-                                        let _ = self
-                                            .commands
-                                            .send(SimulatorCommand::Touch(TouchEvent::Began { x, y }));
-                                    } else {
-                                        let _ = self
-                                            .commands
-                                            .send(SimulatorCommand::Touch(TouchEvent::Moved { x, y }));
+                            let pos = response
+                                .interact_pointer_pos()
+                                .map(|pos| screen_point_to_logical(rect, pos));
+                            let (focused, primary_down) = ctx.input(|input| {
+                                (input.focused, input.pointer.primary_down())
+                            });
+                            let held =
+                                focused && primary_down && response.is_pointer_button_down_on();
+                            if held {
+                                if let Some((x, y)) = pos {
+                                    let event = match self.last_logical_pos.replace((x, y)) {
+                                        None => Some(TouchEvent::Began { x, y }),
+                                        Some(last) if last != (x, y) => {
+                                            Some(TouchEvent::Moved { x, y })
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(event) = event {
+                                        let _ = self.commands.send(SimulatorCommand::Touch(event));
                                     }
                                 }
-                            } else if self.pointer_down {
-                                self.pointer_down = false;
-                                let (x, y) = interact_pos
-                                    .map(|pos| screen_point_to_logical(rect, pos))
-                                    .or(self.last_logical_pos)
-                                    .unwrap_or((LOGICAL_SCREEN_WIDTH * 0.5, LOGICAL_SCREEN_HEIGHT * 0.5));
-                                let focused = ctx.input(|i| i.focused);
+                            } else if let Some(last) = self.last_logical_pos.take() {
+                                let (x, y) = pos.unwrap_or(last);
                                 let event = if focused {
                                     TouchEvent::Ended { x, y }
                                 } else {
                                     TouchEvent::Cancelled { x, y }
                                 };
                                 let _ = self.commands.send(SimulatorCommand::Touch(event));
+                            } else if focused
+                                && response.clicked_by(egui::PointerButton::Primary)
+                                && let Some((x, y)) = pos
+                            {
+                                // A press and release can arrive in one egui frame.
+                                let _ = self
+                                    .commands
+                                    .send(SimulatorCommand::Touch(TouchEvent::Began { x, y }));
+                                let _ = self
+                                    .commands
+                                    .send(SimulatorCommand::Touch(TouchEvent::Ended { x, y }));
                             }
                         }
                     });
