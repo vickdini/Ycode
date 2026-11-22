@@ -9307,6 +9307,38 @@ fn execute_with_limit(
                 vectors[destination] = [0; 16];
                 vectors[destination][..8].copy_from_slice(&low.wrapping_add(high).to_le_bytes());
             }
+            // REV16/REV32/REV64 reverse lane order within each fixed-width group.
+            instruction
+                if matches!(
+                    instruction & 0xbf3f_fc00,
+                    0x0e20_1800 | 0x2e20_0800 | 0x0e20_0800
+                ) =>
+            {
+                let group_bytes = match instruction & 0xbf3f_fc00 {
+                    0x0e20_1800 => 2,
+                    0x2e20_0800 => 4,
+                    _ => 8,
+                };
+                let lane_bytes = 1_usize << ((instruction >> 22) & 3);
+                if lane_bytes >= group_bytes {
+                    return Err(format!("Invalid ARM64 vector reversal at {current_pc:#x}."));
+                }
+                let width = if instruction & (1 << 30) != 0 { 16 } else { 8 };
+                let input = vectors[source];
+                let mut result = [0; 16];
+                for (dst, src) in result[..width]
+                    .chunks_exact_mut(group_bytes)
+                    .zip(input[..width].chunks_exact(group_bytes))
+                {
+                    for (lane, reversed) in dst
+                        .chunks_exact_mut(lane_bytes)
+                        .zip(src.chunks_exact(lane_bytes).rev())
+                    {
+                        lane.copy_from_slice(reversed);
+                    }
+                }
+                vectors[destination] = result;
+            }
             // EXT extracts bytes from the concatenated source vectors.
             instruction if instruction & 0xbfe0_8400 == 0x2e00_0000 => {
                 let width = if instruction & (1 << 30) != 0 { 16 } else { 8 };
@@ -10264,6 +10296,25 @@ mod tests {
         assert_eq!(
             execute(load_executable(&image).unwrap()).unwrap(),
             0x5555_5555_5555_5555
+        );
+    }
+
+    #[test]
+    fn neon_rev64_reverses_word_order_within_a_doubleword() {
+        let image = fixture(
+            PLATFORM_IOS_SIMULATOR,
+            &[
+                0x4f05_e540, // movi v0.16b, #0xaa
+                0x4f02_e6a1, // movi v1.16b, #0x55
+                0x6e01_6000, // ext v0.16b, v0.16b, v1.16b, #12
+                0x0ea0_0800, // rev64 v0.2s, v0.2s
+                0x9e66_0000, // fmov x0, d0
+                0xd65f_03c0, // ret
+            ],
+        );
+        assert_eq!(
+            execute(load_executable(&image).unwrap()).unwrap(),
+            0xaaaa_aaaa_5555_5555
         );
     }
 
