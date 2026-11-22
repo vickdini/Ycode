@@ -2,6 +2,8 @@
 
 Ycode is a Rust desktop app and command-line tool for building Flutter and Tauri 2 iOS release packages locally. It uses `xcross` for Flutter and `tauri-xtool` with `xtool` for Tauri. Ycode has no hosted build service.
 
+See the [user manual](docs/user-manual.md) for downloads, simulator setup, and the Visual Studio Code extension.
+
 ## Flutter
 
 From the Ycode source directory, launch the setup window with `cargo run --locked`.
