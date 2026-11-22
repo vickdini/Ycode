@@ -221,6 +221,7 @@ pub struct GuestThread {
     pub mach_port: u64,
     pub executed_steps: u64,
     pub kevent_deadline: Option<u64>,
+    pub run_loop_deadline: Option<u64>,
     pub pc: u64,
     pub sp: u64,
     pub stack_base: u64,
@@ -257,6 +258,7 @@ impl GuestThread {
             mach_port: (id + 1) as u64,
             executed_steps: 0,
             kevent_deadline: None,
+            run_loop_deadline: None,
             pc: entry_pc,
             sp: stack_top,
             stack_base: stack_top - stack_size as u64,
@@ -456,6 +458,7 @@ impl SyncState {
                 thread.registers[0] = 4; // kCFRunLoopRunHandledSource
             }
             thread.pc = return_pc;
+            thread.run_loop_deadline = None;
             thread.state = ThreadState::Runnable;
         }
     }

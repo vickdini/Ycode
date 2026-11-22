@@ -1480,6 +1480,62 @@ fn release_managed_reference(
     Ok(())
 }
 
+const CF_CLOCK_EPOCH: f64 = 750_000_000.0;
+
+fn duration_ns(seconds: f64) -> Option<u64> {
+    let nanos = seconds.max(0.0) * 1_000_000_000.0;
+    (seconds.is_finite() && nanos < u64::MAX as f64).then(|| nanos.ceil() as u64)
+}
+
+fn next_run_loop_timer(
+    sync: &SyncState,
+    foundation: &FoundationState,
+    run_loop: u64,
+) -> Option<(u64, u64)> {
+    sync.run_loops
+        .get(&run_loop)?
+        .timers
+        .iter()
+        .filter_map(|&timer| match foundation.objects.get(&timer)?.kind {
+            SyntheticObjectKind::RunLoopTimer {
+                deadline: Some(deadline),
+                valid: true,
+                ..
+            } => Some((deadline, timer)),
+            _ => None,
+        })
+        .min()
+}
+
+fn run_loop_wake_date(
+    sync: &SyncState,
+    foundation: &FoundationState,
+    thread: &GuestThread,
+    run_loop: u64,
+) -> Option<u64> {
+    thread
+        .run_loop_deadline
+        .into_iter()
+        .chain(next_run_loop_timer(sync, foundation, run_loop).map(|(deadline, _)| deadline))
+        .min()
+}
+
+fn wake_run_loop_deadlines(
+    threads: &mut [GuestThread],
+    sync: &SyncState,
+    foundation: &FoundationState,
+    now: u64,
+) {
+    for thread in threads {
+        if let ThreadState::BlockedOnRunLoop { run_loop, .. } = thread.state
+            && run_loop_wake_date(sync, foundation, thread, run_loop)
+                .is_some_and(|deadline| deadline <= now)
+        {
+            thread.state = ThreadState::Runnable;
+        }
+    }
+}
+
 fn wake_kqueue_waiters(threads: &mut [GuestThread], vfs: &GuestVfs, now: u64) {
     for thread in threads {
         if let ThreadState::BlockedOnKqueue { queue } = thread.state
@@ -1889,18 +1945,25 @@ fn execute_with_limit(
             threads[current_tid].vectors = vectors;
             threads[current_tid].flags = flags;
             threads[current_tid].cxx_frames = cxx_frames;
-            guest_time_ns = guest_time_ns.saturating_add(slice_steps * 1000);
+            guest_time_ns = guest_time_ns.saturating_add(slice_steps * 10);
             wake_kqueue_waiters(&mut threads, &vfs, guest_time_ns);
+            wake_run_loop_deadlines(&mut threads, &sync, &foundation, guest_time_ns);
             let mut next_tid = SyncState::next_runnable(&threads, current_tid);
             if next_tid.is_none()
                 && let Some(deadline) = threads
                     .iter()
-                    .filter(|thread| matches!(thread.state, ThreadState::BlockedOnKqueue { .. }))
-                    .filter_map(|thread| thread.kevent_deadline)
+                    .filter_map(|thread| match thread.state {
+                        ThreadState::BlockedOnKqueue { .. } => thread.kevent_deadline,
+                        ThreadState::BlockedOnRunLoop { run_loop, .. } => {
+                            run_loop_wake_date(&sync, &foundation, thread, run_loop)
+                        }
+                        _ => None,
+                    })
                     .min()
             {
                 guest_time_ns = guest_time_ns.max(deadline);
                 wake_kqueue_waiters(&mut threads, &vfs, guest_time_ns);
+                wake_run_loop_deadlines(&mut threads, &sync, &foundation, guest_time_ns);
                 next_tid = SyncState::next_runnable(&threads, current_tid);
             }
             let Some(next_tid) = next_tid else {
@@ -5160,58 +5223,76 @@ fn execute_with_limit(
                     } else {
                         0
                     };
-                    foundation.alloc(SyntheticObjectKind::RunLoopTimer { callout, info }, false)?
+                    let fire_date = f64::from_le_bytes(vectors[0][..8].try_into().unwrap());
+                    let interval = f64::from_le_bytes(vectors[1][..8].try_into().unwrap());
+                    foundation.alloc(
+                        SyntheticObjectKind::RunLoopTimer {
+                            callout,
+                            info,
+                            deadline: duration_ns(fire_date - CF_CLOCK_EPOCH),
+                            interval: (interval > 0.0)
+                                .then(|| duration_ns(interval).unwrap_or(u64::MAX).max(1)),
+                            valid: true,
+                        },
+                        false,
+                    )?
                 }
                 "_CFRunLoopAddTimer" => {
                     let rl = registers[0];
                     let timer = registers[1];
-                    sync.timer_run_loop.insert(timer, rl);
-                    sync.run_loops
-                        .entry(rl)
-                        .or_insert_with(RunLoopRecord::new)
-                        .timers
-                        .push(timer);
+                    if matches!(
+                        foundation.objects.get(&timer).map(|object| &object.kind),
+                        Some(SyntheticObjectKind::RunLoopTimer { valid: true, .. })
+                    ) && !sync.timer_run_loop.contains_key(&timer)
+                    {
+                        foundation.retain(timer);
+                        sync.timer_run_loop.insert(timer, rl);
+                        sync.run_loops
+                            .entry(rl)
+                            .or_insert_with(RunLoopRecord::new)
+                            .timers
+                            .push(timer);
+                    }
                     0
                 }
-                "_CFRunLoopRemoveTimer" | "_CFRunLoopTimerInvalidate" => 0,
-                "_CFRunLoopTimerSetNextFireDate" => {
-                    let timer = registers[0];
-                    let fire_date = f64::from_le_bytes(vectors[0][..8].try_into().unwrap());
-                    if fire_date < 1.0e9
-                        && let Some(&rl) = sync.timer_run_loop.get(&timer)
+                "_CFRunLoopRemoveTimer" | "_CFRunLoopTimerInvalidate" => {
+                    let invalidate = name == "_CFRunLoopTimerInvalidate";
+                    let timer = if invalidate {
+                        registers[0]
+                    } else {
+                        registers[1]
+                    };
+                    if invalidate
+                        && let Some(SyntheticObjectKind::RunLoopTimer { valid, .. }) = foundation
+                            .objects
+                            .get_mut(&timer)
+                            .map(|object| &mut object.kind)
                     {
-                        let timer_info = match foundation.objects.get(&timer).map(|o| &o.kind) {
-                            Some(SyntheticObjectKind::RunLoopTimer { callout, info }) => {
-                                Some((*callout, *info))
-                            }
-                            _ => None,
-                        };
-                        let rec = sync.run_loops.entry(rl).or_insert_with(RunLoopRecord::new);
-                        rec.pending_wake = true;
-                        for thread in &mut threads {
-                            let ThreadState::BlockedOnRunLoop {
-                                run_loop,
-                                return_pc,
-                            } = thread.state
-                            else {
-                                continue;
-                            };
-                            if run_loop != rl {
-                                continue;
-                            }
-                            rec.pending_wake = false;
-                            if let Some((callout, info)) = timer_info {
-                                thread.cxx_frames.push((4, Vec::new(), return_pc));
-                                thread.registers[0] = timer;
-                                thread.registers[1] = info;
-                                thread.registers[30] = HOST_CONTINUATION_RETURN;
-                                thread.pc = callout;
-                            } else {
-                                thread.registers[0] = 4;
-                                thread.pc = return_pc;
-                            }
-                            thread.state = ThreadState::Runnable;
+                        *valid = false;
+                    }
+                    if let Some(&rl) = sync.timer_run_loop.get(&timer)
+                        && (invalidate || registers[0] == rl)
+                    {
+                        sync.timer_run_loop.remove(&timer);
+                        if let Some(record) = sync.run_loops.get_mut(&rl) {
+                            record.timers.retain(|&entry| entry != timer);
                         }
+                        release_foundation_object(timer, &mut foundation, &mut heap)?;
+                    }
+                    0
+                }
+                "_CFRunLoopTimerSetNextFireDate" => {
+                    let date = f64::from_le_bytes(vectors[0][..8].try_into().unwrap());
+                    if let Some(SyntheticObjectKind::RunLoopTimer {
+                        deadline,
+                        valid: true,
+                        ..
+                    }) = foundation
+                        .objects
+                        .get_mut(&registers[0])
+                        .map(|object| &mut object.kind)
+                    {
+                        *deadline = duration_ns(date - CF_CLOCK_EPOCH);
                     }
                     0
                 }
@@ -5233,27 +5314,36 @@ fn execute_with_limit(
                         sync.run_loops.insert(rl, RunLoopRecord::new());
                         rl
                     };
+                    let next_timer = next_run_loop_timer(&sync, &foundation, rl);
+                    let timeout = threads[current_tid].run_loop_deadline.take();
                     let rec = sync.run_loops.entry(rl).or_insert_with(RunLoopRecord::new);
                     if rec.stopped {
                         rec.stopped = false;
                         2 // kCFRunLoopRunStopped
+                    } else if let Some((fire_date, timer)) = next_timer
+                        && fire_date <= guest_time_ns
+                        && timeout.is_none_or(|limit| fire_date <= limit)
+                    {
+                        let Some(SyntheticObjectKind::RunLoopTimer { callout, info, deadline, interval, valid }) =
+                            foundation.objects.get_mut(&timer).map(|object| &mut object.kind)
+                        else { unreachable!(); };
+                        if let Some(interval) = *interval {
+                            let remainder = (guest_time_ns - fire_date) % interval;
+                            *deadline = guest_time_ns.checked_add(interval - remainder);
+                        } else {
+                            *valid = false;
+                            *deadline = None;
+                        }
+                        cxx_frames.push((4, Vec::new(), registers[30]));
+                        registers[0] = timer;
+                        registers[1] = *info;
+                        registers[30] = HOST_CONTINUATION_RETURN;
+                        pc = *callout;
+                        continue;
+                    } else if timeout.is_some_and(|deadline| deadline <= guest_time_ns) {
+                        3 // kCFRunLoopRunTimedOut
                     } else if rec.pending_wake {
                         rec.pending_wake = false;
-                        if let Some((timer, callout, info)) = rec.timers.iter().find_map(|&t| {
-                            match foundation.objects.get(&t).map(|o| &o.kind) {
-                                Some(SyntheticObjectKind::RunLoopTimer { callout, info }) => {
-                                    Some((t, *callout, *info))
-                                }
-                                _ => None,
-                            }
-                        }) {
-                            cxx_frames.push((4, Vec::new(), registers[30]));
-                            registers[0] = timer;
-                            registers[1] = info;
-                            registers[30] = HOST_CONTINUATION_RETURN;
-                            pc = callout;
-                            continue;
-                        }
                         4 // kCFRunLoopRunHandledSource
                     } else if seconds > 0.0 && let Some((&display, object)) = foundation.objects.iter_mut().find(|(_, object)| {
                         matches!(object.kind, SyntheticObjectKind::DisplayLink { run_loop: Some(handle), paused: false, invalidated: false, .. } if handle == rl)
@@ -5277,6 +5367,9 @@ fn execute_with_limit(
                     } else if seconds <= 0.0 {
                         3 // kCFRunLoopRunTimedOut
                     } else {
+                        threads[current_tid].run_loop_deadline = timeout.or_else(|| {
+                            duration_ns(seconds).and_then(|duration| guest_time_ns.checked_add(duration))
+                        });
                         threads[current_tid].state = ThreadState::BlockedOnRunLoop {
                             run_loop: rl,
                             return_pc: registers[30],
@@ -5286,8 +5379,7 @@ fn execute_with_limit(
                     }
                 }
                 "_CFAbsoluteTimeGetCurrent" => {
-                    guest_time_ns = guest_time_ns.saturating_add(1_000_000);
-                    let secs = 750_000_000.0_f64 + (guest_time_ns as f64) * 1e-9;
+                    let secs = CF_CLOCK_EPOCH + (guest_time_ns as f64) * 1e-9;
                     vectors[0] = [0; 16];
                     vectors[0][..8].copy_from_slice(&secs.to_le_bytes());
                     0
@@ -10355,6 +10447,42 @@ mod tests {
         assert_eq!(image.bytes.len(), 32);
         assert_eq!(u64_at(&image.bytes, 0).unwrap(), 0x100);
         assert_eq!(objects.live[&image.address], (0x100, 1));
+    }
+
+    #[test]
+    fn run_loop_timer_wakes_its_waiter_at_the_scheduled_date() {
+        let mut foundation = FoundationState::new(0x1000);
+        let timer = foundation
+            .alloc(
+                SyntheticObjectKind::RunLoopTimer {
+                    callout: 0x200,
+                    info: 0,
+                    deadline: Some(200),
+                    interval: Some(100),
+                    valid: true,
+                },
+                false,
+            )
+            .unwrap();
+        let mut record = RunLoopRecord::new();
+        record.timers.push(timer);
+        let mut sync = SyncState::default();
+        sync.run_loops.insert(1, record);
+        let mut thread = GuestThread::new(0, 1, 0x8000, 256, 0x100, HOST_RETURN, &[]);
+        thread.state = ThreadState::BlockedOnRunLoop {
+            run_loop: 1,
+            return_pc: 0x104,
+        };
+        thread.run_loop_deadline = Some(300);
+        let mut threads = [thread];
+        wake_run_loop_deadlines(&mut threads, &sync, &foundation, 199);
+        assert!(matches!(
+            threads[0].state,
+            ThreadState::BlockedOnRunLoop { .. }
+        ));
+        wake_run_loop_deadlines(&mut threads, &sync, &foundation, 200);
+        assert_eq!(threads[0].state, ThreadState::Runnable);
+        assert_eq!(threads[0].pc, 0x100);
     }
 
     #[test]

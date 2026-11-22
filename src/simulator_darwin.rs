@@ -224,10 +224,12 @@ pub enum SyntheticObjectKind {
         timestamp_ns: u64,
     },
     RunLoop,
-    #[allow(dead_code)]
     RunLoopTimer {
         callout: u64,
         info: u64,
+        deadline: Option<u64>,
+        interval: Option<u64>,
+        valid: bool,
     },
     Thread {
         tid: usize,
