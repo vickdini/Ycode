@@ -9,13 +9,35 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            profile: dev
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            profile: release
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install Linux desktop libraries
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libwayland-dev
-      - run: cargo build --locked --target ${{ matrix.target }}
-      - run: cargo test --locked --target ${{ matrix.target }}
+      - run: cargo build --locked --target ${{ matrix.target }} --profile ${{ matrix.profile }}
+      - run: cargo test --locked --target ${{ matrix.target }} --profile ${{ matrix.profile }}
+      - name: Package and smoke-test Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist
+          Copy-Item target/x86_64-pc-windows-msvc/release/ycode.exe dist/ycode.exe
+          cargo run --locked --release --target x86_64-pc-windows-msvc --example simulator_fixture -- dist/simulator-demo.macho
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $result = & ./dist/ycode.exe simulate ./dist/simulator-demo.macho
+          if ($LASTEXITCODE -ne 0 -or $result -ne 'Simulator entry point returned 42') {
+            throw "Simulator smoke test failed: $result"
+          }
+          Write-Output $result
+      - name: Upload Windows executable
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ycode-windows-x64
+          path: dist/
+          if-no-files-found: error
