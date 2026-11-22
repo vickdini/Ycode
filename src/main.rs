@@ -1,7 +1,9 @@
 mod desktop;
 mod simulator;
+mod simulator_exports;
 mod simulator_fixture;
 mod simulator_preview;
+mod simulator_rebase;
 
 use std::{
     env,

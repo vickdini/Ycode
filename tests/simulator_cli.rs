@@ -51,3 +51,47 @@ fn reports_unsupported_imports_and_truncated_binaries() {
         );
     }
 }
+
+#[test]
+fn opens_an_app_bundle_and_rejects_an_executable_outside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("Demo.app");
+    fs::create_dir(&bundle).unwrap();
+    fs::write(bundle.join("Runner"), support::import_fixture("_abs")).unwrap();
+    let mut values = plist::Dictionary::new();
+    values.insert(
+        "CFBundleExecutable".into(),
+        plist::Value::String("Runner".into()),
+    );
+    plist::Value::Dictionary(values.clone())
+        .to_file_xml(bundle.join("Info.plist"))
+        .unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_ycode"))
+            .arg("simulate")
+            .arg(&bundle)
+            .output()
+            .unwrap()
+    };
+    let result = run();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout).trim(),
+        "Simulator entry point returned 42"
+    );
+
+    values.insert(
+        "CFBundleExecutable".into(),
+        plist::Value::String("../test".into()),
+    );
+    plist::Value::Dictionary(values)
+        .to_file_xml(bundle.join("Info.plist"))
+        .unwrap();
+    let result = run();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("must be a filename"));
+}

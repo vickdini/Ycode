@@ -1,40 +1,194 @@
-use std::{collections::BTreeMap, fs, path::Path, process::ExitCode};
+use crate::{simulator_exports, simulator_rebase};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    fs,
+    path::{Component, Path, PathBuf},
+    process::ExitCode,
+};
 
 const CPU_TYPE_ARM64: u32 = 0x0100_000c;
 const PLATFORM_IOS_SIMULATOR: u32 = 7;
 const LC_SYMTAB: u32 = 2;
 const LC_DYSYMTAB: u32 = 0xb;
 const S_SYMBOL_STUBS: u32 = 8;
+const S_NON_LAZY_SYMBOL_POINTERS: u32 = 6;
+const S_LAZY_SYMBOL_POINTERS: u32 = 7;
 const LC_SEGMENT_64: u32 = 0x19;
 const LC_BUILD_VERSION: u32 = 0x32;
+const LC_DYLD_INFO: u32 = 0x22;
+const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022;
+const LC_DYLD_EXPORTS_TRIE: u32 = 0x8000_0033;
+const LC_RPATH: u32 = 0x8000_001c;
+const MH_EXECUTE: u32 = 2;
+const MH_DYLIB: u32 = 6;
 const LC_MAIN: u32 = 0x8000_0028;
 const MAX_STEPS: u64 = 100_000;
 const STACK_SIZE: usize = 64 * 1024;
 const STACK_TOP: u64 = 0x7000_0000_0000;
+const STACK_GUARD_ADDRESS: u64 = STACK_TOP + 0x1000;
+const LOG_HANDLE_BASE: u64 = STACK_GUARD_ADDRESS + 8;
+const MAX_LOG_HANDLES: usize = 64;
+const RESERVED_END: u64 = LOG_HANDLE_BASE + MAX_LOG_HANDLES as u64 * 8;
+const STACK_GUARD_VALUE: u64 = 0x2e64_09d1_3bfa_a900;
 const STACK_BASE: u64 = STACK_TOP - STACK_SIZE as u64;
+const MAX_DATA_BYTES: usize = 128 * 1024 * 1024;
 const HOST_RETURN: u64 = u64::MAX;
+
+struct DataSegment<'a> {
+    address: u64,
+    bytes: &'a [u8],
+    size: usize,
+    writable: bool,
+    command: &'a [u8],
+}
 
 struct Executable<'a> {
     text: &'a [u8],
     text_base: u64,
     entry: u64,
     imports: BTreeMap<u64, &'a str>,
+    data: Vec<DataSegment<'a>>,
+    pointer_imports: BTreeMap<u64, &'a str>,
+    exports: &'a [u8],
+    rebases: Vec<u64>,
+    rpaths: Vec<&'a str>,
 }
 
 pub fn run(path: &Path) -> Result<ExitCode, String> {
-    let image =
-        fs::read(path).map_err(|error| format!("Could not read {}: {error}", path.display()))?;
-    let value = execute(load_executable(&image)?)?;
+    let executable = bundle_executable(path)?;
+    let image = fs::read(&executable)
+        .map_err(|error| format!("Could not read {}: {error}", executable.display()))?;
+    let loaded = load_executable(&image)?;
+    let value = execute_with_path(&loaded, [0, 0], call_import, Some(&executable))?;
     println!("Simulator entry point returned {value}");
     Ok(ExitCode::SUCCESS)
 }
 
+fn bundle_executable(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_dir() {
+        return Ok(path.to_path_buf());
+    }
+    let root =
+        fs::canonicalize(path).map_err(|error| format!("Could not resolve app bundle: {error}"))?;
+    let plist = plist::Value::from_file(root.join("Info.plist"))
+        .map_err(|error| format!("Could not read app bundle Info.plist: {error}"))?;
+    let name = plist
+        .as_dictionary()
+        .and_then(|fields| fields.get("CFBundleExecutable"))
+        .and_then(plist::Value::as_string)
+        .ok_or("App bundle Info.plist is missing CFBundleExecutable.")?;
+    let mut components = Path::new(name).components();
+    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+        return Err("App bundle CFBundleExecutable must be a filename.".into());
+    }
+    let binary = fs::canonicalize(root.join(name))
+        .map_err(|error| format!("Could not resolve app bundle executable {name}: {error}"))?;
+    if !binary.starts_with(&root) {
+        return Err("App executable resolves outside its bundle.".into());
+    }
+    Ok(binary)
+}
+
+fn resolve_guest_library(
+    executable: &Path,
+    rpaths: &[&str],
+    requested: &str,
+) -> Result<PathBuf, String> {
+    let path = fs::canonicalize(executable)
+        .map_err(|error| format!("Could not resolve guest executable: {error}"))?;
+    let root = path
+        .parent()
+        .ok_or("Guest executable has no parent directory.")?;
+    let relative = |path: &str| -> Option<PathBuf> {
+        let path = Path::new(path);
+        path.components()
+            .all(|part| matches!(part, Component::Normal(_)))
+            .then(|| path.to_path_buf())
+    };
+    let local = |path: &str| -> Option<PathBuf> {
+        if matches!(path, "@executable_path" | "@loader_path") {
+            return Some(root.to_path_buf());
+        }
+        let suffix = path
+            .strip_prefix("@executable_path/")
+            .or_else(|| path.strip_prefix("@loader_path/"))?;
+        Some(root.join(relative(suffix)?))
+    };
+    let candidates: Vec<_> = if let Some(suffix) = requested.strip_prefix("@rpath/") {
+        let suffix = relative(suffix).ok_or("Invalid relative guest library path.")?;
+        rpaths
+            .iter()
+            .filter_map(|search| local(search))
+            .map(|base| base.join(&suffix))
+            .collect()
+    } else {
+        local(requested).into_iter().collect()
+    };
+    for candidate in candidates {
+        if let Ok(candidate) = fs::canonicalize(candidate)
+            && candidate.starts_with(root)
+            && candidate.is_file()
+        {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "Guest library not found inside the executable directory: {requested}."
+    ))
+}
+
+fn arm64_slice(image: &[u8]) -> Result<&[u8], String> {
+    let magic = u32_at(image, 0)?.swap_bytes();
+    let width = match magic {
+        0xcafe_babe => 20,
+        0xcafe_babf => 32,
+        _ => return Ok(image),
+    };
+    let entries = table(image, 8, u32_at(image, 4)?.swap_bytes(), width)?;
+    for entry in entries.chunks(width) {
+        if u32_at(entry, 0)?.swap_bytes() != CPU_TYPE_ARM64 {
+            continue;
+        }
+        let (offset, size) = if width == 20 {
+            (
+                u64::from(u32_at(entry, 8)?.swap_bytes()),
+                u64::from(u32_at(entry, 12)?.swap_bytes()),
+            )
+        } else {
+            (
+                u64_at(entry, 8)?.swap_bytes(),
+                u64_at(entry, 16)?.swap_bytes(),
+            )
+        };
+        let offset =
+            usize::try_from(offset).map_err(|_| "Universal Mach-O slice offset is too large.")?;
+        let size =
+            usize::try_from(size).map_err(|_| "Universal Mach-O slice size is too large.")?;
+        if offset < 8 + entries.len() {
+            return Err("Universal Mach-O slice overlaps its architecture table.".into());
+        }
+        let slice = range(image, offset, size)?;
+        // A universal entry may advertise ARM64 while containing a different architecture.
+        if u32_at(slice, 0)? != 0xfeed_facf || u32_at(slice, 4)? != CPU_TYPE_ARM64 {
+            return Err("Universal Mach-O ARM64 entry does not contain an ARM64 image.".into());
+        }
+        return Ok(slice);
+    }
+    Err("Universal Mach-O has no ARM64 slice.".into())
+}
+
 fn load_executable(image: &[u8]) -> Result<Executable<'_>, String> {
+    load_image(image, MH_EXECUTE)
+}
+
+fn load_image(image: &[u8], file_type: u32) -> Result<Executable<'_>, String> {
+    let image = arm64_slice(image)?;
     if u32_at(image, 0)? != 0xfeed_facf
         || u32_at(image, 4)? != CPU_TYPE_ARM64
-        || u32_at(image, 12)? != 2
+        || u32_at(image, 12)? != file_type
     {
-        return Err("Expected a thin ARM64 Mach-O executable.".into());
+        return Err(format!("Expected ARM64 Mach-O file type {file_type}."));
     }
 
     let command_count = u32_at(image, 16)?;
@@ -44,8 +198,15 @@ fn load_executable(image: &[u8]) -> Result<Executable<'_>, String> {
     let mut ios_simulator = false;
     let mut entry = None;
     let mut text = None;
+    let mut data = Vec::new();
     let mut symbols = None;
     let mut dynamic_symbols = None;
+    let mut segments = Vec::new();
+    let mut rebase_stream = &image[..0];
+    let mut bind_stream = &image[..0];
+    let mut legacy_exports = &image[..0];
+    let mut exports = None;
+    let mut rpaths = Vec::new();
 
     for _ in 0..command_count {
         let header = range(commands, offset, 8)?;
@@ -55,10 +216,51 @@ fn load_executable(image: &[u8]) -> Result<Executable<'_>, String> {
         }
         let command = range(commands, offset, size)?;
         offset += size;
-        match u32_at(header, 0)? {
+        let kind = u32_at(header, 0)?;
+        if kind == LC_SEGMENT_64 {
+            segments.push((u64_at(command, 24)?, u64_at(command, 32)?));
+        }
+        match kind {
             LC_BUILD_VERSION => ios_simulator = u32_at(command, 8)? == PLATFORM_IOS_SIMULATOR,
             LC_SYMTAB => symbols = Some(command),
             LC_DYSYMTAB => dynamic_symbols = Some(command),
+            LC_DYLD_INFO | LC_DYLD_INFO_ONLY => {
+                rebase_stream = range(
+                    image,
+                    u32_at(command, 8)? as usize,
+                    u32_at(command, 12)? as usize,
+                )?;
+                bind_stream = range(
+                    image,
+                    u32_at(command, 16)? as usize,
+                    u32_at(command, 20)? as usize,
+                )?;
+                legacy_exports = range(
+                    image,
+                    u32_at(command, 40)? as usize,
+                    u32_at(command, 44)? as usize,
+                )?;
+            }
+            LC_DYLD_EXPORTS_TRIE => {
+                exports = Some(range(
+                    image,
+                    u32_at(command, 8)? as usize,
+                    u32_at(command, 12)? as usize,
+                )?);
+            }
+            LC_RPATH => {
+                let offset = u32_at(command, 8)? as usize;
+                let path = command
+                    .get(offset..)
+                    .filter(|_| offset >= 12)
+                    .and_then(|bytes| bytes.split_inclusive(|byte| *byte == 0).next())
+                    .and_then(|path| path.strip_suffix(&[0]))
+                    .ok_or("Invalid Mach-O runtime search path.")?;
+                rpaths.push(
+                    std::str::from_utf8(path)
+                        .map_err(|_| "Non-UTF-8 Mach-O runtime search path.")?,
+                );
+            }
             LC_MAIN => entry = Some(usize_at(command, 8)?),
             LC_SEGMENT_64 if range(command, 8, 16)? == b"__TEXT\0\0\0\0\0\0\0\0\0\0" => {
                 let file_offset = usize_at(command, 40)?;
@@ -74,6 +276,26 @@ fn load_executable(image: &[u8]) -> Result<Executable<'_>, String> {
                     command,
                 ));
             }
+            LC_SEGMENT_64 => {
+                let permissions = u32_at(command, 60)?;
+                let size = usize_at(command, 32)?;
+                if permissions & 1 == 0 || size == 0 {
+                    continue;
+                }
+                let offset = usize_at(command, 40)?;
+                let file_size = usize_at(command, 48)?;
+                if file_size > size {
+                    return Err("Mach-O segment file data exceeds its virtual size.".into());
+                }
+                let bytes = range(image, offset, file_size)?;
+                data.push(DataSegment {
+                    address: u64_at(command, 24)?,
+                    bytes,
+                    size,
+                    writable: permissions & 2 != 0,
+                    command,
+                });
+            }
             _ => {}
         }
     }
@@ -82,21 +304,71 @@ fn load_executable(image: &[u8]) -> Result<Executable<'_>, String> {
     }
     let (text_offset, text_base, text, text_command) =
         text.ok_or("Missing Mach-O __TEXT segment.")?;
-    let entry = entry
-        .and_then(|entry| entry.checked_sub(text_offset))
-        .filter(|offset| *offset % 4 == 0)
-        .ok_or("Missing or invalid Mach-O entry point.")?;
-    range(text, entry, 4)?;
+    let entry = if file_type == MH_EXECUTE {
+        let entry = entry
+            .and_then(|entry| entry.checked_sub(text_offset))
+            .filter(|offset| *offset % 4 == 0)
+            .ok_or("Missing or invalid Mach-O entry point.")?;
+        range(text, entry, 4)?;
+        entry
+    } else {
+        0
+    };
     let text_end = text_base
         .checked_add(text.len() as u64)
         .ok_or("Mach-O __TEXT address overflow.")?;
-    if text_base < STACK_TOP && text_end > STACK_BASE {
+    if text_base < RESERVED_END && text_end > STACK_BASE {
         return Err("Mach-O __TEXT overlaps the guest stack.".into());
+    }
+    data.sort_unstable_by_key(|segment| segment.address);
+    let mut previous_end = 0;
+    let mut remaining = MAX_DATA_BYTES;
+    for segment in &data {
+        let end = segment
+            .address
+            .checked_add(segment.size as u64)
+            .ok_or("Mach-O segment address overflow.")?;
+        if segment.address < previous_end
+            || (segment.address < text_end && end > text_base)
+            || (segment.address < RESERVED_END && end > STACK_BASE)
+        {
+            return Err("Overlapping Mach-O guest memory mappings.".into());
+        }
+        previous_end = end;
+        remaining = remaining
+            .checked_sub(segment.size)
+            .ok_or("Mach-O data mappings exceed the simulator memory budget.")?;
+    }
+    let mut pointer_imports = BTreeMap::new();
+    for segment in &data {
+        for (slot, name) in load_imports(
+            image,
+            segment.command,
+            symbols,
+            dynamic_symbols,
+            segment.address,
+            segment.size,
+            false,
+        )? {
+            pointer_imports.insert(slot, name);
+        }
+    }
+    for (slot, name) in simulator_rebase::bindings(bind_stream, &segments)? {
+        if let Some(old) = pointer_imports.insert(slot, name)
+            && old != name
+        {
+            return Err(format!("Conflicting Mach-O pointer bindings at {slot:#x}."));
+        }
     }
     Ok(Executable {
         text,
+        pointer_imports,
+        exports: exports.unwrap_or(legacy_exports),
+        rebases: simulator_rebase::locations(rebase_stream, &segments)?,
+        rpaths,
         text_base,
         entry: text_base + entry as u64,
+        data,
         imports: load_imports(
             image,
             text_command,
@@ -104,38 +376,42 @@ fn load_executable(image: &[u8]) -> Result<Executable<'_>, String> {
             dynamic_symbols,
             text_base,
             text.len(),
+            true,
         )?,
     })
 }
 
 fn load_imports<'a>(
     image: &'a [u8],
-    text_command: &[u8],
+    segment_command: &[u8],
     symbols: Option<&[u8]>,
     dynamic_symbols: Option<&[u8]>,
-    text_base: u64,
-    text_len: usize,
+    base: u64,
+    size: usize,
+    executable: bool,
 ) -> Result<BTreeMap<u64, &'a str>, String> {
     let mut imports = BTreeMap::new();
-    let sections = table(text_command, 72, u32_at(text_command, 64)?, 80)?;
+    let sections = table(segment_command, 72, u32_at(segment_command, 64)?, 80)?;
     for section in sections.as_chunks::<80>().0 {
-        if u32_at(section, 64)? & 0xff != S_SYMBOL_STUBS {
-            continue;
-        }
+        let width = match u32_at(section, 64)? & 0xff {
+            S_SYMBOL_STUBS if executable => u32_at(section, 72)? as usize,
+            S_NON_LAZY_SYMBOL_POINTERS | S_LAZY_SYMBOL_POINTERS if !executable => 8,
+            _ => continue,
+        };
         let address = u64_at(section, 32)?;
         let length = usize_at(section, 40)?;
-        let width = u32_at(section, 72)? as usize;
         if width == 0
             || !width.is_multiple_of(4)
             || !length.is_multiple_of(width)
             || !address.is_multiple_of(4)
-            || guest_offset(address, text_base, text_len, length).is_none()
+            || guest_offset(address, base, size, length).is_none()
         {
-            return Err("Invalid Mach-O symbol stubs section.".into());
+            return Err("Invalid Mach-O indirect symbol section.".into());
         }
 
-        let symtab = symbols.ok_or("Missing Mach-O symbol table for stubs.")?;
-        let dysymtab = dynamic_symbols.ok_or("Missing Mach-O indirect symbol table for stubs.")?;
+        let symtab = symbols.ok_or("Missing Mach-O symbol table for imports.")?;
+        let dysymtab =
+            dynamic_symbols.ok_or("Missing Mach-O indirect symbol table for imports.")?;
         let entries = table(image, u32_at(symtab, 8)? as usize, u32_at(symtab, 12)?, 16)?;
         let strings = range(
             image,
@@ -182,7 +458,7 @@ fn load_imports<'a>(
                 std::str::from_utf8(&bytes[..end]).map_err(|_| "Non-UTF-8 Mach-O symbol name.")?;
             let stub = address + (slot * width) as u64;
             if imports.insert(stub, name).is_some() {
-                return Err("Overlapping Mach-O import stubs.".into());
+                return Err("Overlapping Mach-O import slots.".into());
             }
         }
     }
@@ -204,6 +480,7 @@ fn call_import(name: &str, argument: u64) -> Result<u64, String> {
     }
 }
 
+#[cfg(test)]
 fn execute(image: Executable<'_>) -> Result<u64, String> {
     execute_entry(&image, [0, 0], call_import)
 }
@@ -225,20 +502,421 @@ pub fn run_preview_event(image: &[u8], count: u64, tapped: bool) -> Result<u64, 
     presented.ok_or_else(|| "Guest did not present a counter.".into())
 }
 
+#[derive(Default)]
+struct Flags {
+    negative: bool,
+    zero: bool,
+    carry: bool,
+    overflow: bool,
+}
+
+impl Flags {
+    fn arithmetic(&mut self, left: u64, right: u64, subtract: bool, wide: bool) -> u64 {
+        let mask = if wide { u64::MAX } else { u64::from(u32::MAX) };
+        let sign = (mask >> 1) + 1;
+        let left = left & mask;
+        let right = right & mask;
+        let result = if subtract {
+            left.wrapping_sub(right)
+        } else {
+            left.wrapping_add(right)
+        } & mask;
+        self.negative = result & sign != 0;
+        self.zero = result == 0;
+        self.carry = if subtract {
+            left >= right
+        } else {
+            left > mask - right
+        };
+        self.overflow = if subtract {
+            (left ^ right) & (left ^ result) & sign != 0
+        } else {
+            !(left ^ right) & (left ^ result) & sign != 0
+        };
+        result
+    }
+
+    fn matches(&self, condition: u32) -> bool {
+        let satisfied = match condition >> 1 {
+            0 => self.zero,
+            1 => self.carry,
+            2 => self.negative,
+            3 => self.overflow,
+            4 => self.carry && !self.zero,
+            5 => self.negative == self.overflow,
+            6 => !self.zero && self.negative == self.overflow,
+            _ => return true,
+        };
+        satisfied != (condition & 1 != 0)
+    }
+}
+
 fn execute_entry(
     image: &Executable<'_>,
     arguments: [u64; 2],
+    host_call: impl FnMut(&str, u64) -> Result<u64, String>,
+) -> Result<u64, String> {
+    execute_with_path(image, arguments, host_call, None)
+}
+
+struct MappedData {
+    address: u64,
+    writable: bool,
+    bytes: Vec<u8>,
+}
+
+impl MappedData {
+    fn new(segment: &DataSegment<'_>, address: u64) -> Self {
+        let mut bytes = vec![0; segment.size];
+        bytes[..segment.bytes.len()].copy_from_slice(segment.bytes);
+        Self {
+            address,
+            writable: segment.writable,
+            bytes,
+        }
+    }
+}
+
+fn apply_library_rebases(
+    locations: &[u64],
+    original_base: u64,
+    mapped_base: u64,
+    data: &mut [MappedData],
+) -> Result<(), String> {
+    for &slot in locations {
+        let mapped_slot = slot
+            .checked_sub(original_base)
+            .and_then(|offset| mapped_base.checked_add(offset))
+            .ok_or("Mach-O rebase location is outside its image.")?;
+        let pointer = data
+            .iter_mut()
+            .find_map(|segment| {
+                let offset = guest_offset(mapped_slot, segment.address, segment.bytes.len(), 8)?;
+                Some(&mut segment.bytes[offset..offset + 8])
+            })
+            .ok_or("Mach-O rebase location is outside mapped data.")?;
+        let target = u64_at(pointer, 0)?;
+        let relocated = target
+            .checked_sub(original_base)
+            .and_then(|offset| mapped_base.checked_add(offset))
+            .ok_or("Mach-O rebase target address overflow.")?;
+        pointer.copy_from_slice(&relocated.to_le_bytes());
+    }
+    Ok(())
+}
+
+struct Library {
+    path: PathBuf,
+    base: u64,
+    exports: Vec<u8>,
+}
+
+fn readable_regions<'a>(
+    text: &'a [(u64, Cow<'_, [u8]>)],
+    stack: &'a [u8],
+    data: &'a [MappedData],
+) -> impl Iterator<Item = (u64, &'a [u8])> {
+    text.iter()
+        .map(|(base, bytes)| (*base, bytes.as_ref()))
+        .chain([(STACK_BASE, stack)])
+        .chain(
+            data.iter()
+                .map(|segment| (segment.address, segment.bytes.as_slice())),
+        )
+}
+
+fn execute_with_path(
+    image: &Executable<'_>,
+    arguments: [u64; 2],
     mut host_call: impl FnMut(&str, u64) -> Result<u64, String>,
+    executable: Option<&Path>,
 ) -> Result<u64, String> {
     let mut pc = image.entry;
     let mut registers = [0_u64; 32];
     let mut sp = STACK_TOP;
     let mut stack = vec![0; STACK_SIZE];
+    let mut data: Vec<_> = image
+        .data
+        .iter()
+        .map(|segment| MappedData::new(segment, segment.address))
+        .collect();
+    let mut text = vec![(image.text_base, Cow::Borrowed(image.text))];
+    let mut libraries: Vec<Library> = Vec::new();
+    let mut imports: BTreeMap<u64, String> = image
+        .imports
+        .iter()
+        .map(|(&address, &name)| (address, name.to_owned()))
+        .collect();
+    let mut pointer_imports: BTreeMap<u64, String> = image
+        .pointer_imports
+        .iter()
+        .map(|(&address, &name)| (address, name.to_owned()))
+        .collect();
+    let mut logs = Vec::new();
+    let mut flags = Flags::default();
     registers[..arguments.len()].copy_from_slice(&arguments);
     registers[30] = HOST_RETURN;
     for _ in 0..MAX_STEPS {
-        if let Some(name) = image.imports.get(&pc) {
-            registers[0] = host_call(name, registers[0])?;
+        let import = imports
+            .get(&pc)
+            .or_else(|| pointer_imports.get(&pc).filter(|name| *name == "_abs"));
+        if let Some(name) = import {
+            let guest_string =
+                |address| read_guest_string(address, readable_regions(&text, &stack, &data));
+            registers[0] = match name.as_str() {
+                "_os_log_create" => {
+                    let subsystem = guest_string(registers[0])?.to_vec();
+                    let category = guest_string(registers[1])?.to_vec();
+                    let index = match logs.iter().position(|(saved_subsystem, saved_category)| {
+                        saved_subsystem == &subsystem && saved_category == &category
+                    }) {
+                        Some(index) => index,
+                        None if logs.len() < MAX_LOG_HANDLES => {
+                            logs.push((subsystem, category));
+                            logs.len() - 1
+                        }
+                        None => return Err("Guest logging handle limit exceeded.".into()),
+                    };
+                    LOG_HANDLE_BASE + index as u64 * 8
+                }
+                "_os_log_type_enabled" => {
+                    let handle = registers[0].checked_sub(LOG_HANDLE_BASE).filter(|offset| {
+                        offset.is_multiple_of(8) && offset / 8 < logs.len() as u64
+                    });
+                    if handle.is_none() {
+                        return Err(format!("Invalid guest log handle {:#x}.", registers[0]));
+                    }
+                    // The compatibility runtime has no host log sink enabled.
+                    0
+                }
+                "_memcpy" => {
+                    let [destination, source, length] = [registers[0], registers[1], registers[2]];
+                    if length == 0 {
+                        destination
+                    } else {
+                        let count = usize::try_from(length)
+                            .ok()
+                            .filter(|count| *count <= 1_048_576)
+                            .ok_or("Guest memcpy exceeds the per-call memory budget.")?;
+                        let destination_end = destination
+                            .checked_add(length)
+                            .ok_or("Guest memcpy destination overflows.")?;
+                        let source_end = source
+                            .checked_add(length)
+                            .ok_or("Guest memcpy source overflows.")?;
+                        if destination < source_end && source < destination_end {
+                            return Err("Guest memcpy ranges overlap.".into());
+                        }
+                        for (start, end) in [(source, source_end), (destination, destination_end)] {
+                            if pointer_imports
+                                .range(start.saturating_sub(7)..end)
+                                .next()
+                                .is_some()
+                            {
+                                return Err(
+                                    "Guest memcpy intersects an indirect import slot.".into()
+                                );
+                            }
+                        }
+                        let regions = readable_regions(&text, &stack, &data);
+                        let copied = guest_bytes_at(source, regions)
+                            .and_then(|bytes| bytes.get(..count))
+                            .ok_or_else(|| {
+                                format!("Guest memcpy reads outside mapped memory at {source:#x}.")
+                            })?
+                            .to_vec();
+                        let target = if let Some(offset) =
+                            guest_offset(destination, STACK_BASE, stack.len(), count)
+                        {
+                            Some(&mut stack[offset..offset + count])
+                        } else {
+                            data.iter_mut().find_map(|segment| {
+                                let bytes = &mut segment.bytes;
+                                if !segment.writable {
+                                    return None;
+                                }
+                                let offset =
+                                    guest_offset(destination, segment.address, bytes.len(), count)?;
+                                Some(&mut bytes[offset..offset + count])
+                            })
+                        };
+                        target.ok_or_else(|| format!("Guest memcpy writes outside writable memory at {destination:#x}."))?
+                            .copy_from_slice(&copied);
+                        destination
+                    }
+                }
+                "_dlsym" => {
+                    let name = guest_string(registers[1])?;
+                    let handle = registers[0] as i64;
+                    let mut symbol = Vec::with_capacity(name.len() + 1);
+                    symbol.push(b'_');
+                    symbol.extend_from_slice(name);
+                    let mut scopes = Vec::new();
+                    match handle {
+                        -2 | -5 => {
+                            scopes.push((image.text_base, image.exports));
+                            if handle == -2 {
+                                scopes.extend(
+                                    libraries
+                                        .iter()
+                                        .map(|lib| (lib.base, lib.exports.as_slice())),
+                                );
+                            }
+                        }
+                        _ => {
+                            let library = libraries
+                                .iter()
+                                .find(|lib| lib.base == registers[0])
+                                .ok_or_else(|| {
+                                    format!("Unsupported dlsym guest handle {handle:#x}.")
+                                })?;
+                            scopes.push((library.base, library.exports.as_slice()));
+                        }
+                    }
+                    let mut found = 0;
+                    for (base, exports) in scopes {
+                        if let Some(offset) = simulator_exports::lookup(exports, &symbol)? {
+                            found = base
+                                .checked_add(offset)
+                                .ok_or("Mach-O export address overflow.")?;
+                            if guest_bytes_at(found, readable_regions(&text, &stack, &data))
+                                .is_none()
+                            {
+                                return Err(format!(
+                                    "Mach-O export address {found:#x} is outside mapped memory."
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                    found
+                }
+                "_dlopen" => {
+                    if registers[0] == 0 {
+                        // dlsym already recognizes the main image handle.
+                        (-5_i64) as u64
+                    } else {
+                        let requested = std::str::from_utf8(guest_string(registers[0])?)
+                            .map_err(|_| "Guest library path is not UTF-8.")?;
+                        let executable =
+                            executable.ok_or("Guest library lookup needs an executable path.")?;
+                        let path = resolve_guest_library(executable, &image.rpaths, requested)?;
+                        if let Some(library) = libraries.iter().find(|lib| lib.path == path) {
+                            library.base
+                        } else {
+                            let stride = 256 * 1024 * 1024;
+                            if libraries.len() >= 32 {
+                                return Err(
+                                    "Guest library count exceeds the simulator budget.".into()
+                                );
+                            }
+                            let base = 0x1000_0000_0000 + libraries.len() as u64 * stride;
+                            let overlaps = |address: u64, size: usize| {
+                                address < base + stride
+                                    && address.saturating_add(size as u64) > base
+                            };
+                            if text
+                                .iter()
+                                .any(|(address, bytes)| overlaps(*address, bytes.len()))
+                                || data
+                                    .iter()
+                                    .any(|segment| overlaps(segment.address, segment.bytes.len()))
+                            {
+                                return Err(
+                                    "Guest library mapping overlaps an existing image.".into()
+                                );
+                            }
+                            let metadata =
+                                fs::metadata(&path).map_err(|error| error.to_string())?;
+                            if metadata.len() > MAX_DATA_BYTES as u64 {
+                                return Err(format!(
+                                    "Guest library exceeds the size budget: {requested}."
+                                ));
+                            }
+                            let file = fs::read(&path).map_err(|error| {
+                                format!("Could not read guest library: {error}")
+                            })?;
+                            let library = load_image(&file, MH_DYLIB)?;
+                            let relocate = |address: u64, size: usize| -> Result<u64, String> {
+                                let offset = address
+                                    .checked_sub(library.text_base)
+                                    .ok_or("Guest library segment precedes its image base.")?;
+                                if offset
+                                    .checked_add(size as u64)
+                                    .is_none_or(|end| end > stride)
+                                {
+                                    return Err(
+                                        "Guest library exceeds its virtual address allocation."
+                                            .into(),
+                                    );
+                                }
+                                Ok(base + offset)
+                            };
+                            let mapped_bytes: usize = data
+                                .iter()
+                                .map(|segment| segment.bytes.len())
+                                .sum::<usize>()
+                                + text.iter().map(|(_, bytes)| bytes.len()).sum::<usize>()
+                                + libraries.iter().map(|lib| lib.exports.len()).sum::<usize>();
+                            let new_bytes: usize = library
+                                .data
+                                .iter()
+                                .map(|segment| segment.size)
+                                .sum::<usize>()
+                                + library.text.len()
+                                + library.exports.len();
+                            if mapped_bytes
+                                .checked_add(new_bytes)
+                                .is_none_or(|total| total > MAX_DATA_BYTES)
+                            {
+                                return Err(
+                                    "Guest library mappings exceed the simulator memory budget."
+                                        .into(),
+                                );
+                            }
+                            let mut mapped = library
+                                .data
+                                .iter()
+                                .map(|segment| {
+                                    Ok(MappedData::new(
+                                        segment,
+                                        relocate(segment.address, segment.size)?,
+                                    ))
+                                })
+                                .collect::<Result<Vec<_>, String>>()?;
+                            apply_library_rebases(
+                                &library.rebases,
+                                library.text_base,
+                                base,
+                                &mut mapped,
+                            )?;
+                            text.push((
+                                relocate(library.text_base, library.text.len())?,
+                                Cow::Owned(library.text.to_vec()),
+                            ));
+                            data.extend(mapped);
+                            for (address, name) in library.imports {
+                                imports.insert(relocate(address, 4)?, name.to_owned());
+                            }
+                            for (address, name) in library.pointer_imports {
+                                pointer_imports.insert(relocate(address, 8)?, name.to_owned());
+                            }
+                            libraries.push(Library {
+                                path,
+                                base,
+                                exports: library.exports.to_vec(),
+                            });
+                            base
+                        }
+                    }
+                }
+                "_getenv" => {
+                    guest_string(registers[0])?;
+                    // The guest has an empty environment. Host variables stay private.
+                    0
+                }
+                _ => host_call(name, registers[0])?,
+            };
             pc = registers[30];
             if pc == HOST_RETURN {
                 return Ok(registers[0]);
@@ -246,10 +924,13 @@ fn execute_entry(
             continue;
         }
         let current_pc = pc;
-        let offset = guest_offset(pc, image.text_base, image.text.len(), 4)
-            .filter(|offset| offset.is_multiple_of(4))
-            .ok_or_else(|| format!("Invalid instruction fetch at guest address {pc:#x}."))?;
-        let instruction = u32_at(image.text, offset)?;
+        let instruction = text
+            .iter()
+            .find_map(|(base, bytes)| {
+                let offset = guest_offset(pc, *base, bytes.len(), 4)?;
+                offset.is_multiple_of(4).then(|| u32_at(bytes, offset))
+            })
+            .ok_or_else(|| format!("Invalid instruction fetch at guest address {pc:#x}."))??;
         pc += 4;
         let destination = (instruction & 31) as usize;
         let source = ((instruction >> 5) & 31) as usize;
@@ -261,15 +942,85 @@ fn execute_entry(
                     return Ok(registers[0]);
                 }
             }
-            instruction if instruction & 0x7f80_0000 == 0x5280_0000 => {
+            // Move-wide encodings share the halfword immediate.
+            instruction if instruction & 0x1f80_0000 == 0x1280_0000 => {
                 let shift = ((instruction >> 21) & 3) * 16;
                 if instruction >> 31 == 0 && shift >= 32 {
                     return Err(format!(
-                        "Invalid 32-bit MOVZ at guest address {current_pc:#x}."
+                        "Invalid 32-bit move-wide instruction at guest address {current_pc:#x}."
                     ));
                 }
                 if destination != 31 {
-                    registers[destination] = u64::from((instruction >> 5) & 0xffff) << shift;
+                    let immediate = u64::from((instruction >> 5) & 0xffff) << shift;
+                    let value = match (instruction >> 29) & 3 {
+                        0 => !immediate,                                              // MOVN
+                        2 => immediate,                                               // MOVZ
+                        3 => registers[destination] & !(0xffff << shift) | immediate, // MOVK
+                        _ => {
+                            return Err(format!(
+                                "Invalid move-wide instruction at {current_pc:#x}."
+                            ));
+                        }
+                    };
+                    registers[destination] = if instruction >> 31 == 1 {
+                        value
+                    } else {
+                        u64::from(value as u32)
+                    };
+                }
+            }
+            // BR and BLR branch through a register, optionally saving the return address.
+            instruction if instruction & 0xffdf_fc1f == 0xd61f_0000 => {
+                let target = registers[source];
+                if instruction & (1 << 21) != 0 {
+                    registers[30] = pc;
+                }
+                pc = target;
+            }
+            // CSEL preserves flags and selects one register without branching.
+            instruction if instruction & 0x7fe0_0c00 == 0x1a80_0000 => {
+                if destination != 31 {
+                    let condition = (instruction >> 12) & 15;
+                    let other = ((instruction >> 16) & 31) as usize;
+                    let value = registers[if flags.matches(condition) {
+                        source
+                    } else {
+                        other
+                    }];
+                    registers[destination] = if instruction >> 31 == 1 {
+                        value
+                    } else {
+                        u64::from(value as u32)
+                    };
+                }
+            }
+            // B.cond branches according to the NZCV flags.
+            instruction if instruction & 0xff00_0010 == 0x5400_0000 => {
+                if flags.matches(instruction & 15) {
+                    let displacement = ((((instruction >> 5) & 0x7ffff) as i32) << 13 >> 13) * 4;
+                    pc = current_pc.wrapping_add_signed(i64::from(displacement));
+                }
+            }
+            // CBZ and CBNZ test either the full register or its low 32 bits.
+            instruction if instruction & 0x7e00_0000 == 0x3400_0000 => {
+                let value = registers[destination];
+                let zero = if instruction >> 31 == 1 {
+                    value == 0
+                } else {
+                    value as u32 == 0
+                };
+                if zero == (instruction & (1 << 24) == 0) {
+                    let displacement = ((((instruction >> 5) & 0x7ffff) as i32) << 13 >> 13) * 4;
+                    pc = current_pc.wrapping_add_signed(i64::from(displacement));
+                }
+            }
+            // TBZ and TBNZ test the bit selected by the split bit-number field.
+            instruction if instruction & 0x7e00_0000 == 0x3600_0000 => {
+                let bit = ((instruction >> 19) & 31) | ((instruction >> 26) & 32);
+                let zero = registers[destination] & (1 << bit) == 0;
+                if zero == (instruction & (1 << 24) == 0) {
+                    let displacement = ((((instruction >> 5) & 0x3fff) as i32) << 18 >> 18) * 4;
+                    pc = current_pc.wrapping_add_signed(i64::from(displacement));
                 }
             }
             // B and BL share the same signed PC-relative displacement.
@@ -280,58 +1031,247 @@ fn execute_entry(
                 }
                 pc = current_pc.wrapping_add_signed(displacement);
             }
-            // 64-bit ADD (shifted-register form with no shift). X31 is zero.
-            instruction if instruction & 0xffe0_fc00 == 0x8b00_0000 => {
+            // ADR and ADRP use a signed 21-bit immediate split across two fields.
+            instruction if instruction & 0x1f00_0000 == 0x1000_0000 => {
+                let immediate = ((instruction >> 5) & 0x7ffff) << 2 | ((instruction >> 29) & 3);
+                let displacement = i64::from((immediate as i32) << 11 >> 11);
                 if destination != 31 {
-                    let other = ((instruction >> 16) & 31) as usize;
-                    registers[destination] = registers[source].wrapping_add(registers[other]);
+                    registers[destination] = if instruction >> 31 == 1 {
+                        (current_pc & !0xfff).wrapping_add_signed(displacement << 12)
+                    } else {
+                        current_pc.wrapping_add_signed(displacement)
+                    };
                 }
             }
-            // 64-bit ADD/SUB immediate without flags. Register 31 denotes SP.
-            instruction if instruction & 0xbf80_0000 == 0x9100_0000 => {
-                let shift = ((instruction >> 22) & 1) * 12;
-                let immediate = u64::from((instruction >> 10) & 0xfff) << shift;
+            // MOV register is the ORR alias with a zero first operand.
+            instruction if instruction & 0x7fe0_ffe0 == 0x2a00_03e0 => {
+                if destination != 31 {
+                    let other = ((instruction >> 16) & 31) as usize;
+                    let value = registers[other];
+                    registers[destination] = if instruction >> 31 == 1 {
+                        value
+                    } else {
+                        u64::from(value as u32)
+                    };
+                }
+            }
+            // 64-bit LDP/STP with signed offset or pre/post-index writeback.
+            instruction
+                if instruction & 0xfe00_0000 == 0xa800_0000 && instruction & 0x0180_0000 != 0 =>
+            {
+                let mode = (instruction >> 23) & 3;
+                let load = instruction & (1 << 22) != 0;
+                let second = ((instruction >> 10) & 31) as usize;
+                let immediate = ((instruction >> 15) & 0x7f) as i8;
+                let displacement = i64::from(immediate << 1 >> 1) * 8;
                 let base = if source == 31 { sp } else { registers[source] };
-                let value = if instruction & (1 << 30) == 0 {
-                    base.wrapping_add(immediate)
+                if source == 31 && !base.is_multiple_of(16) {
+                    return Err(format!("Unaligned guest stack pointer {base:#x}."));
+                }
+                if (load && destination == second)
+                    || (mode != 2 && source != 31 && [destination, second].contains(&source))
+                {
+                    return Err(format!(
+                        "Unpredictable ARM64 register overlap at {current_pc:#x}."
+                    ));
+                }
+                let updated = base.wrapping_add_signed(displacement);
+                let address = if mode == 1 { base } else { updated };
+                let offset =
+                    guest_offset(address, STACK_BASE, stack.len(), 16).ok_or_else(|| {
+                        format!("Guest pair access outside the stack at {address:#x}.")
+                    })?;
+                if load {
+                    let first_value = u64_at(&stack, offset)?;
+                    let second_value = u64_at(&stack, offset + 8)?;
+                    if destination != 31 {
+                        registers[destination] = first_value;
+                    }
+                    if second != 31 {
+                        registers[second] = second_value;
+                    }
                 } else {
-                    base.wrapping_sub(immediate)
+                    stack[offset..offset + 8]
+                        .copy_from_slice(&registers[destination].to_le_bytes());
+                    stack[offset + 8..offset + 16]
+                        .copy_from_slice(&registers[second].to_le_bytes());
+                }
+                if mode != 2 {
+                    if source == 31 {
+                        sp = updated;
+                    } else {
+                        registers[source] = updated;
+                    }
+                }
+            }
+            // ADD/SUB shifted-register encodings with no shift.
+            instruction if instruction & 0x1fe0_fc00 == 0x0b00_0000 => {
+                let other = ((instruction >> 16) & 31) as usize;
+                let set_flags = instruction & (1 << 29) != 0;
+                let state = if set_flags {
+                    &mut flags
+                } else {
+                    &mut Flags::default()
                 };
-                if destination == 31 {
-                    sp = value;
-                } else {
+                let value = state.arithmetic(
+                    registers[source],
+                    registers[other],
+                    instruction & (1 << 30) != 0,
+                    instruction >> 31 == 1,
+                );
+                if destination != 31 {
                     registers[destination] = value;
                 }
             }
-            // 64-bit LDR/STR with an unsigned, scaled immediate.
-            instruction if instruction & 0xff80_0000 == 0xf900_0000 => {
+            // ADD/SUB immediate. Rn=31 means SP, while flag-setting Rd=31 discards the result.
+            instruction if instruction & 0x1f80_0000 == 0x1100_0000 => {
+                let shift = ((instruction >> 22) & 1) * 12;
+                let immediate = u64::from((instruction >> 10) & 0xfff) << shift;
+                let base = if source == 31 { sp } else { registers[source] };
+                let set_flags = instruction & (1 << 29) != 0;
+                let state = if set_flags {
+                    &mut flags
+                } else {
+                    &mut Flags::default()
+                };
+                let value = state.arithmetic(
+                    base,
+                    immediate,
+                    instruction & (1 << 30) != 0,
+                    instruction >> 31 == 1,
+                );
+                if destination != 31 {
+                    registers[destination] = value;
+                } else if !set_flags {
+                    sp = value;
+                }
+            }
+            // STRB with an unsigned immediate or an unextended X-register offset.
+            instruction
+                if instruction & 0xffc0_0000 == 0x3900_0000
+                    || instruction & 0xffe0_fc00 == 0x3820_6800 =>
+            {
+                let base = if source == 31 { sp } else { registers[source] };
+                if source == 31 && !base.is_multiple_of(16) {
+                    return Err(format!("Unaligned guest stack pointer {base:#x}."));
+                }
+                let offset = if instruction & (1 << 24) != 0 {
+                    u64::from((instruction >> 10) & 0xfff)
+                } else {
+                    registers[((instruction >> 16) & 31) as usize]
+                };
+                let address = base.wrapping_add(offset);
+                if pointer_imports
+                    .range(address.saturating_sub(7)..=address)
+                    .next()
+                    .is_some()
+                {
+                    return Err(format!(
+                        "Guest write to an iOS pointer import at {address:#x}."
+                    ));
+                }
+                let cell = if let Some(offset) = guest_offset(address, STACK_BASE, stack.len(), 1) {
+                    Some(&mut stack[offset])
+                } else {
+                    data.iter_mut().find_map(|segment| {
+                        let bytes = &mut segment.bytes;
+                        if !segment.writable {
+                            return None;
+                        }
+                        let offset = guest_offset(address, segment.address, bytes.len(), 1)?;
+                        Some(&mut bytes[offset])
+                    })
+                };
+                *cell.ok_or_else(|| {
+                    format!("Guest write outside writable memory at {address:#x}.")
+                })? = registers[destination] as u8;
+            }
+            // LDRB (unsigned offset) zero-extends a byte into the destination.
+            instruction if instruction & 0xffc0_0000 == 0x3940_0000 => {
+                let base = if source == 31 { sp } else { registers[source] };
+                if source == 31 && !base.is_multiple_of(16) {
+                    return Err(format!("Unaligned guest stack pointer {base:#x}."));
+                }
+                let address = base.wrapping_add(u64::from((instruction >> 10) & 0xfff));
+                let regions = readable_regions(&text, &stack, &data);
+                let value = guest_bytes_at(address, regions)
+                    .and_then(|bytes| bytes.first())
+                    .ok_or_else(|| format!("Guest read outside mapped memory at {address:#x}."))?;
+                if destination != 31 {
+                    registers[destination] = u64::from(*value);
+                }
+            }
+            // 64-bit scaled unsigned LDR/STR and signed unscaled LDUR/STUR.
+            instruction
+                if instruction & 0xff80_0000 == 0xf900_0000
+                    || instruction & 0xffa0_0c00 == 0xf800_0000 =>
+            {
                 if source == 31 && !sp.is_multiple_of(16) {
                     return Err(format!("Unaligned guest stack pointer {sp:#x}."));
                 }
                 let base = if source == 31 { sp } else { registers[source] };
-                let address = base.wrapping_add(u64::from((instruction >> 10) & 0xfff) * 8);
-                let stack_offset = guest_offset(address, STACK_BASE, stack.len(), 8);
+                let displacement = if instruction & (1 << 24) != 0 {
+                    i64::from((instruction >> 10) & 0xfff) * 8
+                } else {
+                    let immediate = ((instruction >> 12) & 0x1ff) as i16;
+                    i64::from(immediate << 7 >> 7)
+                };
+                let address = base.wrapping_add_signed(displacement);
                 let load = instruction & (1 << 22) != 0;
+                let stack_offset = guest_offset(address, STACK_BASE, stack.len(), 8);
+                let data_region = data.iter_mut().find_map(|segment| {
+                    let bytes = &mut segment.bytes;
+                    let offset = guest_offset(address, segment.address, bytes.len(), 8)?;
+                    Some((offset, segment.writable, bytes))
+                });
                 if load {
-                    let value = match stack_offset {
-                        Some(offset) => u64_at(&stack, offset)?,
-                        None => {
-                            let offset =
-                                guest_offset(address, image.text_base, image.text.len(), 8)
-                                    .ok_or_else(|| {
-                                        format!("Guest read outside mapped memory at {address:#x}.")
-                                    })?;
-                            u64_at(image.text, offset)?
+                    let value = if let Some(name) = pointer_imports.get(&address) {
+                        match name.as_str() {
+                            "_abs" => address,
+                            "___stack_chk_guard" => STACK_GUARD_ADDRESS,
+                            _ => {
+                                return Err(format!(
+                                    "Unresolved iOS pointer import {name} at {address:#x}."
+                                ));
+                            }
                         }
+                    } else if address == STACK_GUARD_ADDRESS {
+                        STACK_GUARD_VALUE
+                    } else if let Some(offset) = stack_offset {
+                        u64_at(&stack, offset)?
+                    } else if let Some((offset, _, bytes)) = data_region {
+                        u64_at(bytes, offset)?
+                    } else {
+                        let bytes = text
+                            .iter()
+                            .find_map(|(base, bytes)| {
+                                let offset = guest_offset(address, *base, bytes.len(), 8)?;
+                                Some(&bytes[offset..offset + 8])
+                            })
+                            .ok_or_else(|| {
+                                format!("Guest read outside mapped memory at {address:#x}.")
+                            })?;
+                        u64_at(bytes, 0)?
                     };
                     if destination != 31 {
                         registers[destination] = value;
                     }
                 } else {
-                    let offset = stack_offset.ok_or_else(|| {
-                        format!("Guest write outside writable memory at {address:#x}.")
-                    })?;
-                    stack[offset..offset + 8]
+                    if pointer_imports.contains_key(&address) {
+                        return Err(format!(
+                            "Guest write to an iOS pointer import at {address:#x}."
+                        ));
+                    }
+                    let (offset, bytes) = match (stack_offset, data_region) {
+                        (Some(offset), _) => (offset, &mut stack),
+                        (None, Some((offset, true, bytes))) => (offset, bytes),
+                        _ => {
+                            return Err(format!(
+                                "Guest write outside writable memory at {address:#x}."
+                            ));
+                        }
+                    };
+                    bytes[offset..offset + 8]
                         .copy_from_slice(&registers[destination].to_le_bytes());
                 }
             }
@@ -343,6 +1283,32 @@ fn execute_entry(
         }
     }
     Err("Simulator instruction budget exhausted.".into())
+}
+
+fn guest_bytes_at<'a>(
+    address: u64,
+    regions: impl Iterator<Item = (u64, &'a [u8])>,
+) -> Option<&'a [u8]> {
+    regions
+        .filter_map(|(base, bytes)| {
+            let offset = guest_offset(address, base, bytes.len(), 1)?;
+            Some(&bytes[offset..])
+        })
+        .next()
+}
+
+fn read_guest_string<'a>(
+    address: u64,
+    regions: impl Iterator<Item = (u64, &'a [u8])>,
+) -> Result<&'a [u8], String> {
+    let bytes = guest_bytes_at(address, regions)
+        .ok_or_else(|| format!("Invalid guest string pointer {address:#x}."))?;
+    let end = bytes
+        .iter()
+        .take(4096)
+        .position(|byte| *byte == 0)
+        .ok_or_else(|| format!("Unterminated guest string at {address:#x}."))?;
+    Ok(&bytes[..end])
 }
 
 fn guest_offset(address: u64, base: u64, length: usize, width: usize) -> Option<usize> {
@@ -418,6 +1384,202 @@ mod tests {
     }
 
     #[test]
+    fn loads_the_stack_guard_and_calls_a_function_through_pointer_imports() {
+        let code: Vec<_> = [
+            0xa9bf_7be0_u32, // stp x0, x30, [sp, #-16]!
+            0xb000_0008,     // adrp x8, 0x1000
+            0xf940_0109,     // ldr x9, [x8]
+            0xf940_0120,     // ldr x0, [x9]
+            0xf800_03e0,     // stur x0, [sp]
+            0xf840_03e0,     // ldur x0, [sp]
+            0xf940_0508,     // ldr x8, [x8, #8]
+            0xd63f_0100,     // blr x8
+            0xf940_07fe,     // ldr x30, [sp, #8]
+            0x9100_43ff,     // add sp, sp, #16
+            0xd65f_03c0,     // ret
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let mut image = Executable {
+            text: &code,
+            text_base: 0,
+            entry: 0,
+            imports: BTreeMap::new(),
+            data: Vec::new(),
+            exports: &[],
+            rebases: Vec::new(),
+            rpaths: Vec::new(),
+            pointer_imports: BTreeMap::from([(0x1000, "___stack_chk_guard"), (0x1008, "_abs")]),
+        };
+        let expected = call_import("_abs", STACK_GUARD_VALUE).unwrap();
+        assert_eq!(
+            execute_entry(&image, [0, 0], call_import).unwrap(),
+            expected
+        );
+        image.pointer_imports.insert(0x1008, "_unavailable");
+        assert_eq!(
+            execute_entry(&image, [0, 0], call_import).unwrap_err(),
+            "Unresolved iOS pointer import _unavailable at 0x1008."
+        );
+    }
+
+    #[test]
+    fn compares_and_branches_using_arithmetic_flags() {
+        let image = fixture(
+            PLATFORM_IOS_SIMULATOR,
+            &[
+                0xd280_0020, // mov x0, #1
+                0xf100_081f, // cmp x0, #2
+                0x5400_0063, // b.lo to mov #42
+                0xd280_0000, // mov x0, #0
+                0xd65f_03c0, // ret
+                0xd280_0540, // mov x0, #42
+                0xd65f_03c0, // ret
+            ],
+        );
+        assert_eq!(execute(load_executable(&image).unwrap()).unwrap(), 42);
+    }
+
+    #[test]
+    fn guest_environment_lookup_validates_pointers_and_returns_null() {
+        let mut code: Vec<_> = [
+            0xa9bf_7be0_u32, // stp x0, x30, [sp, #-16]!
+            0x1000_00a0,     // adr x0, string at byte 24
+            0x9400_0005,     // bl to stub at byte 28
+            0xf940_07fe,     // ldr x30, [sp, #8]
+            0x9100_43ff,     // add sp, sp, #16
+            0xd65f_03c0,     // ret
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        code.extend_from_slice(b"ABC\0");
+        let mut image = Executable {
+            text: &code,
+            text_base: 0,
+            entry: 0,
+            imports: BTreeMap::from([(28, "_getenv")]),
+            data: Vec::new(),
+            exports: &[],
+            rebases: Vec::new(),
+            rpaths: Vec::new(),
+            pointer_imports: BTreeMap::new(),
+        };
+        assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 0);
+        image.text = &code[..code.len() - 1];
+        assert!(
+            execute_entry(&image, [0, 0], call_import)
+                .unwrap_err()
+                .contains("Unterminated guest string")
+        );
+    }
+
+    #[test]
+    fn resolves_bundle_libraries_using_only_declared_guest_search_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("Demo.app");
+        let frameworks = bundle.join("Frameworks");
+        fs::create_dir_all(&frameworks).unwrap();
+        let executable = bundle.join("Runner");
+        let library = frameworks.join("Helper.dylib");
+        fs::write(&executable, []).unwrap();
+        fs::write(&library, []).unwrap();
+        fs::write(temp.path().join("Outside.dylib"), []).unwrap();
+        let paths = ["@executable_path", "@executable_path/Frameworks"];
+        assert_eq!(
+            resolve_guest_library(&executable, &paths, "@rpath/Helper.dylib").unwrap(),
+            fs::canonicalize(library).unwrap()
+        );
+        assert!(resolve_guest_library(&executable, &paths, "@rpath/../Outside.dylib").is_err());
+        assert!(resolve_guest_library(&executable, &paths, "/usr/lib/libSystem.B.dylib").is_err());
+        assert!(resolve_guest_library(&executable, &[], "@rpath/Helper.dylib").is_err());
+    }
+
+    #[test]
+    fn parses_a_simulator_library_without_requiring_an_entry_point() {
+        let mut image = fixture(PLATFORM_IOS_SIMULATOR, &[0xd65f_03c0]);
+        image[12..16].copy_from_slice(&MH_DYLIB.to_le_bytes());
+        // Turn LC_MAIN into an unrelated command while preserving the fixture layout.
+        image[128..132].copy_from_slice(&0_u32.to_le_bytes());
+        assert!(load_executable(&image).is_err());
+        assert!(load_image(&image, MH_DYLIB).is_ok());
+    }
+
+    #[test]
+    fn selects_arm64_from_a_universal_executable() {
+        let slice = fixture(PLATFORM_IOS_SIMULATOR, &[0x5280_0540, 0xd65f_03c0]);
+        let header = [
+            0xcafe_babe_u32,
+            2,
+            0x0100_0007,
+            0,
+            48,
+            0,
+            0,
+            CPU_TYPE_ARM64,
+            0,
+            48,
+            slice.len() as u32,
+            0,
+        ];
+        let mut image: Vec<_> = header.into_iter().flat_map(u32::to_be_bytes).collect();
+        image.extend(slice);
+        assert_eq!(execute(load_executable(&image).unwrap()).unwrap(), 42);
+        assert!(load_executable(&image[..image.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn restores_a_stack_pair_with_pre_and_post_indexing() {
+        let image = fixture(
+            PLATFORM_IOS_SIMULATOR,
+            &[
+                0xd280_0540, // mov x0, #42
+                0xa9bf_7be0, // stp x0, x30, [sp, #-16]!
+                0xd280_0000, // mov x0, #0
+                0xa8c1_7be0, // ldp x0, x30, [sp], #16
+                0xd65f_03c0, // ret
+            ],
+        );
+        assert_eq!(execute(load_executable(&image).unwrap()).unwrap(), 42);
+    }
+
+    #[test]
+    fn maps_file_data_and_zero_fill_with_segment_permissions() {
+        const DATA: u32 = 0x1000;
+        const ENTRY: u32 = 32 + 72 + 72 + 24 + 24;
+        let mut words = vec![0xfeed_facf, CPU_TYPE_ARM64, 0, 2, 4, ENTRY - 32, 0, 0];
+        words.extend([LC_SEGMENT_64, 72, 0x4554_5f5f, 0x5458, 0, 0]);
+        let file_end = ENTRY + 32;
+        words.extend([0, 1, 4096, 0, 0, 0, file_end, 0, 5, 5, 0, 0]);
+        words.extend([LC_SEGMENT_64, 72, 0x4144_5f5f, 0x4154, 0, 0]);
+        words.extend([DATA, 1, 16, 0, file_end, 0, 8, 0, 3, 3, 0, 0]);
+        words.extend([LC_BUILD_VERSION, 24, PLATFORM_IOS_SIMULATOR, 0, 0, 0]);
+        words.extend([LC_MAIN, 24, ENTRY, 0, 0, 0]);
+        words.extend([
+            0xb000_0001, // adrp x1, data
+            0xf940_0022, // ldr x2, [x1]
+            0xf940_0423, // ldr x3, [x1, #8] (zero fill)
+            0x8b03_0042, // add x2, x2, x3
+            0xf900_0422, // str x2, [x1, #8]
+            0xaa01_03e4, // mov x4, x1
+            0xf940_0480, // ldr x0, [x4, #8]
+            0xd65f_03c0, // ret
+            42,
+            0, // data
+        ]);
+        let mut image: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        assert_eq!(execute(load_executable(&image).unwrap()).unwrap(), 42);
+        let data_permissions = 32 + 72 + 60;
+        image[data_permissions] = 1;
+        let error = execute(load_executable(&image).unwrap()).unwrap_err();
+        assert!(
+            error.starts_with("Guest write outside writable memory"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn rejects_access_beyond_the_initial_stack_pointer() {
         for (instruction, expected) in [
             (0xf900_03e0, "Guest write outside writable memory"),
@@ -448,6 +1610,11 @@ mod tests {
                 text_base: 0,
                 entry: 0,
                 imports: BTreeMap::new(),
+                data: Vec::new(),
+                exports: &[],
+                rebases: Vec::new(),
+                rpaths: Vec::new(),
+                pointer_imports: BTreeMap::new(),
             })
             .unwrap_err(),
             "Simulator instruction budget exhausted."
@@ -458,6 +1625,11 @@ mod tests {
                 text_base: 0,
                 entry: 0,
                 imports: BTreeMap::new(),
+                data: Vec::new(),
+                exports: &[],
+                rebases: Vec::new(),
+                rpaths: Vec::new(),
+                pointer_imports: BTreeMap::new(),
             })
             .unwrap_err()
             .starts_with("Unsupported ARM64 opcode")
