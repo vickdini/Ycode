@@ -4,6 +4,7 @@ mod simulator_exports;
 mod simulator_fixture;
 mod simulator_preview;
 mod simulator_rebase;
+mod simulator_strings;
 
 use std::{
     env,

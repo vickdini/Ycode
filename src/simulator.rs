@@ -1,4 +1,4 @@
-use crate::{simulator_exports, simulator_rebase};
+use crate::{simulator_exports, simulator_rebase, simulator_strings};
 use std::{
     borrow::Cow,
     collections::BTreeMap,
@@ -29,7 +29,12 @@ const STACK_TOP: u64 = 0x7000_0000_0000;
 const STACK_GUARD_ADDRESS: u64 = STACK_TOP + 0x1000;
 const LOG_HANDLE_BASE: u64 = STACK_GUARD_ADDRESS + 8;
 const MAX_LOG_HANDLES: usize = 64;
-const RESERVED_END: u64 = LOG_HANDLE_BASE + MAX_LOG_HANDLES as u64 * 8;
+const GUEST_ARGV: u64 = LOG_HANDLE_BASE + MAX_LOG_HANDLES as u64 * 8;
+const GUEST_ARGV_SIZE: usize = 1024;
+const STRING_BASE: u64 = GUEST_ARGV + GUEST_ARGV_SIZE as u64;
+const STRING_SLOT_BYTES: u64 = 8192;
+const MAX_GUEST_STRINGS: usize = 64;
+const RESERVED_END: u64 = STRING_BASE + STRING_SLOT_BYTES * MAX_GUEST_STRINGS as u64;
 const STACK_GUARD_VALUE: u64 = 0x2e64_09d1_3bfa_a900;
 const STACK_BASE: u64 = STACK_TOP - STACK_SIZE as u64;
 const MAX_DATA_BYTES: usize = 128 * 1024 * 1024;
@@ -60,7 +65,7 @@ pub fn run(path: &Path) -> Result<ExitCode, String> {
     let image = fs::read(&executable)
         .map_err(|error| format!("Could not read {}: {error}", executable.display()))?;
     let loaded = load_executable(&image)?;
-    let value = execute_with_path(&loaded, [0, 0], call_import, Some(&executable))?;
+    let value = execute_with_path(&loaded, [1, GUEST_ARGV], call_import, Some(&executable))?;
     println!("Simulator entry point returned {value}");
     Ok(ExitCode::SUCCESS)
 }
@@ -472,6 +477,10 @@ fn table(bytes: &[u8], offset: usize, count: u32, width: usize) -> Result<&[u8],
     range(bytes, offset, length)
 }
 
+fn is_callable_pointer(name: &str) -> bool {
+    matches!(name, "_abs" | "_objc_retain" | "_objc_release")
+}
+
 fn call_import(name: &str, argument: u64) -> Result<u64, String> {
     match name {
         // C abs uses only the low 32 bits of the argument and result registers.
@@ -625,6 +634,71 @@ fn readable_regions<'a>(
         )
 }
 
+struct GuestClass {
+    name: Vec<u8>,
+    name_address: u64,
+}
+
+fn register_image_classes(
+    image: &Executable<'_>,
+    base: u64,
+    text: &[(u64, Cow<'_, [u8]>)],
+    data: &[MappedData],
+    classes: &mut BTreeMap<u64, GuestClass>,
+) -> Result<(), String> {
+    let relocate = |address: u64| {
+        address
+            .checked_sub(image.text_base)
+            .and_then(|offset| base.checked_add(offset))
+            .ok_or("Invalid Objective-C section address.")
+    };
+    let read_pointer = |address| {
+        guest_bytes_at(address, readable_regions(text, &[], data))
+            .and_then(|bytes| bytes.first_chunk::<8>())
+            .map(|word| u64::from_le_bytes(*word))
+            .ok_or_else(|| format!("Invalid Objective-C pointer at guest address {address:#x}."))
+    };
+    for segment in &image.data {
+        let sections = table(segment.command, 72, u32_at(segment.command, 64)?, 80)?;
+        for section in sections.as_chunks::<80>().0 {
+            let name = &section[..16];
+            if name != b"__objc_classlist" {
+                continue;
+            }
+            let start = u64_at(section, 32)?;
+            let size = usize_at(section, 40)?;
+            if !size.is_multiple_of(8)
+                || guest_offset(start, segment.address, segment.size, size).is_none()
+                || size / 8 > 65_536
+            {
+                return Err("Invalid Objective-C class list size or location.".into());
+            }
+            let start = relocate(start)?;
+            for offset in (0..size).step_by(8) {
+                let class = read_pointer(start + offset as u64)?;
+                // class_data_bits_t uses its low three bits for ABI flags.
+                let read_only = read_pointer(
+                    class
+                        .checked_add(32)
+                        .ok_or("Objective-C class address overflow.")?,
+                )? & !7;
+                let name_address = read_pointer(
+                    read_only
+                        .checked_add(24)
+                        .ok_or("Objective-C class data overflow.")?,
+                )?;
+                let name =
+                    read_guest_string(name_address, readable_regions(text, &[], data))?.to_vec();
+                if name.is_empty() {
+                    return Err("Objective-C class name is empty.".into());
+                }
+                classes.insert(class, GuestClass { name, name_address });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn execute_with_path(
     image: &Executable<'_>,
     arguments: [u64; 2],
@@ -640,6 +714,21 @@ fn execute_with_path(
         .iter()
         .map(|segment| MappedData::new(segment, segment.address))
         .collect();
+    let argument = executable
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .filter(|name| name.len() < GUEST_ARGV_SIZE - 16)
+        .unwrap_or("Runner");
+    let mut argv = Vec::with_capacity(17 + argument.len());
+    argv.extend_from_slice(&(GUEST_ARGV + 16).to_le_bytes());
+    argv.extend_from_slice(&0_u64.to_le_bytes());
+    argv.extend_from_slice(argument.as_bytes());
+    argv.push(0);
+    data.push(MappedData {
+        address: GUEST_ARGV,
+        writable: false,
+        bytes: argv,
+    });
     let mut text = vec![(image.text_base, Cow::Borrowed(image.text))];
     let mut libraries: Vec<Library> = Vec::new();
     let mut imports: BTreeMap<u64, String> = image
@@ -652,14 +741,19 @@ fn execute_with_path(
         .iter()
         .map(|(&address, &name)| (address, name.to_owned()))
         .collect();
+    let mut classes = BTreeMap::new();
+    register_image_classes(image, image.text_base, &text, &data, &mut classes)?;
     let mut logs = Vec::new();
+    let mut object_strings = BTreeMap::<u64, Vec<u8>>::new();
     let mut flags = Flags::default();
     registers[..arguments.len()].copy_from_slice(&arguments);
     registers[30] = HOST_RETURN;
     for _ in 0..MAX_STEPS {
-        let import = imports
-            .get(&pc)
-            .or_else(|| pointer_imports.get(&pc).filter(|name| *name == "_abs"));
+        let import = imports.get(&pc).or_else(|| {
+            pointer_imports
+                .get(&pc)
+                .filter(|name| is_callable_pointer(name))
+        });
         if let Some(name) = import {
             let guest_string =
                 |address| read_guest_string(address, readable_regions(&text, &stack, &data));
@@ -895,6 +989,7 @@ fn execute_with_path(
                                 Cow::Owned(library.text.to_vec()),
                             ));
                             data.extend(mapped);
+                            register_image_classes(&library, base, &text, &data, &mut classes)?;
                             for (address, name) in library.imports {
                                 imports.insert(relocate(address, 4)?, name.to_owned());
                             }
@@ -909,6 +1004,110 @@ fn execute_with_path(
                             base
                         }
                     }
+                }
+                "_$ss11CommandLineO10unsafeArgvSpySpys4Int8VGSgGvgZ" => GUEST_ARGV,
+                "_$ss11CommandLineO4argcs5Int32VvgZ" => 1,
+                "_NSStringFromClass" => {
+                    if registers[0] == 0 {
+                        0
+                    } else {
+                        let class = classes.get(&registers[0]).ok_or_else(|| {
+                            format!(
+                                "NSStringFromClass received an unknown class at {:#x}.",
+                                registers[0]
+                            )
+                        })?;
+                        let name = simulator_strings::display_class_name(&class.name);
+                        if let Some((&address, _)) = object_strings
+                            .iter()
+                            .find(|(_, existing)| **existing == name)
+                        {
+                            address
+                        } else {
+                            if object_strings.len() >= MAX_GUEST_STRINGS {
+                                return Err("Guest Objective-C string limit exceeded.".into());
+                            }
+                            let address =
+                                STRING_BASE + object_strings.len() as u64 * STRING_SLOT_BYTES;
+                            let mut bytes = vec![0; simulator_strings::UTF8_BIAS as usize];
+                            bytes.extend_from_slice(&name);
+                            bytes.push(0);
+                            object_strings.insert(address, name);
+                            data.push(MappedData {
+                                address,
+                                writable: false,
+                                bytes,
+                            });
+                            address
+                        }
+                    }
+                }
+                "_objc_retainAutoreleasedReturnValue" | "_objc_retain" | "_objc_release" => {
+                    let value = registers[0];
+                    if value != 0 && !object_strings.contains_key(&value) {
+                        return Err(format!(
+                            "Unsupported Objective-C reference counting for object {value:#x}."
+                        ));
+                    }
+                    // Class-name strings use immutable, runtime-owned storage.
+                    value
+                }
+                "_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ" => {
+                    let object = registers[0];
+                    let words = if object == 0 {
+                        [0, 0xe000_0000_0000_0000] // Canonical empty Swift String.
+                    } else {
+                        let name = object_strings.get(&object).ok_or_else(|| {
+                            format!("Cannot bridge unknown NSString at {object:#x}.")
+                        })?;
+                        simulator_strings::immortal_string(name, object)
+                    };
+                    registers[1] = words[1];
+                    words[0]
+                }
+                "_$s5UIKit17UIApplicationMainys5Int32VAD_SpySpys4Int8VGGSgSSSgAJtF" => {
+                    let (address, length) = simulator_strings::utf8_location([registers[4], registers[5]])
+                        .ok_or("Unsupported Swift delegate class name representation in UIApplicationMain.")?;
+                    let label = guest_bytes_at(address, readable_regions(&text, &stack, &data))
+                        .and_then(|bytes| bytes.get(..length))
+                        .ok_or("Invalid UIApplicationMain delegate class name.")?;
+                    return Err(format!(
+                        "UIKit application lifecycle is not implemented for delegate {}.",
+                        String::from_utf8_lossy(label)
+                    ));
+                }
+                "_objc_opt_self" => {
+                    let value = registers[0];
+                    if value != 0 && !classes.contains_key(&value) {
+                        return Err(format!(
+                            "Unknown Objective-C class or object at {value:#x}."
+                        ));
+                    }
+                    // Known class objects have identity semantics for this lookup.
+                    value
+                }
+                "_swift_getObjCClassFromMetadata" => {
+                    let value = registers[0];
+                    if !classes.contains_key(&value) {
+                        return Err(format!(
+                            "Swift metadata at {value:#x} has no registered Objective-C class."
+                        ));
+                    }
+                    value
+                }
+                "_objc_lookUpClass" | "_objc_getClass" => {
+                    let name = guest_string(registers[0])?;
+                    classes
+                        .iter()
+                        .find_map(|(&address, class)| (class.name == name).then_some(address))
+                        .unwrap_or(0)
+                }
+                "_class_getName" => {
+                    let value = registers[0];
+                    classes
+                        .get(&value)
+                        .map(|class| class.name_address)
+                        .ok_or_else(|| format!("Unknown Objective-C class at {value:#x}."))?
                 }
                 "_getenv" => {
                     guest_string(registers[0])?;
@@ -1201,33 +1400,39 @@ fn execute_with_path(
                     registers[destination] = u64::from(*value);
                 }
             }
-            // 64-bit scaled unsigned LDR/STR and signed unscaled LDUR/STUR.
+            // 32/64-bit scaled unsigned LDR/STR and signed unscaled LDUR/STUR.
             instruction
-                if instruction & 0xff80_0000 == 0xf900_0000
-                    || instruction & 0xffa0_0c00 == 0xf800_0000 =>
+                if instruction & 0xbf80_0000 == 0xb900_0000
+                    || instruction & 0xbfa0_0c00 == 0xb800_0000 =>
             {
                 if source == 31 && !sp.is_multiple_of(16) {
                     return Err(format!("Unaligned guest stack pointer {sp:#x}."));
                 }
                 let base = if source == 31 { sp } else { registers[source] };
+                let width = if instruction & (1 << 30) != 0 { 8 } else { 4 };
                 let displacement = if instruction & (1 << 24) != 0 {
-                    i64::from((instruction >> 10) & 0xfff) * 8
+                    i64::from((instruction >> 10) & 0xfff) * width as i64
                 } else {
                     let immediate = ((instruction >> 12) & 0x1ff) as i16;
                     i64::from(immediate << 7 >> 7)
                 };
                 let address = base.wrapping_add_signed(displacement);
                 let load = instruction & (1 << 22) != 0;
-                let stack_offset = guest_offset(address, STACK_BASE, stack.len(), 8);
+                let stack_offset = guest_offset(address, STACK_BASE, stack.len(), width);
                 let data_region = data.iter_mut().find_map(|segment| {
                     let bytes = &mut segment.bytes;
-                    let offset = guest_offset(address, segment.address, bytes.len(), 8)?;
+                    let offset = guest_offset(address, segment.address, bytes.len(), width)?;
                     Some((offset, segment.writable, bytes))
                 });
                 if load {
                     let value = if let Some(name) = pointer_imports.get(&address) {
+                        if width != 8 {
+                            return Err(format!(
+                                "Partial read of iOS pointer import at {address:#x}."
+                            ));
+                        }
                         match name.as_str() {
-                            "_abs" => address,
+                            name if is_callable_pointer(name) => address,
                             "___stack_chk_guard" => STACK_GUARD_ADDRESS,
                             _ => {
                                 return Err(format!(
@@ -1238,26 +1443,30 @@ fn execute_with_path(
                     } else if address == STACK_GUARD_ADDRESS {
                         STACK_GUARD_VALUE
                     } else if let Some(offset) = stack_offset {
-                        u64_at(&stack, offset)?
+                        load_word(&stack, offset, width)?
                     } else if let Some((offset, _, bytes)) = data_region {
-                        u64_at(bytes, offset)?
+                        load_word(bytes, offset, width)?
                     } else {
                         let bytes = text
                             .iter()
                             .find_map(|(base, bytes)| {
-                                let offset = guest_offset(address, *base, bytes.len(), 8)?;
-                                Some(&bytes[offset..offset + 8])
+                                let offset = guest_offset(address, *base, bytes.len(), width)?;
+                                Some(&bytes[offset..offset + width])
                             })
                             .ok_or_else(|| {
                                 format!("Guest read outside mapped memory at {address:#x}.")
                             })?;
-                        u64_at(bytes, 0)?
+                        load_word(bytes, 0, width)?
                     };
                     if destination != 31 {
                         registers[destination] = value;
                     }
                 } else {
-                    if pointer_imports.contains_key(&address) {
+                    if pointer_imports
+                        .range(address.saturating_sub(7)..=address.saturating_add(width as u64 - 1))
+                        .next()
+                        .is_some()
+                    {
                         return Err(format!(
                             "Guest write to an iOS pointer import at {address:#x}."
                         ));
@@ -1271,8 +1480,8 @@ fn execute_with_path(
                             ));
                         }
                     };
-                    bytes[offset..offset + 8]
-                        .copy_from_slice(&registers[destination].to_le_bytes());
+                    bytes[offset..offset + width]
+                        .copy_from_slice(&registers[destination].to_le_bytes()[..width]);
                 }
             }
             _ => {
@@ -1283,6 +1492,14 @@ fn execute_with_path(
         }
     }
     Err("Simulator instruction budget exhausted.".into())
+}
+
+fn load_word(bytes: &[u8], offset: usize, width: usize) -> Result<u64, String> {
+    if width == 4 {
+        u32_at(bytes, offset).map(u64::from)
+    } else {
+        u64_at(bytes, offset)
+    }
 }
 
 fn guest_bytes_at<'a>(
@@ -1473,6 +1690,40 @@ mod tests {
                 .unwrap_err()
                 .contains("Unterminated guest string")
         );
+    }
+
+    #[test]
+    fn registers_classes_from_relocated_objective_c_metadata() {
+        let mut command = [0; 152];
+        command[64..68].copy_from_slice(&1_u32.to_le_bytes());
+        let section = &mut command[72..];
+        section[..16].copy_from_slice(b"__objc_classlist");
+        section[32..40].copy_from_slice(&0x1000_u64.to_le_bytes());
+        section[40..48].copy_from_slice(&8_u64.to_le_bytes());
+        let base = 0x8000_u64;
+        let mut bytes = vec![0; 160];
+        bytes[..8].copy_from_slice(&(base + 0x1010).to_le_bytes());
+        bytes[48..56].copy_from_slice(&(base + 0x1041).to_le_bytes());
+        bytes[88..96].copy_from_slice(&(base + 0x1080).to_le_bytes());
+        bytes[128..136].copy_from_slice(b"Fixture\0");
+        let file = fixture(PLATFORM_IOS_SIMULATOR, &[0xd65f_03c0]);
+        let mut image = load_executable(&file).unwrap();
+        image.text_base = 0;
+        image.data.push(DataSegment {
+            address: 0x1000,
+            bytes: &[],
+            size: bytes.len(),
+            writable: false,
+            command: &command,
+        });
+        let data = [MappedData {
+            address: base + 0x1000,
+            writable: false,
+            bytes,
+        }];
+        let mut classes = BTreeMap::new();
+        register_image_classes(&image, base, &[], &data, &mut classes).unwrap();
+        assert_eq!(classes[&(base + 0x1010)].name, b"Fixture");
     }
 
     #[test]
