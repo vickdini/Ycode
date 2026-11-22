@@ -63,7 +63,7 @@ def verify_counter(path, digit):
         rows.append("".join(row))
     actual = "\n".join(rows)
     expected = COUNTER_MASKS[digit].strip()
-    errors = sum(a != b for a, b in zip(actual, expected, strict=True))
+    errors = sum(a != b for a, b in zip(actual, expected))
     if errors > 8:
         raise ValueError(f"{path}: expected counter {digit}, got mask:\n{actual}")
 

@@ -94,7 +94,7 @@ cd ycode_flutter_fixture
 flutter build ios --simulator --debug
 ```
 
-Copy `build/ios/iphonesimulator/Runner.app` and remove any copied `libswift*.dylib` files from the copy's `Frameworks` directory. Keep the Flutter and app frameworks bundled with the template. On the host under test, use Python 3.10 or later:
+Copy `build/ios/iphonesimulator/Runner.app` and remove any copied `libswift*.dylib` files from the copy's `Frameworks` directory. Keep the Flutter and app frameworks bundled with the template. On the host under test, use Python 3.9 or later:
 
 ```sh
 python tests/flutter_counter.py /path/to/ycode /path/to/Runner.app frames
