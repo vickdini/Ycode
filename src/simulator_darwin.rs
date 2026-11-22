@@ -51,6 +51,16 @@ pub enum SyntheticClass {
     UiScrollView = 34,
     UiColor = 35,
     CtFont = 36,
+    NsOperationQueue = 37,
+    UiGestureRecognizer = 38,
+    UiDevice = 39,
+    NsDateFormatter = 40,
+    UiTraitCollection = 41,
+    UiWindowScene = 42,
+    UiTouch = 43,
+    UiEvent = 44,
+    CaMetalLayer = 45,
+    NsNetService = 46,
 }
 
 impl SyntheticClass {
@@ -58,7 +68,7 @@ impl SyntheticClass {
         match symbol {
             "_OBJC_CLASS_$_NSObject" => Some(Self::NsObject),
             "_OBJC_CLASS_$_UIResponder" => Some(Self::UiResponder),
-            "_OBJC_CLASS_$_NSString" => Some(Self::NsString),
+            "_OBJC_CLASS_$_NSString" | "_OBJC_CLASS_$_NSMutableString" => Some(Self::NsString),
             "_OBJC_CLASS_$_NSFileManager" => Some(Self::NsFileManager),
             "_OBJC_CLASS_$_NSURL" => Some(Self::NsUrl),
             "_OBJC_CLASS_$_NSNumber" => Some(Self::NsNumber),
@@ -77,17 +87,32 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_NSMutableArray" => Some(Self::NsMutableArray),
             "_OBJC_CLASS_$_NSAssertionHandler" => Some(Self::NsAssertionHandler),
             "_OBJC_CLASS_$_NSMutableSet" => Some(Self::NsMutableSet),
-            "_OBJC_CLASS_$_CALayer" | "_OBJC_CLASS_$_CAMetalLayer" => Some(Self::CaLayer),
+            "_OBJC_CLASS_$_CALayer" => Some(Self::CaLayer),
+            "_OBJC_CLASS_$_CAMetalLayer" => Some(Self::CaMetalLayer),
             "_OBJC_CLASS_$_NSThread" => Some(Self::NsThread),
             "_OBJC_CLASS_$_CADisplayLink" => Some(Self::CaDisplayLink),
             "_OBJC_CLASS_$_NSRunLoop" => Some(Self::NsRunLoop),
             "_OBJC_CLASS_$_NSLocale" => Some(Self::NsLocale),
             "_OBJC_CLASS_$_NSJSONSerialization" => Some(Self::NsJsonSerialization),
-            "_OBJC_CLASS_$_NSData" => Some(Self::NsData),
+            "_OBJC_CLASS_$_NSData" | "_OBJC_CLASS_$_NSMutableData" => Some(Self::NsData),
             "_OBJC_CLASS_$_NSNull" => Some(Self::NsNull),
             "_OBJC_CLASS_$_UIStoryboard" => Some(Self::UiStoryboard),
             "_OBJC_CLASS_$_UIScrollView" => Some(Self::UiScrollView),
             "_OBJC_CLASS_$_UIColor" => Some(Self::UiColor),
+            "_OBJC_CLASS_$_NSOperationQueue" => Some(Self::NsOperationQueue),
+            "_OBJC_CLASS_$_UIGestureRecognizer"
+            | "_OBJC_CLASS_$_UIHoverGestureRecognizer"
+            | "_OBJC_CLASS_$_UIPanGestureRecognizer"
+            | "_OBJC_CLASS_$_UIPinchGestureRecognizer"
+            | "_OBJC_CLASS_$_UIRotationGestureRecognizer" => Some(Self::UiGestureRecognizer),
+            "_OBJC_CLASS_$_UIDevice" => Some(Self::UiDevice),
+            "_OBJC_CLASS_$_NSDateFormatter" => Some(Self::NsDateFormatter),
+            "_OBJC_CLASS_$_UITraitCollection" => Some(Self::UiTraitCollection),
+            "_OBJC_CLASS_$_UIWindowScene" => Some(Self::UiWindowScene),
+            "_OBJC_CLASS_$_UITouch" => Some(Self::UiTouch),
+            "_OBJC_CLASS_$_UIEvent" => Some(Self::UiEvent),
+            "_OBJC_CLASS_$_NSNetService" => Some(Self::NsNetService),
+            "_OBJC_CLASS_$_UIFont" => Some(Self::CtFont),
             _ => None,
         }
     }
@@ -139,7 +164,30 @@ impl SyntheticClass {
             34 => Some(Self::UiScrollView),
             35 => Some(Self::UiColor),
             36 => Some(Self::CtFont),
+            37 => Some(Self::NsOperationQueue),
+            38 => Some(Self::UiGestureRecognizer),
+            39 => Some(Self::UiDevice),
+            40 => Some(Self::NsDateFormatter),
+            41 => Some(Self::UiTraitCollection),
+            42 => Some(Self::UiWindowScene),
+            43 => Some(Self::UiTouch),
+            44 => Some(Self::UiEvent),
+            45 => Some(Self::CaMetalLayer),
+            46 => Some(Self::NsNetService),
             _ => None,
+        }
+    }
+
+    pub fn superclass(self) -> Option<Self> {
+        match self {
+            Self::NsObject => None,
+            Self::UiScrollView | Self::UiWindow => Some(Self::UiView),
+            Self::CaMetalLayer => Some(Self::CaLayer),
+            Self::UiView | Self::UiViewController | Self::UiApplication | Self::UiWindowScene => {
+                Some(Self::UiResponder)
+            }
+            Self::UiResponder => Some(Self::NsObject),
+            _ => Some(Self::NsObject),
         }
     }
 }
@@ -248,6 +296,21 @@ pub enum SyntheticObjectKind {
     },
     Screen,
     AssertionHandler,
+    OperationQueue,
+    GestureRecognizer,
+    Device,
+    TraitCollection,
+    Window,
+    WindowScene,
+    Touch {
+        x: f64,
+        y: f64,
+        phase: i64,
+        timestamp_s: f64,
+    },
+    Event {
+        timestamp_s: f64,
+    },
     PlainObject,
 }
 
@@ -292,8 +355,91 @@ impl SyntheticObjectKind {
             Self::Locale { .. } => SyntheticClass::NsLocale,
             Self::Screen => SyntheticClass::UiScreen,
             Self::AssertionHandler => SyntheticClass::NsAssertionHandler,
+            Self::OperationQueue => SyntheticClass::NsOperationQueue,
+            Self::GestureRecognizer => SyntheticClass::UiGestureRecognizer,
+            Self::Device => SyntheticClass::UiDevice,
+            Self::TraitCollection => SyntheticClass::UiTraitCollection,
+            Self::Window => SyntheticClass::UiWindow,
+            Self::WindowScene => SyntheticClass::UiWindowScene,
+            Self::Touch { .. } => SyntheticClass::UiTouch,
+            Self::Event { .. } => SyntheticClass::UiEvent,
             Self::PlainObject => SyntheticClass::NsObject,
         }
+    }
+}
+
+/// Maps a POSIX guest path (which may use `/`, a virtual bundle prefix, or a
+/// native path produced by `NSBundle`) onto a host `PathBuf` for bundle-confined
+/// canonicalization on Windows, Linux, and macOS.
+pub fn resolve_guest_bundle_path(base: &Path, root: &Path, requested: &str) -> PathBuf {
+    if let Some(stripped) = requested.strip_prefix('/') {
+        // Map guest POSIX paths rooted at the bundle (e.g. `/C:/.../Runner.app/...`
+        // on Windows or `/.../Runner.app/...` on Unix) back onto the host `root`.
+        let root_posix = path_to_guest_posix(root);
+        let root_trimmed = root_posix.trim_end_matches('/');
+        if let Some(rest) = requested.strip_prefix(root_trimmed)
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
+            let rel = rest.trim_start_matches('/');
+            let mut path = root.to_path_buf();
+            for part in rel.split('/').filter(|p| !p.is_empty()) {
+                path.push(part);
+            }
+            return path;
+        }
+        if Path::new(requested).is_absolute() {
+            return PathBuf::from(requested);
+        }
+        let mut path = PathBuf::from("/");
+        for part in stripped.split('/').filter(|p| !p.is_empty()) {
+            path.push(part);
+        }
+        return path;
+    }
+    if Path::new(requested).is_absolute() {
+        return PathBuf::from(requested);
+    }
+    let mut path = base.to_path_buf();
+    for part in requested.split('/').filter(|p| !p.is_empty()) {
+        path.push(part);
+    }
+    path
+}
+
+/// Converts a host filesystem path into a POSIX-style guest path with `/`
+/// separators so iOS/Flutter code sees uniform POSIX paths on Windows and Linux.
+pub fn path_to_guest_posix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!("//{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_owned))
+        .unwrap_or_else(|| raw.into_owned());
+    let posix = trimmed.replace('\\', "/");
+    if posix.starts_with('/') {
+        posix
+    } else {
+        format!("/{posix}")
+    }
+}
+
+/// Joins a POSIX guest path with a child path component using `/` separators on all host OSes.
+pub fn join_guest_posix_path(base: &str, component: &str) -> String {
+    let comp = component.replace('\\', "/");
+    if comp.starts_with('/') {
+        return comp;
+    }
+    let comp = comp.trim_start_matches('/');
+    if base.is_empty() {
+        return comp.to_owned();
+    }
+    let base_trimmed = base.trim_end_matches('/');
+    if base_trimmed.is_empty() {
+        format!("/{comp}")
+    } else if comp.is_empty() {
+        base_trimmed.to_owned()
+    } else {
+        format!("{base_trimmed}/{comp}")
     }
 }
 
@@ -317,9 +463,12 @@ pub struct NotificationObserver {
     pub object: u64,
 }
 
+pub const MAX_SYNTHETIC_OBJECTS: u64 = 65_536;
+
 pub struct FoundationState {
     object_base: u64,
     next_id: u64,
+    free_addresses: VecDeque<u64>,
     pub objects: BTreeMap<u64, SyntheticObject>,
     pub virtual_files: BTreeSet<Vec<u8>>,
     pub observers: Vec<NotificationObserver>,
@@ -332,6 +481,11 @@ pub struct FoundationState {
     pub current_locale: Option<u64>,
     pub null: Option<u64>,
     pub white_color: Option<u64>,
+    pub main_operation_queue: Option<u64>,
+    pub current_device: Option<u64>,
+    pub trait_collection: Option<u64>,
+    pub key_window: Option<u64>,
+    pub window_scene: Option<u64>,
 }
 
 impl FoundationState {
@@ -339,6 +493,7 @@ impl FoundationState {
         Self {
             object_base,
             next_id: 1,
+            free_addresses: VecDeque::new(),
             objects: BTreeMap::new(),
             virtual_files: BTreeSet::new(),
             observers: Vec::new(),
@@ -351,15 +506,24 @@ impl FoundationState {
             current_locale: None,
             null: None,
             white_color: None,
+            main_operation_queue: None,
+            current_device: None,
+            trait_collection: None,
+            key_window: None,
+            window_scene: None,
         }
     }
 
     pub fn alloc(&mut self, kind: SyntheticObjectKind, immortal: bool) -> Result<u64, String> {
-        if self.next_id > 4096 {
+        let address = if self.next_id <= MAX_SYNTHETIC_OBJECTS {
+            let address = self.object_base + self.next_id * 16;
+            self.next_id += 1;
+            address
+        } else if let Some(reused) = self.free_addresses.pop_front() {
+            reused
+        } else {
             return Err("Synthetic Foundation object budget exceeded.".into());
-        }
-        let address = self.object_base + self.next_id * 16;
-        self.next_id += 1;
+        };
         self.objects.insert(
             address,
             SyntheticObject {
@@ -424,6 +588,7 @@ impl FoundationState {
                     _ => [0, 0],
                 };
                 self.objects.remove(&address);
+                self.free_addresses.push_back(address);
                 for child in children.into_iter().filter(|&child| child != 0) {
                     self.release(child);
                 }
@@ -498,6 +663,49 @@ pub const SYNTHETIC_STRING_GLOBALS: &[(&str, &[u8])] = &[
         b"UIApplicationWillTerminateNotification",
     ),
     (
+        "_UIContentSizeCategoryExtraSmall",
+        b"UICTContentSizeCategoryXS",
+    ),
+    ("_UIContentSizeCategorySmall", b"UICTContentSizeCategoryS"),
+    ("_UIContentSizeCategoryMedium", b"UICTContentSizeCategoryM"),
+    ("_UIContentSizeCategoryLarge", b"UICTContentSizeCategoryL"),
+    (
+        "_UIContentSizeCategoryExtraLarge",
+        b"UICTContentSizeCategoryXL",
+    ),
+    (
+        "_UIContentSizeCategoryExtraExtraLarge",
+        b"UICTContentSizeCategoryXXL",
+    ),
+    (
+        "_UIContentSizeCategoryExtraExtraExtraLarge",
+        b"UICTContentSizeCategoryXXXL",
+    ),
+    (
+        "_UIContentSizeCategoryAccessibilityMedium",
+        b"UICTContentSizeCategoryAccessibilityM",
+    ),
+    (
+        "_UIContentSizeCategoryAccessibilityLarge",
+        b"UICTContentSizeCategoryAccessibilityL",
+    ),
+    (
+        "_UIContentSizeCategoryAccessibilityExtraLarge",
+        b"UICTContentSizeCategoryAccessibilityXL",
+    ),
+    (
+        "_UIContentSizeCategoryAccessibilityExtraExtraLarge",
+        b"UICTContentSizeCategoryAccessibilityXXL",
+    ),
+    (
+        "_UIContentSizeCategoryAccessibilityExtraExtraExtraLarge",
+        b"UICTContentSizeCategoryAccessibilityXXXL",
+    ),
+    (
+        "_UIContentSizeCategoryUnspecified",
+        b"UICTContentSizeCategoryUnspecified",
+    ),
+    (
         "_UIApplicationDidReceiveMemoryWarningNotification",
         b"UIApplicationDidReceiveMemoryWarningNotification",
     ),
@@ -551,6 +759,56 @@ pub const SYNTHETIC_STRING_GLOBALS: &[(&str, &[u8])] = &[
     ("_NSDefaultRunLoopMode", b"kCFRunLoopDefaultMode"),
     ("_kCFRunLoopCommonModes", b"kCFRunLoopCommonModes"),
     ("_kCFRunLoopDefaultMode", b"kCFRunLoopDefaultMode"),
+    ("_kCGColorSpaceSRGB", b"kCGColorSpaceSRGB"),
+    ("_kCGColorSpaceExtendedSRGB", b"kCGColorSpaceExtendedSRGB"),
+    ("_kCGImagePropertyHasAlpha", b"HasAlpha"),
+    ("_kCGImagePropertyOrientation", b"Orientation"),
+    ("_kCGImagePropertyPixelHeight", b"PixelHeight"),
+    ("_kCGImagePropertyPixelWidth", b"PixelWidth"),
+    (
+        "_NSURLContentModificationDateKey",
+        b"NSURLContentModificationDateKey",
+    ),
+    (
+        "_UISceneDidActivateNotification",
+        b"UISceneDidActivateNotification",
+    ),
+    (
+        "_UISceneWillDeactivateNotification",
+        b"UISceneWillDeactivateNotification",
+    ),
+    (
+        "_UISceneDidDisconnectNotification",
+        b"UISceneDidDisconnectNotification",
+    ),
+    (
+        "_UIAccessibilityAnnouncementNotification",
+        b"UIAccessibilityAnnouncementNotification",
+    ),
+    (
+        "_UIAccessibilityLayoutChangedNotification",
+        b"UIAccessibilityLayoutChangedNotification",
+    ),
+    (
+        "_UIAccessibilityPageScrolledNotification",
+        b"UIAccessibilityPageScrolledNotification",
+    ),
+    (
+        "_UIAccessibilityScreenChangedNotification",
+        b"UIAccessibilityScreenChangedNotification",
+    ),
+    (
+        "_UIAccessibilitySpeechAttributeLanguage",
+        b"UIAccessibilitySpeechAttributeLanguage",
+    ),
+    (
+        "_UIAccessibilitySpeechAttributeQueueAnnouncement",
+        b"UIAccessibilitySpeechAttributeQueueAnnouncement",
+    ),
+    (
+        "_UIAccessibilitySpeechAttributeSpellOut",
+        b"UIAccessibilitySpeechAttributeSpellOut",
+    ),
 ];
 
 const CTYPE_A: u32 = 0x0000_0100;
@@ -607,6 +865,8 @@ pub fn is_math_symbol(name: &str) -> bool {
             | "_powf"
             | "_fmodf"
             | "_hypotf"
+            | "_nan"
+            | "_nanf"
             | "___sincos_stret"
             | "___sincosf_stret"
     )
@@ -661,6 +921,7 @@ pub fn call_math_import(name: &str, vectors: &mut [[u8; 16]; 32]) -> bool {
                 "_ceil" => Some(d0.ceil()),
                 "_round" => Some(d0.round()),
                 "_trunc" => Some(d0.trunc()),
+                "_nan" => Some(f64::NAN),
                 _ => None,
             };
             if let Some(val) = f64_res {
@@ -669,6 +930,7 @@ pub fn call_math_import(name: &str, vectors: &mut [[u8; 16]; 32]) -> bool {
                 return true;
             }
             let f32_res = match name {
+                "_nanf" => Some(f32::NAN),
                 "_sinf" => Some(s0.sin()),
                 "_cosf" => Some(s0.cos()),
                 "_tanf" => Some(s0.tan()),
@@ -741,10 +1003,19 @@ pub struct GuestFile {
     pub is_dir: bool,
 }
 
+pub struct GuestSocket {
+    pub domain: i32,
+    pub bound_addr: Vec<u8>,
+    pub listening: bool,
+    pub shutdown_read: bool,
+    pub shutdown_write: bool,
+}
+
 pub enum GuestFdKind {
     PipeRead(usize),
     PipeWrite(usize),
-    Kqueue(BTreeMap<i32, KqueueReadWatch>),
+    Kqueue(BTreeMap<(i32, i16), KqueueReadWatch>),
+    Socket(GuestSocket),
 }
 
 pub struct KqueueReadWatch {
@@ -753,10 +1024,14 @@ pub struct KqueueReadWatch {
 }
 
 pub const KEVENT_BYTES: usize = 32;
+pub const AF_UNIX: i32 = 1;
+pub const AF_INET: i32 = 2;
+pub const AF_INET6: i32 = 30;
 
 #[derive(Default)]
 pub struct GuestVfs {
     next_fd: i32,
+    next_ephemeral_port: u16,
     pub files: BTreeMap<i32, GuestFile>,
     pub extra_fds: BTreeMap<i32, GuestFdKind>,
     pub pipes: Vec<VecDeque<u8>>,
@@ -766,6 +1041,7 @@ impl GuestVfs {
     pub fn new() -> Self {
         Self {
             next_fd: 3,
+            next_ephemeral_port: 49152,
             files: BTreeMap::new(),
             extra_fds: BTreeMap::new(),
             pipes: Vec::new(),
@@ -791,12 +1067,117 @@ impl GuestVfs {
         fd
     }
 
+    pub fn alloc_socket(&mut self, domain: i32) -> Result<i32, i32> {
+        if !matches!(domain, AF_UNIX | AF_INET | AF_INET6) {
+            return Err(47); // EAFNOSUPPORT
+        }
+        let fd = self.next_fd;
+        self.next_fd += 1;
+        self.extra_fds.insert(
+            fd,
+            GuestFdKind::Socket(GuestSocket {
+                domain,
+                bound_addr: Vec::new(),
+                listening: false,
+                shutdown_read: false,
+                shutdown_write: false,
+            }),
+        );
+        Ok(fd)
+    }
+
+    pub fn bind_socket(&mut self, fd: i32, addr: &[u8]) -> Result<(), i32> {
+        let next_port = self.next_ephemeral_port;
+        let Some(GuestFdKind::Socket(socket)) = self.extra_fds.get_mut(&fd) else {
+            return Err(9); // EBADF
+        };
+        let mut bound = addr.to_vec();
+        let mut allocated_port = false;
+        match socket.domain {
+            AF_INET if bound.len() >= 16 => {
+                bound[0] = 16;
+                bound[1] = AF_INET as u8;
+                if bound[2] == 0 && bound[3] == 0 {
+                    bound[2..4].copy_from_slice(&next_port.to_be_bytes());
+                    allocated_port = true;
+                }
+            }
+            AF_INET6 if bound.len() >= 28 => {
+                bound[0] = 28;
+                bound[1] = AF_INET6 as u8;
+                if bound[2] == 0 && bound[3] == 0 {
+                    bound[2..4].copy_from_slice(&next_port.to_be_bytes());
+                    allocated_port = true;
+                }
+            }
+            AF_UNIX if !bound.is_empty() => {}
+            _ => return Err(22), // EINVAL
+        }
+        socket.bound_addr = bound;
+        if allocated_port {
+            self.next_ephemeral_port = if next_port == u16::MAX {
+                49152
+            } else {
+                next_port + 1
+            };
+        }
+        Ok(())
+    }
+
+    pub fn listen_socket(&mut self, fd: i32) -> Result<(), i32> {
+        let Some(GuestFdKind::Socket(socket)) = self.extra_fds.get_mut(&fd) else {
+            return Err(9); // EBADF
+        };
+        socket.listening = true;
+        Ok(())
+    }
+
+    pub fn socket_name(&self, fd: i32) -> Result<Vec<u8>, i32> {
+        let Some(GuestFdKind::Socket(socket)) = self.extra_fds.get(&fd) else {
+            return Err(9); // EBADF
+        };
+        if !socket.bound_addr.is_empty() {
+            return Ok(socket.bound_addr.clone());
+        }
+        match socket.domain {
+            AF_INET => {
+                let mut addr = vec![0_u8; 16];
+                addr[0] = 16;
+                addr[1] = AF_INET as u8;
+                Ok(addr)
+            }
+            AF_INET6 => {
+                let mut addr = vec![0_u8; 28];
+                addr[0] = 28;
+                addr[1] = AF_INET6 as u8;
+                Ok(addr)
+            }
+            _ => Ok(vec![2, socket.domain as u8]),
+        }
+    }
+
+    pub fn shutdown_socket(&mut self, fd: i32, how: i32) -> Result<(), i32> {
+        let Some(GuestFdKind::Socket(socket)) = self.extra_fds.get_mut(&fd) else {
+            return Err(9); // EBADF
+        };
+        match how {
+            0 => socket.shutdown_read = true,
+            1 => socket.shutdown_write = true,
+            2 => {
+                socket.shutdown_read = true;
+                socket.shutdown_write = true;
+            }
+            _ => return Err(22),
+        }
+        Ok(())
+    }
+
     pub fn close_fd(&mut self, fd: i32) {
         self.files.remove(&fd);
         self.extra_fds.remove(&fd);
         for entry in self.extra_fds.values_mut() {
             if let GuestFdKind::Kqueue(watches) = entry {
-                watches.remove(&fd);
+                watches.retain(|&(watched_fd, _), _| watched_fd != fd);
             }
         }
     }
@@ -806,30 +1187,36 @@ impl GuestVfs {
         let fd = i32::try_from(ident).map_err(|_| 9)?;
         let filter = i16::from_le_bytes(change[8..10].try_into().unwrap());
         let flags = u16::from_le_bytes(change[10..12].try_into().unwrap());
-        if filter != -1 || flags & !0x000f != 0 {
+        if !matches!(filter, -1 | -2) || flags & !0x00ff != 0 {
             return Err(22); // EINVAL
         }
-        if !matches!(self.extra_fds.get(&fd), Some(GuestFdKind::PipeRead(_))) {
+        let valid_target = matches!(
+            (filter, self.extra_fds.get(&fd)),
+            (-1, Some(GuestFdKind::PipeRead(_) | GuestFdKind::Socket(_)))
+                | (-2, Some(GuestFdKind::PipeWrite(_) | GuestFdKind::Socket(_)))
+        );
+        if !valid_target {
             return Err(9); // EBADF
         }
         let Some(GuestFdKind::Kqueue(watches)) = self.extra_fds.get_mut(&queue) else {
             return Err(9);
         };
+        let key = (fd, filter);
         if flags & 2 != 0 {
-            watches.remove(&fd).ok_or(2)?;
+            watches.remove(&key).ok_or(2)?;
             return Ok(());
         }
         if flags & 1 != 0 {
             let user_data = u64::from_le_bytes(change[24..32].try_into().unwrap());
             watches.insert(
-                fd,
+                key,
                 KqueueReadWatch {
                     enabled: true,
                     user_data,
                 },
             );
         }
-        let watch = watches.get_mut(&fd).ok_or(2)?;
+        let watch = watches.get_mut(&key).ok_or(2)?;
         if flags & 0x000c != 0 {
             watch.enabled = flags & 8 == 0;
         }
@@ -843,8 +1230,8 @@ impl GuestVfs {
         let Some(GuestFdKind::Kqueue(watches)) = self.extra_fds.get(&queue) else {
             return Err(9);
         };
-        Ok(watches.iter().filter_map(|(&fd, watch)| {
-            if !watch.enabled {
+        Ok(watches.iter().filter_map(|(&(fd, filter), watch)| {
+            if !watch.enabled || filter != -1 {
                 return None;
             }
             let Some(GuestFdKind::PipeRead(pipe)) = self.extra_fds.get(&fd) else {
@@ -876,6 +1263,34 @@ impl GuestVfs {
         requested: &str,
         bundle_root: Option<&Path>,
     ) -> Result<i32, i32> {
+        if matches!(requested, "/dev/urandom" | "/dev/random" | "/dev/null") {
+            let bytes = if requested == "/dev/null" {
+                Vec::new()
+            } else {
+                let mut state = 0x9e37_79b9_7f4a_7c15_u64
+                    ^ (self.next_fd as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                let mut out = vec![0_u8; 4096];
+                for chunk in out.chunks_mut(8) {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    chunk.copy_from_slice(&state.to_le_bytes());
+                }
+                out
+            };
+            let fd = self.next_fd;
+            self.next_fd += 1;
+            self.files.insert(
+                fd,
+                GuestFile {
+                    path: PathBuf::from(requested),
+                    bytes,
+                    pos: 0,
+                    is_dir: false,
+                },
+            );
+            return Ok(fd);
+        }
         let Some(root) = bundle_root else {
             return Err(2); // ENOENT
         };
@@ -890,11 +1305,7 @@ impl GuestVfs {
         } else {
             return Err(9); // EBADF
         };
-        let candidate = if Path::new(requested).is_absolute() {
-            PathBuf::from(requested)
-        } else {
-            base.join(requested)
-        };
+        let candidate = resolve_guest_bundle_path(&base, root, requested);
         let Ok(canon) = fs::canonicalize(&candidate) else {
             return Err(2); // ENOENT
         };
@@ -956,12 +1367,14 @@ impl GuestVfs {
     }
 }
 
-/// Bounded guest heap backed by a single contiguous byte buffer.
+/// Bounded guest heap backed by a single contiguous byte buffer with coalescing free-list reuse.
 pub struct GuestHeap {
     base: u64,
     limit: usize,
     bytes: Vec<u8>,
-    live: BTreeMap<u64, usize>,
+    live: BTreeMap<u64, (usize, usize)>,
+    free_by_offset: BTreeMap<usize, usize>,
+    free_by_size: BTreeSet<(usize, usize)>,
 }
 
 impl GuestHeap {
@@ -971,6 +1384,8 @@ impl GuestHeap {
             limit,
             bytes: Vec::new(),
             live: BTreeMap::new(),
+            free_by_offset: BTreeMap::new(),
+            free_by_size: BTreeSet::new(),
         }
     }
 
@@ -986,28 +1401,89 @@ impl GuestHeap {
         &mut self.bytes
     }
 
-    pub fn alloc(&mut self, size: usize, align: usize, zero: bool) -> Result<u64, String> {
+    fn insert_free(&mut self, mut offset: usize, mut len: usize) {
+        if len == 0 {
+            return;
+        }
+        if let Some((&prev_off, &prev_len)) = self.free_by_offset.range(..offset).next_back()
+            && prev_off + prev_len == offset
+        {
+            self.free_by_offset.remove(&prev_off);
+            self.free_by_size.remove(&(prev_len, prev_off));
+            offset = prev_off;
+            len += prev_len;
+        }
+        if let Some(&next_len) = self.free_by_offset.get(&(offset + len)) {
+            let next_off = offset + len;
+            self.free_by_offset.remove(&next_off);
+            self.free_by_size.remove(&(next_len, next_off));
+            len += next_len;
+        }
+        if offset + len == self.bytes.len() {
+            self.bytes.truncate(offset);
+        } else {
+            self.free_by_offset.insert(offset, len);
+            self.free_by_size.insert((len, offset));
+        }
+    }
+
+    pub fn alloc(&mut self, size: usize, align: usize, _zero: bool) -> Result<u64, String> {
         let align = align.max(16);
         if !align.is_power_of_two() || align > 4096 {
             return Err(format!("Unsupported guest heap alignment {align}."));
         }
         let alloc_size = size.max(1);
+        let block_len = alloc_size
+            .checked_next_multiple_of(16)
+            .ok_or("Guest heap size overflow.")?;
+
+        let mut chosen = None;
+        for &(free_len, free_off) in self.free_by_size.range((block_len, 0)..).take(16) {
+            let Some(aligned) = free_off.checked_next_multiple_of(align) else {
+                continue;
+            };
+            if aligned.saturating_add(block_len) <= free_off + free_len {
+                chosen = Some((free_len, free_off, aligned));
+                break;
+            }
+        }
+        if let Some((free_len, free_off, aligned)) = chosen {
+            self.free_by_size.remove(&(free_len, free_off));
+            self.free_by_offset.remove(&free_off);
+            let prefix = aligned - free_off;
+            if prefix > 0 {
+                self.free_by_offset.insert(free_off, prefix);
+                self.free_by_size.insert((prefix, free_off));
+            }
+            let tail_off = aligned + block_len;
+            let tail_len = (free_off + free_len) - tail_off;
+            if tail_len > 0 {
+                self.free_by_offset.insert(tail_off, tail_len);
+                self.free_by_size.insert((tail_len, tail_off));
+            }
+            // Keep deterministic zeroed guest memory rather than exposing stale data.
+            self.bytes[aligned..aligned + block_len].fill(0);
+            let address = self.base + aligned as u64;
+            self.live.insert(address, (alloc_size, block_len));
+            return Ok(address);
+        }
+
         let offset = self
             .bytes
             .len()
             .checked_next_multiple_of(align)
             .ok_or("Guest heap alignment overflow.")?;
+        let gap_start = self.bytes.len();
         let end = offset
-            .checked_add(alloc_size)
+            .checked_add(block_len)
             .filter(|&end| end <= self.limit)
             .ok_or("Guest heap budget exceeded.")?;
         self.bytes.resize(end, 0);
-        if !zero {
-            // Keep deterministic zeroed guest memory rather than exposing host memory.
-            self.bytes[offset..end].fill(0);
+        if offset > gap_start {
+            self.insert_free(gap_start, offset - gap_start);
         }
         let address = self.base + offset as u64;
-        self.live.insert(address, alloc_size);
+        self.live.insert(address, (alloc_size, block_len));
         Ok(address)
     }
 
@@ -1015,19 +1491,21 @@ impl GuestHeap {
         if address == 0 {
             return self.alloc(new_size, 16, false);
         }
-        let old_size = self
+        let (old_size, old_block_len) = self
             .live
             .remove(&address)
             .ok_or_else(|| format!("Guest realloc of unknown heap pointer {address:#x}."))?;
+        let old_offset = (address - self.base) as usize;
         if new_size == 0 {
+            self.insert_free(old_offset, old_block_len);
             return Ok(0);
         }
-        let old_offset = (address - self.base) as usize;
         let copy_len = old_size.min(new_size);
         let old_data = self.bytes[old_offset..old_offset + copy_len].to_vec();
         let fresh = self.alloc(new_size, 16, false)?;
         let fresh_offset = (fresh - self.base) as usize;
         self.bytes[fresh_offset..fresh_offset + copy_len].copy_from_slice(&old_data);
+        self.insert_free(old_offset, old_block_len);
         Ok(fresh)
     }
 
@@ -1035,14 +1513,17 @@ impl GuestHeap {
         if address == 0 {
             return Ok(());
         }
-        self.live
+        let (_, block_len) = self
+            .live
             .remove(&address)
             .ok_or_else(|| format!("Guest free of unknown heap pointer {address:#x}."))?;
+        let offset = (address - self.base) as usize;
+        self.insert_free(offset, block_len);
         Ok(())
     }
 
     pub fn size(&self, address: u64) -> usize {
-        self.live.get(&address).copied().unwrap_or(0)
+        self.live.get(&address).map_or(0, |&(size, _)| size)
     }
 }
 
@@ -1110,5 +1591,101 @@ mod tests {
         heap.free(p2).unwrap();
         assert!(heap.free(p2).is_err());
         heap.free(0).unwrap();
+    }
+
+    #[test]
+    fn guest_heap_coalesces_and_reuses_freed_blocks() {
+        let mut heap = GuestHeap::new(0x1000, 128);
+        let a = heap.alloc(48, 16, false).unwrap();
+        let b = heap.alloc(48, 16, false).unwrap();
+        let c = heap.alloc(32, 16, false).unwrap();
+        heap.free(a).unwrap();
+        heap.free(b).unwrap();
+        let merged = heap.alloc(96, 16, false).unwrap();
+        assert_eq!(merged, a);
+        assert_eq!(heap.size(merged), 96);
+        heap.free(merged).unwrap();
+        heap.free(c).unwrap();
+        assert_eq!(heap.bytes().len(), 0);
+    }
+
+    #[test]
+    fn virtual_loopback_socket_binds_ephemeral_port_and_registers_with_kqueue() {
+        let mut vfs = GuestVfs::new();
+        let sock = vfs.alloc_socket(AF_INET).unwrap();
+        let mut sa = [0_u8; 16];
+        sa[0] = 16;
+        sa[1] = AF_INET as u8;
+        sa[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        vfs.bind_socket(sock, &sa).unwrap();
+        vfs.listen_socket(sock).unwrap();
+        let bound = vfs.socket_name(sock).unwrap();
+        assert_eq!(bound[0], 16);
+        assert_eq!(bound[1], AF_INET as u8);
+        let port = u16::from_be_bytes([bound[2], bound[3]]);
+        assert!(port >= 49152);
+        let queue = vfs.alloc_kqueue();
+        let mut change = [0_u8; KEVENT_BYTES];
+        change[..8].copy_from_slice(&(sock as u64).to_le_bytes());
+        change[8..10].copy_from_slice(&(-1_i16).to_le_bytes());
+        change[10..12].copy_from_slice(&0x0021_u16.to_le_bytes()); // EV_ADD | EV_CLEAR
+        vfs.update_kqueue(queue, &change).unwrap();
+        assert!(vfs.kqueue_read_events(queue).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn guest_posix_path_helpers_bridge_windows_and_posix_paths() {
+        assert_eq!(
+            path_to_guest_posix(Path::new(r"\\?\C:\Users\dev\Runner.app")),
+            "/C:/Users/dev/Runner.app"
+        );
+        assert_eq!(
+            path_to_guest_posix(Path::new(r"C:\Apps\Runner.app")),
+            "/C:/Apps/Runner.app"
+        );
+        assert_eq!(
+            path_to_guest_posix(Path::new("/home/dev/Runner.app")),
+            "/home/dev/Runner.app"
+        );
+        assert_eq!(
+            join_guest_posix_path("/C:/Apps/Runner.app", "Frameworks/App.framework"),
+            "/C:/Apps/Runner.app/Frameworks/App.framework"
+        );
+        assert_eq!(
+            join_guest_posix_path("/C:/Apps/Runner.app/", r"Frameworks\Flutter.framework"),
+            "/C:/Apps/Runner.app/Frameworks/Flutter.framework"
+        );
+        let root = Path::new("/tmp/Demo.app");
+        let resolved =
+            resolve_guest_bundle_path(root, root, "/tmp/Demo.app/Frameworks/App.framework");
+        assert_eq!(resolved, PathBuf::from("/tmp/Demo.app/Frameworks/App.framework"));
+        let fake_win_root = Path::new(r"C:\Apps\Runner.app");
+        let resolved_win = resolve_guest_bundle_path(
+            fake_win_root,
+            fake_win_root,
+            "/C:/Apps/Runner.app/Info.plist",
+        );
+        assert_eq!(resolved_win, fake_win_root.join("Info.plist"));
+        // Sibling directory with shared prefix must not map inside root.
+        let sibling = resolve_guest_bundle_path(
+            fake_win_root,
+            fake_win_root,
+            "/C:/Apps/Runner.app2/secret",
+        );
+        assert!(!sibling.starts_with(fake_win_root));
+    }
+
+    #[test]
+    fn virtual_dev_urandom_and_dev_null_open_without_host_access() {
+        let mut vfs = GuestVfs::new();
+        let fd_null = vfs.open_at(-2, "/dev/null", None).unwrap();
+        assert_eq!(vfs.files.get(&fd_null).unwrap().bytes, b"");
+        vfs.close_fd(fd_null);
+
+        let fd_rand = vfs.open_at(-2, "/dev/urandom", None).unwrap();
+        let sample = &vfs.files.get(&fd_rand).unwrap().bytes;
+        assert!(sample.len() >= 32);
+        assert!(sample.iter().any(|&b| b != 0));
+        vfs.close_fd(fd_rand);
     }
 }

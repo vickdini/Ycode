@@ -1,4 +1,8 @@
 use crate::{
+    simulator_canvas::{
+        self, DrawStyle, FillRule, Path2D, Rect, RenderedFrame, RgbaColor, RoundRect,
+        SoftwareCanvas,
+    },
     simulator_darwin::{
         self, FoundationState, GuestFdKind, GuestHeap, GuestVfs, KEVENT_BYTES,
         NotificationObserver, RUNE_LOCALE_SIZE, SYNTHETIC_STRING_GLOBALS, SyntheticClass,
@@ -12,10 +16,11 @@ use crate::{
 };
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::{Component, Path, PathBuf},
     process::ExitCode,
+    sync::mpsc,
 };
 
 const CPU_TYPE_ARM64: u32 = 0x0100_000c;
@@ -36,7 +41,7 @@ const MH_EXECUTE: u32 = 2;
 const MH_DYLIB: u32 = 6;
 const LC_MAIN: u32 = 0x8000_0028;
 const MAX_STEPS: u64 = 20_000_000;
-const MAX_APP_STEPS: u64 = 120_000_000;
+const MAX_APP_STEPS: u64 = 10_000_000_000;
 #[cfg(test)]
 const TEST_MAX_STEPS: u64 = 200_000;
 const STACK_SIZE: usize = THREAD_STACK_SIZE;
@@ -49,8 +54,8 @@ const GUEST_ARGV_SIZE: usize = 1024;
 const GUEST_HOME: u64 = GUEST_ARGV + GUEST_ARGV_SIZE as u64;
 const GUEST_HOME_PATH: &[u8] = b"/home/ycode\0";
 const STRING_BASE: u64 = GUEST_HOME + 64;
-const STRING_SLOT_BYTES: u64 = 1024;
-const MAX_GUEST_STRINGS: usize = 512;
+const STRING_SLOT_BYTES: u64 = 4096;
+const MAX_GUEST_STRINGS: usize = 4096;
 const GUEST_OBJECT_BASE: u64 = STRING_BASE + STRING_SLOT_BYTES * MAX_GUEST_STRINGS as u64;
 const MAX_GUEST_OBJECT_BYTES: usize = 1024 * 1024;
 const GUEST_MAIN_THREAD: u64 = GUEST_OBJECT_BASE + MAX_GUEST_OBJECT_BYTES as u64;
@@ -59,8 +64,10 @@ const GUEST_SYNTHETIC_CLASS_BASE: u64 =
     (GUEST_DEFAULT_RUNE_LOCALE + RUNE_LOCALE_SIZE as u64 + 0xfff) & !0xfff;
 const GUEST_SYNTHETIC_GLOBAL_BASE: u64 = GUEST_SYNTHETIC_CLASS_BASE + 0x1000;
 const GUEST_SYNTHETIC_OBJECT_BASE: u64 = GUEST_SYNTHETIC_GLOBAL_BASE + 0x1000;
-const GUEST_HEAP_BASE: u64 = GUEST_SYNTHETIC_OBJECT_BASE + 0x10000;
-const GUEST_HEAP_SIZE: usize = 32 * 1024 * 1024;
+const GUEST_SEMAPHORE_BASE: u64 =
+    GUEST_SYNTHETIC_OBJECT_BASE + (simulator_darwin::MAX_SYNTHETIC_OBJECTS + 1) * 16;
+const GUEST_HEAP_BASE: u64 = GUEST_SEMAPHORE_BASE + 0x10000;
+const GUEST_HEAP_SIZE: usize = 128 * 1024 * 1024;
 const GUEST_MMAP_BASE: u64 = 0x2000_0000_0000;
 const GUEST_MMAP_LIMIT: usize = 256 * 1024 * 1024;
 const RESERVED_END: u64 = GUEST_HEAP_BASE + GUEST_HEAP_SIZE as u64;
@@ -74,6 +81,17 @@ const QSORT_COMPARE_RETURN: u64 = u64::MAX - 7;
 const CF_ARRAY_CALLBACK_RETURN: u64 = u64::MAX - 8;
 const BLOCK_HELPER_RETURN: u64 = u64::MAX - 9;
 const ROOT_VIEW_LIFECYCLE_RETURN: u64 = u64::MAX - 10;
+const MAIN_EVENT_LOOP_RETURN: u64 = u64::MAX - 11;
+const DISPATCH_BLOCK_RETURN: u64 = u64::MAX - 12;
+const FLUTTER_BUILD_DL_RETURN: u64 = u64::MAX - 13;
+const FLUTTER_DISPATCH_DL_RETURN: u64 = u64::MAX - 14;
+const FLUTTER_NESTED_DL_RETURN: u64 = u64::MAX - 15;
+const FLUTTER_DISPATCH_PATH_RETURN: u64 = u64::MAX - 16;
+const DL_OP_TRAP_COUNT: u64 = 54;
+const DL_OP_TRAP_BASE: u64 = u64::MAX - 512;
+const DL_PATH_TRAP_COUNT: u64 = 12;
+const DL_PATH_TRAP_BASE: u64 = u64::MAX - 768;
+const SENTINEL_PC_MIN: u64 = DL_PATH_TRAP_BASE;
 const BLOCK_NEEDS_FREE: u32 = 1 << 24;
 const BLOCK_HAS_COPY_DISPOSE: u32 = 1 << 25;
 const DEFAULT_LOCALE: &[u8] = b"en_US";
@@ -103,6 +121,80 @@ struct DataSegment<'a> {
     command: &'a [u8],
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum TouchEvent {
+    Began { x: f64, y: f64 },
+    Moved { x: f64, y: f64 },
+    Ended { x: f64, y: f64 },
+    Cancelled { x: f64, y: f64 },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SimulatorCommand {
+    Touch(TouchEvent),
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FlutterHooks {
+    surface_frame_submit: Option<u64>,
+    surface_frame_build_dl: Option<u64>,
+    display_list_dispatch: Option<u64>,
+    dl_path_dispatch: Option<u64>,
+    trace_notify_created: Option<u64>,
+    trace_ios_surface_create: Option<u64>,
+    trace_noop_gpu_surface: Option<u64>,
+    trace_animator_begin_frame: Option<u64>,
+    trace_animator_render: Option<u64>,
+    trace_rasterizer_draw: Option<u64>,
+}
+
+impl FlutterHooks {
+    fn is_ready(&self) -> bool {
+        self.surface_frame_submit.is_some()
+            && self.surface_frame_build_dl.is_some()
+            && self.display_list_dispatch.is_some()
+    }
+}
+
+enum PendingPathAction {
+    DrawPath,
+    DrawShadow {
+        color: RgbaColor,
+        elevation: f32,
+        dpr: f32,
+    },
+    ClipPath {
+        is_difference: bool,
+    },
+}
+
+struct PendingPathOp {
+    saved_lr: u64,
+    action: PendingPathAction,
+}
+
+struct FlutterFrameCapture {
+    frame_ptr: u64,
+    out_slot: u64,
+    width: u32,
+    height: u32,
+    saved_sp: u64,
+    saved_registers: [u64; 32],
+    saved_vectors: [[u8; 16]; 32],
+    saved_flags: Flags,
+    canvas: Option<SoftwareCanvas>,
+    nested_dl_lrs: Vec<u64>,
+    current_path: Path2D,
+    pending_path: Option<PendingPathOp>,
+}
+
+struct InteractiveIo<'a> {
+    commands: Option<&'a mpsc::Receiver<SimulatorCommand>>,
+    on_frame: Box<dyn FnMut(RenderedFrame) -> bool + 'a>,
+    pending_taps: VecDeque<TouchEvent>,
+}
+
 struct Executable<'a> {
     text: &'a [u8],
     text_base: u64,
@@ -115,6 +207,7 @@ struct Executable<'a> {
     rpaths: Vec<&'a str>,
     dependencies: Vec<&'a str>,
     binding_ordinals: BTreeMap<u64, usize>,
+    flutter_hooks: FlutterHooks,
 }
 
 pub fn run(path: &Path) -> Result<ExitCode, String> {
@@ -122,9 +215,148 @@ pub fn run(path: &Path) -> Result<ExitCode, String> {
     let image = fs::read(&executable)
         .map_err(|error| format!("Could not read {}: {error}", executable.display()))?;
     let loaded = load_executable(&image)?;
-    let value = execute_with_path(&loaded, [1, GUEST_ARGV], call_import, Some(&executable))?;
-    println!("Simulator entry point returned {value}");
+    let is_app_bundle = path.is_dir();
+    let mut rendered: Option<RenderedFrame> = None;
+    let tap_spec = std::env::var("YCODE_TAP").ok();
+    let screenshot_path = std::env::var("YCODE_SCREENSHOT_PPM").ok();
+    let mut target_frames = if tap_spec.is_some() { 2 } else { 1 };
+    let mut queued_taps = VecDeque::new();
+    if let Some(spec) = tap_spec {
+        for pair in spec.split(';') {
+            let Some((xs, ys)) = pair.split_once(',') else {
+                continue;
+            };
+            if let (Ok(x), Ok(y)) = (xs.trim().parse::<f64>(), ys.trim().parse::<f64>()) {
+                queued_taps.push_back(TouchEvent::Began { x, y });
+                queued_taps.push_back(TouchEvent::Ended { x, y });
+            }
+        }
+        if queued_taps.is_empty() {
+            target_frames = 1;
+        }
+    }
+    let step_limit = if is_app_bundle {
+        std::env::var("YCODE_MAX_STEPS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|&value| value > 0)
+            .unwrap_or(MAX_APP_STEPS)
+    } else {
+        MAX_STEPS
+    };
+    let value = if is_app_bundle {
+        let mut io = InteractiveIo {
+            commands: None,
+            on_frame: Box::new(|frame| {
+                let done = frame.frame_number >= target_frames;
+                rendered = Some(frame);
+                done
+            }),
+            pending_taps: queued_taps,
+        };
+        execute_with_io(
+            &loaded,
+            [1, GUEST_ARGV],
+            call_import,
+            Some(&executable),
+            step_limit,
+            Some(&mut io),
+        )?
+    } else {
+        execute_with_limit(
+            &loaded,
+            [1, GUEST_ARGV],
+            call_import,
+            Some(&executable),
+            step_limit,
+        )?
+    };
+    if let Some(frame) = rendered {
+        if let Some(out) = screenshot_path {
+            fs::write(&out, frame.to_ppm())
+                .map_err(|error| format!("Could not write screenshot {out}: {error}"))?;
+        }
+        println!(
+            "Simulator rendered frame {} ({}x{}, {} draw ops, {} glyphs, {} colors)",
+            frame.frame_number,
+            frame.width,
+            frame.height,
+            frame.draw_ops,
+            frame.text_glyphs,
+            frame.distinct_rgb_count(16),
+        );
+    } else {
+        println!("Simulator entry point returned {value}");
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Runs an iOS `.app` bundle interactively, streaming rendered RGBA frames over
+/// `frames` and consuming touch/stop commands from `commands`.
+pub fn run_app_with_channels(
+    path: &Path,
+    commands: mpsc::Receiver<SimulatorCommand>,
+    frames: mpsc::Sender<RenderedFrame>,
+) -> Result<(), String> {
+    let executable = bundle_executable(path)?;
+    let image = fs::read(&executable)
+        .map_err(|error| format!("Could not read {}: {error}", executable.display()))?;
+    let loaded = load_executable(&image)?;
+    let mut io = InteractiveIo {
+        commands: Some(&commands),
+        on_frame: Box::new(move |frame| frames.send(frame).is_err()),
+        pending_taps: VecDeque::new(),
+    };
+    let _ = execute_with_io(
+        &loaded,
+        [1, GUEST_ARGV],
+        call_import,
+        Some(&executable),
+        u64::MAX / 2,
+        Some(&mut io),
+    )?;
+    Ok(())
+}
+
+/// Runs an iOS `.app` bundle headlessly, optionally injecting logical-point taps
+/// between frames, and returns every captured `RenderedFrame`.
+#[allow(dead_code)]
+pub fn run_app_capture_frames(
+    path: &Path,
+    taps: &[(f64, f64)],
+    max_steps: Option<u64>,
+) -> Result<Vec<RenderedFrame>, String> {
+    let executable = bundle_executable(path)?;
+    let image = fs::read(&executable)
+        .map_err(|error| format!("Could not read {}: {error}", executable.display()))?;
+    let loaded = load_executable(&image)?;
+    let mut captured = Vec::new();
+    let target_frames = 1 + taps.len() as u64;
+    let mut pending_taps = VecDeque::new();
+    for &(x, y) in taps {
+        pending_taps.push_back(TouchEvent::Began { x, y });
+        pending_taps.push_back(TouchEvent::Ended { x, y });
+    }
+    {
+        let mut io = InteractiveIo {
+            commands: None,
+            on_frame: Box::new(|frame| {
+                let done = frame.frame_number >= target_frames;
+                captured.push(frame);
+                done
+            }),
+            pending_taps,
+        };
+        let _ = execute_with_io(
+            &loaded,
+            [1, GUEST_ARGV],
+            call_import,
+            Some(&executable),
+            max_steps.unwrap_or(MAX_APP_STEPS),
+            Some(&mut io),
+        )?;
+    }
+    Ok(captured)
 }
 
 fn bundle_executable(path: &Path) -> Result<PathBuf, String> {
@@ -163,10 +395,17 @@ fn resolve_guest_library(
         .parent()
         .ok_or("Guest executable has no parent directory.")?;
     let relative = |path: &str| -> Option<PathBuf> {
-        let path = Path::new(path);
-        path.components()
-            .all(|part| matches!(part, Component::Normal(_)))
-            .then(|| path.to_path_buf())
+        if path.is_empty() || path.contains('\\') {
+            return None;
+        }
+        let mut out = PathBuf::new();
+        for part in path.split('/') {
+            if part.is_empty() || part == "." || part == ".." || part.contains(':') {
+                return None;
+            }
+            out.push(part);
+        }
+        Some(out)
     };
     let local = |path: &str| -> Option<PathBuf> {
         if matches!(path, "@executable_path" | "@loader_path") {
@@ -448,6 +687,7 @@ fn load_image(image: &[u8], file_type: u32) -> Result<Executable<'_>, String> {
             return Err(format!("Conflicting Mach-O pointer bindings at {slot:#x}."));
         }
     }
+    let flutter_hooks = scan_flutter_hooks(image, symbols)?;
     Ok(Executable {
         text,
         pointer_imports,
@@ -456,6 +696,7 @@ fn load_image(image: &[u8], file_type: u32) -> Result<Executable<'_>, String> {
         rpaths,
         dependencies,
         binding_ordinals,
+        flutter_hooks,
         text_base,
         entry: text_base + entry as u64,
         data,
@@ -469,6 +710,68 @@ fn load_image(image: &[u8], file_type: u32) -> Result<Executable<'_>, String> {
             true,
         )?,
     })
+}
+
+fn scan_flutter_hooks(image: &[u8], symbols: Option<&[u8]>) -> Result<FlutterHooks, String> {
+    let mut hooks = FlutterHooks::default();
+    let Some(symtab) = symbols else {
+        return Ok(hooks);
+    };
+    let entries = table(image, u32_at(symtab, 8)? as usize, u32_at(symtab, 12)?, 16)?;
+    let strings = range(
+        image,
+        u32_at(symtab, 16)? as usize,
+        u32_at(symtab, 20)? as usize,
+    )?;
+    for entry in entries.as_chunks::<16>().0 {
+        let n_type = entry[4];
+        // Defined section symbol (N_SECT = 0x0e, non-STAB).
+        if n_type & 0xe0 != 0 || (n_type & 0x0e) != 0x0e {
+            continue;
+        }
+        let name_start = u32_at(entry, 0)? as usize;
+        let Some(rest) = strings.get(name_start..) else {
+            continue;
+        };
+        if !rest.starts_with(b"__ZN") {
+            continue;
+        }
+        let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+        let name = &rest[..end];
+        let value = u64_at(entry, 8)?;
+        match name {
+            b"__ZN7flutter12SurfaceFrame6SubmitEv" => hooks.surface_frame_submit = Some(value),
+            b"__ZN7flutter12SurfaceFrame16BuildDisplayListEv" => {
+                hooks.surface_frame_build_dl = Some(value)
+            }
+            b"__ZNK7flutter11DisplayList8DispatchERNS_12DlOpReceiverE" => {
+                hooks.display_list_dispatch = Some(value)
+            }
+            b"__ZNK7flutter6DlPath8DispatchERNS_14DlPathReceiverE" => {
+                hooks.dl_path_dispatch = Some(value)
+            }
+            b"__ZN7flutter12PlatformView13NotifyCreatedEv" => {
+                hooks.trace_notify_created = Some(value)
+            }
+            b"__ZN7flutter10IOSSurface6CreateENSt3_fl10shared_ptrINS_10IOSContextEEEP7CALayer" => {
+                hooks.trace_ios_surface_create = Some(value)
+            }
+            b"__ZN7flutter14IOSSurfaceNoop16CreateGPUSurfaceEv" => {
+                hooks.trace_noop_gpu_surface = Some(value)
+            }
+            b"__ZN7flutter8Animator10BeginFrameENSt3_fl10unique_ptrINS_20FrameTimingsRecorderENS1_14default_deleteIS3_EEEE" => {
+                hooks.trace_animator_begin_frame = Some(value)
+            }
+            b"__ZN7flutter8Animator6RenderExNSt3_fl10unique_ptrINS_9LayerTreeENS1_14default_deleteIS3_EEEEf" => {
+                hooks.trace_animator_render = Some(value)
+            }
+            b"__ZN7flutter10Rasterizer4DrawERKNSt3_fl10shared_ptrINS_8PipelineINS_9FrameItemEEEEE" => {
+                hooks.trace_rasterizer_draw = Some(value)
+            }
+            _ => {}
+        }
+    }
+    Ok(hooks)
 }
 
 fn load_imports<'a>(
@@ -703,6 +1006,140 @@ struct Library {
     exports: Vec<u8>,
 }
 
+#[derive(Default)]
+struct PageBloom([u64; 16]);
+
+impl PageBloom {
+    #[inline(always)]
+    fn mark(&mut self, address: u64) {
+        let bit = ((address >> 12) & 1023) as usize;
+        self.0[bit >> 6] |= 1_u64 << (bit & 63);
+    }
+
+    #[inline(always)]
+    fn may_contain(&self, address: u64) -> bool {
+        let bit = ((address >> 12) & 1023) as usize;
+        (self.0[bit >> 6] >> (bit & 63)) & 1 != 0
+    }
+
+    #[inline(always)]
+    fn may_overlap(&self, lo: u64, hi: u64) -> bool {
+        self.may_contain(lo) || self.may_contain(hi)
+    }
+
+    fn rebuild_imports(
+        imports: &BTreeMap<u64, String>,
+        pointer_imports: &BTreeMap<u64, String>,
+    ) -> (Self, Self) {
+        let mut call_bloom = Self::default();
+        let mut ptr_bloom = Self::default();
+        for &addr in imports.keys() {
+            call_bloom.mark(addr);
+        }
+        for (&addr, name) in pointer_imports {
+            ptr_bloom.mark(addr);
+            if is_callable_pointer(name) {
+                call_bloom.mark(addr);
+            }
+        }
+        (call_bloom, ptr_bloom)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn fast_read_bytes<'a>(
+    address: u64,
+    width: usize,
+    current_tid: usize,
+    last_data: &mut usize,
+    text: &'a [(u64, Cow<'_, [u8]>)],
+    threads: &'a [GuestThread],
+    heap: &'a GuestHeap,
+    data: &'a [MappedData],
+) -> Option<&'a [u8]> {
+    let cur = &threads[current_tid];
+    if let Some(offset) = guest_offset(address, cur.stack_base, cur.stack.len(), width) {
+        return Some(&cur.stack[offset..offset + width]);
+    }
+    let heap_bytes = heap.bytes();
+    if let Some(offset) = guest_offset(address, heap.base(), heap_bytes.len(), width) {
+        return Some(&heap_bytes[offset..offset + width]);
+    }
+    if let Some(seg) = data.get(*last_data)
+        && let Some(offset) = guest_offset(address, seg.address, seg.bytes.len(), width)
+    {
+        return Some(&seg.bytes[offset..offset + width]);
+    }
+    for (idx, seg) in data.iter().enumerate() {
+        if let Some(offset) = guest_offset(address, seg.address, seg.bytes.len(), width) {
+            *last_data = idx;
+            return Some(&seg.bytes[offset..offset + width]);
+        }
+    }
+    for (idx, thread) in threads.iter().enumerate() {
+        if idx != current_tid
+            && let Some(offset) =
+                guest_offset(address, thread.stack_base, thread.stack.len(), width)
+        {
+            return Some(&thread.stack[offset..offset + width]);
+        }
+    }
+    for (base, bytes) in text {
+        if let Some(offset) = guest_offset(address, *base, bytes.len(), width) {
+            return Some(&bytes[offset..offset + width]);
+        }
+    }
+    None
+}
+
+#[inline(always)]
+fn fast_writable_slice<'a>(
+    address: u64,
+    width: usize,
+    current_tid: usize,
+    last_data: &mut usize,
+    threads: &'a mut [GuestThread],
+    heap: &'a mut GuestHeap,
+    data: &'a mut [MappedData],
+) -> Option<&'a mut [u8]> {
+    let cur = &threads[current_tid];
+    if let Some(offset) = guest_offset(address, cur.stack_base, cur.stack.len(), width) {
+        return Some(&mut threads[current_tid].stack[offset..offset + width]);
+    }
+    let heap_base = heap.base();
+    let heap_bytes = heap.bytes_mut();
+    if let Some(offset) = guest_offset(address, heap_base, heap_bytes.len(), width) {
+        return Some(&mut heap_bytes[offset..offset + width]);
+    }
+    if let Some(seg) = data.get(*last_data)
+        && seg.writable
+        && guest_offset(address, seg.address, seg.bytes.len(), width).is_some()
+    {
+        let seg = &mut data[*last_data];
+        let offset = (address - seg.address) as usize;
+        return Some(&mut seg.bytes[offset..offset + width]);
+    }
+    for (idx, seg) in data.iter_mut().enumerate() {
+        if !seg.writable {
+            continue;
+        }
+        if let Some(offset) = guest_offset(address, seg.address, seg.bytes.len(), width) {
+            *last_data = idx;
+            return Some(&mut seg.bytes[offset..offset + width]);
+        }
+    }
+    for (idx, thread) in threads.iter_mut().enumerate() {
+        if idx != current_tid
+            && let Some(offset) =
+                guest_offset(address, thread.stack_base, thread.stack.len(), width)
+        {
+            return Some(&mut thread.stack[offset..offset + width]);
+        }
+    }
+    None
+}
+
 fn readable_regions<'a>(
     text: &'a [(u64, Cow<'_, [u8]>)],
     threads: &'a [GuestThread],
@@ -754,15 +1191,20 @@ struct GuestClass {
     name_address: u64,
     read_only: u64,
     metaclass_read_only: u64,
+    category_instance_methods: Vec<u64>,
+    category_class_methods: Vec<u64>,
     bundle_dir: Option<PathBuf>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn register_image_classes(
     image: &Executable<'_>,
     base: u64,
     text: &[(u64, Cow<'_, [u8]>)],
     data: &[MappedData],
+    pointer_imports: &BTreeMap<u64, String>,
     classes: &mut BTreeMap<u64, GuestClass>,
+    synthetic_categories: &mut BTreeMap<SyntheticClass, (Vec<u64>, Vec<u64>)>,
     bundle_dir: Option<&Path>,
 ) -> Result<(), String> {
     let relocate = |address: u64| {
@@ -834,9 +1276,69 @@ fn register_image_classes(
                         name_address,
                         read_only,
                         metaclass_read_only,
+                        category_instance_methods: Vec::new(),
+                        category_class_methods: Vec::new(),
                         bundle_dir: bundle_dir.map(Path::to_path_buf),
                     },
                 );
+            }
+        }
+    }
+    for segment in &image.data {
+        let sections = table(segment.command, 72, u32_at(segment.command, 64)?, 80)?;
+        for section in sections.as_chunks::<80>().0 {
+            let name = &section[..16];
+            if !name.starts_with(b"__objc_catlist\0") && name != b"__objc_catlist2\0" {
+                continue;
+            }
+            let start = u64_at(section, 32)?;
+            let size = usize_at(section, 40)?;
+            if !size.is_multiple_of(8)
+                || guest_offset(start, segment.address, segment.size, size).is_none()
+                || size / 8 > 65_536
+            {
+                return Err("Invalid Objective-C category list size or location.".into());
+            }
+            let start = relocate(start)?;
+            for offset in (0..size).step_by(8) {
+                let category = read_pointer(start + offset as u64)?;
+                if category == 0 {
+                    continue;
+                }
+                let cls_slot = category
+                    .checked_add(8)
+                    .ok_or("Objective-C category address overflow.")?;
+                let inst_methods = read_pointer(
+                    category
+                        .checked_add(16)
+                        .ok_or("Objective-C category address overflow.")?,
+                )?;
+                let class_methods = read_pointer(
+                    category
+                        .checked_add(24)
+                        .ok_or("Objective-C category address overflow.")?,
+                )?;
+                if let Some(symbol) = pointer_imports.get(&cls_slot) {
+                    if let Some(synth) = SyntheticClass::from_symbol(symbol) {
+                        let entry = synthetic_categories.entry(synth).or_default();
+                        if inst_methods != 0 {
+                            entry.0.push(inst_methods);
+                        }
+                        if class_methods != 0 {
+                            entry.1.push(class_methods);
+                        }
+                    }
+                } else {
+                    let cls = read_pointer(cls_slot)?;
+                    if let Some(record) = classes.get_mut(&cls) {
+                        if inst_methods != 0 {
+                            record.category_instance_methods.push(inst_methods);
+                        }
+                        if class_methods != 0 {
+                            record.category_class_methods.push(class_methods);
+                        }
+                    }
+                }
             }
         }
     }
@@ -848,6 +1350,11 @@ fn guest_class_method<'a>(
     selector: &[u8],
     memory: impl Fn(u64) -> Option<&'a [u8]>,
 ) -> Result<Option<(u64, u64)>, String> {
+    for &list in class.category_instance_methods.iter().rev() {
+        if let Some(found) = find_method_in_list(list, selector, &memory)? {
+            return Ok(Some(found));
+        }
+    }
     guest_method_in_ro(class.read_only, selector, memory)
 }
 
@@ -861,6 +1368,14 @@ fn guest_method_in_ro<'a>(
     if methods == 0 {
         return Ok(None);
     }
+    find_method_in_list(methods, selector, &memory)
+}
+
+fn find_method_in_list<'a>(
+    methods: u64,
+    selector: &[u8],
+    memory: &impl Fn(u64) -> Option<&'a [u8]>,
+) -> Result<Option<(u64, u64)>, String> {
     let list = memory(methods).ok_or("Unmapped Objective-C method list.")?;
     let flags = u32_at(list, 0)?;
     let relative = flags & 0x8000_0000 != 0;
@@ -1030,7 +1545,9 @@ fn load_library_tree(
     imports: &mut BTreeMap<u64, String>,
     pointer_imports: &mut BTreeMap<u64, String>,
     classes: &mut BTreeMap<u64, GuestClass>,
+    synthetic_categories: &mut BTreeMap<SyntheticClass, (Vec<u64>, Vec<u64>)>,
     binding_libraries: &mut BTreeMap<u64, PathBuf>,
+    flutter_hooks: &mut FlutterHooks,
 ) -> Result<Vec<u64>, String> {
     let mut pending = initial;
     let mut init_funcs = Vec::new();
@@ -1112,14 +1629,53 @@ fn load_library_tree(
             Cow::Owned(library.text.to_vec()),
         ));
         data.extend(mapped);
-        register_image_classes(&library, base, text, data, classes, path.parent())?;
-        init_funcs.extend(collect_mod_init_funcs(&library, base, text, data)?);
-        for (address, name) in library.imports {
+        for (&address, &name) in &library.imports {
             imports.insert(relocate(address, 4)?, name.to_owned());
         }
-        for (address, name) in library.pointer_imports {
+        for (&address, &name) in &library.pointer_imports {
             pointer_imports.insert(relocate(address, 8)?, name.to_owned());
         }
+        if let Some(addr) = library.flutter_hooks.surface_frame_submit {
+            flutter_hooks.surface_frame_submit = Some(relocate(addr, 4)?);
+        }
+        if let Some(addr) = library.flutter_hooks.surface_frame_build_dl {
+            flutter_hooks.surface_frame_build_dl = Some(relocate(addr, 4)?);
+        }
+        if let Some(addr) = library.flutter_hooks.display_list_dispatch {
+            flutter_hooks.display_list_dispatch = Some(relocate(addr, 4)?);
+        }
+        if let Some(addr) = library.flutter_hooks.dl_path_dispatch {
+            flutter_hooks.dl_path_dispatch = Some(relocate(addr, 4)?);
+        }
+        if let Some(addr) = library.flutter_hooks.trace_notify_created {
+            flutter_hooks.trace_notify_created = Some(relocate(addr, 4)?);
+        }
+        if let Some(addr) = library.flutter_hooks.trace_ios_surface_create {
+            flutter_hooks.trace_ios_surface_create = Some(relocate(addr, 4)?);
+        }
+        if let Some(addr) = library.flutter_hooks.trace_noop_gpu_surface {
+            flutter_hooks.trace_noop_gpu_surface = Some(relocate(addr, 4)?);
+        }
+        if let Some(addr) = library.flutter_hooks.trace_animator_begin_frame {
+            flutter_hooks.trace_animator_begin_frame = Some(relocate(addr, 4)?);
+        }
+        if let Some(addr) = library.flutter_hooks.trace_animator_render {
+            flutter_hooks.trace_animator_render = Some(relocate(addr, 4)?);
+        }
+        if let Some(addr) = library.flutter_hooks.trace_rasterizer_draw {
+            flutter_hooks.trace_rasterizer_draw = Some(relocate(addr, 4)?);
+        }
+        register_image_classes(
+            &library,
+            base,
+            text,
+            data,
+            pointer_imports,
+            classes,
+            synthetic_categories,
+            path.parent(),
+        )?;
+        init_funcs.extend(collect_mod_init_funcs(&library, base, text, data)?);
         let mut search_paths = library.rpaths.clone();
         search_paths.extend_from_slice(main_rpaths);
         let dependency_paths: Vec<_> = library
@@ -1206,9 +1762,12 @@ fn format_c_printf<'a>(
             continue;
         }
         let mut zero_pad = false;
+        let mut left_align = false;
         while i < fmt.len() && matches!(fmt[i], b'-' | b'+' | b' ' | b'#' | b'0') {
             if fmt[i] == b'0' {
                 zero_pad = true;
+            } else if fmt[i] == b'-' {
+                left_align = true;
             }
             i += 1;
         }
@@ -1306,13 +1865,18 @@ fn format_c_printf<'a>(
             }
             _ => String::new(),
         };
-        if width > formatted.len() {
-            let pad = if zero_pad { b'0' } else { b' ' };
-            for _ in 0..(width - formatted.len()) {
-                out.push(pad);
+        if left_align {
+            out.extend_from_slice(formatted.as_bytes());
+            if width > formatted.len() {
+                out.extend(std::iter::repeat_n(b' ', width - formatted.len()));
             }
+        } else {
+            if width > formatted.len() {
+                let pad = if zero_pad { b'0' } else { b' ' };
+                out.extend(std::iter::repeat_n(pad, width - formatted.len()));
+            }
+            out.extend_from_slice(formatted.as_bytes());
         }
-        out.extend_from_slice(formatted.as_bytes());
     }
     out
 }
@@ -1507,6 +2071,37 @@ fn next_run_loop_timer(
         .min()
 }
 
+fn next_display_link_tick(foundation: &FoundationState, run_loop: u64) -> Option<(u64, u64)> {
+    foundation
+        .objects
+        .iter()
+        .filter_map(|(&handle, object)| match object.kind {
+            SyntheticObjectKind::DisplayLink {
+                run_loop: Some(attached),
+                paused: false,
+                invalidated: false,
+                preferred_fps,
+                timestamp_ns,
+                ..
+            } if attached == run_loop => {
+                let fps = if preferred_fps == 0 {
+                    SCREEN_FPS
+                } else {
+                    preferred_fps
+                };
+                let interval = 1_000_000_000 / fps.max(1);
+                let next_tick = if timestamp_ns == 0 {
+                    0
+                } else {
+                    timestamp_ns.saturating_add(interval)
+                };
+                Some((next_tick, handle))
+            }
+            _ => None,
+        })
+        .min()
+}
+
 fn run_loop_wake_date(
     sync: &SyncState,
     foundation: &FoundationState,
@@ -1517,6 +2112,7 @@ fn run_loop_wake_date(
         .run_loop_deadline
         .into_iter()
         .chain(next_run_loop_timer(sync, foundation, run_loop).map(|(deadline, _)| deadline))
+        .chain(next_display_link_tick(foundation, run_loop).map(|(deadline, _)| deadline))
         .min()
 }
 
@@ -1569,6 +2165,10 @@ enum BlockHelperResult {
         destination: Option<u64>,
     },
     Dispose(u64),
+    DispatchAsync {
+        block: u64,
+        deadline: u64,
+    },
 }
 
 struct GuestJumpBuffer {
@@ -1686,30 +2286,23 @@ fn release_foundation_object(
     Ok(())
 }
 
-fn execute_with_path(
+fn execute_with_limit(
     image: &Executable<'_>,
     arguments: [u64; 2],
     host_call: impl FnMut(&str, u64) -> Result<u64, String>,
     executable: Option<&Path>,
+    step_limit: u64,
 ) -> Result<u64, String> {
-    let is_app_bundle = executable
-        .and_then(Path::parent)
-        .and_then(Path::extension)
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("app"));
-    let steps = if is_app_bundle {
-        MAX_APP_STEPS
-    } else {
-        MAX_STEPS
-    };
-    execute_with_limit(image, arguments, host_call, executable, steps)
+    execute_with_io(image, arguments, host_call, executable, step_limit, None)
 }
 
-fn execute_with_limit(
+fn execute_with_io(
     image: &Executable<'_>,
     arguments: [u64; 2],
     mut host_call: impl FnMut(&str, u64) -> Result<u64, String>,
     executable: Option<&Path>,
     step_limit: u64,
+    mut interactive: Option<&mut InteractiveIo<'_>>,
 ) -> Result<u64, String> {
     let mut threads = vec![GuestThread::new(
         0,
@@ -1774,6 +2367,7 @@ fn execute_with_limit(
         .map(|(&address, &name)| (address, name.to_owned()))
         .collect();
     let mut classes = BTreeMap::new();
+    let mut synthetic_categories = BTreeMap::<SyntheticClass, (Vec<u64>, Vec<u64>)>::new();
     let app_bundle_dir = executable
         .and_then(|p| fs::canonicalize(p).ok())
         .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -1782,7 +2376,9 @@ fn execute_with_limit(
         image.text_base,
         &text,
         &data,
+        &pointer_imports,
         &mut classes,
+        &mut synthetic_categories,
         app_bundle_dir.as_deref(),
     )?;
     let mut array_callbacks = BTreeMap::<usize, Vec<CfArrayCallback>>::new();
@@ -1838,6 +2434,7 @@ fn execute_with_limit(
         synthetic_globals.insert(symbol, address);
     }
     synthetic_globals.insert("_kCFAllocatorDefault", bg_task_address);
+    synthetic_globals.insert("_kCFAllocatorNull", bg_task_address);
     synthetic_globals.insert("___stdinp", bg_task_address);
     synthetic_globals.insert("___stderrp", bg_task_address);
     synthetic_globals.insert("___stdoutp", bg_task_address);
@@ -1846,6 +2443,13 @@ fn execute_with_limit(
     synthetic_globals.insert("_CGPointZero", cg_zero_address);
     synthetic_globals.insert("_CGSizeZero", cg_zero_address);
     synthetic_globals.insert("_CGRectZero", cg_zero_address);
+    synthetic_globals.insert("_UIEdgeInsetsZero", cg_zero_address);
+    let ca_transform3d_id_address = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
+    for i in 0..16 {
+        let val = if i % 5 == 0 { 1.0_f64 } else { 0.0_f64 };
+        global_bytes.extend_from_slice(&val.to_le_bytes());
+    }
+    synthetic_globals.insert("_CATransform3DIdentity", ca_transform3d_id_address);
     let cg_rect_null_address = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
     for val in [f64::INFINITY, f64::INFINITY, 0.0, 0.0] {
         global_bytes.extend_from_slice(&val.to_le_bytes());
@@ -1859,6 +2463,54 @@ fn execute_with_limit(
     let mach_task_self_address = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
     global_bytes.extend_from_slice(&1_u64.to_le_bytes());
     synthetic_globals.insert("_mach_task_self_", mach_task_self_address);
+    let dispatch_main_q_address = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
+    global_bytes.extend_from_slice(&[0_u8; 64]);
+    synthetic_globals.insert("__dispatch_main_q", dispatch_main_q_address);
+    let mut foundation = FoundationState::new(GUEST_SYNTHETIC_OBJECT_BASE);
+    let empty_array_obj =
+        foundation.alloc(SyntheticObjectKind::Array { items: Vec::new() }, true)?;
+    let empty_array_slot = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
+    global_bytes.extend_from_slice(&empty_array_obj.to_le_bytes());
+    synthetic_globals.insert("___NSArray0__", empty_array_slot);
+    let empty_dict_obj = foundation.alloc(
+        SyntheticObjectKind::Dictionary {
+            entries: plist::Dictionary::new(),
+        },
+        true,
+    )?;
+    let empty_dict_slot = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
+    global_bytes.extend_from_slice(&empty_dict_obj.to_le_bytes());
+    synthetic_globals.insert("___NSDictionary0__", empty_dict_slot);
+    let cf_true_obj = foundation.alloc(SyntheticObjectKind::NumberBool(true), true)?;
+    let cf_true_slot = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
+    global_bytes.extend_from_slice(&cf_true_obj.to_le_bytes());
+    synthetic_globals.insert("_kCFBooleanTrue", cf_true_slot);
+    let cf_false_obj = foundation.alloc(SyntheticObjectKind::NumberBool(false), true)?;
+    let cf_false_slot = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
+    global_bytes.extend_from_slice(&cf_false_obj.to_le_bytes());
+    synthetic_globals.insert("_kCFBooleanFalse", cf_false_slot);
+    let cf_null_obj = foundation.alloc(SyntheticObjectKind::Null, true)?;
+    let cf_null_slot = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
+    global_bytes.extend_from_slice(&cf_null_obj.to_le_bytes());
+    synthetic_globals.insert("_kCFNull", cf_null_slot);
+    let enum_mutation_guard_addr = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
+    global_bytes.extend_from_slice(&0_u64.to_le_bytes());
+    let dl_op_vtable_addr = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
+    for slot in 0..DL_OP_TRAP_COUNT {
+        global_bytes.extend_from_slice(&(DL_OP_TRAP_BASE + slot * 8).to_le_bytes());
+    }
+    let dl_op_receiver_addr = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
+    global_bytes.extend_from_slice(&dl_op_vtable_addr.to_le_bytes());
+    let dl_path_vtable_addr = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
+    for slot in 0..DL_PATH_TRAP_COUNT {
+        global_bytes.extend_from_slice(&(DL_PATH_TRAP_BASE + slot * 8).to_le_bytes());
+    }
+    let dl_path_receiver_addr = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
+    global_bytes.extend_from_slice(&dl_path_vtable_addr.to_le_bytes());
+    assert!(
+        global_bytes.len() <= 0x1000,
+        "Synthetic global table overflowed its 4 KiB page."
+    );
     data.push(MappedData {
         address: GUEST_SYNTHETIC_GLOBAL_BASE,
         writable: false,
@@ -1870,8 +2522,11 @@ fn execute_with_limit(
         .map(|dir| dir.join("Info.plist"))
         .and_then(|path| plist::Value::from_file(path).ok())
         .and_then(plist::Value::into_dictionary);
-    let mut foundation = FoundationState::new(GUEST_SYNTHETIC_OBJECT_BASE);
     let mut binding_libraries = BTreeMap::<u64, PathBuf>::new();
+    let mut flutter_hooks = image.flutter_hooks;
+    let mut flutter_captures: BTreeMap<usize, FlutterFrameCapture> = BTreeMap::new();
+    let mut rendered_frame_count: u64 = 0;
+    let mut active_touch: Option<u64> = None;
     let mut sync = SyncState::default();
     let mut vfs = GuestVfs::new();
     let mut next_mmap_addr = GUEST_MMAP_BASE;
@@ -1910,7 +2565,9 @@ fn execute_with_limit(
             &mut imports,
             &mut pointer_imports,
             &mut classes,
+            &mut synthetic_categories,
             &mut binding_libraries,
+            &mut flutter_hooks,
         )?);
     }
     startup_inits.extend(collect_mod_init_funcs(
@@ -1931,12 +2588,24 @@ fn execute_with_limit(
         registers[30] = HOST_CONTINUATION_RETURN;
         pc = first;
     }
+    let trace_flutter = std::env::var_os("YCODE_TRACE_FLUTTER").is_some();
+    if trace_flutter {
+        eprintln!("[ycode-trace] flutter_hooks={flutter_hooks:?}");
+    }
+    let mut trace_budget: u32 = 80;
     let mut objects = GuestObjects::default();
     let mut block_references = BTreeMap::<u64, usize>::new();
     let mut block_helpers = BTreeMap::<usize, Vec<(u64, BlockHelperResult)>>::new();
+    let mut dispatch_queue = Vec::<(u64, u64)>::new();
+    let mut dispatch_active = Vec::<u64>::new();
     let mut jump_buffers = BTreeMap::<(usize, u64), GuestJumpBuffer>::new();
     let mut delegate_started = false;
     let mut slice_steps: u64 = 0;
+    let (mut import_bloom, mut pointer_import_bloom) =
+        PageBloom::rebuild_imports(&imports, &pointer_imports);
+    let mut last_fetch: (bool, usize) = (true, 0);
+    let mut last_data_read: usize = 0;
+    let mut last_data_write: usize = 0;
     macro_rules! yield_to_next_thread {
         () => {{
             threads[current_tid].pc = pc;
@@ -1948,7 +2617,55 @@ fn execute_with_limit(
             guest_time_ns = guest_time_ns.saturating_add(slice_steps * 10);
             wake_kqueue_waiters(&mut threads, &vfs, guest_time_ns);
             wake_run_loop_deadlines(&mut threads, &sync, &foundation, guest_time_ns);
+            if matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
+                && dispatch_queue
+                    .iter()
+                    .any(|&(deadline, _)| deadline <= guest_time_ns)
+            {
+                threads[0].state = ThreadState::Runnable;
+            }
+            if let Some(io) = interactive.as_deref_mut() {
+                if let Some(rx) = io.commands {
+                    loop {
+                        match rx.try_recv() {
+                            Ok(SimulatorCommand::Touch(touch)) => io.pending_taps.push_back(touch),
+                            Ok(SimulatorCommand::Stop)
+                            | Err(mpsc::TryRecvError::Disconnected) => return Ok(0),
+                            Err(mpsc::TryRecvError::Empty) => break,
+                        }
+                    }
+                }
+                if rendered_frame_count >= 1
+                    && !io.pending_taps.is_empty()
+                    && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
+                {
+                    threads[0].state = ThreadState::Runnable;
+                }
+            }
             let mut next_tid = SyncState::next_runnable(&threads, current_tid);
+            if next_tid.is_none()
+                && let Some(io) = interactive.as_deref_mut()
+                && io.commands.is_some()
+                && rendered_frame_count >= 1
+                && io.pending_taps.is_empty()
+                && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
+            {
+                std::thread::sleep(std::time::Duration::from_millis(4));
+                if let Some(rx) = io.commands {
+                    loop {
+                        match rx.try_recv() {
+                            Ok(SimulatorCommand::Touch(touch)) => io.pending_taps.push_back(touch),
+                            Ok(SimulatorCommand::Stop)
+                            | Err(mpsc::TryRecvError::Disconnected) => return Ok(0),
+                            Err(mpsc::TryRecvError::Empty) => break,
+                        }
+                    }
+                }
+                if !io.pending_taps.is_empty() {
+                    threads[0].state = ThreadState::Runnable;
+                    next_tid = Some(0);
+                }
+            }
             if next_tid.is_none()
                 && let Some(deadline) = threads
                     .iter()
@@ -1959,11 +2676,23 @@ fn execute_with_limit(
                         }
                         _ => None,
                     })
+                    .chain(
+                        matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
+                            .then(|| dispatch_queue.iter().map(|&(d, _)| d).min())
+                            .flatten(),
+                    )
                     .min()
             {
                 guest_time_ns = guest_time_ns.max(deadline);
                 wake_kqueue_waiters(&mut threads, &vfs, guest_time_ns);
                 wake_run_loop_deadlines(&mut threads, &sync, &foundation, guest_time_ns);
+                if matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
+                    && dispatch_queue
+                        .iter()
+                        .any(|&(deadline, _)| deadline <= guest_time_ns)
+                {
+                    threads[0].state = ThreadState::Runnable;
+                }
                 next_tid = SyncState::next_runnable(&threads, current_tid);
             }
             let Some(next_tid) = next_tid else {
@@ -1992,6 +2721,799 @@ fn execute_with_limit(
         }
         slice_steps += 1;
         threads[current_tid].executed_steps += 1;
+        if trace_flutter {
+            let hit = if Some(pc) == flutter_hooks.trace_notify_created {
+                Some("PlatformView::NotifyCreated")
+            } else if Some(pc) == flutter_hooks.trace_ios_surface_create {
+                Some("IOSSurface::Create")
+            } else if Some(pc) == flutter_hooks.trace_noop_gpu_surface {
+                Some("IOSSurfaceNoop::CreateGPUSurface")
+            } else if Some(pc) == flutter_hooks.trace_animator_begin_frame {
+                Some("Animator::BeginFrame")
+            } else if Some(pc) == flutter_hooks.trace_animator_render {
+                Some("Animator::Render")
+            } else if Some(pc) == flutter_hooks.trace_rasterizer_draw {
+                Some("Rasterizer::Draw")
+            } else {
+                None
+            };
+            if let Some(label) = hit {
+                eprintln!("[ycode-trace] {label} tid={}", threads[current_tid].name);
+            }
+        }
+        if flutter_hooks.is_ready()
+            && Some(pc) == flutter_hooks.surface_frame_submit
+            && !flutter_captures.contains_key(&current_tid)
+        {
+            let frame_ptr = registers[0];
+            let builder_ptr = guest_bytes_at(
+                frame_ptr.wrapping_add(8),
+                readable_regions(&text, &threads, &heap, &data),
+            )
+            .and_then(|b| u64_at(b, 0).ok())
+            .unwrap_or(0);
+            if trace_flutter {
+                eprintln!(
+                    "[ycode-trace] SurfaceFrame::Submit tid={} frame={frame_ptr:#x} builder={builder_ptr:#x}",
+                    threads[current_tid].name
+                );
+            }
+            if builder_ptr != 0 {
+                let (width, height) = guest_bytes_at(
+                    builder_ptr.wrapping_add(0x60),
+                    readable_regions(&text, &threads, &heap, &data),
+                )
+                    .and_then(|b| {
+                        let l = f32::from_bits(u32_at(b, 0).ok()?);
+                        let t = f32::from_bits(u32_at(b, 4).ok()?);
+                        let r = f32::from_bits(u32_at(b, 8).ok()?);
+                        let bot = f32::from_bits(u32_at(b, 12).ok()?);
+                        let w = (r - l).round();
+                        let h = (bot - t).round();
+                        if w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0 {
+                            Some((w.clamp(1.0, 2048.0) as u32, h.clamp(1.0, 4096.0) as u32))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or((
+                        (SCREEN_SIZE[0] * SCREEN_SCALE) as u32,
+                        (SCREEN_SIZE[1] * SCREEN_SCALE) as u32,
+                    ));
+                let out_slot = sp.wrapping_sub(16);
+                if let Some(slot) = writable_slice(out_slot, 16, &mut threads, &mut heap, &mut data)
+                {
+                    slot.fill(0);
+                    flutter_captures.insert(
+                        current_tid,
+                        FlutterFrameCapture {
+                            frame_ptr,
+                            out_slot,
+                            width,
+                            height,
+                            saved_sp: sp,
+                            saved_registers: registers,
+                            saved_vectors: vectors,
+                            saved_flags: flags.clone(),
+                            canvas: None,
+                            nested_dl_lrs: Vec::new(),
+                            current_path: Path2D::default(),
+                            pending_path: None,
+                        },
+                    );
+                    sp = out_slot;
+                    registers[0] = frame_ptr;
+                    registers[8] = out_slot;
+                    registers[30] = FLUTTER_BUILD_DL_RETURN;
+                    pc = flutter_hooks.surface_frame_build_dl.unwrap();
+                    continue;
+                }
+            }
+        }
+        if pc >= SENTINEL_PC_MIN {
+        if pc == FLUTTER_BUILD_DL_RETURN {
+            let dl_ptr = flutter_captures
+                .get(&current_tid)
+                .and_then(|cap| {
+                    guest_bytes_at(cap.out_slot, readable_regions(&text, &threads, &heap, &data))
+                        .and_then(|b| u64_at(b, 0).ok())
+                })
+                .unwrap_or(0);
+            if dl_ptr != 0 {
+                if let Some(cap) = flutter_captures.get_mut(&current_tid) {
+                    cap.canvas = Some(SoftwareCanvas::new(cap.width, cap.height));
+                }
+                registers[0] = dl_ptr;
+                registers[1] = dl_op_receiver_addr;
+                registers[30] = FLUTTER_DISPATCH_DL_RETURN;
+                pc = flutter_hooks.display_list_dispatch.unwrap();
+                continue;
+            } else if let Some(cap) = flutter_captures.remove(&current_tid) {
+                sp = cap.saved_sp;
+                registers = cap.saved_registers;
+                vectors = cap.saved_vectors;
+                flags = cap.saved_flags;
+                registers[0] = 1;
+                pc = registers[30];
+                continue;
+            }
+        }
+        if pc == FLUTTER_NESTED_DL_RETURN
+            && let Some(cap) = flutter_captures.get_mut(&current_tid)
+            && let Some(saved_lr) = cap.nested_dl_lrs.pop()
+        {
+            if let Some(canvas) = cap.canvas.as_mut() {
+                canvas.end_nested_display_list();
+            }
+            pc = saved_lr;
+            continue;
+        }
+        if pc == FLUTTER_DISPATCH_PATH_RETURN
+            && let Some(cap) = flutter_captures.get_mut(&current_tid)
+            && let Some(job) = cap.pending_path.take()
+        {
+            if let Some(canvas) = cap.canvas.as_mut() {
+                match job.action {
+                    PendingPathAction::DrawPath => canvas.draw_path(&cap.current_path),
+                    PendingPathAction::DrawShadow {
+                        color,
+                        elevation,
+                        dpr,
+                    } => canvas.draw_shadow(&cap.current_path, color, elevation, dpr),
+                    PendingPathAction::ClipPath { is_difference } => {
+                        if !is_difference {
+                            // Conservative bounding-box clip for clipPath.
+                            let mut min_x = f32::INFINITY;
+                            let mut min_y = f32::INFINITY;
+                            let mut max_x = f32::NEG_INFINITY;
+                            let mut max_y = f32::NEG_INFINITY;
+                            for seg in &cap.current_path.segments {
+                                let pts: &[(f32, f32)] = match *seg {
+                                    simulator_canvas::PathSegment::MoveTo(x, y)
+                                    | simulator_canvas::PathSegment::LineTo(x, y) => &[(x, y)],
+                                    simulator_canvas::PathSegment::QuadTo(cx, cy, x, y) => {
+                                        &[(cx, cy), (x, y)]
+                                    }
+                                    simulator_canvas::PathSegment::CubicTo(
+                                        c1x,
+                                        c1y,
+                                        c2x,
+                                        c2y,
+                                        x,
+                                        y,
+                                    ) => &[(c1x, c1y), (c2x, c2y), (x, y)],
+                                    simulator_canvas::PathSegment::Close => &[],
+                                };
+                                for &(px, py) in pts {
+                                    min_x = min_x.min(px);
+                                    min_y = min_y.min(py);
+                                    max_x = max_x.max(px);
+                                    max_y = max_y.max(py);
+                                }
+                            }
+                            if min_x.is_finite()
+                                && min_y.is_finite()
+                                && max_x > min_x
+                                && max_y > min_y
+                            {
+                                canvas.clip_rect(
+                                    Rect {
+                                        left: min_x,
+                                        top: min_y,
+                                        right: max_x,
+                                        bottom: max_y,
+                                    },
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            cap.current_path.clear();
+            pc = job.saved_lr;
+            continue;
+        }
+        if pc == FLUTTER_DISPATCH_DL_RETURN
+            && let Some(cap) = flutter_captures.remove(&current_tid)
+        {
+            if let Some(slot) =
+                writable_slice(cap.frame_ptr, 2, &mut threads, &mut heap, &mut data)
+            {
+                slot[0] = 1; // submitted_ = true
+                slot[1] = 1; // encoded_ = true
+            }
+            if let Some(canvas) = cap.canvas {
+                rendered_frame_count += 1;
+                let frame = canvas.into_frame(rendered_frame_count);
+                if let Some(io) = interactive.as_deref_mut()
+                    && (io.on_frame)(frame)
+                {
+                    return Ok(0);
+                }
+            }
+            sp = cap.saved_sp;
+            registers = cap.saved_registers;
+            vectors = cap.saved_vectors;
+            flags = cap.saved_flags;
+            registers[0] = 1;
+            pc = registers[30];
+            continue;
+        }
+        if (DL_PATH_TRAP_BASE..DL_PATH_TRAP_BASE + DL_PATH_TRAP_COUNT * 8).contains(&pc)
+            && (pc - DL_PATH_TRAP_BASE).is_multiple_of(8)
+        {
+            let slot = (pc - DL_PATH_TRAP_BASE) / 8;
+            let read_pt = |addr: u64| -> Option<(f32, f32)> {
+                let bytes = guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))?;
+                Some((
+                    f32::from_bits(u32_at(bytes, 0).ok()?),
+                    f32::from_bits(u32_at(bytes, 4).ok()?),
+                ))
+            };
+            let mut ret_val = 0_u64;
+            match slot {
+                4 => {
+                    // SetPathInfo(FillType, bool is_convex)
+                    let rule = if (registers[1] as u32) == 1 {
+                        FillRule::EvenOdd
+                    } else {
+                        FillRule::NonZero
+                    };
+                    if let Some(cap) = flutter_captures.get_mut(&current_tid) {
+                        cap.current_path.fill_rule = Some(rule);
+                    }
+                }
+                5 => {
+                    // MoveTo(const Point&, bool)
+                    if let Some((x, y)) = read_pt(registers[1])
+                        && let Some(cap) = flutter_captures.get_mut(&current_tid)
+                    {
+                        cap.current_path.move_to(x, y);
+                    }
+                }
+                6 => {
+                    // LineTo(const Point&)
+                    if let Some((x, y)) = read_pt(registers[1])
+                        && let Some(cap) = flutter_captures.get_mut(&current_tid)
+                    {
+                        cap.current_path.line_to(x, y);
+                    }
+                }
+                7 => {
+                    // QuadTo(const Point& cp, const Point& p2)
+                    if let (Some((cx, cy)), Some((x, y))) =
+                        (read_pt(registers[1]), read_pt(registers[2]))
+                        && let Some(cap) = flutter_captures.get_mut(&current_tid)
+                    {
+                        cap.current_path.quad_to(cx, cy, x, y);
+                    }
+                }
+                8 => {
+                    // ConicTo -> return false (0) so Flutter subdivides into QuadTo calls.
+                    ret_val = 0;
+                }
+                9 => {
+                    // CubicTo(const Point& cp1, const Point& cp2, const Point& p3)
+                    if let (Some((c1x, c1y)), Some((c2x, c2y)), Some((x, y))) = (
+                        read_pt(registers[1]),
+                        read_pt(registers[2]),
+                        read_pt(registers[3]),
+                    ) && let Some(cap) = flutter_captures.get_mut(&current_tid)
+                    {
+                        cap.current_path.cubic_to(c1x, c1y, c2x, c2y, x, y);
+                    }
+                }
+                10 => {
+                    // Close()
+                    if let Some(cap) = flutter_captures.get_mut(&current_tid) {
+                        cap.current_path.close();
+                    }
+                }
+                _ => {}
+            }
+            registers[0] = ret_val;
+            pc = registers[30];
+            continue;
+        }
+        if (DL_OP_TRAP_BASE..DL_OP_TRAP_BASE + DL_OP_TRAP_COUNT * 8).contains(&pc)
+            && (pc - DL_OP_TRAP_BASE).is_multiple_of(8)
+        {
+            let slot = (pc - DL_OP_TRAP_BASE) / 8;
+            let f_arg = |idx: usize| f32::from_le_bytes(vectors[idx][..4].try_into().unwrap());
+            let regions_read_f32s = |addr: u64, count: usize| -> Option<Vec<f32>> {
+                let bytes = guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))?;
+                let mut out = Vec::with_capacity(count);
+                for i in 0..count {
+                    out.push(f32::from_bits(u32_at(bytes, i * 4).ok()?));
+                }
+                Some(out)
+            };
+            let read_dl_color = |addr: u64| -> Option<RgbaColor> {
+                let v = regions_read_f32s(addr, 4)?;
+                Some(RgbaColor::from_dl_argb_f32(v[0], v[1], v[2], v[3]))
+            };
+            let read_rect_f = |addr: u64| -> Option<Rect> {
+                let v = regions_read_f32s(addr, 4)?;
+                Some(Rect {
+                    left: v[0],
+                    top: v[1],
+                    right: v[2],
+                    bottom: v[3],
+                })
+            };
+            let read_rrect_f = |addr: u64| -> Option<RoundRect> {
+                let v = regions_read_f32s(addr, 12)?;
+                Some(RoundRect {
+                    rect: Rect {
+                        left: v[0],
+                        top: v[1],
+                        right: v[2],
+                        bottom: v[3],
+                    },
+                    tl: (v[4], v[5]),
+                    tr: (v[6], v[7]),
+                    bl: (v[8], v[9]),
+                    br: (v[10], v[11]),
+                })
+            };
+            let mut jumped = false;
+            match slot {
+                1 => {
+                    // setDrawStyle(DlDrawStyle)
+                    let style = if (registers[1] as u32) == 1 {
+                        DrawStyle::Stroke
+                    } else {
+                        DrawStyle::Fill
+                    };
+                    if let Some(canvas) = flutter_captures
+                        .get_mut(&current_tid)
+                        .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.set_draw_style(style);
+                    }
+                }
+                2 => {
+                    // setColor(DlColor) -- passed by pointer in x1
+                    if let Some(color) = read_dl_color(registers[1])
+                        && let Some(canvas) = flutter_captures
+                            .get_mut(&current_tid)
+                            .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.set_color(color);
+                    }
+                }
+                3 => {
+                    // setStrokeWidth(float)
+                    if let Some(canvas) = flutter_captures
+                        .get_mut(&current_tid)
+                        .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.set_stroke_width(f_arg(0));
+                    }
+                }
+                10 => {
+                    // setBlendMode(BlendMode)
+                    if let Some(canvas) = flutter_captures
+                        .get_mut(&current_tid)
+                        .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.set_blend_mode(registers[1] as u8);
+                    }
+                }
+                13 | 14 => {
+                    // save() / save(uint32_t)
+                    if let Some(canvas) = flutter_captures
+                        .get_mut(&current_tid)
+                        .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.save();
+                    }
+                }
+                15 | 16 | 18 => {
+                    // saveLayer(...)
+                    let bounds = (registers[1] != 0)
+                        .then(|| read_rect_f(registers[1]))
+                        .flatten();
+                    if let Some(canvas) = flutter_captures
+                        .get_mut(&current_tid)
+                        .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.save_layer(bounds, 1.0);
+                    }
+                }
+                17 => {
+                    // restore()
+                    if let Some(canvas) = flutter_captures
+                        .get_mut(&current_tid)
+                        .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.restore();
+                    }
+                }
+                19 => {
+                    // translate(tx, ty)
+                    if let Some(canvas) = flutter_captures
+                        .get_mut(&current_tid)
+                        .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.translate(f_arg(0), f_arg(1));
+                    }
+                }
+                20 => {
+                    // scale(sx, sy)
+                    if let Some(canvas) = flutter_captures
+                        .get_mut(&current_tid)
+                        .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.scale(f_arg(0), f_arg(1));
+                    }
+                }
+                21 => {
+                    // rotate(degrees)
+                    if let Some(canvas) = flutter_captures
+                        .get_mut(&current_tid)
+                        .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.rotate(f_arg(0));
+                    }
+                }
+                22 => {
+                    // skew(sx, sy)
+                    if let Some(canvas) = flutter_captures
+                        .get_mut(&current_tid)
+                        .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.skew(f_arg(0), f_arg(1));
+                    }
+                }
+                23 => {
+                    // transform2DAffine(mxx, mxy, mxt, myx, myy, myt)
+                    if let Some(canvas) = flutter_captures
+                        .get_mut(&current_tid)
+                        .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.transform_2d_affine(
+                            f_arg(0),
+                            f_arg(1),
+                            f_arg(2),
+                            f_arg(3),
+                            f_arg(4),
+                            f_arg(5),
+                        );
+                    }
+                }
+                24 => {
+                    // transformFullPerspective(mxx, mxy, mxz, mxt, myx, myy, myz, myt, ...)
+                    if let Some(canvas) = flutter_captures
+                        .get_mut(&current_tid)
+                        .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.transform_2d_affine(
+                            f_arg(0),
+                            f_arg(1),
+                            f_arg(3),
+                            f_arg(4),
+                            f_arg(5),
+                            f_arg(7),
+                        );
+                    }
+                }
+                25 => {
+                    // transformReset()
+                    if let Some(canvas) = flutter_captures
+                        .get_mut(&current_tid)
+                        .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.transform_reset();
+                    }
+                }
+                26 | 27 => {
+                    // clipRect / clipOval
+                    let is_diff = (registers[2] as u32) == 1;
+                    if let Some(rect) = read_rect_f(registers[1])
+                        && let Some(canvas) = flutter_captures
+                            .get_mut(&current_tid)
+                            .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.clip_rect(rect, is_diff);
+                    }
+                }
+                28 | 29 => {
+                    // clipRoundRect / clipRoundSuperellipse
+                    let is_diff = (registers[2] as u32) == 1;
+                    if let Some(rect) = read_rect_f(registers[1])
+                        && let Some(canvas) = flutter_captures
+                            .get_mut(&current_tid)
+                            .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.clip_rect(rect, is_diff);
+                    }
+                }
+                30 => {
+                    // clipPath(const DlPath&, DlClipOp, bool)
+                    if let Some(dispatch) = flutter_hooks.dl_path_dispatch
+                        && let Some(cap) = flutter_captures.get_mut(&current_tid)
+                        && cap.pending_path.is_none()
+                    {
+                        cap.current_path.clear();
+                        cap.pending_path = Some(PendingPathOp {
+                            saved_lr: registers[30],
+                            action: PendingPathAction::ClipPath {
+                                is_difference: (registers[2] as u32) == 1,
+                            },
+                        });
+                        registers[0] = registers[1];
+                        registers[1] = dl_path_receiver_addr;
+                        registers[30] = FLUTTER_DISPATCH_PATH_RETURN;
+                        pc = dispatch;
+                        jumped = true;
+                    }
+                }
+                31 => {
+                    // drawColor(DlColor, BlendMode)
+                    if let Some(color) = read_dl_color(registers[1])
+                        && let Some(canvas) = flutter_captures
+                            .get_mut(&current_tid)
+                            .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.draw_color(color, registers[2] as u8);
+                    }
+                }
+                32 => {
+                    // drawPaint()
+                    if let Some(canvas) = flutter_captures
+                        .get_mut(&current_tid)
+                        .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.draw_paint();
+                    }
+                }
+                33 | 34 => {
+                    // drawLine / drawDashedLine
+                    if let (Some(p0), Some(p1)) = (
+                        regions_read_f32s(registers[1], 2),
+                        regions_read_f32s(registers[2], 2),
+                    ) && let Some(canvas) = flutter_captures
+                        .get_mut(&current_tid)
+                        .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.draw_line(p0[0], p0[1], p1[0], p1[1]);
+                    }
+                }
+                35 => {
+                    // drawRect(const Rect&)
+                    if let Some(rect) = read_rect_f(registers[1])
+                        && let Some(canvas) = flutter_captures
+                            .get_mut(&current_tid)
+                            .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.draw_rect(rect);
+                    }
+                }
+                36 => {
+                    // drawOval(const Rect&)
+                    if let Some(rect) = read_rect_f(registers[1])
+                        && let Some(canvas) = flutter_captures
+                            .get_mut(&current_tid)
+                            .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.draw_oval(rect);
+                    }
+                }
+                37 => {
+                    // drawCircle(const Point&, float radius)
+                    if let Some(pt) = regions_read_f32s(registers[1], 2)
+                        && let Some(canvas) = flutter_captures
+                            .get_mut(&current_tid)
+                            .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.draw_circle(pt[0], pt[1], f_arg(0));
+                    }
+                }
+                38 | 40 => {
+                    // drawRoundRect / drawRoundSuperellipse
+                    if let Some(rr) = read_rrect_f(registers[1])
+                        && let Some(canvas) = flutter_captures
+                            .get_mut(&current_tid)
+                            .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.draw_round_rect(rr);
+                    }
+                }
+                39 => {
+                    // drawDiffRoundRect(outer, inner)
+                    if let (Some(outer), Some(inner)) =
+                        (read_rrect_f(registers[1]), read_rrect_f(registers[2]))
+                        && let Some(canvas) = flutter_captures
+                            .get_mut(&current_tid)
+                            .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.draw_diff_round_rect(outer, inner);
+                    }
+                }
+                41 => {
+                    // drawPath(const DlPath&)
+                    if let Some(dispatch) = flutter_hooks.dl_path_dispatch
+                        && let Some(cap) = flutter_captures.get_mut(&current_tid)
+                        && cap.pending_path.is_none()
+                    {
+                        cap.current_path.clear();
+                        cap.pending_path = Some(PendingPathOp {
+                            saved_lr: registers[30],
+                            action: PendingPathAction::DrawPath,
+                        });
+                        registers[0] = registers[1];
+                        registers[1] = dl_path_receiver_addr;
+                        registers[30] = FLUTTER_DISPATCH_PATH_RETURN;
+                        pc = dispatch;
+                        jumped = true;
+                    }
+                }
+                42 => {
+                    // drawArc(const Rect&, start, sweep, useCenter)
+                    if let Some(oval) = read_rect_f(registers[1])
+                        && let Some(canvas) = flutter_captures
+                            .get_mut(&current_tid)
+                            .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.draw_arc(oval, f_arg(0), f_arg(1), (registers[2] & 1) != 0);
+                    }
+                }
+                49 => {
+                    // drawDisplayList(sk_sp<DisplayList>, float opacity)
+                    let child_dl = guest_bytes_at(
+                        registers[1],
+                        readable_regions(&text, &threads, &heap, &data),
+                    )
+                    .and_then(|b| u64_at(b, 0).ok())
+                    .unwrap_or(0);
+                    let opacity = f_arg(0);
+                    if child_dl != 0
+                        && let Some(dispatch) = flutter_hooks.display_list_dispatch
+                        && let Some(cap) = flutter_captures.get_mut(&current_tid)
+                        && cap.nested_dl_lrs.len() < 32
+                    {
+                        if let Some(canvas) = cap.canvas.as_mut() {
+                            canvas.begin_nested_display_list(opacity);
+                        }
+                        cap.nested_dl_lrs.push(registers[30]);
+                        registers[0] = child_dl;
+                        registers[1] = dl_op_receiver_addr;
+                        registers[30] = FLUTTER_NESTED_DL_RETURN;
+                        pc = dispatch;
+                        jumped = true;
+                    }
+                }
+                51 => {
+                    // drawTextFrame(const shared_ptr<TextFrame>&, float x, float y)
+                    let origin_x = f_arg(0);
+                    let origin_y = f_arg(1);
+                    let regions = readable_regions(&text, &threads, &heap, &data);
+                    let read_u64_mem = |addr: u64| -> Option<u64> {
+                        let b = guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))?;
+                        u64_at(b, 0).ok()
+                    };
+                    let text_frame = read_u64_mem(registers[1]).unwrap_or(0);
+                    if text_frame != 0 {
+                        let runs_begin = read_u64_mem(text_frame).unwrap_or(0);
+                        let runs_end = read_u64_mem(text_frame.wrapping_add(8)).unwrap_or(0);
+                        let _ = regions;
+                        let catalog = fonts.get_or_insert_with(crate::simulator_fonts::discover);
+                        if !catalog.is_empty() && runs_end > runs_begin {
+                            let mut glyphs_to_draw = Vec::new();
+                            let mut run_addr = runs_begin;
+                            let mut run_guard = 0usize;
+                            while run_addr.wrapping_add(0x50) <= runs_end && run_guard < 128 {
+                                run_guard += 1;
+                                let typeface_ptr =
+                                    read_u64_mem(run_addr.wrapping_add(0x08)).unwrap_or(0);
+                                let point_size = guest_bytes_at(
+                                    run_addr.wrapping_add(0x18),
+                                    readable_regions(&text, &threads, &heap, &data),
+                                )
+                                .and_then(|b| u32_at(b, 0).ok())
+                                .map(f32::from_bits)
+                                .unwrap_or(14.0);
+                                let mut font_idx = 0usize;
+                                let mut variations = BTreeMap::new();
+                                if typeface_ptr != 0 {
+                                    let sk_typeface =
+                                        read_u64_mem(typeface_ptr.wrapping_add(0x08)).unwrap_or(0);
+                                    if sk_typeface != 0 {
+                                        let ct_font =
+                                            read_u64_mem(sk_typeface.wrapping_add(0x30))
+                                                .unwrap_or(0);
+                                        if let Some(SyntheticObjectKind::Font {
+                                            index,
+                                            variations: vars,
+                                            ..
+                                        }) = foundation.objects.get(&ct_font).map(|o| &o.kind)
+                                            && *index < catalog.len()
+                                        {
+                                            font_idx = *index;
+                                            variations = vars.clone();
+                                        }
+                                    }
+                                }
+                                let gp_begin =
+                                    read_u64_mem(run_addr.wrapping_add(0x30)).unwrap_or(0);
+                                let gp_end = read_u64_mem(run_addr.wrapping_add(0x38)).unwrap_or(0);
+                                let mut gp_addr = gp_begin;
+                                let mut glyph_guard = 0usize;
+                                while gp_addr.wrapping_add(12) <= gp_end && glyph_guard < 4096 {
+                                    glyph_guard += 1;
+                                    if let Some(b) = guest_bytes_at(
+                                        gp_addr,
+                                        readable_regions(&text, &threads, &heap, &data),
+                                    ) && b.len() >= 12
+                                    {
+                                        let glyph_id = u16::from_le_bytes([b[0], b[1]]);
+                                        let gx = f32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+                                        let gy = f32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+                                        glyphs_to_draw.push((
+                                            font_idx,
+                                            variations.clone(),
+                                            point_size,
+                                            glyph_id,
+                                            origin_x + gx,
+                                            origin_y + gy,
+                                        ));
+                                    }
+                                    gp_addr = gp_addr.wrapping_add(12);
+                                }
+                                run_addr = run_addr.wrapping_add(0x50);
+                            }
+                            if let Some(canvas) = flutter_captures
+                                .get_mut(&current_tid)
+                                .and_then(|c| c.canvas.as_mut())
+                            {
+                                for (font_idx, vars, point_size, glyph_id, gx, gy) in
+                                    glyphs_to_draw
+                                {
+                                    canvas.draw_glyph(
+                                        &catalog[font_idx],
+                                        &vars,
+                                        point_size,
+                                        glyph_id,
+                                        gx,
+                                        gy,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                52 => {
+                    // drawShadow(const DlPath&, DlColor, float elevation, bool transparent, float dpr)
+                    if let Some(dispatch) = flutter_hooks.dl_path_dispatch
+                        && let Some(color) = read_dl_color(registers[2])
+                        && let Some(cap) = flutter_captures.get_mut(&current_tid)
+                        && cap.pending_path.is_none()
+                    {
+                        cap.current_path.clear();
+                        cap.pending_path = Some(PendingPathOp {
+                            saved_lr: registers[30],
+                            action: PendingPathAction::DrawShadow {
+                                color,
+                                elevation: f_arg(0),
+                                dpr: f_arg(1),
+                            },
+                        });
+                        registers[0] = registers[1];
+                        registers[1] = dl_path_receiver_addr;
+                        registers[30] = FLUTTER_DISPATCH_PATH_RETURN;
+                        pc = dispatch;
+                        jumped = true;
+                    }
+                }
+                _ => {}
+            }
+            if !jumped {
+                pc = registers[30];
+            }
+            continue;
+        }
         if pc == THREAD_EXIT_RETURN {
             let exit_val = registers[0];
             let finished_handle = threads[current_tid].handle;
@@ -2044,8 +3566,48 @@ fn execute_with_limit(
                     heap.free(block)?;
                     0
                 }
+                BlockHelperResult::DispatchAsync { block, deadline } => {
+                    dispatch_queue.push((deadline, block));
+                    if deadline <= guest_time_ns
+                        && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
+                    {
+                        threads[0].state = ThreadState::Runnable;
+                    }
+                    0
+                }
             };
             pc = return_pc;
+            continue;
+        }
+        if pc == DISPATCH_BLOCK_RETURN {
+            let block = dispatch_active
+                .pop()
+                .ok_or("Unexpected dispatch block completion.")?;
+            if let Some(count) = block_references.get_mut(&block) {
+                *count -= 1;
+                if *count == 0 {
+                    block_references.remove(&block);
+                    let memory = |address| {
+                        guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                    };
+                    let bytes = memory(block).ok_or("Unmapped dispatched guest block.")?;
+                    if u32_at(bytes, 8)? & BLOCK_HAS_COPY_DISPOSE != 0 {
+                        let descriptor = memory(u64_at(bytes, 24)?)
+                            .ok_or("Unmapped guest block descriptor.")?;
+                        let helper = u64_at(descriptor, 24)?;
+                        block_helpers
+                            .entry(current_tid)
+                            .or_default()
+                            .push((MAIN_EVENT_LOOP_RETURN, BlockHelperResult::Dispose(block)));
+                        registers[0] = block;
+                        registers[30] = BLOCK_HELPER_RETURN;
+                        pc = helper;
+                        continue;
+                    }
+                    heap.free(block)?;
+                }
+            }
+            pc = MAIN_EVENT_LOOP_RETURN;
             continue;
         }
         if pc == CF_ARRAY_CALLBACK_RETURN {
@@ -2324,15 +3886,220 @@ fn execute_with_limit(
                 }
             }
             if pc == ROOT_VIEW_LIFECYCLE_RETURN {
-                return Err("Storyboard view lifecycle finished. The application event loop is not connected yet.".into());
+                pc = MAIN_EVENT_LOOP_RETURN;
+            } else {
+                continue;
+            }
+        }
+        if pc == MAIN_EVENT_LOOP_RETURN {
+            let rl = if let Some(rl) = threads[current_tid].run_loop {
+                rl
+            } else {
+                let rl = foundation.alloc(SyntheticObjectKind::RunLoop, true)?;
+                threads[current_tid].run_loop = Some(rl);
+                sync.run_loops.insert(rl, RunLoopRecord::new());
+                rl
+            };
+            let next_timer = next_run_loop_timer(&sync, &foundation, rl);
+            let next_dl = next_display_link_tick(&foundation, rl);
+            let rec = sync.run_loops.entry(rl).or_insert_with(RunLoopRecord::new);
+            if rec.stopped {
+                rec.stopped = false;
+                return Ok(0);
+            } else if let Some(idx) = dispatch_queue
+                .iter()
+                .position(|&(deadline, _)| deadline <= guest_time_ns)
+            {
+                let (_, block) = dispatch_queue.remove(idx);
+                let invoke = guest_bytes_at(
+                    block,
+                    readable_regions(&text, &threads, &heap, &data),
+                )
+                .ok_or_else(|| "Unmapped dispatched guest block.".to_owned())
+                .and_then(|bytes| u64_at(bytes, 16))?;
+                dispatch_active.push(block);
+                registers[0] = block;
+                registers[30] = DISPATCH_BLOCK_RETURN;
+                pc = invoke;
+            } else if let Some((fire_date, timer)) = next_timer
+                && fire_date <= guest_time_ns
+            {
+                let Some(SyntheticObjectKind::RunLoopTimer {
+                    callout,
+                    info,
+                    deadline,
+                    interval,
+                    valid,
+                }) = foundation
+                    .objects
+                    .get_mut(&timer)
+                    .map(|object| &mut object.kind)
+                else {
+                    unreachable!();
+                };
+                if let Some(interval) = *interval {
+                    let remainder = (guest_time_ns - fire_date) % interval;
+                    *deadline = guest_time_ns.checked_add(interval - remainder);
+                } else {
+                    *valid = false;
+                    *deadline = None;
+                }
+                registers[0] = timer;
+                registers[1] = *info;
+                registers[30] = MAIN_EVENT_LOOP_RETURN;
+                pc = *callout;
+            } else if let Some((tick_time, display)) = next_dl
+                && tick_time <= guest_time_ns
+            {
+                let Some(SyntheticObjectKind::DisplayLink {
+                    target,
+                    selector,
+                    timestamp_ns,
+                    ..
+                }) = foundation
+                    .objects
+                    .get_mut(&display)
+                    .map(|object| &mut object.kind)
+                else {
+                    unreachable!();
+                };
+                let (target, selector) = (*target, *selector);
+                *timestamp_ns = guest_time_ns.max(1);
+                if trace_flutter && trace_budget > 0 {
+                    trace_budget -= 1;
+                    eprintln!(
+                        "[ycode-trace] DisplayLink tick target={target:#x} t={guest_time_ns}"
+                    );
+                }
+                let dispatch = imports
+                    .iter()
+                    .find_map(|(&address, name)| (name == "_objc_msgSend").then_some(address))
+                    .ok_or("CADisplayLink callback cannot find Objective-C dispatch.")?;
+                registers[0] = target;
+                registers[1] = selector;
+                registers[2] = display;
+                registers[30] = MAIN_EVENT_LOOP_RETURN;
+                pc = dispatch;
+            } else if let Some(touch_event) = (rendered_frame_count >= 1)
+                .then(|| {
+                    interactive
+                        .as_deref_mut()
+                        .and_then(|io| io.pending_taps.pop_front())
+                })
+                .flatten()
+                && let Some(vc_address) = root_view_controller
+                && let Some(&(vc_class, _)) = objects.live.get(&vc_address)
+            {
+                let (selector_name, phase, x, y): (&[u8], i64, f64, f64) = match touch_event {
+                    TouchEvent::Began { x, y } => (b"touchesBegan:withEvent:", 0, x, y),
+                    TouchEvent::Moved { x, y } => (b"touchesMoved:withEvent:", 1, x, y),
+                    TouchEvent::Ended { x, y } => (b"touchesEnded:withEvent:", 3, x, y),
+                    TouchEvent::Cancelled { x, y } => (b"touchesCancelled:withEvent:", 4, x, y),
+                };
+                if phase != 0 {
+                    // Ensure a realistic ~20ms separation between touch down and up/move.
+                    guest_time_ns = guest_time_ns.saturating_add(20_000_000);
+                }
+                let timestamp_s = guest_time_ns as f64 / 1_000_000_000.0;
+                let touch_obj = if phase == 0 || active_touch.is_none() {
+                    let obj = foundation.alloc(
+                        SyntheticObjectKind::Touch {
+                            x,
+                            y,
+                            phase,
+                            timestamp_s,
+                        },
+                        false,
+                    )?;
+                    active_touch = Some(obj);
+                    obj
+                } else {
+                    let obj = active_touch.unwrap();
+                    if let Some(SyntheticObjectKind::Touch {
+                        x: tx,
+                        y: ty,
+                        phase: tp,
+                        timestamp_s: ts,
+                    }) = foundation.objects.get_mut(&obj).map(|o| &mut o.kind)
+                    {
+                        *tx = x;
+                        *ty = y;
+                        *tp = phase;
+                        *ts = timestamp_s;
+                    }
+                    if phase == 3 || phase == 4 {
+                        active_touch = None;
+                    }
+                    obj
+                };
+                let touches_set = foundation.alloc(
+                    SyntheticObjectKind::MutableSet {
+                        items: vec![touch_obj],
+                    },
+                    false,
+                )?;
+                let event_obj =
+                    foundation.alloc(SyntheticObjectKind::Event { timestamp_s }, false)?;
+                let memory = |address| {
+                    guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                };
+                let mut found_method = None;
+                let mut class = vc_class;
+                for _ in 0..256 {
+                    let Some(record) = classes.get(&class) else {
+                        break;
+                    };
+                    if let Some(found) = guest_class_method(record, selector_name, memory)? {
+                        found_method = Some(found);
+                        break;
+                    }
+                    let slot = class
+                        .checked_add(8)
+                        .ok_or("Objective-C superclass address overflow.")?;
+                    class = if let Some(symbol) = pointer_imports.get(&slot) {
+                        let Some(parent) =
+                            bound_export(slot, symbol, &binding_libraries, &libraries)?
+                        else {
+                            break;
+                        };
+                        parent
+                    } else {
+                        u64_at(
+                            memory(slot).ok_or("Unmapped Objective-C superclass field.")?,
+                            0,
+                        )?
+                    };
+                }
+                if let Some((selector, method)) = found_method {
+                    registers[0] = vc_address;
+                    registers[1] = selector;
+                    registers[2] = touches_set;
+                    registers[3] = event_obj;
+                    registers[30] = MAIN_EVENT_LOOP_RETURN;
+                    pc = method;
+                }
+            } else if rec.pending_wake {
+                rec.pending_wake = false;
+                yield_to_next_thread!();
+            } else {
+                threads[current_tid].state = ThreadState::BlockedOnRunLoop {
+                    run_loop: rl,
+                    return_pc: MAIN_EVENT_LOOP_RETURN,
+                };
+                yield_to_next_thread!();
             }
             continue;
         }
-        let import = imports.get(&pc).or_else(|| {
-            pointer_imports
-                .get(&pc)
-                .filter(|name| is_callable_pointer(name))
-        });
+        }
+        let import = if import_bloom.may_contain(pc) {
+            imports.get(&pc).or_else(|| {
+                pointer_imports
+                    .get(&pc)
+                    .filter(|name| is_callable_pointer(name))
+            })
+        } else {
+            None
+        };
         if let Some(name) = import {
             let guest_string = |address| {
                 read_guest_string(address, readable_regions(&text, &threads, &heap, &data))
@@ -2352,6 +4119,18 @@ fn execute_with_limit(
             registers[0] = match name.as_str() {
                 "_setjmp" | "__setjmp" => {
                     let buffer = registers[0];
+                    if jump_buffers.len() >= 4096
+                        && !jump_buffers.contains_key(&(current_tid, buffer))
+                    {
+                        jump_buffers.retain(|&(tid, _), saved| {
+                            let active_sp = if tid == current_tid {
+                                sp
+                            } else {
+                                threads[tid].sp
+                            };
+                            saved.sp >= active_sp
+                        });
+                    }
                     if jump_buffers.len() >= 4096
                         && !jump_buffers.contains_key(&(current_tid, buffer))
                     {
@@ -2419,9 +4198,10 @@ fn execute_with_limit(
                     continue;
                 }
                 "___isPlatformVersionAtLeast" => {
-                    let major = registers[0] as i32;
-                    let minor = registers[1] as i32;
-                    let subminor = registers[2] as i32;
+                    // Apple ABI: (uint32_t platform, uint32_t major, uint32_t minor, uint32_t subminor)
+                    let major = registers[1] as i32;
+                    let minor = registers[2] as i32;
+                    let subminor = registers[3] as i32;
                     u64::from((18, 5, 0) >= (major, minor, subminor))
                 }
                 "_syslog" => {
@@ -2430,6 +4210,9 @@ fn execute_with_limit(
                             guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
                         });
                         last_log = String::from_utf8_lossy(&msg).into_owned();
+                        if trace_flutter {
+                            eprintln!("[guest-syslog] {}", last_log.trim());
+                        }
                     }
                     0
                 }
@@ -2444,8 +4227,57 @@ fn execute_with_limit(
                         )
                     });
                 }
-                "_NSLog" | "_vsyslog" | "_printf" | "_fprintf" | "_vfprintf" | "_puts"
-                | "_fputs" | "_fflush" => 0,
+                "_printf" | "_fprintf" => {
+                    if trace_flutter {
+                        let fmt_addr = if name == "_printf" {
+                            registers[0]
+                        } else {
+                            registers[1]
+                        };
+                        if let Ok(fmt) = guest_string(fmt_addr) {
+                            let msg = format_c_printf(fmt, sp, |addr| {
+                                guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                            });
+                            eprint!("[guest-{name}] {}", String::from_utf8_lossy(&msg));
+                        }
+                    }
+                    0
+                }
+                "_vsyslog" | "_vfprintf" => {
+                    if trace_flutter
+                        && let Ok(fmt) = guest_string(registers[1])
+                    {
+                        let msg = format_c_printf(fmt, registers[2], |addr| {
+                            guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                        });
+                        eprintln!("[guest-{name}] {}", String::from_utf8_lossy(&msg).trim());
+                    }
+                    0
+                }
+                "_NSLog" => {
+                    if trace_flutter
+                        && let Ok(fmt) = read_nsstring(
+                            registers[0],
+                            &object_strings,
+                            &pointer_imports,
+                            |addr| {
+                                guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                            },
+                        )
+                    {
+                        eprintln!("[guest-NSLog] {}", String::from_utf8_lossy(&fmt));
+                    }
+                    0
+                }
+                "_puts" | "_fputs" => {
+                    if trace_flutter
+                        && let Ok(text_bytes) = guest_string(registers[0])
+                    {
+                        eprintln!("[guest-{name}] {}", String::from_utf8_lossy(text_bytes));
+                    }
+                    0
+                }
+                "_fflush" => 0,
                 "_UIAccessibilityDarkerSystemColorsEnabled"
                 | "_UIAccessibilityIsBoldTextEnabled"
                 | "_UIAccessibilityIsInvertColorsEnabled"
@@ -2635,8 +4467,14 @@ fn execute_with_limit(
                             &mut imports,
                             &mut pointer_imports,
                             &mut classes,
+                            &mut synthetic_categories,
                             &mut binding_libraries,
+                            &mut flutter_hooks,
                         )?;
+                        let (new_call_bloom, new_ptr_bloom) =
+                            PageBloom::rebuild_imports(&imports, &pointer_imports);
+                        import_bloom = new_call_bloom;
+                        pointer_import_bloom = new_ptr_bloom;
                         let lib_base = libraries
                             .iter()
                             .find(|lib| lib.path == requested_path)
@@ -2694,7 +4532,14 @@ fn execute_with_limit(
                             guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
                         };
                         let bytes = memory(block).ok_or("Unmapped guest block.")?;
-                        let isa = u64_at(bytes, 0)?;
+                        let isa = if pointer_imports
+                            .get(&block)
+                            .is_some_and(|s| s == "__NSConcreteGlobalBlock")
+                        {
+                            synthetic_globals["__NSConcreteGlobalBlock"]
+                        } else {
+                            u64_at(bytes, 0)?
+                        };
                         if isa == synthetic_globals["__NSConcreteGlobalBlock"] {
                             block
                         } else {
@@ -2754,13 +4599,145 @@ fn execute_with_limit(
                     }
                     copy_address
                 }
-                "__Block_object_assign" if registers[2] as u32 != 3 => {
+                "__Block_object_assign"
+                    if (registers[2] as u32) & 0x80 != 0 =>
+                {
+                    // BLOCK_BYREF_CALLER: ownership transfer without extra retain/copy.
+                    store_block_capture(
+                        registers[0],
+                        registers[1],
+                        &mut threads,
+                        &mut heap,
+                        &mut data,
+                    )?;
+                    0
+                }
+                "__Block_object_dispose"
+                    if (registers[1] as u32) & 0x80 != 0 =>
+                {
+                    // BLOCK_BYREF_CALLER: ARC emits explicit releases; MRC byrefs are unretained.
+                    0
+                }
+                "__Block_object_assign"
+                    if matches!((registers[2] as u32) & 0x6f, 8) =>
+                {
+                    // BLOCK_FIELD_IS_BYREF (__block variable promotion from stack to heap).
+                    let destination = registers[0];
+                    let src = registers[1];
+                    let copy_address = if src == 0 {
+                        0
+                    } else {
+                        let memory = |address| {
+                            guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                        };
+                        let bytes = memory(src).ok_or("Unmapped guest __block byref struct.")?;
+                        let forwarding = u64_at(bytes, 8)?;
+                        if let Some(count) = block_references.get_mut(&forwarding) {
+                            *count = count
+                                .checked_add(1)
+                                .ok_or("Guest __block reference count overflow.")?;
+                            forwarding
+                        } else {
+                            let byref_flags = u32_at(bytes, 16)?;
+                            let size = usize::try_from(u32_at(bytes, 20)?)
+                                .map_err(|_| "Guest __block size overflow.")?;
+                            let helper = if byref_flags & BLOCK_HAS_COPY_DISPOSE != 0 {
+                                Some(u64_at(bytes, 24)?)
+                            } else {
+                                None
+                            };
+                            let mut copy = bytes
+                                .get(..size)
+                                .filter(|b| b.len() >= 24)
+                                .ok_or("Invalid guest __block size.")?
+                                .to_vec();
+                            let address = heap.alloc(size, 16, false)?;
+                            copy[8..16].copy_from_slice(&address.to_le_bytes());
+                            copy[16..20]
+                                .copy_from_slice(&(byref_flags | BLOCK_NEEDS_FREE).to_le_bytes());
+                            let offset = (address - heap.base()) as usize;
+                            heap.bytes_mut()[offset..offset + size].copy_from_slice(&copy);
+                            writable_slice(src + 8, 8, &mut threads, &mut heap, &mut data)
+                                .ok_or("Unwritable guest stack __block forwarding pointer.")?
+                                .copy_from_slice(&address.to_le_bytes());
+                            // Refcount 2: one for the stack owner, one for the heap block capture.
+                            block_references.insert(address, 2);
+                            if let Some(helper) = helper {
+                                block_helpers.entry(current_tid).or_default().push((
+                                    registers[30],
+                                    BlockHelperResult::Copy {
+                                        block: address,
+                                        destination: Some(destination),
+                                    },
+                                ));
+                                registers[0] = address;
+                                registers[1] = src;
+                                registers[30] = BLOCK_HELPER_RETURN;
+                                pc = helper;
+                                continue;
+                            }
+                            address
+                        }
+                    };
+                    store_block_capture(
+                        destination,
+                        copy_address,
+                        &mut threads,
+                        &mut heap,
+                        &mut data,
+                    )?;
+                    0
+                }
+                "__Block_object_dispose"
+                    if matches!((registers[1] as u32) & 0x6f, 8) =>
+                {
+                    let src = registers[0];
+                    if src != 0 {
+                        let memory = |address| {
+                            guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                        };
+                        let bytes = memory(src).ok_or("Unmapped guest __block byref struct.")?;
+                        let forwarding = u64_at(bytes, 8)?;
+                        if let Some(count) = block_references.get_mut(&forwarding) {
+                            *count -= 1;
+                            if *count == 0 {
+                                block_references.remove(&forwarding);
+                                let fbytes = memory(forwarding)
+                                    .ok_or("Unmapped guest heap __block byref struct.")?;
+                                let byref_flags = u32_at(fbytes, 16)?;
+                                if byref_flags & BLOCK_HAS_COPY_DISPOSE != 0 {
+                                    let helper = u64_at(fbytes, 32)?;
+                                    block_helpers.entry(current_tid).or_default().push((
+                                        registers[30],
+                                        BlockHelperResult::Dispose(forwarding),
+                                    ));
+                                    registers[0] = forwarding;
+                                    registers[30] = BLOCK_HELPER_RETURN;
+                                    pc = helper;
+                                    continue;
+                                }
+                                heap.free(forwarding)?;
+                            }
+                        } else {
+                            // Stack-only __block variable that was never promoted to the heap.
+                            let byref_flags = u32_at(bytes, 16)?;
+                            if byref_flags & BLOCK_HAS_COPY_DISPOSE != 0 {
+                                let helper = u64_at(bytes, 32)?;
+                                registers[0] = src;
+                                pc = helper;
+                                continue;
+                            }
+                        }
+                    }
+                    0
+                }
+                "__Block_object_assign" if (registers[2] as u32) & 0x7f != 3 => {
                     return Err(format!(
                         "Unsupported guest block capture flags {:#x}.",
                         registers[2] as u32
                     ));
                 }
-                "__Block_object_dispose" if !matches!(registers[1] as u32, 3 | 7) => {
+                "__Block_object_dispose" if !matches!((registers[1] as u32) & 0x7f, 3 | 7) => {
                     return Err(format!(
                         "Unsupported guest block dispose flags {:#x}.",
                         registers[1] as u32
@@ -2860,6 +4837,9 @@ fn execute_with_limit(
                         && !is_cfstring(value, &pointer_imports)
                         && !classes.contains_key(&value)
                         && SyntheticClass::from_address(value, GUEST_SYNTHETIC_CLASS_BASE).is_none()
+                        && !pointer_imports
+                            .get(&value)
+                            .is_some_and(|s| s == "__NSConcreteGlobalBlock")
                         && !guest_bytes_at(value, readable_regions(&text, &threads, &heap, &data))
                             .and_then(|bytes| u64_at(bytes, 0).ok())
                             .is_some_and(|isa| {
@@ -3077,6 +5057,27 @@ fn execute_with_limit(
                                 },
                                 false,
                             )?,
+                            SyntheticClass::UiGestureRecognizer => {
+                                foundation.alloc(SyntheticObjectKind::GestureRecognizer, false)?
+                            }
+                            SyntheticClass::NsOperationQueue => {
+                                foundation.alloc(SyntheticObjectKind::OperationQueue, false)?
+                            }
+                            SyntheticClass::NsData => {
+                                allocate_foundation_data(&[], &mut foundation, &mut heap)?
+                            }
+                            SyntheticClass::NsString => {
+                                intern_nsstring(b"", &mut object_strings, &mut data)?
+                            }
+                            SyntheticClass::NsUrl => {
+                                foundation.alloc(
+                                    SyntheticObjectKind::Url { path: Vec::new() },
+                                    false,
+                                )?
+                            }
+                            SyntheticClass::NsNetService => {
+                                foundation.alloc(SyntheticObjectKind::PlainObject, false)?
+                            }
                             _ => {
                                 return Err(format!(
                                     "Unsupported _objc_alloc on synthetic class {synth:?}."
@@ -3299,11 +5300,11 @@ fn execute_with_limit(
                                     let joined = if let Some(SyntheticObjectKind::Url { path }) =
                                         foundation.objects.get(&registers[3]).map(|o| &o.kind)
                                     {
-                                        Path::new(String::from_utf8_lossy(path).as_ref())
-                                            .join(rel_str.as_ref())
-                                            .to_string_lossy()
-                                            .into_owned()
-                                            .into_bytes()
+                                        simulator_darwin::join_guest_posix_path(
+                                            String::from_utf8_lossy(path).as_ref(),
+                                            rel_str.as_ref(),
+                                        )
+                                        .into_bytes()
                                     } else {
                                         rel
                                     };
@@ -3378,11 +5379,15 @@ fn execute_with_limit(
                                                 )
                                             },
                                         )?;
-                                        let requested = PathBuf::from(
-                                            String::from_utf8_lossy(&raw).into_owned(),
-                                        );
-                                        if let (Some(root), Ok(canon)) =
-                                            (&app_bundle_dir, fs::canonicalize(&requested))
+                                        let raw_str = String::from_utf8_lossy(&raw);
+                                        if let Some(root) = &app_bundle_dir
+                                            && let Ok(canon) = fs::canonicalize(
+                                                simulator_darwin::resolve_guest_bundle_path(
+                                                    root,
+                                                    root,
+                                                    raw_str.as_ref(),
+                                                ),
+                                            )
                                             && canon.starts_with(root)
                                             && canon.is_dir()
                                         {
@@ -3411,11 +5416,15 @@ fn execute_with_limit(
                                         _ => None,
                                     };
                                     if let Some(raw) = path_bytes {
-                                        let requested = PathBuf::from(
-                                            String::from_utf8_lossy(&raw).into_owned(),
-                                        );
-                                        if let (Some(root), Ok(canon)) =
-                                            (&app_bundle_dir, fs::canonicalize(&requested))
+                                        let raw_str = String::from_utf8_lossy(&raw);
+                                        if let Some(root) = &app_bundle_dir
+                                            && let Ok(canon) = fs::canonicalize(
+                                                simulator_darwin::resolve_guest_bundle_path(
+                                                    root,
+                                                    root,
+                                                    raw_str.as_ref(),
+                                                ),
+                                            )
                                             && canon.starts_with(root)
                                             && canon.is_dir()
                                         {
@@ -3567,7 +5576,69 @@ fn execute_with_limit(
                                             )
                                         },
                                     )?;
+                                    if registers[4] != 0
+                                        && let Some(slot) = writable_slice(
+                                            registers[4],
+                                            8,
+                                            &mut threads,
+                                            &mut heap,
+                                            &mut data,
+                                        )
+                                    {
+                                        slot.copy_from_slice(&0_u64.to_le_bytes());
+                                    }
                                     allocate_foundation_data(&bytes, &mut foundation, &mut heap)?
+                                }
+                                (
+                                    SyntheticClass::NsJsonSerialization,
+                                    b"JSONObjectWithData:options:error:",
+                                ) => {
+                                    let data_obj = registers[2];
+                                    let options = registers[3];
+                                    let err_out = registers[4];
+                                    if err_out != 0
+                                        && let Some(slot) = writable_slice(
+                                            err_out,
+                                            8,
+                                            &mut threads,
+                                            &mut heap,
+                                            &mut data,
+                                        )
+                                    {
+                                        slot.copy_from_slice(&0_u64.to_le_bytes());
+                                    }
+                                    let bytes = match foundation
+                                        .objects
+                                        .get(&data_obj)
+                                        .map(|o| &o.kind)
+                                    {
+                                        Some(SyntheticObjectKind::Data { address, length }) => {
+                                            let off = (*address - heap.base()) as usize;
+                                            heap.bytes()[off..off + *length].to_vec()
+                                        }
+                                        _ => {
+                                            return Err(
+                                                "JSONObjectWithData: received non-NSData input."
+                                                    .into(),
+                                            );
+                                        }
+                                    };
+                                    simulator_json::decode(
+                                        &mut foundation,
+                                        &bytes,
+                                        options,
+                                        |s| intern_nsstring(s, &mut object_strings, &mut data),
+                                    )?
+                                }
+                                (SyntheticClass::NsJsonSerialization, b"isValidJSONObject:") => {
+                                    u64::from(matches!(
+                                        foundation.objects.get(&registers[2]).map(|o| &o.kind),
+                                        Some(
+                                            SyntheticObjectKind::Array { .. }
+                                                | SyntheticObjectKind::Dictionary { .. }
+                                                | SyntheticObjectKind::MutableDictionary { .. }
+                                        )
+                                    ))
                                 }
                                 (SyntheticClass::NsAssertionHandler, b"currentHandler") => {
                                     foundation.alloc(SyntheticObjectKind::AssertionHandler, true)?
@@ -3718,6 +5789,119 @@ fn execute_with_limit(
                                         |s| &mut s.shared_application,
                                         SyntheticObjectKind::Application,
                                     )?,
+                                (
+                                    SyntheticClass::NsOperationQueue,
+                                    b"mainQueue" | b"currentQueue",
+                                ) => foundation.singleton(
+                                    |s| &mut s.main_operation_queue,
+                                    SyntheticObjectKind::OperationQueue,
+                                )?,
+                                (SyntheticClass::UiDevice, b"currentDevice") => foundation
+                                    .singleton(
+                                        |s| &mut s.current_device,
+                                        SyntheticObjectKind::Device,
+                                    )?,
+                                (
+                                    SyntheticClass::NsDateFormatter,
+                                    b"dateFormatFromTemplate:options:locale:",
+                                ) => intern_nsstring(b"h:mm a", &mut object_strings, &mut data)?,
+                                (SyntheticClass::UiTraitCollection, b"currentTraitCollection") => {
+                                    foundation.singleton(
+                                        |s| &mut s.trait_collection,
+                                        SyntheticObjectKind::TraitCollection,
+                                    )?
+                                }
+                                (SyntheticClass::NsData, b"data" | b"dataWithCapacity:") => {
+                                    allocate_foundation_data(&[], &mut foundation, &mut heap)?
+                                }
+                                (
+                                    SyntheticClass::NsData,
+                                    b"dataWithBytes:length:"
+                                    | b"dataWithBytesNoCopy:length:"
+                                    | b"dataWithBytesNoCopy:length:freeWhenDone:",
+                                ) => {
+                                    let src = registers[2];
+                                    let len = usize::try_from(registers[3])
+                                        .ok()
+                                        .filter(|&n| n <= 32 * 1024 * 1024)
+                                        .ok_or("NSData length exceeds budget.")?;
+                                    let bytes = if len == 0 {
+                                        Vec::new()
+                                    } else {
+                                        guest_bytes_at(
+                                            src,
+                                            readable_regions(&text, &threads, &heap, &data),
+                                        )
+                                        .and_then(|b| b.get(..len))
+                                        .ok_or("Unmapped NSData source bytes.")?
+                                        .to_vec()
+                                    };
+                                    let obj = allocate_foundation_data(
+                                        &bytes,
+                                        &mut foundation,
+                                        &mut heap,
+                                    )?;
+                                    let free_when_done = match selector.as_slice() {
+                                        b"dataWithBytesNoCopy:length:" => true,
+                                        b"dataWithBytesNoCopy:length:freeWhenDone:" => {
+                                            registers[4] != 0
+                                        }
+                                        _ => false,
+                                    };
+                                    if free_when_done && src != 0 && heap.size(src) > 0 {
+                                        heap.free(src)?;
+                                    }
+                                    obj
+                                }
+                                (SyntheticClass::NsNetService, b"dataFromTXTRecordDictionary:") => {
+                                    allocate_foundation_data(&[], &mut foundation, &mut heap)?
+                                }
+                                (
+                                    SyntheticClass::CtFont,
+                                    b"systemFontOfSize:"
+                                    | b"boldSystemFontOfSize:"
+                                    | b"italicSystemFontOfSize:"
+                                    | b"systemFontOfSize:weight:"
+                                    | b"monospacedSystemFontOfSize:weight:",
+                                ) => {
+                                    let size = f64::from_le_bytes(
+                                        vectors[0][..8].try_into().unwrap(),
+                                    );
+                                    let catalog =
+                                        fonts.get_or_insert_with(crate::simulator_fonts::discover);
+                                    if catalog.is_empty() {
+                                        return Err(
+                                            "The CoreText font catalog contains no system fallback font."
+                                                .into(),
+                                        );
+                                    }
+                                    foundation.alloc(
+                                        SyntheticObjectKind::Font {
+                                            index: 0,
+                                            size: if size.is_finite() && size > 0.0 {
+                                                size
+                                            } else {
+                                                14.0
+                                            },
+                                            variations: BTreeMap::new(),
+                                        },
+                                        false,
+                                    )?
+                                }
+                                (SyntheticClass::NsData, b"dataWithData:") => {
+                                    let bytes = match foundation
+                                        .objects
+                                        .get(&registers[2])
+                                        .map(|o| &o.kind)
+                                    {
+                                        Some(SyntheticObjectKind::Data { address, length }) => {
+                                            let off = (*address - heap.base()) as usize;
+                                            heap.bytes()[off..off + *length].to_vec()
+                                        }
+                                        _ => Vec::new(),
+                                    };
+                                    allocate_foundation_data(&bytes, &mut foundation, &mut heap)?
+                                }
                                 _ => {
                                     return Err(format!(
                                         "Unimplemented synthetic class method +[{synth_class:?} {}].",
@@ -3745,6 +5929,18 @@ fn execute_with_limit(
                                     )
                                 }
                                 (SyntheticObjectKind::DisplayLink { preferred_fps, .. }, b"preferredFramesPerSecond") => preferred_fps,
+                                (SyntheticObjectKind::DisplayLink { .. }, b"setPreferredFrameRateRange:") => {
+                                    let max_fps = f32::from_le_bytes(vectors[1][..4].try_into().unwrap());
+                                    let pref_fps = f32::from_le_bytes(vectors[2][..4].try_into().unwrap());
+                                    let chosen = if pref_fps > 0.0 { pref_fps } else { max_fps };
+                                    if chosen.is_finite() && chosen > 0.0
+                                        && let Some(object) = foundation.objects.get_mut(&receiver)
+                                        && let SyntheticObjectKind::DisplayLink { preferred_fps, .. } = &mut object.kind
+                                    {
+                                        *preferred_fps = chosen.round() as u64;
+                                    }
+                                    0
+                                }
                                 (SyntheticObjectKind::DisplayLink { .. }, b"setPreferredFramesPerSecond:") => {
                                     if let Some(object) = foundation.objects.get_mut(&receiver)
                                         && let SyntheticObjectKind::DisplayLink { preferred_fps, .. } = &mut object.kind
@@ -3777,7 +5973,13 @@ fn execute_with_limit(
                                             b"addToRunLoop:forMode:" if !*invalidated => *run_loop = Some(registers[2]),
                                             b"removeFromRunLoop:forMode:" if *run_loop == Some(registers[2]) => *run_loop = None,
                                             b"invalidate" => { *run_loop = None; *invalidated = true; }
-                                            b"setPaused:" => *paused = registers[2] != 0,
+                                            b"setPaused:" => {
+                                                *paused = registers[2] != 0;
+                                                if trace_flutter && trace_budget > 0 {
+                                                    trace_budget -= 1;
+                                                    eprintln!("[ycode-trace] CADisplayLink setPaused:{} rl={:?}", *paused, *run_loop);
+                                                }
+                                            }
                                             _ => {}
                                         }
                                     }
@@ -3803,7 +6005,11 @@ fn execute_with_limit(
                                         let in_bundle = if !in_virtual
                                             && let Some(root) = &app_bundle_dir
                                             && let Ok(canon) = fs::canonicalize(
-                                                String::from_utf8_lossy(&path).as_ref(),
+                                                simulator_darwin::resolve_guest_bundle_path(
+                                                    root,
+                                                    root,
+                                                    String::from_utf8_lossy(&path).as_ref(),
+                                                ),
                                             )
                                         {
                                             canon.starts_with(root)
@@ -3817,19 +6023,25 @@ fn execute_with_limit(
                                     SyntheticObjectKind::FileManager,
                                     b"enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:",
                                 ) => {
-                                    let dir_path = match foundation
+                                    let dir_str = match foundation
                                         .objects
                                         .get(&registers[2])
                                         .map(|o| &o.kind)
                                     {
-                                        Some(SyntheticObjectKind::Url { path }) => Some(
-                                            PathBuf::from(String::from_utf8_lossy(path).into_owned()),
-                                        ),
+                                        Some(SyntheticObjectKind::Url { path }) => {
+                                            Some(String::from_utf8_lossy(path).into_owned())
+                                        }
                                         _ => None,
                                     };
                                     let mut items = Vec::new();
-                                    if let (Some(root), Some(dir)) = (&app_bundle_dir, dir_path)
-                                        && let Ok(canon) = fs::canonicalize(&dir)
+                                    if let (Some(root), Some(dir)) = (&app_bundle_dir, dir_str)
+                                        && let Ok(canon) = fs::canonicalize(
+                                            simulator_darwin::resolve_guest_bundle_path(
+                                                root,
+                                                root,
+                                                &dir,
+                                            ),
+                                        )
                                         && canon.starts_with(root)
                                         && let Ok(entries) = fs::read_dir(&canon)
                                     {
@@ -3841,10 +6053,10 @@ fn execute_with_limit(
                                         for entry_path in paths {
                                             let url = foundation.alloc(
                                                 SyntheticObjectKind::Url {
-                                                    path: entry_path
-                                                        .to_string_lossy()
-                                                        .into_owned()
-                                                        .into_bytes(),
+                                                    path: simulator_darwin::path_to_guest_posix(
+                                                        &entry_path,
+                                                    )
+                                                    .into_bytes(),
                                                 },
                                                 false,
                                             )?;
@@ -3872,13 +6084,96 @@ fn execute_with_limit(
                                     1
                                 }
                                 (
+                                    SyntheticObjectKind::Url { .. },
+                                    b"initWithString:"
+                                    | b"initFileURLWithPath:"
+                                    | b"initFileURLWithPath:isDirectory:",
+                                ) => {
+                                    if registers[2] == 0 {
+                                        0
+                                    } else {
+                                        let text_bytes = read_nsstring(
+                                            registers[2],
+                                            &object_strings,
+                                            &pointer_imports,
+                                            |addr| {
+                                                guest_bytes_at(
+                                                    addr,
+                                                    readable_regions(&text, &threads, &heap, &data),
+                                                )
+                                            },
+                                        )?;
+                                        if let Some(SyntheticObjectKind::Url { path }) = foundation
+                                            .objects
+                                            .get_mut(&receiver)
+                                            .map(|o| &mut o.kind)
+                                        {
+                                            *path = text_bytes;
+                                        }
+                                        receiver
+                                    }
+                                }
+                                (SyntheticObjectKind::Url { path }, b"scheme") => {
+                                    let s = String::from_utf8_lossy(&path);
+                                    let scheme = s
+                                        .split_once("://")
+                                        .map(|(lhs, _)| lhs)
+                                        .unwrap_or("file");
+                                    intern_nsstring(
+                                        scheme.as_bytes(),
+                                        &mut object_strings,
+                                        &mut data,
+                                    )?
+                                }
+                                (SyntheticObjectKind::Url { path }, b"host") => {
+                                    let s = String::from_utf8_lossy(&path);
+                                    if let Some((_, rest)) = s.split_once("://") {
+                                        let authority = rest.split('/').next().unwrap_or("");
+                                        let host = authority
+                                            .split(':')
+                                            .next()
+                                            .unwrap_or("");
+                                        intern_nsstring(
+                                            host.as_bytes(),
+                                            &mut object_strings,
+                                            &mut data,
+                                        )?
+                                    } else {
+                                        0
+                                    }
+                                }
+                                (SyntheticObjectKind::Url { path }, b"port") => {
+                                    let s = String::from_utf8_lossy(&path);
+                                    let port = s
+                                        .split_once("://")
+                                        .and_then(|(_, rest)| rest.split('/').next())
+                                        .and_then(|auth| auth.split_once(':'))
+                                        .and_then(|(_, p)| p.parse::<i64>().ok());
+                                    if let Some(p) = port {
+                                        foundation.alloc(
+                                            SyntheticObjectKind::NumberInt(p),
+                                            false,
+                                        )?
+                                    } else {
+                                        0
+                                    }
+                                }
+                                (SyntheticObjectKind::Url { path }, b"fileSystemRepresentation") => {
+                                    let str_obj = intern_nsstring(&path, &mut object_strings, &mut data)?;
+                                    str_obj + simulator_strings::UTF8_BIAS
+                                }
+                                (
                                     SyntheticObjectKind::Url { path },
                                     b"checkResourceIsReachableAndReturnError:",
                                 ) => {
                                     let exists = foundation.virtual_files.contains(&path)
                                         || app_bundle_dir.as_ref().is_some_and(|root| {
                                             fs::canonicalize(
-                                                String::from_utf8_lossy(&path).as_ref(),
+                                                simulator_darwin::resolve_guest_bundle_path(
+                                                    root,
+                                                    root,
+                                                    String::from_utf8_lossy(&path).as_ref(),
+                                                ),
                                             )
                                             .is_ok_and(|canon| canon.starts_with(root))
                                         });
@@ -3888,29 +6183,50 @@ fn execute_with_limit(
                                     SyntheticObjectKind::Url { .. },
                                     b"setResourceValue:forKey:error:",
                                 ) => 1,
-                                (SyntheticObjectKind::Url { path }, b"path" | b"absoluteString") => {
+                                (SyntheticObjectKind::Url { path }, b"absoluteString") => {
                                     intern_nsstring(&path, &mut object_strings, &mut data)?
+                                }
+                                (SyntheticObjectKind::Url { path }, b"path") => {
+                                    let s = String::from_utf8_lossy(&path);
+                                    let path_part = if let Some((_, rest)) = s.split_once("://") {
+                                        if let Some(slash) = rest.find('/') {
+                                            &rest[slash..]
+                                        } else {
+                                            ""
+                                        }
+                                    } else {
+                                        s.as_ref()
+                                    };
+                                    intern_nsstring(
+                                        path_part.as_bytes(),
+                                        &mut object_strings,
+                                        &mut data,
+                                    )?
                                 }
                                 (
                                     SyntheticObjectKind::Url { .. },
                                     b"standardizedURL" | b"URLByResolvingSymlinksInPath",
                                 ) => receiver,
                                 (SyntheticObjectKind::Url { path }, b"pathExtension") => {
-                                    let p = Path::new(std::str::from_utf8(&path).unwrap_or(""));
-                                    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                                    let s = std::str::from_utf8(&path).unwrap_or("");
+                                    let base = s.rsplit('/').next().unwrap_or(s);
+                                    let ext = base
+                                        .rsplit_once('.')
+                                        .filter(|(stem, _)| !stem.is_empty())
+                                        .map(|(_, ext)| ext)
+                                        .unwrap_or("");
                                     intern_nsstring(ext.as_bytes(), &mut object_strings, &mut data)?
                                 }
                                 (
                                     SyntheticObjectKind::Url { path },
                                     b"URLByDeletingLastPathComponent",
                                 ) => {
-                                    let p = Path::new(std::str::from_utf8(&path).unwrap_or(""));
-                                    let parent = p
-                                        .parent()
-                                        .and_then(Path::to_str)
-                                        .unwrap_or("/")
-                                        .as_bytes()
-                                        .to_vec();
+                                    let s = std::str::from_utf8(&path).unwrap_or("");
+                                    let trimmed = s.trim_end_matches('/');
+                                    let parent = match trimmed.rsplit_once('/') {
+                                        Some(("", _)) | None => b"/".to_vec(),
+                                        Some((head, _)) => head.as_bytes().to_vec(),
+                                    };
                                     foundation.alloc(
                                         SyntheticObjectKind::Url { path: parent },
                                         false,
@@ -3931,11 +6247,13 @@ fn execute_with_limit(
                                             )
                                         },
                                     )?;
-                                    let joined = Path::new(std::str::from_utf8(&path).unwrap_or(""))
-                                        .join(String::from_utf8_lossy(&comp).as_ref());
+                                    let joined = simulator_darwin::join_guest_posix_path(
+                                        std::str::from_utf8(&path).unwrap_or(""),
+                                        String::from_utf8_lossy(&comp).as_ref(),
+                                    );
                                     foundation.alloc(
                                         SyntheticObjectKind::Url {
-                                            path: joined.to_string_lossy().into_owned().into_bytes(),
+                                            path: joined.into_bytes(),
                                         },
                                         false,
                                     )?
@@ -3957,7 +6275,8 @@ fn execute_with_limit(
                                     if let Some(dir) = dir {
                                         foundation.alloc(
                                             SyntheticObjectKind::Url {
-                                                path: dir.to_string_lossy().into_owned().into_bytes(),
+                                                path: simulator_darwin::path_to_guest_posix(&dir)
+                                                    .into_bytes(),
                                             },
                                             false,
                                         )?
@@ -3970,8 +6289,9 @@ fn execute_with_limit(
                                     b"bundlePath" | b"resourcePath",
                                 ) => {
                                     if let Some(dir) = dir {
+                                        let posix = simulator_darwin::path_to_guest_posix(&dir);
                                         intern_nsstring(
-                                            dir.to_string_lossy().as_bytes(),
+                                            posix.as_bytes(),
                                             &mut object_strings,
                                             &mut data,
                                         )?
@@ -3986,11 +6306,10 @@ fn execute_with_limit(
                                     if let Some(dir) = dir {
                                         foundation.alloc(
                                             SyntheticObjectKind::Url {
-                                                path: dir
-                                                    .join("Frameworks")
-                                                    .to_string_lossy()
-                                                    .into_owned()
-                                                    .into_bytes(),
+                                                path: simulator_darwin::path_to_guest_posix(
+                                                    &dir.join("Frameworks"),
+                                                )
+                                                .into_bytes(),
                                             },
                                             false,
                                         )?
@@ -4005,9 +6324,10 @@ fn execute_with_limit(
                                             .and_then(|d| d.get("CFBundleExecutable"))
                                             .and_then(plist::Value::as_string),
                                     ) {
-                                        let full = dir.join(name);
+                                        let posix =
+                                            simulator_darwin::path_to_guest_posix(&dir.join(name));
                                         intern_nsstring(
-                                            full.to_string_lossy().as_bytes(),
+                                            posix.as_bytes(),
                                             &mut object_strings,
                                             &mut data,
                                         )?
@@ -4090,7 +6410,8 @@ fn execute_with_limit(
                                         candidates.into_iter().find(|p| p.exists())
                                     });
                                     if let Some(found) = found {
-                                        let bytes = found.to_string_lossy().into_owned().into_bytes();
+                                        let bytes =
+                                            simulator_darwin::path_to_guest_posix(&found).into_bytes();
                                         if as_url {
                                             foundation.alloc(
                                                 SyntheticObjectKind::Url { path: bytes },
@@ -4175,12 +6496,165 @@ fn execute_with_limit(
                                 (SyntheticObjectKind::ProcessInfo, b"physicalMemory") => {
                                     4 * 1024 * 1024 * 1024
                                 }
+                                (
+                                    SyntheticObjectKind::ProcessInfo,
+                                    b"isOperatingSystemAtLeastVersion:",
+                                ) => {
+                                    let bytes = guest_bytes_at(
+                                        registers[2],
+                                        readable_regions(&text, &threads, &heap, &data),
+                                    )
+                                    .ok_or("Unmapped NSOperatingSystemVersion argument.")?;
+                                    let major = u64_at(bytes, 0)? as i64;
+                                    let minor = u64_at(bytes, 8)? as i64;
+                                    let patch = u64_at(bytes, 16)? as i64;
+                                    u64::from((18_i64, 5_i64, 0_i64) >= (major, minor, patch))
+                                }
+                                (
+                                    SyntheticObjectKind::ProcessInfo,
+                                    b"processorCount" | b"activeProcessorCount",
+                                ) => 4,
+                                (SyntheticObjectKind::ProcessInfo, b"processName") => {
+                                    intern_nsstring(
+                                        argument.as_bytes(),
+                                        &mut object_strings,
+                                        &mut data,
+                                    )?
+                                }
                                 (SyntheticObjectKind::Application, b"applicationState") => 0,
                                 (SyntheticObjectKind::Application, b"statusBarOrientation") => 1,
                                 (
                                     SyntheticObjectKind::Application,
                                     b"userInterfaceLayoutDirection",
                                 ) => 0,
+                                (
+                                    SyntheticObjectKind::Application,
+                                    b"preferredContentSizeCategory",
+                                ) => intern_nsstring(
+                                    b"UICTContentSizeCategoryL",
+                                    &mut object_strings,
+                                    &mut data,
+                                )?,
+                                (SyntheticObjectKind::Application, b"isStatusBarHidden") => 0,
+                                (SyntheticObjectKind::Application, b"statusBarFrame") => {
+                                    return_rect(&mut vectors, [0; 4]);
+                                    0
+                                }
+                                (SyntheticObjectKind::Application, b"connectedScenes") => {
+                                    let scene = foundation.singleton(
+                                        |s| &mut s.window_scene,
+                                        SyntheticObjectKind::WindowScene,
+                                    )?;
+                                    foundation.alloc(
+                                        SyntheticObjectKind::MutableSet { items: vec![scene] },
+                                        false,
+                                    )?
+                                }
+                                (SyntheticObjectKind::Application, b"windows") => {
+                                    let win = foundation.singleton(
+                                        |s| &mut s.key_window,
+                                        SyntheticObjectKind::Window,
+                                    )?;
+                                    foundation.alloc(
+                                        SyntheticObjectKind::Array { items: vec![win] },
+                                        false,
+                                    )?
+                                }
+                                (SyntheticObjectKind::Application, b"keyWindow") => foundation
+                                    .singleton(
+                                        |s| &mut s.key_window,
+                                        SyntheticObjectKind::Window,
+                                    )?,
+                                (SyntheticObjectKind::Application, b"delegate") => 0,
+                                (
+                                    SyntheticObjectKind::Application,
+                                    b"setStatusBarStyle:"
+                                    | b"setStatusBarStyle:animated:"
+                                    | b"setStatusBarHidden:"
+                                    | b"setStatusBarHidden:withAnimation:",
+                                ) => 0,
+                                (SyntheticObjectKind::Window, b"windowScene") => foundation
+                                    .singleton(
+                                        |s| &mut s.window_scene,
+                                        SyntheticObjectKind::WindowScene,
+                                    )?,
+                                (SyntheticObjectKind::Window | SyntheticObjectKind::WindowScene, b"screen") => {
+                                    foundation.singleton(
+                                        |s| &mut s.main_screen,
+                                        SyntheticObjectKind::Screen,
+                                    )?
+                                }
+                                (SyntheticObjectKind::Window, b"frame" | b"bounds") => {
+                                    let rect = [0.0, 0.0, SCREEN_SIZE[0], SCREEN_SIZE[1]]
+                                        .map(f64::to_bits);
+                                    return_rect(&mut vectors, rect);
+                                    0
+                                }
+                                (SyntheticObjectKind::Window, b"safeAreaInsets") => {
+                                    return_rect(&mut vectors, [0; 4]);
+                                    0
+                                }
+                                (SyntheticObjectKind::Window, b"rootViewController") => {
+                                    root_view_controller.unwrap_or(0)
+                                }
+                                (SyntheticObjectKind::Window, b"isKeyWindow") => 1,
+                                (SyntheticObjectKind::WindowScene, b"activationState") => 0,
+                                (SyntheticObjectKind::WindowScene, b"interfaceOrientation") => 1,
+                                (SyntheticObjectKind::WindowScene, b"windows") => {
+                                    let win = foundation.singleton(
+                                        |s| &mut s.key_window,
+                                        SyntheticObjectKind::Window,
+                                    )?;
+                                    foundation.alloc(
+                                        SyntheticObjectKind::Array { items: vec![win] },
+                                        false,
+                                    )?
+                                }
+                                (SyntheticObjectKind::WindowScene, b"keyWindow") => foundation
+                                    .singleton(
+                                        |s| &mut s.key_window,
+                                        SyntheticObjectKind::Window,
+                                    )?,
+                                (SyntheticObjectKind::TraitCollection, b"userInterfaceStyle") => 1,
+                                (
+                                    SyntheticObjectKind::TraitCollection,
+                                    b"accessibilityContrast"
+                                    | b"displayGamut"
+                                    | b"layoutDirection"
+                                    | b"userInterfaceIdiom"
+                                    | b"horizontalSizeClass"
+                                    | b"verticalSizeClass",
+                                ) => 0,
+                                (SyntheticObjectKind::TraitCollection, b"displayScale") => {
+                                    vectors[0] = [0; 16];
+                                    vectors[0][..8].copy_from_slice(&SCREEN_SCALE.to_le_bytes());
+                                    0
+                                }
+                                (
+                                    SyntheticObjectKind::TraitCollection,
+                                    b"preferredContentSizeCategory",
+                                ) => intern_nsstring(
+                                    b"UICTContentSizeCategoryL",
+                                    &mut object_strings,
+                                    &mut data,
+                                )?,
+                                (
+                                    SyntheticObjectKind::View { .. }
+                                    | SyntheticObjectKind::ViewController { .. },
+                                    b"traitCollection",
+                                ) => foundation.singleton(
+                                    |s| &mut s.trait_collection,
+                                    SyntheticObjectKind::TraitCollection,
+                                )?,
+                                (SyntheticObjectKind::View { .. }, b"safeAreaInsets") => {
+                                    return_rect(&mut vectors, [0; 4]);
+                                    0
+                                }
+                                (SyntheticObjectKind::View { .. }, b"window") => foundation
+                                    .singleton(
+                                        |s| &mut s.key_window,
+                                        SyntheticObjectKind::Window,
+                                    )?,
                                 (SyntheticObjectKind::Screen, b"scale" | b"nativeScale") => {
                                     vectors[0] = [0; 16];
                                     vectors[0][..8].copy_from_slice(&SCREEN_SCALE.to_le_bytes());
@@ -4296,6 +6770,15 @@ fn execute_with_limit(
                                 (SyntheticObjectKind::MutableSet { items }, b"count") => {
                                     items.len() as u64
                                 }
+                                (SyntheticObjectKind::MutableSet { items }, b"containsObject:") => {
+                                    u64::from(items.contains(&registers[2]))
+                                }
+                                (SyntheticObjectKind::MutableSet { items }, b"anyObject") => {
+                                    items.first().copied().unwrap_or(0)
+                                }
+                                (SyntheticObjectKind::MutableSet { items }, b"allObjects") => {
+                                    foundation.alloc(SyntheticObjectKind::Array { items }, false)?
+                                }
                                 (SyntheticObjectKind::MutableSet { .. }, b"addObject:") => {
                                     let obj = registers[2];
                                     if let Some(SyntheticObjectKind::MutableSet { items }) =
@@ -4306,8 +6789,162 @@ fn execute_with_limit(
                                     }
                                     0
                                 }
+                                (SyntheticObjectKind::MutableSet { .. }, b"removeObject:") => {
+                                    let obj = registers[2];
+                                    if let Some(SyntheticObjectKind::MutableSet { items }) =
+                                        foundation.objects.get_mut(&receiver).map(|o| &mut o.kind)
+                                    {
+                                        items.retain(|&item| item != obj);
+                                    }
+                                    0
+                                }
+                                (SyntheticObjectKind::MutableSet { .. }, b"removeAllObjects") => {
+                                    if let Some(SyntheticObjectKind::MutableSet { items }) =
+                                        foundation.objects.get_mut(&receiver).map(|o| &mut o.kind)
+                                    {
+                                        items.clear();
+                                    }
+                                    0
+                                }
+                                (SyntheticObjectKind::MutableSet { .. }, b"minusSet:") => {
+                                    let other = match foundation
+                                        .objects
+                                        .get(&registers[2])
+                                        .map(|o| &o.kind)
+                                    {
+                                        Some(SyntheticObjectKind::MutableSet { items }) => {
+                                            items.clone()
+                                        }
+                                        _ => Vec::new(),
+                                    };
+                                    if let Some(SyntheticObjectKind::MutableSet { items }) =
+                                        foundation.objects.get_mut(&receiver).map(|o| &mut o.kind)
+                                    {
+                                        items.retain(|item| !other.contains(item));
+                                    }
+                                    0
+                                }
+                                (SyntheticObjectKind::MutableSet { .. }, b"unionSet:") => {
+                                    let other = match foundation
+                                        .objects
+                                        .get(&registers[2])
+                                        .map(|o| &o.kind)
+                                    {
+                                        Some(SyntheticObjectKind::MutableSet { items }) => {
+                                            items.clone()
+                                        }
+                                        _ => Vec::new(),
+                                    };
+                                    if let Some(SyntheticObjectKind::MutableSet { items }) =
+                                        foundation.objects.get_mut(&receiver).map(|o| &mut o.kind)
+                                    {
+                                        for item in other {
+                                            if !items.contains(&item) {
+                                                items.push(item);
+                                            }
+                                        }
+                                    }
+                                    0
+                                }
+                                (SyntheticObjectKind::Touch { phase, .. }, b"phase") => {
+                                    phase as u64
+                                }
+                                (
+                                    SyntheticObjectKind::Touch { x, y, .. },
+                                    b"locationInView:" | b"preciseLocationInView:",
+                                ) => {
+                                    vectors[0][..8].copy_from_slice(&x.to_le_bytes());
+                                    vectors[1][..8].copy_from_slice(&y.to_le_bytes());
+                                    0
+                                }
+                                (SyntheticObjectKind::Touch { timestamp_s, .. }, b"timestamp") => {
+                                    vectors[0][..8].copy_from_slice(&timestamp_s.to_le_bytes());
+                                    0
+                                }
+                                (
+                                    SyntheticObjectKind::Touch { .. },
+                                    b"force" | b"maximumPossibleForce" | b"azimuthAngleInView:",
+                                ) => {
+                                    vectors[0][..8].copy_from_slice(&0.0_f64.to_le_bytes());
+                                    0
+                                }
+                                (
+                                    SyntheticObjectKind::Touch { .. },
+                                    b"azimuthUnitVectorInView:",
+                                ) => {
+                                    vectors[0][..8].copy_from_slice(&0.0_f64.to_le_bytes());
+                                    vectors[1][..8].copy_from_slice(&0.0_f64.to_le_bytes());
+                                    0
+                                }
+                                (SyntheticObjectKind::Touch { .. }, b"majorRadius") => {
+                                    vectors[0][..8].copy_from_slice(&20.0_f64.to_le_bytes());
+                                    0
+                                }
+                                (SyntheticObjectKind::Touch { .. }, b"majorRadiusTolerance") => {
+                                    vectors[0][..8].copy_from_slice(&5.0_f64.to_le_bytes());
+                                    0
+                                }
+                                (SyntheticObjectKind::Touch { .. }, b"altitudeAngle") => {
+                                    vectors[0][..8].copy_from_slice(
+                                        &std::f64::consts::FRAC_PI_2.to_le_bytes(),
+                                    );
+                                    0
+                                }
+                                (
+                                    SyntheticObjectKind::Touch { .. },
+                                    b"type" | b"tapCount" | b"estimationUpdateIndex"
+                                    | b"estimatedProperties" | b"estimatedPropertiesExpectingUpdates",
+                                ) => 0,
+                                (SyntheticObjectKind::Touch { .. }, b"view") => {
+                                    root_controller_view
+                                }
+                                (SyntheticObjectKind::Touch { .. }, b"window") => {
+                                    foundation.alloc(SyntheticObjectKind::Window, true)?
+                                }
+                                (SyntheticObjectKind::Event { timestamp_s }, b"timestamp") => {
+                                    vectors[0][..8].copy_from_slice(&timestamp_s.to_le_bytes());
+                                    0
+                                }
+                                (
+                                    SyntheticObjectKind::Event { .. },
+                                    b"buttonMask" | b"modifierFlags" | b"type" | b"subtype",
+                                ) => 0,
+                                (
+                                    SyntheticObjectKind::Event { .. },
+                                    b"coalescedTouchesForTouch:",
+                                ) => {
+                                    let touch = registers[2];
+                                    let items = if touch != 0 { vec![touch] } else { Vec::new() };
+                                    foundation.alloc(SyntheticObjectKind::Array { items }, false)?
+                                }
+                                (
+                                    SyntheticObjectKind::Event { .. },
+                                    b"predictedTouchesForTouch:",
+                                ) => {
+                                    foundation.alloc(
+                                        SyntheticObjectKind::Array { items: Vec::new() },
+                                        false,
+                                    )?
+                                }
                                 (SyntheticObjectKind::Array { items }, b"count") => {
                                     items.len() as u64
+                                }
+                                (
+                                    SyntheticObjectKind::Array { items },
+                                    b"objectAtIndex:" | b"objectAtIndexedSubscript:",
+                                ) => {
+                                    let idx = usize::try_from(registers[2])
+                                        .map_err(|_| "NSArray index overflow.")?;
+                                    *items.get(idx).ok_or("NSArray index out of bounds.")?
+                                }
+                                (SyntheticObjectKind::Array { items }, b"firstObject") => {
+                                    items.first().copied().unwrap_or(0)
+                                }
+                                (SyntheticObjectKind::Array { items }, b"lastObject") => {
+                                    items.last().copied().unwrap_or(0)
+                                }
+                                (SyntheticObjectKind::Array { items }, b"containsObject:") => {
+                                    u64::from(items.contains(&registers[2]))
                                 }
                                 (SyntheticObjectKind::Array { .. }, b"addObject:") => {
                                     let obj = registers[2];
@@ -4330,7 +6967,7 @@ fn execute_with_limit(
                                 (SyntheticObjectKind::Layer, b"setAllowsGroupOpacity:" | b"setContentsScale:" | b"setRasterizationScale:" | b"setFramebufferOnly:" | b"setOpaque:" | b"setPixelFormat:" | b"setColorspace:") => 0,
                                 (
                                     SyntheticObjectKind::MutableDictionary { entries },
-                                    b"objectForKey:",
+                                    b"objectForKey:" | b"objectForKeyedSubscript:" | b"valueForKey:",
                                 ) => {
                                     let key = read_nsstring(
                                         registers[2],
@@ -4345,9 +6982,29 @@ fn execute_with_limit(
                                     )?;
                                     entries.get(&key).copied().unwrap_or(0)
                                 }
+                                (SyntheticObjectKind::MutableDictionary { entries }, b"count") => {
+                                    entries.len() as u64
+                                }
+                                (
+                                    SyntheticObjectKind::MutableDictionary { entries },
+                                    b"allKeys",
+                                ) => {
+                                    let mut keys = Vec::with_capacity(entries.len());
+                                    for k in entries.keys() {
+                                        keys.push(intern_nsstring(
+                                            k,
+                                            &mut object_strings,
+                                            &mut data,
+                                        )?);
+                                    }
+                                    foundation.alloc(
+                                        SyntheticObjectKind::Array { items: keys },
+                                        false,
+                                    )?
+                                }
                                 (
                                     SyntheticObjectKind::MutableDictionary { .. },
-                                    b"setObject:forKey:",
+                                    b"setObject:forKey:" | b"setObject:forKeyedSubscript:",
                                 ) => {
                                     let val = registers[2];
                                     let key = read_nsstring(
@@ -4368,7 +7025,37 @@ fn execute_with_limit(
                                         .get_mut(&receiver)
                                         .map(|o| &mut o.kind)
                                     {
-                                        entries.insert(key, val);
+                                        if val == 0 {
+                                            entries.remove(&key);
+                                        } else {
+                                            entries.insert(key, val);
+                                        }
+                                    }
+                                    0
+                                }
+                                (
+                                    SyntheticObjectKind::MutableDictionary { .. },
+                                    b"removeObjectForKey:",
+                                ) => {
+                                    let key = read_nsstring(
+                                        registers[2],
+                                        &object_strings,
+                                        &pointer_imports,
+                                        |addr| {
+                                            guest_bytes_at(
+                                                addr,
+                                                readable_regions(&text, &threads, &heap, &data),
+                                            )
+                                        },
+                                    )?;
+                                    if let Some(SyntheticObjectKind::MutableDictionary {
+                                        entries,
+                                    }) = foundation
+                                        .objects
+                                        .get_mut(&receiver)
+                                        .map(|o| &mut o.kind)
+                                    {
+                                        entries.remove(&key);
                                     }
                                     0
                                 }
@@ -4410,8 +7097,122 @@ fn execute_with_limit(
                                     foundation.alloc(SyntheticObjectKind::ViewController { view }, false)?
                                 }
                                 (SyntheticObjectKind::ViewController { view }, b"view") => view,
-                                (SyntheticObjectKind::Data { address, .. }, b"bytes") => address,
+                                (SyntheticObjectKind::Data { address, .. }, b"bytes" | b"mutableBytes") => address,
                                 (SyntheticObjectKind::Data { length, .. }, b"length") => length as u64,
+                                (SyntheticObjectKind::Data { .. }, b"init" | b"initWithCapacity:" | b"copy" | b"copyWithZone:") => receiver,
+                                (SyntheticObjectKind::Data { address, length }, b"mutableCopy") => {
+                                    let off = (address - heap.base()) as usize;
+                                    let bytes = heap.bytes()[off..off + length].to_vec();
+                                    allocate_foundation_data(&bytes, &mut foundation, &mut heap)?
+                                }
+                                (SyntheticObjectKind::Data { address, .. }, b"initWithBytes:length:") => {
+                                    let src = registers[2];
+                                    let len = usize::try_from(registers[3])
+                                        .ok()
+                                        .filter(|&n| n <= 32 * 1024 * 1024)
+                                        .ok_or("NSData initWithBytes length exceeds budget.")?;
+                                    let bytes = if len == 0 {
+                                        Vec::new()
+                                    } else {
+                                        guest_bytes_at(
+                                            src,
+                                            readable_regions(&text, &threads, &heap, &data),
+                                        )
+                                        .and_then(|b| b.get(..len))
+                                        .ok_or("Unmapped NSData initWithBytes source.")?
+                                        .to_vec()
+                                    };
+                                    let new_addr = heap.alloc(len, 16, false)?;
+                                    let off = (new_addr - heap.base()) as usize;
+                                    heap.bytes_mut()[off..off + len].copy_from_slice(&bytes);
+                                    if address != 0 && heap.size(address) > 0 {
+                                        heap.free(address)?;
+                                    }
+                                    if let Some(obj) = foundation.objects.get_mut(&receiver) {
+                                        obj.kind = SyntheticObjectKind::Data {
+                                            address: new_addr,
+                                            length: len,
+                                        };
+                                    }
+                                    receiver
+                                }
+                                (SyntheticObjectKind::Data { address, length }, b"appendBytes:length:") => {
+                                    let src = registers[2];
+                                    let extra_len = usize::try_from(registers[3])
+                                        .ok()
+                                        .filter(|&n| n <= 32 * 1024 * 1024)
+                                        .ok_or("NSMutableData appendBytes length exceeds budget.")?;
+                                    if extra_len > 0 {
+                                        let extra = guest_bytes_at(
+                                            src,
+                                            readable_regions(&text, &threads, &heap, &data),
+                                        )
+                                        .and_then(|b| b.get(..extra_len))
+                                        .ok_or("Unmapped NSMutableData appendBytes source.")?
+                                        .to_vec();
+                                        let new_len = length + extra_len;
+                                        let old_off = (address - heap.base()) as usize;
+                                        let mut combined = Vec::with_capacity(new_len);
+                                        combined.extend_from_slice(&heap.bytes()[old_off..old_off + length]);
+                                        combined.extend_from_slice(&extra);
+                                        let new_addr = heap.alloc(new_len, 16, false)?;
+                                        let new_off = (new_addr - heap.base()) as usize;
+                                        heap.bytes_mut()[new_off..new_off + new_len]
+                                            .copy_from_slice(&combined);
+                                        if address != 0 && heap.size(address) > 0 {
+                                            heap.free(address)?;
+                                        }
+                                        if let Some(obj) = foundation.objects.get_mut(&receiver) {
+                                            obj.kind = SyntheticObjectKind::Data {
+                                                address: new_addr,
+                                                length: new_len,
+                                            };
+                                        }
+                                    }
+                                    0
+                                }
+                                (SyntheticObjectKind::Data { address, length }, b"getBytes:length:") => {
+                                    let dst = registers[2];
+                                    let count = usize::try_from(registers[3]).unwrap_or(0).min(length);
+                                    if count > 0 {
+                                        let off = (address - heap.base()) as usize;
+                                        let slice = heap.bytes()[off..off + count].to_vec();
+                                        writable_slice(dst, count, &mut threads, &mut heap, &mut data)
+                                            .ok_or("Unwritable NSData getBytes destination.")?
+                                            .copy_from_slice(&slice);
+                                    }
+                                    0
+                                }
+                                (SyntheticObjectKind::Data { address, length }, b"getBytes:range:") => {
+                                    let dst = registers[2];
+                                    let start = usize::try_from(registers[3]).unwrap_or(length);
+                                    let count = usize::try_from(registers[4]).unwrap_or(0);
+                                    let end = start.saturating_add(count).min(length);
+                                    if start < end {
+                                        let off = (address - heap.base()) as usize;
+                                        let slice = heap.bytes()[off + start..off + end].to_vec();
+                                        writable_slice(dst, end - start, &mut threads, &mut heap, &mut data)
+                                            .ok_or("Unwritable NSData getBytes:range: destination.")?
+                                            .copy_from_slice(&slice);
+                                    }
+                                    0
+                                }
+                                (SyntheticObjectKind::Data { address, length }, b"isEqualToData:") => {
+                                    match foundation.objects.get(&registers[2]).map(|o| &o.kind) {
+                                        Some(SyntheticObjectKind::Data {
+                                            address: other_addr,
+                                            length: other_len,
+                                        }) if *other_len == length => {
+                                            let a_off = (address - heap.base()) as usize;
+                                            let b_off = (*other_addr - heap.base()) as usize;
+                                            u64::from(
+                                                heap.bytes()[a_off..a_off + length]
+                                                    == heap.bytes()[b_off..b_off + *other_len],
+                                            )
+                                        }
+                                        _ => 0,
+                                    }
+                                }
                                 (SyntheticObjectKind::Data { address, length }, b"subdataWithRange:") => {
                                     let start = usize::try_from(registers[2]).map_err(|_| "NSData range start overflow.")?;
                                     let count = usize::try_from(registers[3]).map_err(|_| "NSData range length overflow.")?;
@@ -4474,12 +7275,153 @@ fn execute_with_limit(
                                     });
                                     0
                                 }
+                                (
+                                    SyntheticObjectKind::NotificationCenter,
+                                    b"addObserverForName:object:queue:usingBlock:",
+                                ) => {
+                                    let token = foundation
+                                        .alloc(SyntheticObjectKind::PlainObject, false)?;
+                                    let notif_name = if registers[2] != 0 {
+                                        read_nsstring(
+                                            registers[2],
+                                            &object_strings,
+                                            &pointer_imports,
+                                            |addr| {
+                                                guest_bytes_at(
+                                                    addr,
+                                                    readable_regions(&text, &threads, &heap, &data),
+                                                )
+                                            },
+                                        )?
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    foundation.observers.push(NotificationObserver {
+                                        observer: token,
+                                        selector: Vec::new(),
+                                        name: notif_name,
+                                        object: registers[3],
+                                    });
+                                    token
+                                }
+                                (
+                                    SyntheticObjectKind::NotificationCenter,
+                                    b"removeObserver:" | b"removeObserver:name:object:",
+                                ) => {
+                                    let target = registers[2];
+                                    foundation.observers.retain(|obs| obs.observer != target);
+                                    0
+                                }
+                                (
+                                    SyntheticObjectKind::NotificationCenter,
+                                    b"postNotificationName:object:userInfo:"
+                                    | b"postNotificationName:object:"
+                                    | b"postNotification:",
+                                ) => 0,
+                                (
+                                    SyntheticObjectKind::GestureRecognizer,
+                                    b"init" | b"initWithTarget:action:",
+                                ) => receiver,
+                                (
+                                    SyntheticObjectKind::GestureRecognizer,
+                                    b"setDelegate:"
+                                    | b"setAllowedScrollTypesMask:"
+                                    | b"setAllowedTouchTypes:"
+                                    | b"setEnabled:"
+                                    | b"setCancelsTouchesInView:"
+                                    | b"setDelaysTouchesBegan:"
+                                    | b"setDelaysTouchesEnded:"
+                                    | b"setNumberOfTapsRequired:"
+                                    | b"setNumberOfTouchesRequired:"
+                                    | b"setMinimumPressDuration:"
+                                    | b"requireGestureRecognizerToFail:",
+                                ) => 0,
+                                (SyntheticObjectKind::GestureRecognizer, b"isEnabled") => 1,
+                                (SyntheticObjectKind::GestureRecognizer, b"state" | b"view") => 0,
+                                (SyntheticObjectKind::Device, b"systemVersion") => {
+                                    intern_nsstring(b"18.5", &mut object_strings, &mut data)?
+                                }
+                                (
+                                    SyntheticObjectKind::Font { index, .. },
+                                    b"familyName" | b"fontName",
+                                ) => {
+                                    let catalog =
+                                        fonts.get_or_insert_with(crate::simulator_fonts::discover);
+                                    let descriptor = &catalog[index.min(catalog.len().saturating_sub(1))];
+                                    let text_val = if selector == b"familyName" {
+                                        &descriptor.family
+                                    } else {
+                                        &descriptor.postscript_name
+                                    };
+                                    intern_nsstring(
+                                        text_val.as_bytes(),
+                                        &mut object_strings,
+                                        &mut data,
+                                    )?
+                                }
+                                (SyntheticObjectKind::Font { size, .. }, b"pointSize") => {
+                                    vectors[0] = [0; 16];
+                                    vectors[0][..8].copy_from_slice(&size.to_le_bytes());
+                                    0
+                                }
+                                (SyntheticObjectKind::Device, b"systemName") => {
+                                    intern_nsstring(b"iOS", &mut object_strings, &mut data)?
+                                }
+                                (SyntheticObjectKind::Device, b"model" | b"name") => {
+                                    intern_nsstring(b"iPhone", &mut object_strings, &mut data)?
+                                }
+                                (
+                                    SyntheticObjectKind::Device,
+                                    b"userInterfaceIdiom" | b"orientation",
+                                ) => 0,
+                                (
+                                    SyntheticObjectKind::View { .. },
+                                    b"addGestureRecognizer:" | b"removeGestureRecognizer:",
+                                ) => 0,
                                 (SyntheticObjectKind::NumberBool(flag), b"boolValue") => {
                                     u64::from(flag)
                                 }
                                 (
+                                    SyntheticObjectKind::NumberBool(flag),
+                                    b"charValue"
+                                    | b"unsignedCharValue"
+                                    | b"shortValue"
+                                    | b"unsignedShortValue"
+                                    | b"intValue"
+                                    | b"integerValue"
+                                    | b"longValue"
+                                    | b"longLongValue"
+                                    | b"unsignedIntValue"
+                                    | b"unsignedIntegerValue"
+                                    | b"unsignedLongValue"
+                                    | b"unsignedLongLongValue",
+                                ) => u64::from(flag),
+                                (SyntheticObjectKind::NumberBool(flag), b"stringValue") => {
+                                    intern_nsstring(
+                                        if flag { b"1" } else { b"0" },
+                                        &mut object_strings,
+                                        &mut data,
+                                    )?
+                                }
+                                (SyntheticObjectKind::NumberBool(flag), b"doubleValue") => {
+                                    vectors[0] = [0; 16];
+                                    vectors[0][..8]
+                                        .copy_from_slice(&(if flag { 1.0_f64 } else { 0.0 }).to_le_bytes());
+                                    0
+                                }
+                                (SyntheticObjectKind::NumberBool(flag), b"floatValue") => {
+                                    vectors[0] = [0; 16];
+                                    vectors[0][..4]
+                                        .copy_from_slice(&(if flag { 1.0_f32 } else { 0.0 }).to_le_bytes());
+                                    0
+                                }
+                                (
                                     SyntheticObjectKind::NumberInt(v),
-                                    b"intValue"
+                                    b"charValue"
+                                    | b"unsignedCharValue"
+                                    | b"shortValue"
+                                    | b"unsignedShortValue"
+                                    | b"intValue"
                                     | b"integerValue"
                                     | b"longValue"
                                     | b"longLongValue"
@@ -4488,8 +7430,25 @@ fn execute_with_limit(
                                     | b"unsignedLongValue"
                                     | b"unsignedLongLongValue",
                                 ) => v as u64,
+                                (SyntheticObjectKind::NumberInt(v), b"stringValue") => {
+                                    intern_nsstring(
+                                        v.to_string().as_bytes(),
+                                        &mut object_strings,
+                                        &mut data,
+                                    )?
+                                }
                                 (SyntheticObjectKind::NumberInt(v), b"boolValue") => {
                                     u64::from(v != 0)
+                                }
+                                (SyntheticObjectKind::NumberInt(v), b"doubleValue") => {
+                                    vectors[0] = [0; 16];
+                                    vectors[0][..8].copy_from_slice(&(v as f64).to_le_bytes());
+                                    0
+                                }
+                                (SyntheticObjectKind::NumberInt(v), b"floatValue") => {
+                                    vectors[0] = [0; 16];
+                                    vectors[0][..4].copy_from_slice(&(v as f32).to_le_bytes());
+                                    0
                                 }
                                 (SyntheticObjectKind::NumberFloat(v), b"doubleValue") => {
                                     vectors[0] = [0; 16];
@@ -4501,11 +7460,38 @@ fn execute_with_limit(
                                     vectors[0][..4].copy_from_slice(&(v as f32).to_le_bytes());
                                     0
                                 }
+                                (SyntheticObjectKind::NumberFloat(v), b"stringValue") => {
+                                    intern_nsstring(
+                                        v.to_string().as_bytes(),
+                                        &mut object_strings,
+                                        &mut data,
+                                    )?
+                                }
+                                (
+                                    SyntheticObjectKind::NumberFloat(v),
+                                    b"charValue"
+                                    | b"unsignedCharValue"
+                                    | b"shortValue"
+                                    | b"unsignedShortValue"
+                                    | b"intValue"
+                                    | b"integerValue"
+                                    | b"longValue"
+                                    | b"longLongValue"
+                                    | b"unsignedIntValue"
+                                    | b"unsignedIntegerValue"
+                                    | b"unsignedLongValue"
+                                    | b"unsignedLongLongValue",
+                                ) => (v as i64) as u64,
+                                (SyntheticObjectKind::NumberFloat(v), b"boolValue") => {
+                                    u64::from(v != 0.0)
+                                }
+                                (_, b"isEqual:") => u64::from(receiver == registers[2]),
                                 (SyntheticObjectKind::PointerArray { items }, b"allObjects") => {
                                     foundation.alloc(SyntheticObjectKind::Array { items }, false)?
                                 }
                                 (
-                                    SyntheticObjectKind::Array { items },
+                                    SyntheticObjectKind::Array { items }
+                                    | SyntheticObjectKind::MutableSet { items },
                                     b"countByEnumeratingWithState:objects:count:",
                                 ) => {
                                     let state_ptr = registers[2];
@@ -4549,11 +7535,40 @@ fn execute_with_limit(
                                         state_bytes[8..16]
                                             .copy_from_slice(&stackbuf_ptr.to_le_bytes());
                                         state_bytes[16..24]
-                                            .copy_from_slice(&state_ptr.to_le_bytes());
+                                            .copy_from_slice(&enum_mutation_guard_addr.to_le_bytes());
                                         batch as u64
                                     }
                                 }
                                 (kind, _) => {
+                                    let memory = |address| {
+                                        guest_bytes_at(
+                                            address,
+                                            readable_regions(&text, &threads, &heap, &data),
+                                        )
+                                    };
+                                    let mut synth_cur = Some(kind.class());
+                                    let mut cat_method = None;
+                                    while let Some(sc) = synth_cur {
+                                        if let Some((inst_lists, _)) = synthetic_categories.get(&sc)
+                                        {
+                                            for &list in inst_lists.iter().rev() {
+                                                if let Some((_, addr)) =
+                                                    find_method_in_list(list, &selector, &memory)?
+                                                {
+                                                    cat_method = Some(addr);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if cat_method.is_some() {
+                                            break;
+                                        }
+                                        synth_cur = sc.superclass();
+                                    }
+                                    if let Some(entry) = cat_method {
+                                        pc = entry;
+                                        continue;
+                                    }
                                     return Err(format!(
                                         "Unimplemented synthetic instance method -[{:?} {}].",
                                         kind.class(),
@@ -4591,7 +7606,152 @@ fn execute_with_limit(
                                     )?;
                                     bytes.len() as u64
                                 }
-                                b"copy" | b"copyWithZone:" => receiver,
+                                b"copy" | b"copyWithZone:" | b"init" => receiver,
+                                b"initWithData:encoding:" => {
+                                    let bytes = match foundation
+                                        .objects
+                                        .get(&registers[2])
+                                        .map(|o| &o.kind)
+                                    {
+                                        Some(SyntheticObjectKind::Data { address, length }) => {
+                                            let off = (*address - heap.base()) as usize;
+                                            heap.bytes()[off..off + *length].to_vec()
+                                        }
+                                        _ => Vec::new(),
+                                    };
+                                    intern_nsstring(&bytes, &mut object_strings, &mut data)?
+                                }
+                                b"initWithBytes:length:encoding:" => {
+                                    let src = registers[2];
+                                    let len = usize::try_from(registers[3])
+                                        .ok()
+                                        .filter(|&n| n < STRING_SLOT_BYTES as usize)
+                                        .ok_or("NSString initWithBytes length exceeds budget.")?;
+                                    let bytes = if len == 0 {
+                                        Vec::new()
+                                    } else {
+                                        guest_bytes_at(
+                                            src,
+                                            readable_regions(&text, &threads, &heap, &data),
+                                        )
+                                        .and_then(|b| b.get(..len))
+                                        .ok_or("Unmapped NSString initWithBytes source.")?
+                                        .to_vec()
+                                    };
+                                    intern_nsstring(&bytes, &mut object_strings, &mut data)?
+                                }
+                                b"initWithUTF8String:" => {
+                                    let bytes = guest_string(registers[2])?.to_vec();
+                                    intern_nsstring(&bytes, &mut object_strings, &mut data)?
+                                }
+                                b"initWithString:" => {
+                                    let bytes = read_nsstring(
+                                        registers[2],
+                                        &object_strings,
+                                        &pointer_imports,
+                                        |addr| {
+                                            guest_bytes_at(
+                                                addr,
+                                                readable_regions(&text, &threads, &heap, &data),
+                                            )
+                                        },
+                                    )?;
+                                    intern_nsstring(&bytes, &mut object_strings, &mut data)?
+                                }
+                                b"lengthOfBytesUsingEncoding:" => {
+                                    let bytes = read_nsstring(
+                                        receiver,
+                                        &object_strings,
+                                        &pointer_imports,
+                                        |addr| {
+                                            guest_bytes_at(
+                                                addr,
+                                                readable_regions(&text, &threads, &heap, &data),
+                                            )
+                                        },
+                                    )?;
+                                    bytes.len() as u64
+                                }
+                                b"hasPrefix:" | b"hasSuffix:" => {
+                                    let a = read_nsstring(
+                                        receiver,
+                                        &object_strings,
+                                        &pointer_imports,
+                                        |addr| {
+                                            guest_bytes_at(
+                                                addr,
+                                                readable_regions(&text, &threads, &heap, &data),
+                                            )
+                                        },
+                                    )?;
+                                    let b = if registers[2] == 0 {
+                                        Vec::new()
+                                    } else {
+                                        read_nsstring(
+                                            registers[2],
+                                            &object_strings,
+                                            &pointer_imports,
+                                            |addr| {
+                                                guest_bytes_at(
+                                                    addr,
+                                                    readable_regions(&text, &threads, &heap, &data),
+                                                )
+                                            },
+                                        )?
+                                    };
+                                    u64::from(if selector == b"hasPrefix:" {
+                                        a.starts_with(&b)
+                                    } else {
+                                        a.ends_with(&b)
+                                    })
+                                }
+                                b"isEqual:" => {
+                                    if registers[2] == 0 {
+                                        0
+                                    } else if object_strings.contains_key(&registers[2])
+                                        || is_cfstring(registers[2], &pointer_imports)
+                                    {
+                                        let a = read_nsstring(
+                                            receiver,
+                                            &object_strings,
+                                            &pointer_imports,
+                                            |addr| {
+                                                guest_bytes_at(
+                                                    addr,
+                                                    readable_regions(&text, &threads, &heap, &data),
+                                                )
+                                            },
+                                        )?;
+                                        let b = read_nsstring(
+                                            registers[2],
+                                            &object_strings,
+                                            &pointer_imports,
+                                            |addr| {
+                                                guest_bytes_at(
+                                                    addr,
+                                                    readable_regions(&text, &threads, &heap, &data),
+                                                )
+                                            },
+                                        )?;
+                                        u64::from(a == b)
+                                    } else {
+                                        0
+                                    }
+                                }
+                                b"dataUsingEncoding:" | b"dataUsingEncoding:allowLossyConversion:" => {
+                                    let bytes = read_nsstring(
+                                        receiver,
+                                        &object_strings,
+                                        &pointer_imports,
+                                        |addr| {
+                                            guest_bytes_at(
+                                                addr,
+                                                readable_regions(&text, &threads, &heap, &data),
+                                            )
+                                        },
+                                    )?;
+                                    allocate_foundation_data(&bytes, &mut foundation, &mut heap)?
+                                }
                                 b"class" => {
                                     SyntheticClass::NsString.address(GUEST_SYNTHETIC_CLASS_BASE)
                                 }
@@ -4634,6 +7794,47 @@ fn execute_with_limit(
                                         u64::from(a == b)
                                     }
                                 }
+                                b"rangeOfString:" => {
+                                    let haystack = read_nsstring(
+                                        receiver,
+                                        &object_strings,
+                                        &pointer_imports,
+                                        |addr| {
+                                            guest_bytes_at(
+                                                addr,
+                                                readable_regions(&text, &threads, &heap, &data),
+                                            )
+                                        },
+                                    )?;
+                                    let needle = if registers[2] == 0 {
+                                        Vec::new()
+                                    } else {
+                                        read_nsstring(
+                                            registers[2],
+                                            &object_strings,
+                                            &pointer_imports,
+                                            |addr| {
+                                                guest_bytes_at(
+                                                    addr,
+                                                    readable_regions(&text, &threads, &heap, &data),
+                                                )
+                                            },
+                                        )?
+                                    };
+                                    if needle.is_empty() {
+                                        registers[1] = 0;
+                                        u64::MAX
+                                    } else if let Some(pos) = haystack
+                                        .windows(needle.len())
+                                        .position(|window| window == needle.as_slice())
+                                    {
+                                        registers[1] = needle.len() as u64;
+                                        pos as u64
+                                    } else {
+                                        registers[1] = 0;
+                                        u64::MAX
+                                    }
+                                }
                                 b"stringByAppendingPathComponent:" => {
                                     let a = read_nsstring(
                                         receiver,
@@ -4657,10 +7858,12 @@ fn execute_with_limit(
                                             )
                                         },
                                     )?;
-                                    let joined = Path::new(String::from_utf8_lossy(&a).as_ref())
-                                        .join(String::from_utf8_lossy(&b).as_ref());
+                                    let joined = simulator_darwin::join_guest_posix_path(
+                                        String::from_utf8_lossy(&a).as_ref(),
+                                        String::from_utf8_lossy(&b).as_ref(),
+                                    );
                                     intern_nsstring(
-                                        joined.to_string_lossy().as_bytes(),
+                                        joined.as_bytes(),
                                         &mut object_strings,
                                         &mut data,
                                     )?
@@ -4685,6 +7888,79 @@ fn execute_with_limit(
                                         b'Y' | b'y' | b'T' | b't' | b'1'..=b'9'
                                     ))
                                 }
+                                b"substringFromIndex:" => {
+                                    let bytes = read_nsstring(
+                                        receiver,
+                                        &object_strings,
+                                        &pointer_imports,
+                                        |addr| {
+                                            guest_bytes_at(
+                                                addr,
+                                                readable_regions(&text, &threads, &heap, &data),
+                                            )
+                                        },
+                                    )?;
+                                    let idx = usize::try_from(registers[2])
+                                        .unwrap_or(bytes.len())
+                                        .min(bytes.len());
+                                    intern_nsstring(&bytes[idx..], &mut object_strings, &mut data)?
+                                }
+                                b"substringToIndex:" => {
+                                    let bytes = read_nsstring(
+                                        receiver,
+                                        &object_strings,
+                                        &pointer_imports,
+                                        |addr| {
+                                            guest_bytes_at(
+                                                addr,
+                                                readable_regions(&text, &threads, &heap, &data),
+                                            )
+                                        },
+                                    )?;
+                                    let idx = usize::try_from(registers[2])
+                                        .unwrap_or(bytes.len())
+                                        .min(bytes.len());
+                                    intern_nsstring(&bytes[..idx], &mut object_strings, &mut data)?
+                                }
+                                b"substringWithRange:" => {
+                                    let bytes = read_nsstring(
+                                        receiver,
+                                        &object_strings,
+                                        &pointer_imports,
+                                        |addr| {
+                                            guest_bytes_at(
+                                                addr,
+                                                readable_regions(&text, &threads, &heap, &data),
+                                            )
+                                        },
+                                    )?;
+                                    let loc = usize::try_from(registers[2])
+                                        .unwrap_or(bytes.len())
+                                        .min(bytes.len());
+                                    let len = usize::try_from(registers[3])
+                                        .unwrap_or(0)
+                                        .min(bytes.len() - loc);
+                                    intern_nsstring(
+                                        &bytes[loc..loc + len],
+                                        &mut object_strings,
+                                        &mut data,
+                                    )?
+                                }
+                                b"characterAtIndex:" => {
+                                    let bytes = read_nsstring(
+                                        receiver,
+                                        &object_strings,
+                                        &pointer_imports,
+                                        |addr| {
+                                            guest_bytes_at(
+                                                addr,
+                                                readable_regions(&text, &threads, &heap, &data),
+                                            )
+                                        },
+                                    )?;
+                                    let idx = usize::try_from(registers[2]).unwrap_or(usize::MAX);
+                                    u64::from(bytes.get(idx).copied().unwrap_or(0))
+                                }
                                 _ => {
                                     return Err(format!(
                                         "Unimplemented NSString selector {}.",
@@ -4708,6 +7984,17 @@ fn execute_with_limit(
                                     let record = classes
                                         .get(&current)
                                         .ok_or("Objective-C class is not registered.")?;
+                                    for &list in record.category_class_methods.iter().rev() {
+                                        if let Some((_, address)) =
+                                            find_method_in_list(list, &selector, &memory)?
+                                        {
+                                            method = Some(address);
+                                            break;
+                                        }
+                                    }
+                                    if method.is_some() {
+                                        break;
+                                    }
                                     if record.metaclass_read_only != 0
                                         && let Some((_, address)) = guest_method_in_ro(
                                             record.metaclass_read_only,
@@ -4732,10 +8019,159 @@ fn execute_with_limit(
                                 })?;
                                 continue;
                             }
+                        } else if block_references.contains_key(&receiver)
+                            || pointer_imports
+                                .get(&receiver)
+                                .is_some_and(|s| s == "__NSConcreteGlobalBlock")
+                            || guest_bytes_at(
+                                receiver,
+                                readable_regions(&text, &threads, &heap, &data),
+                            )
+                            .and_then(|bytes| u64_at(bytes, 0).ok())
+                            .is_some_and(|isa| {
+                                isa == synthetic_globals["__NSConcreteStackBlock"]
+                                    || isa == synthetic_globals["__NSConcreteGlobalBlock"]
+                                    || isa == synthetic_globals["__NSConcreteMallocBlock"]
+                            })
+                        {
+                            match selector.as_slice() {
+                                b"copy" | b"copyWithZone:" => {
+                                    if let Some(count) = block_references.get_mut(&receiver) {
+                                        *count = count
+                                            .checked_add(1)
+                                            .ok_or("Guest block reference count overflow.")?;
+                                        receiver
+                                    } else if pointer_imports
+                                        .get(&receiver)
+                                        .is_some_and(|s| s == "__NSConcreteGlobalBlock")
+                                    {
+                                        receiver
+                                    } else {
+                                        let memory = |address| {
+                                            guest_bytes_at(
+                                                address,
+                                                readable_regions(&text, &threads, &heap, &data),
+                                            )
+                                        };
+                                        let bytes = memory(receiver).ok_or("Unmapped guest block.")?;
+                                        let isa = u64_at(bytes, 0)?;
+                                        if isa == synthetic_globals["__NSConcreteGlobalBlock"] {
+                                            receiver
+                                        } else {
+                                            let flags = u32_at(bytes, 8)?;
+                                            let descriptor = memory(u64_at(bytes, 24)?)
+                                                .ok_or("Unmapped guest block descriptor.")?;
+                                            let helper = if flags & BLOCK_HAS_COPY_DISPOSE != 0 {
+                                                Some(u64_at(descriptor, 16)?)
+                                            } else {
+                                                None
+                                            };
+                                            let size = usize::try_from(u64_at(descriptor, 8)?)
+                                                .map_err(|_| "Guest block size overflow.")?;
+                                            let mut copy = bytes
+                                                .get(..size)
+                                                .filter(|b| b.len() >= 32)
+                                                .ok_or("Invalid guest block size.")?
+                                                .to_vec();
+                                            copy[..8].copy_from_slice(
+                                                &synthetic_globals["__NSConcreteMallocBlock"]
+                                                    .to_le_bytes(),
+                                            );
+                                            copy[8..12].copy_from_slice(
+                                                &(flags | BLOCK_NEEDS_FREE).to_le_bytes(),
+                                            );
+                                            let address = heap.alloc(size, 16, false)?;
+                                            let offset = (address - heap.base()) as usize;
+                                            heap.bytes_mut()[offset..offset + size]
+                                                .copy_from_slice(&copy);
+                                            block_references.insert(address, 1);
+                                            if let Some(helper) = helper {
+                                                block_helpers.entry(current_tid).or_default().push(
+                                                    (
+                                                        registers[30],
+                                                        BlockHelperResult::Copy {
+                                                            block: address,
+                                                            destination: None,
+                                                        },
+                                                    ),
+                                                );
+                                                registers[0] = address;
+                                                registers[1] = receiver;
+                                                registers[30] = BLOCK_HELPER_RETURN;
+                                                pc = helper;
+                                                continue;
+                                            }
+                                            address
+                                        }
+                                    }
+                                }
+                                b"retain" => {
+                                    if let Some(count) = block_references.get_mut(&receiver) {
+                                        *count = count
+                                            .checked_add(1)
+                                            .ok_or("Guest block reference count overflow.")?;
+                                    }
+                                    receiver
+                                }
+                                b"autorelease" => receiver,
+                                b"release" => {
+                                    if let Some(count) = block_references.get_mut(&receiver) {
+                                        *count -= 1;
+                                        if *count == 0 {
+                                            block_references.remove(&receiver);
+                                            let memory = |address| {
+                                                guest_bytes_at(
+                                                    address,
+                                                    readable_regions(&text, &threads, &heap, &data),
+                                                )
+                                            };
+                                            let bytes = memory(receiver)
+                                                .ok_or("Unmapped guest heap block.")?;
+                                            if u32_at(bytes, 8)? & BLOCK_HAS_COPY_DISPOSE != 0 {
+                                                let descriptor = memory(u64_at(bytes, 24)?)
+                                                    .ok_or("Unmapped guest block descriptor.")?;
+                                                let helper = u64_at(descriptor, 24)?;
+                                                block_helpers
+                                                    .entry(current_tid)
+                                                    .or_default()
+                                                    .push((
+                                                        registers[30],
+                                                        BlockHelperResult::Dispose(receiver),
+                                                    ));
+                                                registers[0] = receiver;
+                                                registers[30] = BLOCK_HELPER_RETURN;
+                                                pc = helper;
+                                                continue;
+                                            }
+                                            heap.free(receiver)?;
+                                        }
+                                    }
+                                    0
+                                }
+                                b"class" => {
+                                    SyntheticClass::NsObject.address(GUEST_SYNTHETIC_CLASS_BASE)
+                                }
+                                b"isKindOfClass:" => u64::from(
+                                    SyntheticClass::from_address(
+                                        registers[2],
+                                        GUEST_SYNTHETIC_CLASS_BASE,
+                                    ) == Some(SyntheticClass::NsObject),
+                                ),
+                                b"isEqual:" => u64::from(receiver == registers[2]),
+                                b"hash" => receiver,
+                                _ => {
+                                    return Err(format!(
+                                        "Unimplemented Objective-C block selector -[NSBlock {}].",
+                                        String::from_utf8_lossy(&selector)
+                                    ));
+                                }
+                            }
                         } else {
                             let (class, _) = objects.live.get(&receiver).ok_or_else(|| {
                                 format!(
-                                    "Objective-C receiver {receiver:#x} is not a live guest instance."
+                                    "Objective-C receiver {receiver:#x} is not a live guest instance (selector {}, caller {:#x}).",
+                                    String::from_utf8_lossy(&selector),
+                                    registers[30]
                                 )
                             })?;
                             let memory = |address| {
@@ -4746,6 +8182,7 @@ fn execute_with_limit(
                             };
                             let mut current = *class;
                             let mut method = None;
+                            let mut synthetic_super = None;
                             for _ in 0..256 {
                                 let record = classes
                                     .get(&current)
@@ -4756,10 +8193,45 @@ fn execute_with_limit(
                                     method = Some(address);
                                     break;
                                 }
+                                let slot = current
+                                    .checked_add(8)
+                                    .ok_or("Objective-C superclass address overflow.")?;
+                                if let Some(symbol) = pointer_imports.get(&slot) {
+                                    if let Some(synth) = SyntheticClass::from_symbol(symbol) {
+                                        synthetic_super = Some(synth);
+                                        break;
+                                    }
+                                    if let Some(parent) =
+                                        bound_export(slot, symbol, &binding_libraries, &libraries)?
+                                    {
+                                        current = parent;
+                                        continue;
+                                    }
+                                    break;
+                                }
                                 let Some(parent) = parent_class(current)? else {
                                     break;
                                 };
                                 current = parent;
+                            }
+                            if method.is_none() {
+                                let mut synth_cur = synthetic_super;
+                                while let Some(sc) = synth_cur {
+                                    if let Some((inst_lists, _)) = synthetic_categories.get(&sc) {
+                                        for &list in inst_lists.iter().rev() {
+                                            if let Some((_, addr)) =
+                                                find_method_in_list(list, &selector, &memory)?
+                                            {
+                                                method = Some(addr);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if method.is_some() {
+                                        break;
+                                    }
+                                    synth_cur = sc.superclass();
+                                }
                             }
                             if let Some(entry) = method {
                                 pc = entry;
@@ -4833,6 +8305,22 @@ fn execute_with_limit(
                                     )?;
                                     0
                                 }
+                                b"addGestureRecognizer:"
+                                | b"removeGestureRecognizer:"
+                                | b"setNeedsStatusBarAppearanceUpdate"
+                                | b"setNeedsUpdateOfHomeIndicatorAutoHidden" => 0,
+                                b"traitCollection" => foundation.singleton(
+                                    |s| &mut s.trait_collection,
+                                    SyntheticObjectKind::TraitCollection,
+                                )?,
+                                b"safeAreaInsets" => {
+                                    return_rect(&mut vectors, [0; 4]);
+                                    0
+                                }
+                                b"window" => foundation.singleton(
+                                    |s| &mut s.key_window,
+                                    SyntheticObjectKind::Window,
+                                )?,
                                 b"superview" => {
                                     view_hierarchy.parents.get(&receiver).copied().unwrap_or(0)
                                 }
@@ -5283,6 +8771,12 @@ fn execute_with_limit(
                 }
                 "_CFRunLoopTimerSetNextFireDate" => {
                     let date = f64::from_le_bytes(vectors[0][..8].try_into().unwrap());
+                    let new_deadline = if date.is_finite() && date <= CF_CLOCK_EPOCH + 1_000_000_000.0
+                    {
+                        duration_ns(date - CF_CLOCK_EPOCH)
+                    } else {
+                        None
+                    };
                     if let Some(SyntheticObjectKind::RunLoopTimer {
                         deadline,
                         valid: true,
@@ -5292,7 +8786,12 @@ fn execute_with_limit(
                         .get_mut(&registers[0])
                         .map(|object| &mut object.kind)
                     {
-                        *deadline = duration_ns(date - CF_CLOCK_EPOCH);
+                        *deadline = new_deadline;
+                        if new_deadline.is_some_and(|d| d <= guest_time_ns)
+                            && let Some(&rl) = sync.timer_run_loop.get(&registers[0])
+                        {
+                            sync.wake_run_loop(rl, false, &mut threads);
+                        }
                     }
                     0
                 }
@@ -5378,6 +8877,13 @@ fn execute_with_limit(
                         continue;
                     }
                 }
+                "_CACurrentMediaTime" => {
+                    let secs = guest_time_ns as f64 * 1e-9;
+                    vectors[0] = [0; 16];
+                    vectors[0][..8].copy_from_slice(&secs.to_le_bytes());
+                    0
+                }
+                "_CAFrameRateRangeMake" => 0,
                 "_CFAbsoluteTimeGetCurrent" => {
                     let secs = CF_CLOCK_EPOCH + (guest_time_ns as f64) * 1e-9;
                     vectors[0] = [0; 16];
@@ -5710,6 +9216,716 @@ fn execute_with_limit(
                         }
                     }
                 }
+                "_CFAllocatorCreate" => {
+                    foundation.alloc(SyntheticObjectKind::PlainObject, false)?
+                }
+                "_CFDataCreateWithBytesNoCopy" | "_CFDataCreate" => {
+                    let src = registers[1];
+                    let length = usize::try_from(registers[2])
+                        .ok()
+                        .filter(|&n| n <= 64 * 1024 * 1024)
+                        .ok_or("CFData length exceeds budget.")?;
+                    let address = if length == 0 {
+                        0
+                    } else {
+                        let copied = guest_bytes_at(
+                            src,
+                            readable_regions(&text, &threads, &heap, &data),
+                        )
+                        .and_then(|bytes| bytes.get(..length))
+                        .ok_or("CFData source bytes are unmapped.")?
+                        .to_vec();
+                        let dst = heap.alloc(length, 16, false)?;
+                        writable_slice(dst, length, &mut threads, &mut heap, &mut data)
+                            .ok_or("Unwritable CFData heap buffer.")?
+                            .copy_from_slice(&copied);
+                        dst
+                    };
+                    foundation.alloc(SyntheticObjectKind::Data { address, length }, false)?
+                }
+                "_CFDataGetBytePtr" => match foundation.objects.get(&registers[0]).map(|o| &o.kind) {
+                    Some(SyntheticObjectKind::Data { address, .. }) => *address,
+                    _ => 0,
+                },
+                "_CFDataGetLength" => match foundation.objects.get(&registers[0]).map(|o| &o.kind) {
+                    Some(SyntheticObjectKind::Data { length, .. }) => *length as u64,
+                    _ => 0,
+                },
+                "_CFDataGetBytes" => {
+                    // CFDataGetBytes(CFDataRef theData, CFRange range {x1=loc, x2=len}, UInt8 *buffer x3)
+                    let loc = usize::try_from(registers[1]).unwrap_or(0);
+                    let len = usize::try_from(registers[2]).unwrap_or(0);
+                    let dst_ptr = registers[3];
+                    if len > 0
+                        && dst_ptr != 0
+                        && let Some(SyntheticObjectKind::Data { address, length }) =
+                            foundation.objects.get(&registers[0]).map(|o| &o.kind).cloned()
+                    {
+                        let copy_len = length.saturating_sub(loc).min(len);
+                        if copy_len > 0 {
+                            let bytes = guest_bytes_at(
+                                address + loc as u64,
+                                readable_regions(&text, &threads, &heap, &data),
+                            )
+                            .and_then(|b| b.get(..copy_len))
+                            .ok_or("Unmapped CFData bytes.")?
+                            .to_vec();
+                            writable_slice(dst_ptr, copy_len, &mut threads, &mut heap, &mut data)
+                                .ok_or("Unwritable CFDataGetBytes buffer.")?
+                                .copy_from_slice(&bytes);
+                        }
+                    }
+                    0
+                }
+                "_CFAutorelease" => registers[0],
+                "_CFStringGetSystemEncoding" => 0x0800_0100, // kCFStringEncodingUTF8
+                "_CFStringGetTypeID" => 7,
+                "_CFArrayGetTypeID" => 19,
+                "_CFDictionaryGetTypeID" => 18,
+                "_CFNumberGetTypeID" => 22,
+                "_CFStringGetLength" => {
+                    if registers[0] == 0 {
+                        0
+                    } else {
+                        let bytes = read_nsstring(
+                            registers[0],
+                            &object_strings,
+                            &pointer_imports,
+                            |addr| {
+                                guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                            },
+                        )?;
+                        std::str::from_utf8(&bytes)
+                            .map_or(bytes.len(), |s| s.encode_utf16().count()) as u64
+                    }
+                }
+                "_CFStringGetMaximumSizeForEncoding" => registers[0].saturating_mul(4).saturating_add(1),
+                "_CFStringGetCStringPtr" => {
+                    if registers[0] == 0 {
+                        0
+                    } else {
+                        let bytes = read_nsstring(
+                            registers[0],
+                            &object_strings,
+                            &pointer_imports,
+                            |addr| {
+                                guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                            },
+                        )?;
+                        let s = intern_nsstring(&bytes, &mut object_strings, &mut data)?;
+                        s + simulator_strings::UTF8_BIAS
+                    }
+                }
+                "_CFStringGetCString" => {
+                    let buf_ptr = registers[1];
+                    let buf_size = usize::try_from(registers[2]).unwrap_or(0);
+                    if registers[0] == 0 || buf_ptr == 0 || buf_size == 0 {
+                        0
+                    } else {
+                        let bytes = read_nsstring(
+                            registers[0],
+                            &object_strings,
+                            &pointer_imports,
+                            |addr| {
+                                guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                            },
+                        )?;
+                        if bytes.len() + 1 > buf_size {
+                            0
+                        } else {
+                            let dst = writable_slice(
+                                buf_ptr,
+                                bytes.len() + 1,
+                                &mut threads,
+                                &mut heap,
+                                &mut data,
+                            )
+                            .ok_or("Unwritable CFStringGetCString buffer.")?;
+                            dst[..bytes.len()].copy_from_slice(&bytes);
+                            dst[bytes.len()] = 0;
+                            1
+                        }
+                    }
+                }
+                "_CFStringCreateWithCString" | "_CFStringCreateWithCStringNoCopy" => {
+                    let bytes = if registers[1] == 0 {
+                        Vec::new()
+                    } else {
+                        guest_string(registers[1])?.to_vec()
+                    };
+                    intern_nsstring(&bytes, &mut object_strings, &mut data)?
+                }
+                "_CFStringCreateWithBytes" => {
+                    let ptr = registers[1];
+                    let len = usize::try_from(registers[2]).unwrap_or(0).min(1_048_576);
+                    let bytes = if len == 0 || ptr == 0 {
+                        Vec::new()
+                    } else {
+                        guest_bytes_at(ptr, readable_regions(&text, &threads, &heap, &data))
+                            .and_then(|b| b.get(..len))
+                            .ok_or("Unmapped CFStringCreateWithBytes source.")?
+                            .to_vec()
+                    };
+                    intern_nsstring(&bytes, &mut object_strings, &mut data)?
+                }
+                "_CFStringGetBytes" => {
+                    // CFStringGetBytes(str, range{x1,x2}, enc x3, lossByte x4, isExt x5, buf x6, maxBufLen x7, usedBufLen [sp])
+                    let bytes = read_nsstring(
+                        registers[0],
+                        &object_strings,
+                        &pointer_imports,
+                        |addr| {
+                            guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                        },
+                    )?;
+                    let loc = usize::try_from(registers[1]).unwrap_or(0).min(bytes.len());
+                    let len = usize::try_from(registers[2])
+                        .unwrap_or(0)
+                        .min(bytes.len() - loc);
+                    let buf_ptr = registers[6];
+                    let max_buf = usize::try_from(registers[7]).unwrap_or(0);
+                    let used_ptr = guest_bytes_at(
+                        sp,
+                        readable_regions(&text, &threads, &heap, &data),
+                    )
+                    .and_then(|b| u64_at(b, 0).ok())
+                    .unwrap_or(0);
+                    let slice = &bytes[loc..loc + len];
+                    let written = if buf_ptr != 0 {
+                        let n = slice.len().min(max_buf);
+                        if n > 0 {
+                            writable_slice(buf_ptr, n, &mut threads, &mut heap, &mut data)
+                                .ok_or("Unwritable CFStringGetBytes buffer.")?
+                                .copy_from_slice(&slice[..n]);
+                        }
+                        n
+                    } else {
+                        slice.len()
+                    };
+                    if used_ptr != 0
+                        && let Some(slot) =
+                            writable_slice(used_ptr, 8, &mut threads, &mut heap, &mut data)
+                    {
+                        slot.copy_from_slice(&(written as u64).to_le_bytes());
+                    }
+                    written as u64
+                }
+                "_CFArrayCreateMutable" => {
+                    foundation.alloc(SyntheticObjectKind::Array { items: Vec::new() }, false)?
+                }
+                "_CFArrayAppendValue" => {
+                    let val = registers[1];
+                    if let Some(SyntheticObjectKind::Array { items }) = foundation
+                        .objects
+                        .get_mut(&registers[0])
+                        .map(|o| &mut o.kind)
+                    {
+                        items.push(val);
+                    }
+                    0
+                }
+                "_CFNumberIsFloatType" => u64::from(matches!(
+                    foundation.objects.get(&registers[0]).map(|o| &o.kind),
+                    Some(SyntheticObjectKind::NumberFloat(_))
+                )),
+                "_CFNumberGetType" => match foundation.objects.get(&registers[0]).map(|o| &o.kind) {
+                    Some(SyntheticObjectKind::NumberFloat(_)) => 6, // kCFNumberFloat64Type
+                    _ => 4,                                         // kCFNumberSInt64Type
+                },
+                "_CFNumberGetByteSize" => 8,
+                "_CFNumberGetValue" => {
+                    let kind = registers[1];
+                    let out_ptr = registers[2];
+                    let val_f = match foundation.objects.get(&registers[0]).map(|o| &o.kind) {
+                        Some(SyntheticObjectKind::NumberInt(v)) => Some((*v, *v as f64)),
+                        Some(SyntheticObjectKind::NumberFloat(v)) => Some((*v as i64, *v)),
+                        Some(SyntheticObjectKind::NumberBool(b)) => {
+                            let i = i64::from(*b);
+                            Some((i, i as f64))
+                        }
+                        _ => None,
+                    };
+                    if let Some((iv, fv)) = val_f
+                        && out_ptr != 0
+                    {
+                        let bytes: Vec<u8> = match kind {
+                            1 | 7 => vec![iv as i8 as u8],
+                            2 | 8 => (iv as i16).to_le_bytes().to_vec(),
+                            3 | 9 => (iv as i32).to_le_bytes().to_vec(),
+                            5 | 12 => (fv as f32).to_le_bytes().to_vec(),
+                            6 | 13 | 16 => fv.to_le_bytes().to_vec(),
+                            _ => iv.to_le_bytes().to_vec(),
+                        };
+                        writable_slice(out_ptr, bytes.len(), &mut threads, &mut heap, &mut data)
+                            .ok_or("Unwritable CFNumberGetValue output.")?
+                            .copy_from_slice(&bytes);
+                        1
+                    } else {
+                        0
+                    }
+                }
+                "_CGRectGetMinX" | "_CGRectGetMinY" | "_CGRectGetMaxX" | "_CGRectGetMaxY"
+                | "_CGRectGetMidY" | "_CGRectGetWidth" | "_CGRectGetHeight" => {
+                    let r = read_rect(&vectors).map(f64::from_bits);
+                    let (x, y, w, h) = (r[0], r[1], r[2], r[3]);
+                    let val = match name.as_str() {
+                        "_CGRectGetMinX" => x.min(x + w),
+                        "_CGRectGetMinY" => y.min(y + h),
+                        "_CGRectGetMaxX" => x.max(x + w),
+                        "_CGRectGetMaxY" => y.max(y + h),
+                        "_CGRectGetMidY" => y + 0.5 * h,
+                        "_CGRectGetWidth" => w.abs(),
+                        _ => h.abs(),
+                    };
+                    vectors[0] = [0; 16];
+                    vectors[0][..8].copy_from_slice(&val.to_le_bytes());
+                    0
+                }
+                "_CGRectIsEmpty" => {
+                    let r = read_rect(&vectors).map(f64::from_bits);
+                    u64::from(!r[0].is_finite() || !r[1].is_finite() || r[2] == 0.0 || r[3] == 0.0)
+                }
+                "_CGRectIsNull" => {
+                    let r = read_rect(&vectors).map(f64::from_bits);
+                    u64::from(r[0].is_infinite() || r[1].is_infinite())
+                }
+                "_CGRectEqualToRect" => {
+                    let a = read_rect(&vectors);
+                    let b: [u64; 4] = std::array::from_fn(|i| {
+                        u64::from_le_bytes(vectors[4 + i][..8].try_into().unwrap())
+                    });
+                    u64::from(a == b)
+                }
+                "_CGRectContainsPoint" => {
+                    let r = read_rect(&vectors).map(f64::from_bits);
+                    let px = f64::from_le_bytes(vectors[4][..8].try_into().unwrap());
+                    let py = f64::from_le_bytes(vectors[5][..8].try_into().unwrap());
+                    let inside =
+                        px >= r[0] && px < r[0] + r[2] && py >= r[1] && py < r[1] + r[3];
+                    u64::from(inside)
+                }
+                "_CGRectInset" => {
+                    let r = read_rect(&vectors).map(f64::from_bits);
+                    let dx = f64::from_le_bytes(vectors[4][..8].try_into().unwrap());
+                    let dy = f64::from_le_bytes(vectors[5][..8].try_into().unwrap());
+                    let out = [r[0] + dx, r[1] + dy, r[2] - 2.0 * dx, r[3] - 2.0 * dy];
+                    return_rect(&mut vectors, out.map(f64::to_bits));
+                    0
+                }
+                "_CGRectIntersection" => {
+                    let a = read_rect(&vectors).map(f64::from_bits);
+                    let b: [f64; 4] = std::array::from_fn(|i| {
+                        f64::from_le_bytes(vectors[4 + i][..8].try_into().unwrap())
+                    });
+                    let x0 = a[0].max(b[0]);
+                    let y0 = a[1].max(b[1]);
+                    let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+                    let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+                    let out = if x1 > x0 && y1 > y0 {
+                        [x0, y0, x1 - x0, y1 - y0]
+                    } else {
+                        [f64::INFINITY, f64::INFINITY, 0.0, 0.0]
+                    };
+                    return_rect(&mut vectors, out.map(f64::to_bits));
+                    0
+                }
+                "_CGAffineTransformMakeScale" => {
+                    let sx = f64::from_le_bytes(vectors[0][..8].try_into().unwrap());
+                    let sy = f64::from_le_bytes(vectors[1][..8].try_into().unwrap());
+                    let out = [sx, 0.0, 0.0, sy, 0.0, 0.0];
+                    if registers[8] != 0
+                        && let Some(slot) =
+                            writable_slice(registers[8], 48, &mut threads, &mut heap, &mut data)
+                    {
+                        for (i, val) in out.iter().enumerate() {
+                            slot[i * 8..i * 8 + 8].copy_from_slice(&val.to_le_bytes());
+                        }
+                    }
+                    0
+                }
+                "_CGAffineTransformConcat" => {
+                    let read_t = |ptr: u64| -> [f64; 6] {
+                        let mut t = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                        if let Some(b) =
+                            guest_bytes_at(ptr, readable_regions(&text, &threads, &heap, &data))
+                            && b.len() >= 48
+                        {
+                            for i in 0..6 {
+                                t[i] = f64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+                            }
+                        }
+                        t
+                    };
+                    let a = read_t(registers[0]);
+                    let b = read_t(registers[1]);
+                    let out = [
+                        a[0] * b[0] + a[1] * b[2],
+                        a[0] * b[1] + a[1] * b[3],
+                        a[2] * b[0] + a[3] * b[2],
+                        a[2] * b[1] + a[3] * b[3],
+                        a[4] * b[0] + a[5] * b[2] + b[4],
+                        a[4] * b[1] + a[5] * b[3] + b[5],
+                    ];
+                    if registers[8] != 0
+                        && let Some(slot) =
+                            writable_slice(registers[8], 48, &mut threads, &mut heap, &mut data)
+                    {
+                        for (i, val) in out.iter().enumerate() {
+                            slot[i * 8..i * 8 + 8].copy_from_slice(&val.to_le_bytes());
+                        }
+                    }
+                    0
+                }
+                "_CGAffineTransformInvert" => {
+                    let mut t = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                    if let Some(b) = guest_bytes_at(
+                        registers[0],
+                        readable_regions(&text, &threads, &heap, &data),
+                    ) && b.len() >= 48
+                    {
+                        for i in 0..6 {
+                            t[i] = f64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+                        }
+                    }
+                    let det = t[0] * t[3] - t[1] * t[2];
+                    let out = if det.abs() > 1e-12 {
+                        let inv = 1.0 / det;
+                        let a = t[3] * inv;
+                        let b = -t[1] * inv;
+                        let c = -t[2] * inv;
+                        let d = t[0] * inv;
+                        [a, b, c, d, -(t[4] * a + t[5] * c), -(t[4] * b + t[5] * d)]
+                    } else {
+                        t
+                    };
+                    if registers[8] != 0
+                        && let Some(slot) =
+                            writable_slice(registers[8], 48, &mut threads, &mut heap, &mut data)
+                    {
+                        for (i, val) in out.iter().enumerate() {
+                            slot[i * 8..i * 8 + 8].copy_from_slice(&val.to_le_bytes());
+                        }
+                    }
+                    0
+                }
+                "_CGRectApplyAffineTransform" => {
+                    let rx = f64::from_le_bytes(vectors[0][..8].try_into().unwrap());
+                    let ry = f64::from_le_bytes(vectors[1][..8].try_into().unwrap());
+                    let rw = f64::from_le_bytes(vectors[2][..8].try_into().unwrap());
+                    let rh = f64::from_le_bytes(vectors[3][..8].try_into().unwrap());
+                    let mut t = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                    if let Some(b) = guest_bytes_at(
+                        registers[0],
+                        readable_regions(&text, &threads, &heap, &data),
+                    ) && b.len() >= 48
+                    {
+                        for i in 0..6 {
+                            t[i] = f64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+                        }
+                    }
+                    let corners = [
+                        (rx, ry),
+                        (rx + rw, ry),
+                        (rx, ry + rh),
+                        (rx + rw, ry + rh),
+                    ];
+                    let mut min_x = f64::INFINITY;
+                    let mut min_y = f64::INFINITY;
+                    let mut max_x = f64::NEG_INFINITY;
+                    let mut max_y = f64::NEG_INFINITY;
+                    for (px, py) in corners {
+                        let tx = t[0] * px + t[2] * py + t[4];
+                        let ty = t[1] * px + t[3] * py + t[5];
+                        min_x = min_x.min(tx);
+                        min_y = min_y.min(ty);
+                        max_x = max_x.max(tx);
+                        max_y = max_y.max(ty);
+                    }
+                    return_rect(
+                        &mut vectors,
+                        [min_x, min_y, max_x - min_x, max_y - min_y].map(f64::to_bits),
+                    );
+                    0
+                }
+                "_CATransform3DMakeScale" => {
+                    let sx = f64::from_le_bytes(vectors[0][..8].try_into().unwrap());
+                    let sy = f64::from_le_bytes(vectors[1][..8].try_into().unwrap());
+                    let sz = f64::from_le_bytes(vectors[2][..8].try_into().unwrap());
+                    if registers[8] != 0
+                        && let Some(slot) =
+                            writable_slice(registers[8], 128, &mut threads, &mut heap, &mut data)
+                    {
+                        slot.fill(0);
+                        slot[0..8].copy_from_slice(&sx.to_le_bytes());
+                        slot[40..48].copy_from_slice(&sy.to_le_bytes());
+                        slot[80..88].copy_from_slice(&sz.to_le_bytes());
+                        slot[120..128].copy_from_slice(&1.0_f64.to_le_bytes());
+                    }
+                    0
+                }
+                "_CATransform3DConcat" => {
+                    let bytes = guest_bytes_at(
+                        registers[0],
+                        readable_regions(&text, &threads, &heap, &data),
+                    )
+                    .and_then(|b| b.get(..128))
+                    .map(|b| b.to_vec());
+                    if registers[8] != 0
+                        && let Some(b) = bytes
+                        && let Some(slot) =
+                            writable_slice(registers[8], 128, &mut threads, &mut heap, &mut data)
+                    {
+                        slot.copy_from_slice(&b);
+                    }
+                    0
+                }
+                "_CGColorSpaceCreateDeviceRGB"
+                | "_CGColorSpaceCreateWithName"
+                | "_CGColorSpaceCreateICCBased"
+                | "_CGColorCreate"
+                | "_CGPathCreateMutable"
+                | "_CGPathCreateWithRect"
+                | "_CGPathCreateWithRoundedRect"
+                | "_CGPathCreateCopyByTransformingPath"
+                | "_CGDataProviderCreateWithCFData"
+                | "_CGDataProviderCreateWithData"
+                | "_CGImageCreate"
+                | "_CGImageSourceCreateWithDataProvider"
+                | "_CGImageSourceCreateImageAtIndex"
+                | "_CGImageSourceCopyPropertiesAtIndex" => {
+                    foundation.alloc(SyntheticObjectKind::PlainObject, false)?
+                }
+                "_CGColorSpaceGetName" => {
+                    intern_nsstring(b"kCGColorSpaceSRGB", &mut object_strings, &mut data)?
+                }
+                "_CGBitmapContextCreate" => foundation.alloc(
+                    SyntheticObjectKind::NumberInt(registers[2] as i64),
+                    false,
+                )?,
+                "_CGBitmapContextGetHeight" => {
+                    match foundation.objects.get(&registers[0]).map(|o| &o.kind) {
+                        Some(SyntheticObjectKind::NumberInt(h)) => (*h).max(1) as u64,
+                        _ => 64,
+                    }
+                }
+                "_CGContextSetAllowsFontSubpixelPositioning"
+                | "_CGContextSetShouldSubpixelPositionFonts"
+                | "_CGContextSetAllowsFontSubpixelQuantization"
+                | "_CGContextSetShouldSubpixelQuantizeFonts"
+                | "_CGContextSetShouldAntialias"
+                | "_CGContextSetShouldSmoothFonts"
+                | "_CGContextSetTextDrawingMode"
+                | "_CGContextSetGrayFillColor"
+                | "_CGContextSetFillColorWithColor"
+                | "_CGContextSetAlpha"
+                | "_CGContextSetBlendMode"
+                | "_CGContextSetTextMatrix"
+                | "_CGContextSaveGState"
+                | "_CGContextRestoreGState"
+                | "_CGContextScaleCTM"
+                | "_CGContextTranslateCTM"
+                | "_CGContextFillRect"
+                | "_CGContextAddPath"
+                | "_CGContextClip"
+                | "_CGContextDrawImage"
+                | "_CTFontDrawGlyphs"
+                | "_CGPathMoveToPoint"
+                | "_CGPathAddLineToPoint"
+                | "_CGPathAddQuadCurveToPoint"
+                | "_CGPathAddCurveToPoint"
+                | "_CGPathCloseSubpath"
+                | "_CGPathApply"
+                | "_UIGraphicsGetCurrentContext"
+                | "_UIAccessibilityPostNotification"
+                | "_os_signpost_enabled"
+                | "__os_signpost_emit_with_name_impl"
+                | "_os_release"
+                | "_os_unfair_lock_lock"
+                | "_os_unfair_lock_unlock" => 0,
+                "_CGPathIsEmpty" => 1,
+                "_CGPathRelease" => {
+                    if registers[0] != 0 {
+                        release_managed_reference(
+                            registers[0],
+                            &mut view_hierarchy,
+                            &mut guest_views,
+                            &mut objects,
+                            &mut foundation,
+                            &mut heap,
+                        )?;
+                    }
+                    0
+                }
+                "_UIAccessibilityConvertFrameToScreenCoordinates" => 0,
+                "_CFBooleanGetTypeID" => 21,
+                "_CFGetTypeID" => match foundation.objects.get(&registers[0]).map(|o| &o.kind) {
+                    Some(SyntheticObjectKind::NumberBool(_)) => 21,
+                    _ => 1,
+                },
+                "_CFBooleanGetValue" => {
+                    match foundation.objects.get(&registers[0]).map(|o| &o.kind) {
+                        Some(SyntheticObjectKind::NumberBool(b)) => u64::from(*b),
+                        _ => u64::from(registers[0] != 0),
+                    }
+                }
+                "_CFBundleGetMainBundle" => {
+                    let info = app_bundle_dir
+                        .as_deref()
+                        .and_then(simulator_darwin::load_bundle_info);
+                    foundation.alloc(
+                        SyntheticObjectKind::Bundle {
+                            dir: app_bundle_dir.clone(),
+                            info,
+                        },
+                        true,
+                    )?
+                }
+                "_CFBundleCopyResourceURL" => 0,
+                "_CFURLCreateFromFileSystemRepresentation" => {
+                    let ptr = registers[1];
+                    let len = usize::try_from(registers[2]).unwrap_or(0).min(4096);
+                    let bytes = guest_bytes_at(ptr, readable_regions(&text, &threads, &heap, &data))
+                        .and_then(|b| b.get(..len))
+                        .unwrap_or(&[])
+                        .to_vec();
+                    foundation.alloc(SyntheticObjectKind::Url { path: bytes }, false)?
+                }
+                "_CFURLCopyFileSystemPath" => {
+                    let bytes = match foundation.objects.get(&registers[0]).map(|o| &o.kind) {
+                        Some(SyntheticObjectKind::Url { path }) => path.clone(),
+                        _ => Vec::new(),
+                    };
+                    intern_nsstring(&bytes, &mut object_strings, &mut data)?
+                }
+                "_CFSetCreate" => foundation.alloc(
+                    SyntheticObjectKind::MutableSet { items: Vec::new() },
+                    false,
+                )?,
+                "_CFCharacterSetCreateBitmapRepresentation" => {
+                    let address = heap.alloc(8192, 16, true)?;
+                    foundation.alloc(
+                        SyntheticObjectKind::Data {
+                            address,
+                            length: 8192,
+                        },
+                        false,
+                    )?
+                }
+                "_CFPropertyListCreateWithData"
+                | "_CFStringCreateFromExternalRepresentation" => 0,
+                "_CFDictionaryApplyFunction" => 0,
+                "_modff" => {
+                    let s0 = f32::from_le_bytes(vectors[0][..4].try_into().unwrap());
+                    let int_part = s0.trunc();
+                    let frac = s0 - int_part;
+                    if registers[0] != 0
+                        && let Some(slot) =
+                            writable_slice(registers[0], 4, &mut threads, &mut heap, &mut data)
+                    {
+                        slot.copy_from_slice(&int_part.to_le_bytes());
+                    }
+                    vectors[0] = [0; 16];
+                    vectors[0][..4].copy_from_slice(&frac.to_le_bytes());
+                    0
+                }
+                "_modf" => {
+                    let d0 = f64::from_le_bytes(vectors[0][..8].try_into().unwrap());
+                    let int_part = d0.trunc();
+                    let frac = d0 - int_part;
+                    if registers[0] != 0
+                        && let Some(slot) =
+                            writable_slice(registers[0], 8, &mut threads, &mut heap, &mut data)
+                    {
+                        slot.copy_from_slice(&int_part.to_le_bytes());
+                    }
+                    vectors[0] = [0; 16];
+                    vectors[0][..8].copy_from_slice(&frac.to_le_bytes());
+                    0
+                }
+                "_scalbnf" => {
+                    let s0 = f32::from_le_bytes(vectors[0][..4].try_into().unwrap());
+                    let exp = registers[0] as i32;
+                    let res = s0 * 2.0_f32.powi(exp);
+                    vectors[0] = [0; 16];
+                    vectors[0][..4].copy_from_slice(&res.to_le_bytes());
+                    0
+                }
+                "_scalbn" => {
+                    let d0 = f64::from_le_bytes(vectors[0][..8].try_into().unwrap());
+                    let exp = registers[0] as i32;
+                    let res = d0 * 2.0_f64.powi(exp);
+                    vectors[0] = [0; 16];
+                    vectors[0][..8].copy_from_slice(&res.to_le_bytes());
+                    0
+                }
+                "_memset_pattern16" => {
+                    let dst_ptr = registers[0];
+                    let pat_ptr = registers[1];
+                    let len = usize::try_from(registers[2]).unwrap_or(0);
+                    let pat = guest_bytes_at(pat_ptr, readable_regions(&text, &threads, &heap, &data))
+                        .and_then(|b| b.get(..16))
+                        .map(|b| <[u8; 16]>::try_from(b).unwrap());
+                    if let (Some(pat), Some(dst)) = (
+                        pat,
+                        writable_slice(dst_ptr, len, &mut threads, &mut heap, &mut data),
+                    ) {
+                        for (i, byte) in dst.iter_mut().enumerate() {
+                            *byte = pat[i & 15];
+                        }
+                    }
+                    0
+                }
+                "_CCRandomGenerateBytes" => {
+                    let dst_ptr = registers[0];
+                    let len = usize::try_from(registers[1]).unwrap_or(0);
+                    if let Some(dst) =
+                        writable_slice(dst_ptr, len, &mut threads, &mut heap, &mut data)
+                    {
+                        let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ (len as u64);
+                        for byte in dst.iter_mut() {
+                            state ^= state >> 12;
+                            state ^= state << 25;
+                            state ^= state >> 27;
+                            *byte = (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8;
+                        }
+                    }
+                    0
+                }
+                "_usleep"
+                | "_nanosleep"
+                | "_dlclose"
+                | "_dlerror"
+                | "_objc_sync_enter"
+                | "_objc_sync_exit"
+                | "_objc_enumerationMutation"
+                | "_AudioServicesPlaySystemSound"
+                | "_getrusage" => 0,
+                "_CTFontManagerCreateFontDescriptorFromData" => {
+                    let Some(SyntheticObjectKind::Data { address, length }) = foundation
+                        .objects
+                        .get(&registers[0])
+                        .map(|o| &o.kind)
+                        .cloned()
+                    else {
+                        return Err("CTFontManagerCreateFontDescriptorFromData requires CFData.".into());
+                    };
+                    let bytes = if length == 0 {
+                        Vec::new()
+                    } else {
+                        guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                            .and_then(|slice| slice.get(..length))
+                            .ok_or("Unmapped font data buffer.")?
+                            .to_vec()
+                    };
+                    let catalog = fonts.get_or_insert_with(crate::simulator_fonts::discover);
+                    if let Some(descriptor) = crate::simulator_fonts::FontDescriptor::from_bytes(bytes) {
+                        let index = catalog.len();
+                        catalog.push(descriptor);
+                        foundation.alloc(SyntheticObjectKind::FontDescriptor { index }, false)?
+                    } else {
+                        0
+                    }
+                }
                 "_CTFontCollectionCreateFromAvailableFonts" => {
                     fonts.get_or_insert_with(crate::simulator_fonts::discover);
                     foundation.alloc(SyntheticObjectKind::FontCollection, false)?
@@ -5880,6 +10096,464 @@ fn execute_with_limit(
                         },
                         false,
                     )?
+                }
+                "_CTFontCopyGraphicsFont" => {
+                    let font = registers[0];
+                    if registers[1] != 0
+                        && let Some(slot) =
+                            writable_slice(registers[1], 8, &mut threads, &mut heap, &mut data)
+                    {
+                        slot.fill(0);
+                    }
+                    foundation.retain(font);
+                    font
+                }
+                "_CGFontGetUnitsPerEm" => {
+                    let Some(SyntheticObjectKind::Font {
+                        index, variations, ..
+                    }) = foundation
+                        .objects
+                        .get(&registers[0])
+                        .map(|object| &object.kind)
+                    else {
+                        return Err("Invalid CoreGraphics font.".into());
+                    };
+                    let catalog = fonts
+                        .as_ref()
+                        .ok_or("CoreText catalog is not initialized.")?;
+                    catalog[*index].with_face(variations, |face| u64::from(face.units_per_em()))?
+                }
+                "_CTFontCopyTable" | "_CGFontCopyTableForTag" => {
+                    let tag = registers[1] as u32;
+                    let Some(SyntheticObjectKind::Font {
+                        index, variations, ..
+                    }) = foundation
+                        .objects
+                        .get(&registers[0])
+                        .map(|object| &object.kind)
+                        .cloned()
+                    else {
+                        return Err("Invalid CoreText font for table copy.".into());
+                    };
+                    let catalog = fonts
+                        .as_ref()
+                        .ok_or("CoreText catalog is not initialized.")?;
+                    let table_bytes = catalog[index].with_face(&variations, |face| {
+                        face.raw_face()
+                            .table(ttf_parser::Tag(tag))
+                            .map(<[u8]>::to_vec)
+                    })?;
+                    if let Some(bytes) = table_bytes {
+                        allocate_foundation_data(&bytes, &mut foundation, &mut heap)?
+                    } else {
+                        0
+                    }
+                }
+                "_CTFontCopyAvailableTables" => {
+                    let Some(SyntheticObjectKind::Font {
+                        index, variations, ..
+                    }) = foundation
+                        .objects
+                        .get(&registers[0])
+                        .map(|object| &object.kind)
+                        .cloned()
+                    else {
+                        return Err("Invalid CoreText font.".into());
+                    };
+                    let catalog = fonts
+                        .as_ref()
+                        .ok_or("CoreText catalog is not initialized.")?;
+                    let tags: Vec<u64> = catalog[index].with_face(&variations, |face| {
+                        let raw = face.raw_face();
+                        let candidates: &[[u8; 4]] = &[
+                            *b"OS/2", *b"cmap", *b"cvt ", *b"fpgm", *b"glyf", *b"head", *b"hhea",
+                            *b"hmtx", *b"loca", *b"maxp", *b"name", *b"post", *b"prep", *b"CFF ",
+                            *b"CFF2", *b"GDEF", *b"GPOS", *b"GSUB", *b"fvar", *b"avar", *b"gvar",
+                            *b"HVAR", *b"STAT", *b"kern", *b"COLR", *b"CPAL", *b"sbix", *b"CBDT",
+                            *b"CBLC", *b"SVG ",
+                        ];
+                        candidates
+                            .iter()
+                            .filter_map(|bytes| {
+                                let t = ttf_parser::Tag::from_bytes(bytes);
+                                raw.table(t).map(|_| u64::from(t.0))
+                            })
+                            .collect()
+                    })?;
+                    foundation.alloc(SyntheticObjectKind::Array { items: tags }, false)?
+                }
+                "_CTFontGetGlyphsForCharacters" => {
+                    let font_ref = registers[0];
+                    let chars_ptr = registers[1];
+                    let glyphs_ptr = registers[2];
+                    let count = usize::try_from(registers[3]).unwrap_or(0).min(65_536);
+                    let Some(SyntheticObjectKind::Font {
+                        index, variations, ..
+                    }) = foundation
+                        .objects
+                        .get(&font_ref)
+                        .map(|object| &object.kind)
+                        .cloned()
+                    else {
+                        return Err("Invalid CoreText font.".into());
+                    };
+                    let units: Vec<u16> = if count == 0 {
+                        Vec::new()
+                    } else {
+                        let bytes = guest_bytes_at(
+                            chars_ptr,
+                            readable_regions(&text, &threads, &heap, &data),
+                        )
+                        .and_then(|b| b.get(..count * 2))
+                        .ok_or("Unmapped UniChar array.")?;
+                        bytes
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| u16::from_le_bytes(*c))
+                            .collect()
+                    };
+                    let catalog = fonts
+                        .as_ref()
+                        .ok_or("CoreText catalog is not initialized.")?;
+                    let (glyphs, all_mapped) = catalog[index].with_face(&variations, |face| {
+                        let mut out = vec![0_u16; count];
+                        let mut all = true;
+                        let mut i = 0;
+                        while i < units.len() {
+                            let u = units[i];
+                            let (ch, step) = if (0xd800..=0xdbff).contains(&u)
+                                && i + 1 < units.len()
+                                && (0xdc00..=0xdfff).contains(&units[i + 1])
+                            {
+                                let cp = 0x10000
+                                    + ((u32::from(u) - 0xd800) << 10)
+                                    + (u32::from(units[i + 1]) - 0xdc00);
+                                (char::from_u32(cp), 2)
+                            } else {
+                                (char::from_u32(u32::from(u)), 1)
+                            };
+                            if let Some(gid) = ch.and_then(|c| face.glyph_index(c)) {
+                                out[i] = gid.0;
+                            } else {
+                                all = false;
+                            }
+                            i += step;
+                        }
+                        (out, all)
+                    })?;
+                    if count > 0 {
+                        let dst = writable_slice(
+                            glyphs_ptr,
+                            count * 2,
+                            &mut threads,
+                            &mut heap,
+                            &mut data,
+                        )
+                        .ok_or("Unwritable CGGlyph output array.")?;
+                        for (i, gid) in glyphs.into_iter().enumerate() {
+                            dst[i * 2..i * 2 + 2].copy_from_slice(&gid.to_le_bytes());
+                        }
+                    }
+                    u64::from(all_mapped)
+                }
+                "_CTFontGetAdvancesForGlyphs" => {
+                    let font_ref = registers[0];
+                    let glyphs_ptr = registers[2];
+                    let advances_ptr = registers[3];
+                    let count = usize::try_from(registers[4]).unwrap_or(0).min(65_536);
+                    let Some(SyntheticObjectKind::Font {
+                        index,
+                        size,
+                        variations,
+                    }) = foundation
+                        .objects
+                        .get(&font_ref)
+                        .map(|object| &object.kind)
+                        .cloned()
+                    else {
+                        return Err("Invalid CoreText font.".into());
+                    };
+                    let gids: Vec<u16> = if count == 0 {
+                        Vec::new()
+                    } else {
+                        let bytes = guest_bytes_at(
+                            glyphs_ptr,
+                            readable_regions(&text, &threads, &heap, &data),
+                        )
+                        .and_then(|b| b.get(..count * 2))
+                        .ok_or("Unmapped CGGlyph array.")?;
+                        bytes
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| u16::from_le_bytes(*c))
+                            .collect()
+                    };
+                    let catalog = fonts
+                        .as_ref()
+                        .ok_or("CoreText catalog is not initialized.")?;
+                    let (advances, total) = catalog[index].with_face(&variations, |face| {
+                        let scale = size / f64::from(face.units_per_em()).max(1.0);
+                        let mut advs = Vec::with_capacity(gids.len());
+                        let mut sum = 0.0_f64;
+                        for gid in gids {
+                            let adv = f64::from(
+                                face.glyph_hor_advance(ttf_parser::GlyphId(gid))
+                                    .unwrap_or(0),
+                            ) * scale;
+                            advs.push(adv);
+                            sum += adv;
+                        }
+                        (advs, sum)
+                    })?;
+                    if advances_ptr != 0 && count > 0 {
+                        let dst = writable_slice(
+                            advances_ptr,
+                            count * 16,
+                            &mut threads,
+                            &mut heap,
+                            &mut data,
+                        )
+                        .ok_or("Unwritable CGSize advances output.")?;
+                        for (i, adv) in advances.into_iter().enumerate() {
+                            dst[i * 16..i * 16 + 8].copy_from_slice(&adv.to_le_bytes());
+                            dst[i * 16 + 8..i * 16 + 16].fill(0);
+                        }
+                    }
+                    vectors[0] = [0; 16];
+                    vectors[0][..8].copy_from_slice(&total.to_le_bytes());
+                    0
+                }
+                "_CTFontGetBoundingRectsForGlyphs" => {
+                    let font_ref = registers[0];
+                    let glyphs_ptr = registers[2];
+                    let rects_ptr = registers[3];
+                    let count = usize::try_from(registers[4]).unwrap_or(0).min(65_536);
+                    let Some(SyntheticObjectKind::Font {
+                        index,
+                        size,
+                        variations,
+                    }) = foundation
+                        .objects
+                        .get(&font_ref)
+                        .map(|object| &object.kind)
+                        .cloned()
+                    else {
+                        return Err("Invalid CoreText font.".into());
+                    };
+                    let gids: Vec<u16> = if count == 0 {
+                        Vec::new()
+                    } else {
+                        let bytes = guest_bytes_at(
+                            glyphs_ptr,
+                            readable_regions(&text, &threads, &heap, &data),
+                        )
+                        .and_then(|b| b.get(..count * 2))
+                        .ok_or("Unmapped CGGlyph array.")?;
+                        bytes
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| u16::from_le_bytes(*c))
+                            .collect()
+                    };
+                    let catalog = fonts
+                        .as_ref()
+                        .ok_or("CoreText catalog is not initialized.")?;
+                    let (rects, union) = catalog[index].with_face(&variations, |face| {
+                        let scale = size / f64::from(face.units_per_em()).max(1.0);
+                        let mut out = Vec::with_capacity(gids.len());
+                        let mut min_x = f64::INFINITY;
+                        let mut min_y = f64::INFINITY;
+                        let mut max_x = f64::NEG_INFINITY;
+                        let mut max_y = f64::NEG_INFINITY;
+                        for gid in gids {
+                            let r = if let Some(bb) =
+                                face.glyph_bounding_box(ttf_parser::GlyphId(gid))
+                            {
+                                let x = f64::from(bb.x_min) * scale;
+                                let y = f64::from(bb.y_min) * scale;
+                                let w = f64::from(bb.x_max - bb.x_min) * scale;
+                                let h = f64::from(bb.y_max - bb.y_min) * scale;
+                                min_x = min_x.min(x);
+                                min_y = min_y.min(y);
+                                max_x = max_x.max(x + w);
+                                max_y = max_y.max(y + h);
+                                [x, y, w, h]
+                            } else {
+                                [0.0, 0.0, 0.0, 0.0]
+                            };
+                            out.push(r);
+                        }
+                        let union = if min_x.is_finite() {
+                            [min_x, min_y, max_x - min_x, max_y - min_y]
+                        } else {
+                            [0.0, 0.0, 0.0, 0.0]
+                        };
+                        (out, union)
+                    })?;
+                    if rects_ptr != 0 && count > 0 {
+                        let dst = writable_slice(
+                            rects_ptr,
+                            count * 32,
+                            &mut threads,
+                            &mut heap,
+                            &mut data,
+                        )
+                        .ok_or("Unwritable CGRect bounding rects output.")?;
+                        for (i, r) in rects.into_iter().enumerate() {
+                            for (j, val) in r.iter().enumerate() {
+                                dst[i * 32 + j * 8..i * 32 + (j + 1) * 8]
+                                    .copy_from_slice(&val.to_le_bytes());
+                            }
+                        }
+                    }
+                    return_rect(&mut vectors, union.map(f64::to_bits));
+                    0
+                }
+                "_CTFontCreateCopyWithSymbolicTraits" => {
+                    let size = f64::from_le_bytes(vectors[0][..8].try_into().unwrap());
+                    let Some(SyntheticObjectKind::Font {
+                        index,
+                        size: old_size,
+                        variations,
+                    }) = foundation
+                        .objects
+                        .get(&registers[0])
+                        .map(|o| &o.kind)
+                        .cloned()
+                    else {
+                        return Err("Invalid CoreText font.".into());
+                    };
+                    foundation.alloc(
+                        SyntheticObjectKind::Font {
+                            index,
+                            size: if size.is_finite() && size > 0.0 {
+                                size
+                            } else {
+                                old_size
+                            },
+                            variations,
+                        },
+                        false,
+                    )?
+                }
+                "_CTFontCreateForString" => {
+                    let current = registers[0];
+                    let Some(SyntheticObjectKind::Font {
+                        index,
+                        size,
+                        variations,
+                    }) = foundation
+                        .objects
+                        .get(&current)
+                        .map(|o| &o.kind)
+                        .cloned()
+                    else {
+                        return Err("Invalid CoreText font.".into());
+                    };
+                    let mut chosen = index;
+                    if registers[1] != 0
+                        && let Ok(text_bytes) = read_nsstring(
+                            registers[1],
+                            &object_strings,
+                            &pointer_imports,
+                            |addr| {
+                                guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                            },
+                        )
+                        && let Ok(s) = std::str::from_utf8(&text_bytes)
+                        && let Some(ch) = s.chars().next()
+                        && let Some(catalog) = fonts.as_ref()
+                    {
+                        let has_glyph = |idx: usize| {
+                            catalog[idx]
+                                .with_face(&BTreeMap::new(), |face| face.glyph_index(ch).is_some())
+                                .unwrap_or(false)
+                        };
+                        if !has_glyph(chosen)
+                            && let Some(found) = (0..catalog.len()).find(|&i| has_glyph(i))
+                        {
+                            chosen = found;
+                        }
+                    }
+                    foundation.alloc(
+                        SyntheticObjectKind::Font {
+                            index: chosen,
+                            size,
+                            variations,
+                        },
+                        false,
+                    )?
+                }
+                "_CTFontCopyVariation" | "_CTFontCopyVariationAxes" | "_CTFontCopyAttribute"
+                | "_CTFontCopyCharacterSet" | "_CTFontCopyLocalizedName"
+                | "_CTFontCreatePathForGlyph" => 0,
+                "_CTFontDescriptorCreateMatchingFontDescriptor" => {
+                    let desc = registers[0];
+                    let resolved = match foundation.objects.get(&desc).map(|o| &o.kind).cloned() {
+                        Some(SyntheticObjectKind::FontDescriptor { index }) => Some(index),
+                        Some(SyntheticObjectKind::FontAttributes {
+                            family,
+                            postscript_name,
+                            ..
+                        }) => {
+                            let catalog =
+                                fonts.get_or_insert_with(crate::simulator_fonts::discover);
+                            catalog.iter().position(|face| {
+                                family.as_ref().is_none_or(|n| {
+                                    face.family.as_bytes().eq_ignore_ascii_case(n)
+                                }) && postscript_name.as_ref().is_none_or(|n| {
+                                    face.postscript_name.as_bytes().eq_ignore_ascii_case(n)
+                                })
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(index) = resolved {
+                        foundation
+                            .alloc(SyntheticObjectKind::FontDescriptor { index }, false)?
+                    } else {
+                        0
+                    }
+                }
+                "_CTFontDescriptorCreateMatchingFontDescriptors" => {
+                    let catalog = fonts.get_or_insert_with(crate::simulator_fonts::discover);
+                    let mut items = Vec::new();
+                    match foundation
+                        .objects
+                        .get(&registers[0])
+                        .map(|o| &o.kind)
+                        .cloned()
+                    {
+                        Some(SyntheticObjectKind::FontDescriptor { index }) => {
+                            items.push(
+                                foundation
+                                    .alloc(SyntheticObjectKind::FontDescriptor { index }, false)?,
+                            );
+                        }
+                        Some(SyntheticObjectKind::FontAttributes {
+                            family,
+                            postscript_name,
+                            ..
+                        }) => {
+                            for (index, face) in catalog.iter().enumerate() {
+                                if family.as_ref().is_none_or(|n| {
+                                    face.family.as_bytes().eq_ignore_ascii_case(n)
+                                }) && postscript_name.as_ref().is_none_or(|n| {
+                                    face.postscript_name.as_bytes().eq_ignore_ascii_case(n)
+                                }) {
+                                    items.push(foundation.alloc(
+                                        SyntheticObjectKind::FontDescriptor { index },
+                                        false,
+                                    )?);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    foundation.alloc(SyntheticObjectKind::Array { items }, false)?
                 }
                 "_CTFontCopyFamilyName"
                 | "_CTFontCopyFullName"
@@ -6533,16 +11207,20 @@ fn execute_with_limit(
                 }
                 "_dispatch_semaphore_create" => {
                     sync.next_semaphore += 1;
-                    let handle = GUEST_SYNTHETIC_OBJECT_BASE + 0xf000 + sync.next_semaphore * 8;
+                    let handle = GUEST_SEMAPHORE_BASE + sync.next_semaphore * 8;
                     sync.semaphores.insert(handle, registers[0] as i64);
                     handle
                 }
                 "_dispatch_semaphore_wait" => {
                     let sem = registers[0];
+                    let timeout = registers[1];
                     let count = sync.semaphores.entry(sem).or_insert(0);
                     if *count > 0 {
                         *count -= 1;
                         0
+                    } else if timeout == 0 {
+                        // DISPATCH_TIME_NOW: non-blocking try-wait returns non-zero when unavailable.
+                        1
                     } else {
                         threads[current_tid].state = ThreadState::BlockedOnSemaphore {
                             semaphore: sem,
@@ -6573,6 +11251,130 @@ fn execute_with_limit(
                     }
                 }
                 "_dispatch_release" => 0,
+                "_dispatch_time" => {
+                    let when = registers[0];
+                    let delta = registers[1] as i64;
+                    if when == u64::MAX {
+                        u64::MAX
+                    } else {
+                        let base = if when == 0 { guest_time_ns } else { when };
+                        if delta >= 0 {
+                            base.saturating_add(delta as u64).min(u64::MAX - 1)
+                        } else {
+                            base.saturating_sub(delta.unsigned_abs())
+                        }
+                    }
+                }
+                "_dispatch_get_global_queue" => synthetic_globals["__dispatch_main_q"],
+                "_dispatch_queue_create" | "_dispatch_group_create" => {
+                    sync.next_semaphore += 1;
+                    GUEST_SEMAPHORE_BASE + sync.next_semaphore * 8
+                }
+                "_dispatch_data_create" => {
+                    let src = registers[0];
+                    let len = usize::try_from(registers[1])
+                        .ok()
+                        .filter(|&n| n <= 32 * 1024 * 1024)
+                        .ok_or("dispatch_data_create length exceeds budget.")?;
+                    let bytes = if len == 0 {
+                        Vec::new()
+                    } else {
+                        guest_bytes_at(src, readable_regions(&text, &threads, &heap, &data))
+                            .and_then(|b| b.get(..len))
+                            .ok_or("Unmapped dispatch_data_create buffer.")?
+                            .to_vec()
+                    };
+                    allocate_foundation_data(&bytes, &mut foundation, &mut heap)?
+                }
+                "_dispatch_async"
+                | "_dispatch_after"
+                | "_dispatch_group_async"
+                | "_dispatch_group_notify" => {
+                    let (deadline, block) = match name.as_str() {
+                        "_dispatch_after" => (registers[0], registers[2]),
+                        "_dispatch_group_async" | "_dispatch_group_notify" => (0, registers[2]),
+                        _ => (0, registers[1]),
+                    };
+                    if block != 0 {
+                        let copied = if let Some(count) = block_references.get_mut(&block) {
+                            *count = count
+                                .checked_add(1)
+                                .ok_or("Guest block reference count overflow.")?;
+                            Some(block)
+                        } else if pointer_imports
+                            .get(&block)
+                            .is_some_and(|s| s == "__NSConcreteGlobalBlock")
+                        {
+                            Some(block)
+                        } else {
+                            let memory = |address| {
+                                guest_bytes_at(
+                                    address,
+                                    readable_regions(&text, &threads, &heap, &data),
+                                )
+                            };
+                            let bytes = memory(block).ok_or("Unmapped guest dispatch block.")?;
+                            let isa = u64_at(bytes, 0)?;
+                            if isa == synthetic_globals["__NSConcreteGlobalBlock"] {
+                                Some(block)
+                            } else {
+                                if isa != synthetic_globals["__NSConcreteStackBlock"] {
+                                    return Err(format!(
+                                        "Unsupported guest dispatch block class {isa:#x} at {block:#x}."
+                                    ));
+                                }
+                                let flags = u32_at(bytes, 8)?;
+                                let descriptor = memory(u64_at(bytes, 24)?)
+                                    .ok_or("Unmapped guest block descriptor.")?;
+                                let helper = if flags & BLOCK_HAS_COPY_DISPOSE != 0 {
+                                    Some(u64_at(descriptor, 16)?)
+                                } else {
+                                    None
+                                };
+                                let size = usize::try_from(u64_at(descriptor, 8)?)
+                                    .map_err(|_| "Guest block size overflow.")?;
+                                let mut copy = bytes
+                                    .get(..size)
+                                    .filter(|b| b.len() >= 32)
+                                    .ok_or("Invalid guest block size.")?
+                                    .to_vec();
+                                copy[..8].copy_from_slice(
+                                    &synthetic_globals["__NSConcreteMallocBlock"].to_le_bytes(),
+                                );
+                                copy[8..12]
+                                    .copy_from_slice(&(flags | BLOCK_NEEDS_FREE).to_le_bytes());
+                                let address = heap.alloc(size, 16, false)?;
+                                let offset = (address - heap.base()) as usize;
+                                heap.bytes_mut()[offset..offset + size].copy_from_slice(&copy);
+                                block_references.insert(address, 1);
+                                if let Some(helper) = helper {
+                                    block_helpers.entry(current_tid).or_default().push((
+                                        registers[30],
+                                        BlockHelperResult::DispatchAsync {
+                                            block: address,
+                                            deadline,
+                                        },
+                                    ));
+                                    registers[0] = address;
+                                    registers[1] = block;
+                                    registers[30] = BLOCK_HELPER_RETURN;
+                                    pc = helper;
+                                    continue;
+                                }
+                                Some(address)
+                            }
+                        };
+                        if let Some(copied_block) = copied {
+                            dispatch_queue.push((deadline, copied_block));
+                            if deadline <= guest_time_ns
+                                && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
+                            {
+                                threads[0].state = ThreadState::Runnable;
+                            }
+                        }
+                    }
+                    0
+                }
                 "___cxa_guard_acquire" | "___cxa_guard_release" | "___cxa_guard_abort" => {
                     let address = registers[0];
                     let guard = data
@@ -7125,18 +11927,42 @@ fn execute_with_limit(
                     ptr
                 }
                 "_strlen" => {
-                    let bytes = guest_string(registers[0]).map_err(|error| {
-                        let caller = guest_bytes_at(
-                            registers[29],
+                    let mut cursor = registers[0];
+                    let mut total = 0_usize;
+                    let limit = 4 * 1024 * 1024;
+                    loop {
+                        let chunk = guest_bytes_at(
+                            cursor,
                             readable_regions(&text, &threads, &heap, &data),
                         )
-                        .and_then(|frame| u64_at(frame, 8).ok());
-                        format!(
-                            "Guest strlen called from {:#x} (saved caller {caller:#x?}): {error}",
-                            registers[30]
-                        )
-                    })?;
-                    bytes.len() as u64
+                        .ok_or_else(|| {
+                            let caller = guest_bytes_at(
+                                registers[29],
+                                readable_regions(&text, &threads, &heap, &data),
+                            )
+                            .and_then(|frame| u64_at(frame, 8).ok());
+                            format!(
+                                "Guest strlen called from {:#x} (saved caller {caller:#x?}): Invalid guest string pointer {cursor:#x}.",
+                                registers[30]
+                            )
+                        })?;
+                        let scan = chunk.len().min(limit - total);
+                        if let Some(pos) = chunk[..scan].iter().position(|&b| b == 0) {
+                            total += pos;
+                            break;
+                        }
+                        total += scan;
+                        if total >= limit {
+                            return Err(format!(
+                                "Guest strlen called from {:#x}: Unterminated guest string at {:#x}.",
+                                registers[30], registers[0]
+                            ));
+                        }
+                        cursor = cursor.checked_add(scan as u64).ok_or_else(|| {
+                            format!("Guest strlen address overflow at {cursor:#x}.")
+                        })?;
+                    }
+                    total as u64
                 }
                 "_malloc" => {
                     let size =
@@ -7338,6 +12164,15 @@ fn execute_with_limit(
                     let buf_ptr = registers[1];
                     let count = usize::try_from(registers[2]).unwrap_or(0).min(1_048_576);
                     if fd == 1 || fd == 2 {
+                        if trace_flutter && count > 0
+                            && let Some(bytes) = guest_bytes_at(
+                                buf_ptr,
+                                readable_regions(&text, &threads, &heap, &data),
+                            )
+                            && let Some(slice) = bytes.get(..count)
+                        {
+                            eprint!("[guest-fd{fd}] {}", String::from_utf8_lossy(slice));
+                        }
                         count as u64
                     } else if let Some(GuestFdKind::PipeWrite(pipe_id)) = vfs.extra_fds.get(&fd) {
                         let pipe_id = *pipe_id;
@@ -7357,6 +12192,482 @@ fn execute_with_limit(
                     } else {
                         u64::MAX
                     }
+                }
+                "_getaddrinfo" => {
+                    let node_ptr = registers[0];
+                    let service_ptr = registers[1];
+                    let hints_ptr = registers[2];
+                    let res_ptr = registers[3];
+                    let (mut req_family, mut req_socktype, mut req_protocol) = (0_i32, 0_i32, 0_i32);
+                    if hints_ptr != 0 {
+                        let hints = guest_bytes_at(
+                            hints_ptr,
+                            readable_regions(&text, &threads, &heap, &data),
+                        )
+                        .and_then(|b| b.get(..48))
+                        .ok_or("Unmapped getaddrinfo hints.")?;
+                        req_family = i32::from_le_bytes(hints[4..8].try_into().unwrap());
+                        req_socktype = i32::from_le_bytes(hints[8..12].try_into().unwrap());
+                        req_protocol = i32::from_le_bytes(hints[12..16].try_into().unwrap());
+                    }
+                    let port: u16 = if service_ptr == 0 {
+                        0
+                    } else {
+                        let svc = std::str::from_utf8(guest_string(service_ptr)?)
+                            .unwrap_or("")
+                            .trim();
+                        if svc.is_empty() {
+                            0
+                        } else if let Ok(p) = svc.parse::<u16>() {
+                            p
+                        } else if svc.eq_ignore_ascii_case("http") {
+                            80
+                        } else if svc.eq_ignore_ascii_case("https") {
+                            443
+                        } else {
+                            0
+                        }
+                    };
+                    let node = if node_ptr == 0 {
+                        String::new()
+                    } else {
+                        String::from_utf8_lossy(guest_string(node_ptr)?)
+                            .trim()
+                            .to_owned()
+                    };
+                    let mut sockaddrs: Vec<(i32, Vec<u8>)> = Vec::new();
+                    let make_v4 = |ip: std::net::Ipv4Addr| {
+                        let mut sa = vec![0_u8; 16];
+                        sa[0] = 16;
+                        sa[1] = simulator_darwin::AF_INET as u8;
+                        sa[2..4].copy_from_slice(&port.to_be_bytes());
+                        sa[4..8].copy_from_slice(&ip.octets());
+                        (simulator_darwin::AF_INET, sa)
+                    };
+                    let make_v6 = |ip: std::net::Ipv6Addr| {
+                        let mut sa = vec![0_u8; 28];
+                        sa[0] = 28;
+                        sa[1] = simulator_darwin::AF_INET6 as u8;
+                        sa[2..4].copy_from_slice(&port.to_be_bytes());
+                        sa[8..24].copy_from_slice(&ip.octets());
+                        (simulator_darwin::AF_INET6, sa)
+                    };
+                    if let Ok(ip4) = node.parse::<std::net::Ipv4Addr>() {
+                        if req_family == 0 || req_family == simulator_darwin::AF_INET {
+                            sockaddrs.push(make_v4(ip4));
+                        }
+                    } else if let Ok(ip6) = node.parse::<std::net::Ipv6Addr>() {
+                        if req_family == 0 || req_family == simulator_darwin::AF_INET6 {
+                            sockaddrs.push(make_v6(ip6));
+                        }
+                    } else if node.is_empty() || node.eq_ignore_ascii_case("localhost") {
+                        if req_family == 0 || req_family == simulator_darwin::AF_INET {
+                            sockaddrs.push(make_v4(std::net::Ipv4Addr::LOCALHOST));
+                        }
+                        if req_family == 0 || req_family == simulator_darwin::AF_INET6 {
+                            sockaddrs.push(make_v6(std::net::Ipv6Addr::LOCALHOST));
+                        }
+                    }
+                    if sockaddrs.is_empty() {
+                        8 // EAI_NONAME
+                    } else {
+                        let socktype = if req_socktype == 0 { 1 } else { req_socktype };
+                        let protocol = if req_protocol == 0 {
+                            if socktype == 2 { 17 } else { 6 }
+                        } else {
+                            req_protocol
+                        };
+                        let mut head = 0_u64;
+                        for (family, sa) in sockaddrs.into_iter().rev() {
+                            let sa_ptr = heap.alloc(sa.len(), 8, true)?;
+                            writable_slice(sa_ptr, sa.len(), &mut threads, &mut heap, &mut data)
+                                .ok_or("Unwritable guest sockaddr.")?
+                                .copy_from_slice(&sa);
+                            let ai_ptr = heap.alloc(48, 8, true)?;
+                            let mut ai = [0_u8; 48];
+                            ai[4..8].copy_from_slice(&family.to_le_bytes());
+                            ai[8..12].copy_from_slice(&socktype.to_le_bytes());
+                            ai[12..16].copy_from_slice(&protocol.to_le_bytes());
+                            ai[16..20].copy_from_slice(&(sa.len() as u32).to_le_bytes());
+                            ai[32..40].copy_from_slice(&sa_ptr.to_le_bytes());
+                            ai[40..48].copy_from_slice(&head.to_le_bytes());
+                            writable_slice(ai_ptr, 48, &mut threads, &mut heap, &mut data)
+                                .ok_or("Unwritable guest addrinfo.")?
+                                .copy_from_slice(&ai);
+                            head = ai_ptr;
+                        }
+                        if res_ptr != 0 {
+                            writable_slice(res_ptr, 8, &mut threads, &mut heap, &mut data)
+                                .ok_or("Unwritable guest getaddrinfo res.")?
+                                .copy_from_slice(&head.to_le_bytes());
+                        }
+                        0
+                    }
+                }
+                "_freeaddrinfo" => {
+                    let mut cursor = registers[0];
+                    for _ in 0..64 {
+                        if cursor == 0 {
+                            break;
+                        }
+                        let Some(bytes) = guest_bytes_at(
+                            cursor,
+                            readable_regions(&text, &threads, &heap, &data),
+                        )
+                        .and_then(|b| b.get(..48)) else {
+                            break;
+                        };
+                        let canon = u64_at(bytes, 24)?;
+                        let sa = u64_at(bytes, 32)?;
+                        let next = u64_at(bytes, 40)?;
+                        if canon != 0 {
+                            let _ = heap.free(canon);
+                        }
+                        if sa != 0 {
+                            let _ = heap.free(sa);
+                        }
+                        let _ = heap.free(cursor);
+                        cursor = next;
+                    }
+                    0
+                }
+                "_gai_strerror" => {
+                    let msg: &[u8] = match registers[0] as i32 {
+                        0 => b"no error\0",
+                        8 => b"nodename nor servname provided, or not known\0",
+                        _ => b"address lookup error\0",
+                    };
+                    let ptr = heap.alloc(msg.len(), 8, true)?;
+                    writable_slice(ptr, msg.len(), &mut threads, &mut heap, &mut data)
+                        .ok_or("Unwritable gai_strerror buffer.")?
+                        .copy_from_slice(msg);
+                    ptr
+                }
+                "_getnameinfo" => {
+                    let sa_ptr = registers[0];
+                    let sa_len = registers[1] as usize;
+                    let host_ptr = registers[2];
+                    let host_len = registers[3] as usize;
+                    let serv_ptr = registers[4];
+                    let serv_len = registers[5] as usize;
+                    let sa = guest_bytes_at(sa_ptr, readable_regions(&text, &threads, &heap, &data))
+                        .and_then(|b| b.get(..sa_len))
+                        .ok_or("Unmapped getnameinfo sockaddr.")?;
+                    let (ip_str, port) = if sa.len() >= 16 && sa[1] as i32 == simulator_darwin::AF_INET {
+                        let ip = std::net::Ipv4Addr::new(sa[4], sa[5], sa[6], sa[7]);
+                        let port = u16::from_be_bytes([sa[2], sa[3]]);
+                        (ip.to_string(), port)
+                    } else if sa.len() >= 28 && sa[1] as i32 == simulator_darwin::AF_INET6 {
+                        let octets: [u8; 16] = sa[8..24].try_into().unwrap();
+                        let ip = std::net::Ipv6Addr::from(octets);
+                        let port = u16::from_be_bytes([sa[2], sa[3]]);
+                        (ip.to_string(), port)
+                    } else {
+                        (String::new(), 0)
+                    };
+                    if ip_str.is_empty() {
+                        4 // EAI_FAIL
+                    } else {
+                        if host_ptr != 0 && host_len > 0 {
+                            let bytes = ip_str.as_bytes();
+                            let copy_len = bytes.len().min(host_len - 1);
+                            let dst = writable_slice(
+                                host_ptr,
+                                copy_len + 1,
+                                &mut threads,
+                                &mut heap,
+                                &mut data,
+                            )
+                            .ok_or("Unwritable getnameinfo host buffer.")?;
+                            dst[..copy_len].copy_from_slice(&bytes[..copy_len]);
+                            dst[copy_len] = 0;
+                        }
+                        if serv_ptr != 0 && serv_len > 0 {
+                            let port_str = port.to_string();
+                            let bytes = port_str.as_bytes();
+                            let copy_len = bytes.len().min(serv_len - 1);
+                            let dst = writable_slice(
+                                serv_ptr,
+                                copy_len + 1,
+                                &mut threads,
+                                &mut heap,
+                                &mut data,
+                            )
+                            .ok_or("Unwritable getnameinfo serv buffer.")?;
+                            dst[..copy_len].copy_from_slice(&bytes[..copy_len]);
+                            dst[copy_len] = 0;
+                        }
+                        0
+                    }
+                }
+                "_gethostname" => {
+                    let name_ptr = registers[0];
+                    let cap = registers[1] as usize;
+                    let host = b"ycode-ios-sim";
+                    if name_ptr != 0 && cap > 0 {
+                        let copy_len = host.len().min(cap - 1);
+                        let dst = writable_slice(
+                            name_ptr,
+                            copy_len + 1,
+                            &mut threads,
+                            &mut heap,
+                            &mut data,
+                        )
+                        .ok_or("Unwritable gethostname buffer.")?;
+                        dst[..copy_len].copy_from_slice(&host[..copy_len]);
+                        dst[copy_len] = 0;
+                    }
+                    0
+                }
+                "_getifaddrs" => {
+                    if registers[0] != 0 {
+                        writable_slice(registers[0], 8, &mut threads, &mut heap, &mut data)
+                            .ok_or("Unwritable getifaddrs output.")?
+                            .copy_from_slice(&0_u64.to_le_bytes());
+                    }
+                    0
+                }
+                "_freeifaddrs" => 0,
+                "_inet_ntop" => {
+                    let af = registers[0] as i32;
+                    let src_ptr = registers[1];
+                    let dst_ptr = registers[2];
+                    let size = registers[3] as usize;
+                    let formatted = if af == simulator_darwin::AF_INET {
+                        guest_bytes_at(src_ptr, readable_regions(&text, &threads, &heap, &data))
+                            .and_then(|b| b.get(..4))
+                            .map(|b| std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]).to_string())
+                    } else if af == simulator_darwin::AF_INET6 {
+                        guest_bytes_at(src_ptr, readable_regions(&text, &threads, &heap, &data))
+                            .and_then(|b| b.get(..16))
+                            .map(|b| {
+                                let octets: [u8; 16] = b.try_into().unwrap();
+                                std::net::Ipv6Addr::from(octets).to_string()
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some(text_ip) = formatted
+                        && text_ip.len() < size
+                    {
+                        let dst = writable_slice(
+                            dst_ptr,
+                            text_ip.len() + 1,
+                            &mut threads,
+                            &mut heap,
+                            &mut data,
+                        )
+                        .ok_or("Unwritable inet_ntop destination.")?;
+                        dst[..text_ip.len()].copy_from_slice(text_ip.as_bytes());
+                        dst[text_ip.len()] = 0;
+                        dst_ptr
+                    } else {
+                        0
+                    }
+                }
+                "_inet_pton" => {
+                    let af = registers[0] as i32;
+                    let src_str = std::str::from_utf8(guest_string(registers[1])?).unwrap_or("");
+                    let dst_ptr = registers[2];
+                    if af == simulator_darwin::AF_INET {
+                        if let Ok(ip) = src_str.parse::<std::net::Ipv4Addr>() {
+                            writable_slice(dst_ptr, 4, &mut threads, &mut heap, &mut data)
+                                .ok_or("Unwritable inet_pton destination.")?
+                                .copy_from_slice(&ip.octets());
+                            1
+                        } else {
+                            0
+                        }
+                    } else if af == simulator_darwin::AF_INET6 {
+                        if let Ok(ip) = src_str.parse::<std::net::Ipv6Addr>() {
+                            writable_slice(dst_ptr, 16, &mut threads, &mut heap, &mut data)
+                                .ok_or("Unwritable inet_pton destination.")?
+                                .copy_from_slice(&ip.octets());
+                            1
+                        } else {
+                            0
+                        }
+                    } else {
+                        u64::MAX
+                    }
+                }
+                "_socket" => {
+                    let domain = registers[0] as i32;
+                    match vfs.alloc_socket(domain) {
+                        Ok(fd) => fd as u64,
+                        Err(err) => {
+                            let loc = if let Some(&loc) = thread_errno_addrs.get(&current_tid) {
+                                loc
+                            } else {
+                                let loc = heap.alloc(16, 16, true)?;
+                                thread_errno_addrs.insert(current_tid, loc);
+                                loc
+                            };
+                            writable_slice(loc, 4, &mut threads, &mut heap, &mut data)
+                                .ok_or("Unwritable guest errno.")?
+                                .copy_from_slice(&err.to_le_bytes());
+                            u64::MAX
+                        }
+                    }
+                }
+                "_setsockopt" => 0,
+                "_getsockopt" => {
+                    let optval_ptr = registers[3];
+                    let optlen_ptr = registers[4];
+                    if optval_ptr != 0 && optlen_ptr != 0 {
+                        let len = guest_bytes_at(
+                            optlen_ptr,
+                            readable_regions(&text, &threads, &heap, &data),
+                        )
+                        .and_then(|b| b.get(..4))
+                        .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+                        .unwrap_or(0)
+                        .min(64);
+                        if len > 0 {
+                            let dst = writable_slice(
+                                optval_ptr,
+                                len,
+                                &mut threads,
+                                &mut heap,
+                                &mut data,
+                            )
+                            .ok_or("Unwritable getsockopt optval.")?;
+                            dst.fill(0);
+                        }
+                    }
+                    0
+                }
+                "_bind" => {
+                    let fd = registers[0] as i32;
+                    let addr_ptr = registers[1];
+                    let addr_len = (registers[2] as usize).min(256);
+                    let addr_bytes = guest_bytes_at(
+                        addr_ptr,
+                        readable_regions(&text, &threads, &heap, &data),
+                    )
+                    .and_then(|b| b.get(..addr_len))
+                    .ok_or("Unmapped bind sockaddr.")?
+                    .to_vec();
+                    match vfs.bind_socket(fd, &addr_bytes) {
+                        Ok(()) => 0,
+                        Err(err) => {
+                            let loc = if let Some(&loc) = thread_errno_addrs.get(&current_tid) {
+                                loc
+                            } else {
+                                let loc = heap.alloc(16, 16, true)?;
+                                thread_errno_addrs.insert(current_tid, loc);
+                                loc
+                            };
+                            writable_slice(loc, 4, &mut threads, &mut heap, &mut data)
+                                .ok_or("Unwritable guest errno.")?
+                                .copy_from_slice(&err.to_le_bytes());
+                            u64::MAX
+                        }
+                    }
+                }
+                "_listen" => {
+                    let fd = registers[0] as i32;
+                    match vfs.listen_socket(fd) {
+                        Ok(()) => 0,
+                        Err(err) => {
+                            let loc = if let Some(&loc) = thread_errno_addrs.get(&current_tid) {
+                                loc
+                            } else {
+                                let loc = heap.alloc(16, 16, true)?;
+                                thread_errno_addrs.insert(current_tid, loc);
+                                loc
+                            };
+                            writable_slice(loc, 4, &mut threads, &mut heap, &mut data)
+                                .ok_or("Unwritable guest errno.")?
+                                .copy_from_slice(&err.to_le_bytes());
+                            u64::MAX
+                        }
+                    }
+                }
+                "_getsockname" => {
+                    let fd = registers[0] as i32;
+                    let addr_ptr = registers[1];
+                    let len_ptr = registers[2];
+                    match vfs.socket_name(fd) {
+                        Ok(sa) => {
+                            if len_ptr != 0 {
+                                let cap = guest_bytes_at(
+                                    len_ptr,
+                                    readable_regions(&text, &threads, &heap, &data),
+                                )
+                                .and_then(|b| b.get(..4))
+                                .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+                                .unwrap_or(0);
+                                let copy_len = sa.len().min(cap);
+                                if addr_ptr != 0 && copy_len > 0 {
+                                    writable_slice(
+                                        addr_ptr,
+                                        copy_len,
+                                        &mut threads,
+                                        &mut heap,
+                                        &mut data,
+                                    )
+                                    .ok_or("Unwritable getsockname sockaddr.")?
+                                    .copy_from_slice(&sa[..copy_len]);
+                                }
+                                writable_slice(len_ptr, 4, &mut threads, &mut heap, &mut data)
+                                    .ok_or("Unwritable getsockname len.")?
+                                    .copy_from_slice(&(sa.len() as u32).to_le_bytes());
+                            }
+                            0
+                        }
+                        Err(err) => {
+                            let loc = if let Some(&loc) = thread_errno_addrs.get(&current_tid) {
+                                loc
+                            } else {
+                                let loc = heap.alloc(16, 16, true)?;
+                                thread_errno_addrs.insert(current_tid, loc);
+                                loc
+                            };
+                            writable_slice(loc, 4, &mut threads, &mut heap, &mut data)
+                                .ok_or("Unwritable guest errno.")?
+                                .copy_from_slice(&err.to_le_bytes());
+                            u64::MAX
+                        }
+                    }
+                }
+                "_shutdown" => {
+                    let fd = registers[0] as i32;
+                    let how = registers[1] as i32;
+                    match vfs.shutdown_socket(fd, how) {
+                        Ok(()) => 0,
+                        Err(err) => {
+                            let loc = if let Some(&loc) = thread_errno_addrs.get(&current_tid) {
+                                loc
+                            } else {
+                                let loc = heap.alloc(16, 16, true)?;
+                                thread_errno_addrs.insert(current_tid, loc);
+                                loc
+                            };
+                            writable_slice(loc, 4, &mut threads, &mut heap, &mut data)
+                                .ok_or("Unwritable guest errno.")?
+                                .copy_from_slice(&err.to_le_bytes());
+                            u64::MAX
+                        }
+                    }
+                }
+                "_accept" | "_recvfrom" | "_recvmsg" | "_connect" | "_sendto" | "_sendmsg" => {
+                    let err: i32 = match name.as_str() {
+                        "_connect" => 61,                // ECONNREFUSED
+                        "_sendto" | "_sendmsg" => 57,    // ENOTCONN
+                        _ => 35,                         // EAGAIN
+                    };
+                    let loc = if let Some(&loc) = thread_errno_addrs.get(&current_tid) {
+                        loc
+                    } else {
+                        let loc = heap.alloc(16, 16, true)?;
+                        thread_errno_addrs.insert(current_tid, loc);
+                        loc
+                    };
+                    writable_slice(loc, 4, &mut threads, &mut heap, &mut data)
+                        .ok_or("Unwritable guest errno.")?
+                        .copy_from_slice(&err.to_le_bytes());
+                    u64::MAX
                 }
                 "_getpid" => 1000,
                 "_getuid" | "_geteuid" | "_getgid" | "_getegid" => 501,
@@ -7450,6 +12761,156 @@ fn execute_with_limit(
                     guest_time_ns = guest_time_ns.saturating_add(1_000);
                     guest_time_ns
                 }
+                "_setlocale" => {
+                    let s = intern_nsstring(b"en_US.UTF-8", &mut object_strings, &mut data)?;
+                    s + simulator_strings::UTF8_BIAS
+                }
+                "_posix_madvise" | "_isatty" | "_tcgetattr" | "_utime" => 0,
+                "_strerror" => {
+                    let s = intern_nsstring(b"error", &mut object_strings, &mut data)?;
+                    s + simulator_strings::UTF8_BIAS
+                }
+                "_strerror_r" => {
+                    let buf_ptr = registers[1];
+                    let len = usize::try_from(registers[2]).unwrap_or(0);
+                    let msg = b"error\0";
+                    if buf_ptr != 0 && len >= msg.len() {
+                        writable_slice(buf_ptr, msg.len(), &mut threads, &mut heap, &mut data)
+                            .ok_or("Unwritable strerror_r buffer.")?
+                            .copy_from_slice(msg);
+                    }
+                    0
+                }
+                "_strspn" | "_strcspn" => {
+                    let s = guest_string(registers[0])?;
+                    let set = guest_string(registers[1])?;
+                    let count = if name == "_strspn" {
+                        s.iter().take_while(|b| set.contains(b)).count()
+                    } else {
+                        s.iter().take_while(|b| !set.contains(b)).count()
+                    };
+                    count as u64
+                }
+                "_strcat" | "_strncat" => {
+                    let dst_ptr = registers[0];
+                    let src = guest_string(registers[1])?.to_vec();
+                    let max_n = if name == "_strncat" {
+                        usize::try_from(registers[2]).unwrap_or(src.len())
+                    } else {
+                        src.len()
+                    };
+                    let add_len = src.len().min(max_n);
+                    let existing_len = guest_string(dst_ptr)?.len();
+                    let target = writable_slice(
+                        dst_ptr + existing_len as u64,
+                        add_len + 1,
+                        &mut threads,
+                        &mut heap,
+                        &mut data,
+                    )
+                    .ok_or("Unwritable strcat destination.")?;
+                    target[..add_len].copy_from_slice(&src[..add_len]);
+                    target[add_len] = 0;
+                    dst_ptr
+                }
+                "_strtod" | "_strtod_l" | "_strtof_l" => {
+                    let s_ptr = registers[0];
+                    let end_ptr = registers[1];
+                    let raw = guest_string(s_ptr)?;
+                    let s = String::from_utf8_lossy(raw);
+                    let trimmed_start = s.len() - s.trim_start().len();
+                    let rest = &s[trimmed_start..];
+                    let mut consumed = 0usize;
+                    let bytes = rest.as_bytes();
+                    if consumed < bytes.len() && matches!(bytes[consumed], b'+' | b'-') {
+                        consumed += 1;
+                    }
+                    let mut saw_digit = false;
+                    while consumed < bytes.len() && bytes[consumed].is_ascii_digit() {
+                        saw_digit = true;
+                        consumed += 1;
+                    }
+                    if consumed < bytes.len() && bytes[consumed] == b'.' {
+                        consumed += 1;
+                        while consumed < bytes.len() && bytes[consumed].is_ascii_digit() {
+                            saw_digit = true;
+                            consumed += 1;
+                        }
+                    }
+                    if saw_digit
+                        && consumed < bytes.len()
+                        && matches!(bytes[consumed], b'e' | b'E')
+                    {
+                        let save = consumed;
+                        consumed += 1;
+                        if consumed < bytes.len() && matches!(bytes[consumed], b'+' | b'-') {
+                            consumed += 1;
+                        }
+                        let mut exp_digits = false;
+                        while consumed < bytes.len() && bytes[consumed].is_ascii_digit() {
+                            exp_digits = true;
+                            consumed += 1;
+                        }
+                        if !exp_digits {
+                            consumed = save;
+                        }
+                    }
+                    let (val, end_off) = if saw_digit {
+                        (
+                            rest[..consumed].parse::<f64>().unwrap_or(0.0),
+                            trimmed_start + consumed,
+                        )
+                    } else {
+                        (0.0, 0)
+                    };
+                    if end_ptr != 0
+                        && let Some(slot) =
+                            writable_slice(end_ptr, 8, &mut threads, &mut heap, &mut data)
+                    {
+                        slot.copy_from_slice(&(s_ptr + end_off as u64).to_le_bytes());
+                    }
+                    vectors[0] = [0; 16];
+                    if name == "_strtof_l" {
+                        vectors[0][..4].copy_from_slice(&(val as f32).to_le_bytes());
+                    } else {
+                        vectors[0][..8].copy_from_slice(&val.to_le_bytes());
+                    }
+                    0
+                }
+                "_remainder" => {
+                    let x = f64::from_le_bytes(vectors[0][..8].try_into().unwrap());
+                    let y = f64::from_le_bytes(vectors[1][..8].try_into().unwrap());
+                    let r = if y == 0.0 || !x.is_finite() || y.is_nan() {
+                        f64::NAN
+                    } else {
+                        x - (x / y).round_ties_even() * y
+                    };
+                    vectors[0] = [0; 16];
+                    vectors[0][..8].copy_from_slice(&r.to_le_bytes());
+                    0
+                }
+                "_nextafterf" => {
+                    let x = f32::from_le_bytes(vectors[0][..4].try_into().unwrap());
+                    let y = f32::from_le_bytes(vectors[1][..4].try_into().unwrap());
+                    let r = if x.is_nan() || y.is_nan() {
+                        f32::NAN
+                    } else if x == y {
+                        y
+                    } else if x < y {
+                        x.next_up()
+                    } else {
+                        x.next_down()
+                    };
+                    vectors[0] = [0; 16];
+                    vectors[0][..4].copy_from_slice(&r.to_le_bytes());
+                    0
+                }
+                "_if_nametoindex" => {
+                    let iface = guest_string(registers[0]).unwrap_or(&[]);
+                    u64::from(iface == b"lo0")
+                }
+                "_DNSServiceRefDeallocate" | "_DNSServiceSetDispatchQueue" => 0,
+                "_DNSServiceRegister" => (-65537_i32 as u32) as u64,
                 "_arc4random" => {
                     rng_state = rng_state
                         .wrapping_mul(6_364_136_223_846_793_005)
@@ -7807,24 +13268,6 @@ fn execute_with_limit(
                         .copy_from_slice(&buf);
                     0
                 }
-                "_gethostname" => {
-                    let len = usize::try_from(registers[1]).unwrap_or(0);
-                    let name_bytes = b"ycode-sim";
-                    if len > 0 {
-                        let copy_len = name_bytes.len().min(len - 1);
-                        if let Some(slot) = writable_slice(
-                            registers[0],
-                            copy_len + 1,
-                            &mut threads,
-                            &mut heap,
-                            &mut data,
-                        ) {
-                            slot[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
-                            slot[copy_len] = 0;
-                        }
-                    }
-                    0
-                }
                 "_getpagesize" => 4096,
                 "_sysconf" => match registers[0] as i32 {
                     29 => 4096, // _SC_PAGESIZE on Darwin
@@ -7850,27 +13293,61 @@ fn execute_with_limit(
             continue;
         }
         let current_pc = pc;
-        let instruction = text
-            .iter()
-            .find_map(|(base, bytes)| {
-                let offset = guest_offset(pc, *base, bytes.len(), 4)?;
-                offset.is_multiple_of(4).then(|| u32_at(bytes, offset))
-            })
-            .or_else(|| {
-                data.iter().find_map(|segment| {
-                    if !segment.executable {
-                        return None;
-                    }
-                    let offset = guest_offset(pc, segment.address, segment.bytes.len(), 4)?;
-                    offset.is_multiple_of(4).then(|| u32_at(&segment.bytes, offset))
+        let instruction = if last_fetch.0 {
+            text.get(last_fetch.1)
+                .and_then(|(base, bytes)| {
+                    let offset = guest_offset(pc, *base, bytes.len(), 4)?;
+                    offset
+                        .is_multiple_of(4)
+                        .then(|| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()))
                 })
-            })
-            .ok_or_else(|| {
-                format!(
-                    "Invalid instruction fetch at guest address {pc:#x} (lr={:#x}, fp={:#x}, thread={}).",
-                    registers[30], registers[29], threads[current_tid].name
-                )
-            })??;
+        } else {
+            data.get(last_fetch.1)
+                .filter(|segment| segment.executable)
+                .and_then(|segment| {
+                    let offset = guest_offset(pc, segment.address, segment.bytes.len(), 4)?;
+                    offset.is_multiple_of(4).then(|| {
+                        u32::from_le_bytes(segment.bytes[offset..offset + 4].try_into().unwrap())
+                    })
+                })
+        };
+        let instruction = match instruction {
+            Some(word) => word,
+            None => text
+                .iter()
+                .enumerate()
+                .find_map(|(idx, (base, bytes))| {
+                    let offset = guest_offset(pc, *base, bytes.len(), 4)?;
+                    if offset.is_multiple_of(4) {
+                        last_fetch = (true, idx);
+                        Some(u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    data.iter().enumerate().find_map(|(idx, segment)| {
+                        if !segment.executable {
+                            return None;
+                        }
+                        let offset = guest_offset(pc, segment.address, segment.bytes.len(), 4)?;
+                        if offset.is_multiple_of(4) {
+                            last_fetch = (false, idx);
+                            Some(u32::from_le_bytes(
+                                segment.bytes[offset..offset + 4].try_into().unwrap(),
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "Invalid instruction fetch at guest address {pc:#x} (lr={:#x}, fp={:#x}, thread={}).",
+                        registers[30], registers[29], threads[current_tid].name
+                    )
+                })?,
+        };
         pc += 4;
         let destination = (instruction & 31) as usize;
         let source = ((instruction >> 5) & 31) as usize;
@@ -8386,7 +13863,10 @@ fn execute_with_limit(
                 }
                 let updated = base.wrapping_add_signed(displacement);
                 let address = if mode == 1 { base } else { updated };
-                if pointer_imports
+                if pointer_import_bloom.may_overlap(
+                    address.saturating_sub(7),
+                    address.saturating_add(pair_width as u64 - 1),
+                ) && pointer_imports
                     .range(
                         address.saturating_sub(7)..=address.saturating_add(pair_width as u64 - 1),
                     )
@@ -8398,19 +13878,31 @@ fn execute_with_limit(
                     ));
                 }
                 if load {
-                    let first_bytes =
-                        guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
-                            .and_then(|bytes| bytes.get(..width))
-                            .ok_or_else(|| {
-                                format!("Guest pair read outside mapped memory at {address:#x}.")
-                            })?;
+                    let first_bytes = fast_read_bytes(
+                        address,
+                        width,
+                        current_tid,
+                        &mut last_data_read,
+                        &text,
+                        &threads,
+                        &heap,
+                        &data,
+                    )
+                    .ok_or_else(|| {
+                        format!("Guest pair read outside mapped memory at {address:#x}.")
+                    })?;
                     let first_value = load_word(first_bytes, 0, width)?;
                     let second_addr = address.wrapping_add(width as u64);
-                    let second_bytes = guest_bytes_at(
+                    let second_bytes = fast_read_bytes(
                         second_addr,
-                        readable_regions(&text, &threads, &heap, &data),
+                        width,
+                        current_tid,
+                        &mut last_data_read,
+                        &text,
+                        &threads,
+                        &heap,
+                        &data,
                     )
-                    .and_then(|bytes| bytes.get(..width))
                     .ok_or_else(|| {
                         format!("Guest pair read outside mapped memory at {second_addr:#x}.")
                     })?;
@@ -8422,17 +13914,33 @@ fn execute_with_limit(
                         registers[second] = second_value;
                     }
                 } else {
-                    writable_slice(address, width, &mut threads, &mut heap, &mut data)
-                        .ok_or_else(|| {
-                            format!("Guest pair write outside writable memory at {address:#x}.")
-                        })?
-                        .copy_from_slice(&registers[destination].to_le_bytes()[..width]);
+                    fast_writable_slice(
+                        address,
+                        width,
+                        current_tid,
+                        &mut last_data_write,
+                        &mut threads,
+                        &mut heap,
+                        &mut data,
+                    )
+                    .ok_or_else(|| {
+                        format!("Guest pair write outside writable memory at {address:#x}.")
+                    })?
+                    .copy_from_slice(&registers[destination].to_le_bytes()[..width]);
                     let second_addr = address.wrapping_add(width as u64);
-                    writable_slice(second_addr, width, &mut threads, &mut heap, &mut data)
-                        .ok_or_else(|| {
-                            format!("Guest pair write outside writable memory at {second_addr:#x}.")
-                        })?
-                        .copy_from_slice(&registers[second].to_le_bytes()[..width]);
+                    fast_writable_slice(
+                        second_addr,
+                        width,
+                        current_tid,
+                        &mut last_data_write,
+                        &mut threads,
+                        &mut heap,
+                        &mut data,
+                    )
+                    .ok_or_else(|| {
+                        format!("Guest pair write outside writable memory at {second_addr:#x}.")
+                    })?
+                    .copy_from_slice(&registers[second].to_le_bytes()[..width]);
                 }
                 if mode & 1 != 0 {
                     if source == 31 {
@@ -8466,7 +13974,10 @@ fn execute_with_limit(
                 }
                 let updated = base.wrapping_add_signed(displacement);
                 let address = if mode == 1 { base } else { updated };
-                if pointer_imports
+                if pointer_import_bloom.may_overlap(
+                    address.saturating_sub(7),
+                    address.saturating_add(pair_width as u64 - 1),
+                ) && pointer_imports
                     .range(
                         address.saturating_sub(7)..=address.saturating_add(pair_width as u64 - 1),
                     )
@@ -8478,26 +13989,36 @@ fn execute_with_limit(
                     ));
                 }
                 if load {
-                    let bytes =
-                        guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
-                            .and_then(|bytes| bytes.get(..pair_width))
-                            .ok_or_else(|| {
-                                format!(
-                                    "Guest SIMD pair read outside mapped memory at {address:#x}."
-                                )
-                            })?;
+                    let bytes = fast_read_bytes(
+                        address,
+                        pair_width,
+                        current_tid,
+                        &mut last_data_read,
+                        &text,
+                        &threads,
+                        &heap,
+                        &data,
+                    )
+                    .ok_or_else(|| {
+                        format!("Guest SIMD pair read outside mapped memory at {address:#x}.")
+                    })?;
                     vectors[destination] = [0; 16];
                     vectors[destination][..width].copy_from_slice(&bytes[..width]);
                     vectors[second] = [0; 16];
                     vectors[second][..width].copy_from_slice(&bytes[width..pair_width]);
                 } else {
-                    let bytes =
-                        writable_slice(address, pair_width, &mut threads, &mut heap, &mut data)
-                            .ok_or_else(|| {
-                                format!(
-                                    "Guest SIMD pair write outside writable memory at {address:#x}."
-                                )
-                            })?;
+                    let bytes = fast_writable_slice(
+                        address,
+                        pair_width,
+                        current_tid,
+                        &mut last_data_write,
+                        &mut threads,
+                        &mut heap,
+                        &mut data,
+                    )
+                    .ok_or_else(|| {
+                        format!("Guest SIMD pair write outside writable memory at {address:#x}.")
+                    })?;
                     bytes[..width].copy_from_slice(&vectors[destination][..width]);
                     bytes[width..pair_width].copy_from_slice(&vectors[second][..width]);
                 }
@@ -8665,7 +14186,10 @@ fn execute_with_limit(
                 let displacement = i64::from(imm9 << 7 >> 7);
                 let address = base.wrapping_add_signed(displacement);
                 if opc == 0 {
-                    if pointer_imports
+                    if pointer_import_bloom.may_overlap(
+                        address.saturating_sub(7),
+                        address.saturating_add(width as u64 - 1),
+                    ) && pointer_imports
                         .range(address.saturating_sub(7)..=address.saturating_add(width as u64 - 1))
                         .next()
                         .is_some()
@@ -8679,18 +14203,33 @@ fn execute_with_limit(
                     } else {
                         registers[destination]
                     };
-                    writable_slice(address, width, &mut threads, &mut heap, &mut data)
-                        .ok_or_else(|| {
-                            format!("Guest write outside writable memory at {address:#x}.")
-                        })?
-                        .copy_from_slice(&val.to_le_bytes()[..width]);
+                    fast_writable_slice(
+                        address,
+                        width,
+                        current_tid,
+                        &mut last_data_write,
+                        &mut threads,
+                        &mut heap,
+                        &mut data,
+                    )
+                    .ok_or_else(|| {
+                        format!("Guest write outside writable memory at {address:#x}.")
+                    })?
+                    .copy_from_slice(&val.to_le_bytes()[..width]);
                 } else {
-                    let bytes =
-                        guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
-                            .and_then(|bytes| bytes.get(..width))
-                            .ok_or_else(|| {
-                                format!("Guest read outside mapped memory at {address:#x}.")
-                            })?;
+                    let bytes = fast_read_bytes(
+                        address,
+                        width,
+                        current_tid,
+                        &mut last_data_read,
+                        &text,
+                        &threads,
+                        &heap,
+                        &data,
+                    )
+                    .ok_or_else(|| {
+                        format!("Guest read outside mapped memory at {address:#x}.")
+                    })?;
                     let raw = load_word(bytes, 0, width)?;
                     if destination != 31 {
                         registers[destination] = match (opc, width) {
@@ -8758,10 +14297,12 @@ fn execute_with_limit(
                     (instruction >> 22) & 3
                 };
                 if opc == 0 {
-                    if pointer_imports
-                        .range(address.saturating_sub(7)..=address.saturating_add(1))
-                        .next()
-                        .is_some()
+                    if pointer_import_bloom
+                        .may_overlap(address.saturating_sub(7), address.saturating_add(1))
+                        && pointer_imports
+                            .range(address.saturating_sub(7)..=address.saturating_add(1))
+                            .next()
+                            .is_some()
                     {
                         return Err(format!(
                             "Guest write to an iOS pointer import at {address:#x}."
@@ -8772,18 +14313,33 @@ fn execute_with_limit(
                     } else {
                         registers[destination] as u16
                     };
-                    writable_slice(address, 2, &mut threads, &mut heap, &mut data)
-                        .ok_or_else(|| {
-                            format!("Guest write outside writable memory at {address:#x}.")
-                        })?
-                        .copy_from_slice(&val.to_le_bytes());
+                    fast_writable_slice(
+                        address,
+                        2,
+                        current_tid,
+                        &mut last_data_write,
+                        &mut threads,
+                        &mut heap,
+                        &mut data,
+                    )
+                    .ok_or_else(|| {
+                        format!("Guest write outside writable memory at {address:#x}.")
+                    })?
+                    .copy_from_slice(&val.to_le_bytes());
                 } else {
-                    let bytes =
-                        guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
-                            .and_then(|bytes| bytes.get(..2))
-                            .ok_or_else(|| {
-                                format!("Guest read outside mapped memory at {address:#x}.")
-                            })?;
+                    let bytes = fast_read_bytes(
+                        address,
+                        2,
+                        current_tid,
+                        &mut last_data_read,
+                        &text,
+                        &threads,
+                        &heap,
+                        &data,
+                    )
+                    .ok_or_else(|| {
+                        format!("Guest read outside mapped memory at {address:#x}.")
+                    })?;
                     let raw = u16::from_le_bytes([bytes[0], bytes[1]]);
                     if destination != 31 {
                         registers[destination] = match opc {
@@ -8831,19 +14387,28 @@ fn execute_with_limit(
                 };
                 let updated = base.wrapping_add_signed(displacement);
                 let address = if mode == 1 { base } else { updated };
-                if pointer_imports
-                    .range(address.saturating_sub(7)..=address)
-                    .next()
-                    .is_some()
+                if pointer_import_bloom.may_overlap(address.saturating_sub(7), address)
+                    && pointer_imports
+                        .range(address.saturating_sub(7)..=address)
+                        .next()
+                        .is_some()
                 {
                     return Err(format!(
                         "Guest write to an iOS pointer import at {address:#x}."
                     ));
                 }
-                let cell = writable_slice(address, 1, &mut threads, &mut heap, &mut data)
-                    .ok_or_else(|| {
-                        format!("Guest write outside writable memory at {address:#x}.")
-                    })?;
+                let cell = fast_writable_slice(
+                    address,
+                    1,
+                    current_tid,
+                    &mut last_data_write,
+                    &mut threads,
+                    &mut heap,
+                    &mut data,
+                )
+                .ok_or_else(|| {
+                    format!("Guest write outside writable memory at {address:#x}.")
+                })?;
                 cell[0] = if destination == 31 {
                     0
                 } else {
@@ -8899,13 +14464,20 @@ fn execute_with_limit(
                 };
                 let updated = base.wrapping_add_signed(displacement);
                 let address = if mode == 1 { base } else { updated };
-                let value =
-                    guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
-                        .and_then(|bytes| bytes.first())
-                        .copied()
-                        .ok_or_else(|| {
-                            format!("Guest read outside mapped memory at {address:#x}.")
-                        })?;
+                let value = fast_read_bytes(
+                    address,
+                    1,
+                    current_tid,
+                    &mut last_data_read,
+                    &text,
+                    &threads,
+                    &heap,
+                    &data,
+                )
+                .map(|bytes| bytes[0])
+                .ok_or_else(|| {
+                    format!("Guest read outside mapped memory at {address:#x}.")
+                })?;
                 if destination != 31 {
                     registers[destination] = match if acquire { 1 } else { (instruction >> 22) & 3 }
                     {
@@ -8948,11 +14520,19 @@ fn execute_with_limit(
                 };
                 let updated = base.wrapping_add_signed(displacement);
                 let address = if mode == 1 { base } else { updated };
-                let bytes =
-                    guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
-                        .ok_or_else(|| {
-                            format!("Guest read outside mapped memory at {address:#x}.")
-                        })?;
+                let bytes = fast_read_bytes(
+                    address,
+                    4,
+                    current_tid,
+                    &mut last_data_read,
+                    &text,
+                    &threads,
+                    &heap,
+                    &data,
+                )
+                .ok_or_else(|| {
+                    format!("Guest read outside mapped memory at {address:#x}.")
+                })?;
                 let value = u32_at(bytes, 0)? as i32;
                 if destination != 31 {
                     registers[destination] = (value as i64) as u64;
@@ -9119,6 +14699,57 @@ fn execute_with_limit(
                     flags.zero = false;
                     flags.carry = true;
                     flags.overflow = false;
+                }
+            }
+            // Scalar FP conditional compare (FCCMP / FCCMPE).
+            instruction if instruction & 0xff20_0c00 == 0x1e20_0400 => {
+                let ftype = (instruction >> 22) & 3;
+                let rm = ((instruction >> 16) & 31) as usize;
+                let cond = (instruction >> 12) & 15;
+                let nzcv = instruction & 15;
+                if ftype > 1 {
+                    return Err(format!(
+                        "Unsupported ARM64 opcode {instruction:#010x} at guest address {current_pc:#x}."
+                    ));
+                }
+                if flags.matches(cond) {
+                    let (a, b) = if ftype == 1 {
+                        (
+                            f64::from_le_bytes(vectors[source][..8].try_into().unwrap()),
+                            f64::from_le_bytes(vectors[rm][..8].try_into().unwrap()),
+                        )
+                    } else {
+                        (
+                            f64::from(f32::from_le_bytes(vectors[source][..4].try_into().unwrap())),
+                            f64::from(f32::from_le_bytes(vectors[rm][..4].try_into().unwrap())),
+                        )
+                    };
+                    if a.is_nan() || b.is_nan() {
+                        flags.negative = false;
+                        flags.zero = false;
+                        flags.carry = true;
+                        flags.overflow = true;
+                    } else if a == b {
+                        flags.negative = false;
+                        flags.zero = true;
+                        flags.carry = true;
+                        flags.overflow = false;
+                    } else if a < b {
+                        flags.negative = true;
+                        flags.zero = false;
+                        flags.carry = false;
+                        flags.overflow = false;
+                    } else {
+                        flags.negative = false;
+                        flags.zero = false;
+                        flags.carry = true;
+                        flags.overflow = false;
+                    }
+                } else {
+                    flags.negative = nzcv & 8 != 0;
+                    flags.zero = nzcv & 4 != 0;
+                    flags.carry = nzcv & 2 != 0;
+                    flags.overflow = nzcv & 1 != 0;
                 }
             }
             // Scalar FP conditional select (FCSEL).
@@ -9300,12 +14931,662 @@ fn execute_with_limit(
                 }
                 vectors[destination] = result;
             }
+            // Scalar FP 3-source fused multiply-add: FMADD, FMSUB, FNMADD, FNMSUB.
+            instruction if instruction & 0xff00_0000 == 0x1f00_0000 => {
+                let ftype = (instruction >> 22) & 3;
+                let o1 = (instruction >> 21) & 1;
+                let o0 = (instruction >> 15) & 1;
+                let rm = ((instruction >> 16) & 31) as usize;
+                let ra = ((instruction >> 10) & 31) as usize;
+                match ftype {
+                    0 => {
+                        let a = f32::from_le_bytes(vectors[source][..4].try_into().unwrap());
+                        let b = f32::from_le_bytes(vectors[rm][..4].try_into().unwrap());
+                        let c = f32::from_le_bytes(vectors[ra][..4].try_into().unwrap());
+                        let res = match (o1, o0) {
+                            (0, 0) => a.mul_add(b, c),
+                            (0, 1) => (-a).mul_add(b, c),
+                            (1, 0) => (-a).mul_add(b, -c),
+                            _ => a.mul_add(b, -c),
+                        };
+                        vectors[destination] = [0; 16];
+                        vectors[destination][..4].copy_from_slice(&res.to_le_bytes());
+                    }
+                    1 => {
+                        let a = f64::from_le_bytes(vectors[source][..8].try_into().unwrap());
+                        let b = f64::from_le_bytes(vectors[rm][..8].try_into().unwrap());
+                        let c = f64::from_le_bytes(vectors[ra][..8].try_into().unwrap());
+                        let res = match (o1, o0) {
+                            (0, 0) => a.mul_add(b, c),
+                            (0, 1) => (-a).mul_add(b, c),
+                            (1, 0) => (-a).mul_add(b, -c),
+                            _ => a.mul_add(b, -c),
+                        };
+                        vectors[destination] = [0; 16];
+                        vectors[destination][..8].copy_from_slice(&res.to_le_bytes());
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Unsupported ARM64 opcode {instruction:#010x} at guest address {current_pc:#x}."
+                        ));
+                    }
+                }
+            }
+            // Vector FP 2-source: FADD, FSUB, FMUL, FDIV, FMLA, FMLS, FMAX, FMIN, FMAXNM, FMINNM, FCMEQ, FCMGE, FCMGT.
+            instruction
+                if matches!(
+                    instruction & 0xbfa0_fc00,
+                    0x0e20_d400
+                        | 0x0ea0_d400
+                        | 0x2e20_dc00
+                        | 0x2e20_fc00
+                        | 0x0e20_cc00
+                        | 0x0ea0_cc00
+                        | 0x0e20_f400
+                        | 0x0ea0_f400
+                        | 0x0e20_c400
+                        | 0x0ea0_c400
+                        | 0x0e20_e400
+                        | 0x2e20_e400
+                        | 0x2ea0_e400
+                ) =>
+            {
+                let wide = instruction & (1 << 30) != 0;
+                let doubles = instruction & (1 << 22) != 0;
+                let rm = ((instruction >> 16) & 31) as usize;
+                let op = instruction & 0xbfa0_fc00;
+                if doubles && !wide {
+                    return Err(format!("Invalid ARM64 vector FP op at {current_pc:#x}."));
+                }
+                let lhs = vectors[source];
+                let rhs = vectors[rm];
+                let acc = vectors[destination];
+                let mut out = [0_u8; 16];
+                if doubles {
+                    for lane in 0..2 {
+                        let off = lane * 8;
+                        let a = f64::from_le_bytes(lhs[off..off + 8].try_into().unwrap());
+                        let b = f64::from_le_bytes(rhs[off..off + 8].try_into().unwrap());
+                        let d = f64::from_le_bytes(acc[off..off + 8].try_into().unwrap());
+                        match op {
+                            0x0e20_e400 | 0x2e20_e400 | 0x2ea0_e400 => {
+                                let matched = match op {
+                                    0x0e20_e400 => a == b,
+                                    0x2e20_e400 => a >= b,
+                                    _ => a > b,
+                                };
+                                if matched {
+                                    out[off..off + 8].fill(0xff);
+                                }
+                            }
+                            _ => {
+                                let res = match op {
+                                    0x0e20_d400 => a + b,
+                                    0x0ea0_d400 => a - b,
+                                    0x2e20_dc00 => a * b,
+                                    0x2e20_fc00 => a / b,
+                                    0x0e20_cc00 => a.mul_add(b, d),
+                                    0x0ea0_cc00 => (-a).mul_add(b, d),
+                                    0x0e20_f400 => {
+                                        if a.is_nan() || b.is_nan() {
+                                            f64::NAN
+                                        } else {
+                                            a.max(b)
+                                        }
+                                    }
+                                    0x0ea0_f400 => {
+                                        if a.is_nan() || b.is_nan() {
+                                            f64::NAN
+                                        } else {
+                                            a.min(b)
+                                        }
+                                    }
+                                    0x0e20_c400 => a.max(b),
+                                    _ => a.min(b),
+                                };
+                                out[off..off + 8].copy_from_slice(&res.to_le_bytes());
+                            }
+                        }
+                    }
+                } else {
+                    let count = if wide { 4 } else { 2 };
+                    for lane in 0..count {
+                        let off = lane * 4;
+                        let a = f32::from_le_bytes(lhs[off..off + 4].try_into().unwrap());
+                        let b = f32::from_le_bytes(rhs[off..off + 4].try_into().unwrap());
+                        let d = f32::from_le_bytes(acc[off..off + 4].try_into().unwrap());
+                        match op {
+                            0x0e20_e400 | 0x2e20_e400 | 0x2ea0_e400 => {
+                                let matched = match op {
+                                    0x0e20_e400 => a == b,
+                                    0x2e20_e400 => a >= b,
+                                    _ => a > b,
+                                };
+                                if matched {
+                                    out[off..off + 4].fill(0xff);
+                                }
+                            }
+                            _ => {
+                                let res = match op {
+                                    0x0e20_d400 => a + b,
+                                    0x0ea0_d400 => a - b,
+                                    0x2e20_dc00 => a * b,
+                                    0x2e20_fc00 => a / b,
+                                    0x0e20_cc00 => a.mul_add(b, d),
+                                    0x0ea0_cc00 => (-a).mul_add(b, d),
+                                    0x0e20_f400 => {
+                                        if a.is_nan() || b.is_nan() {
+                                            f32::NAN
+                                        } else {
+                                            a.max(b)
+                                        }
+                                    }
+                                    0x0ea0_f400 => {
+                                        if a.is_nan() || b.is_nan() {
+                                            f32::NAN
+                                        } else {
+                                            a.min(b)
+                                        }
+                                    }
+                                    0x0e20_c400 => a.max(b),
+                                    _ => a.min(b),
+                                };
+                                out[off..off + 4].copy_from_slice(&res.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                vectors[destination] = out;
+            }
+            // Vector FP 1-source: FABS, FNEG, FSQRT.
+            instruction
+                if matches!(
+                    instruction & 0xbfbf_fc00,
+                    0x0ea0_f800 | 0x2ea0_f800 | 0x2ea1_f800
+                ) =>
+            {
+                let wide = instruction & (1 << 30) != 0;
+                let doubles = instruction & (1 << 22) != 0;
+                let op = instruction & 0xbfbf_fc00;
+                if doubles && !wide {
+                    return Err(format!("Invalid ARM64 vector FP unary op at {current_pc:#x}."));
+                }
+                let src = vectors[source];
+                let mut out = [0_u8; 16];
+                if doubles {
+                    for lane in 0..2 {
+                        let off = lane * 8;
+                        let a = f64::from_le_bytes(src[off..off + 8].try_into().unwrap());
+                        let res = match op {
+                            0x0ea0_f800 => a.abs(),
+                            0x2ea0_f800 => -a,
+                            _ => a.sqrt(),
+                        };
+                        out[off..off + 8].copy_from_slice(&res.to_le_bytes());
+                    }
+                } else {
+                    let count = if wide { 4 } else { 2 };
+                    for lane in 0..count {
+                        let off = lane * 4;
+                        let a = f32::from_le_bytes(src[off..off + 4].try_into().unwrap());
+                        let res = match op {
+                            0x0ea0_f800 => a.abs(),
+                            0x2ea0_f800 => -a,
+                            _ => a.sqrt(),
+                        };
+                        out[off..off + 4].copy_from_slice(&res.to_le_bytes());
+                    }
+                }
+                vectors[destination] = out;
+            }
+            // Vector FP narrow/widen: FCVTN/FCVTN2 (2d -> 2s), FCVTL/FCVTL2 (2s -> 2d).
+            instruction
+                if matches!(instruction & 0xbfbf_fc00, 0x0e21_6800 | 0x0e21_7800) =>
+            {
+                let wide = instruction & (1 << 30) != 0;
+                let sz = instruction & (1 << 22) != 0;
+                let widen = instruction & (1 << 12) != 0;
+                if !sz {
+                    return Err(format!(
+                        "Unsupported ARM64 half-precision FCVT opcode {instruction:#010x} at guest address {current_pc:#x}."
+                    ));
+                }
+                let src = vectors[source];
+                if widen {
+                    let base = if wide { 8 } else { 0 };
+                    let mut out = [0_u8; 16];
+                    for lane in 0..2 {
+                        let v = f32::from_le_bytes(
+                            src[base + lane * 4..base + lane * 4 + 4].try_into().unwrap(),
+                        );
+                        out[lane * 8..lane * 8 + 8].copy_from_slice(&f64::from(v).to_le_bytes());
+                    }
+                    vectors[destination] = out;
+                } else {
+                    let mut out = if wide { vectors[destination] } else { [0_u8; 16] };
+                    let dst_base = if wide { 8 } else { 0 };
+                    for lane in 0..2 {
+                        let v = f64::from_le_bytes(src[lane * 8..lane * 8 + 8].try_into().unwrap());
+                        out[dst_base + lane * 4..dst_base + lane * 4 + 4]
+                            .copy_from_slice(&(v as f32).to_le_bytes());
+                    }
+                    vectors[destination] = out;
+                }
+            }
+            // Vector SCVTF / UCVTF (int -> float) and FCVTZS / FCVTZU (float -> int).
+            instruction
+                if matches!(instruction & 0x9fbf_fc00, 0x0e21_d800 | 0x0ea1_b800) =>
+            {
+                let wide = instruction & (1 << 30) != 0;
+                let unsigned = instruction & (1 << 29) != 0;
+                let doubles = instruction & (1 << 22) != 0;
+                let to_int = instruction & (1 << 23) != 0;
+                if doubles && !wide {
+                    return Err(format!(
+                        "Invalid ARM64 vector FP convert at {current_pc:#x}."
+                    ));
+                }
+                let src = vectors[source];
+                let mut out = [0_u8; 16];
+                if doubles {
+                    for lane in 0..2 {
+                        let off = lane * 8;
+                        let bits = u64::from_le_bytes(src[off..off + 8].try_into().unwrap());
+                        let res = if to_int {
+                            let f = f64::from_bits(bits);
+                            if unsigned {
+                                if f.is_nan() || f <= 0.0 {
+                                    0_u64
+                                } else if f >= u64::MAX as f64 {
+                                    u64::MAX
+                                } else {
+                                    f as u64
+                                }
+                            } else if f.is_nan() {
+                                0_u64
+                            } else if f <= i64::MIN as f64 {
+                                i64::MIN as u64
+                            } else if f >= i64::MAX as f64 {
+                                i64::MAX as u64
+                            } else {
+                                (f as i64) as u64
+                            }
+                        } else if unsigned {
+                            (bits as f64).to_bits()
+                        } else {
+                            ((bits as i64) as f64).to_bits()
+                        };
+                        out[off..off + 8].copy_from_slice(&res.to_le_bytes());
+                    }
+                } else {
+                    let count = if wide { 4 } else { 2 };
+                    for lane in 0..count {
+                        let off = lane * 4;
+                        let bits = u32::from_le_bytes(src[off..off + 4].try_into().unwrap());
+                        let res = if to_int {
+                            let f = f32::from_bits(bits);
+                            if unsigned {
+                                if f.is_nan() || f <= 0.0 {
+                                    0_u32
+                                } else if f >= u32::MAX as f32 {
+                                    u32::MAX
+                                } else {
+                                    f as u32
+                                }
+                            } else if f.is_nan() {
+                                0_u32
+                            } else if f <= i32::MIN as f32 {
+                                i32::MIN as u32
+                            } else if f >= i32::MAX as f32 {
+                                i32::MAX as u32
+                            } else {
+                                (f as i32) as u32
+                            }
+                        } else if unsigned {
+                            (bits as f32).to_bits()
+                        } else {
+                            ((bits as i32) as f32).to_bits()
+                        };
+                        out[off..off + 4].copy_from_slice(&res.to_le_bytes());
+                    }
+                }
+                vectors[destination] = out;
+            }
+            // Vector FRINT{N,A,M,P,Z,I,X}.
+            instruction
+                if matches!(
+                    instruction & 0x9fbf_fc00,
+                    0x0e21_8800 | 0x0e21_9800 | 0x0ea1_8800 | 0x0ea1_9800
+                ) =>
+            {
+                let wide = instruction & (1 << 30) != 0;
+                let u_bit = (instruction >> 29) & 1;
+                let o2_bit = (instruction >> 23) & 1;
+                let doubles = instruction & (1 << 22) != 0;
+                let op_bit = (instruction >> 12) & 1;
+                if doubles && !wide {
+                    return Err(format!("Invalid ARM64 vector FRINT at {current_pc:#x}."));
+                }
+                let src = vectors[source];
+                let mut out = [0_u8; 16];
+                let round64 = |v: f64| match (u_bit, o2_bit, op_bit) {
+                    (0, 0, 0) => v.round_ties_even(), // FRINTN
+                    (0, 0, 1) => v.floor(),           // FRINTM
+                    (0, 1, 0) => v.ceil(),            // FRINTP
+                    (0, 1, 1) => v.trunc(),           // FRINTZ
+                    (1, 0, 0) => v.round(),           // FRINTA
+                    _ => v.round_ties_even(),         // FRINTX / FRINTI
+                };
+                if doubles {
+                    for lane in 0..2 {
+                        let off = lane * 8;
+                        let v = f64::from_le_bytes(src[off..off + 8].try_into().unwrap());
+                        out[off..off + 8].copy_from_slice(&round64(v).to_le_bytes());
+                    }
+                } else {
+                    let count = if wide { 4 } else { 2 };
+                    for lane in 0..count {
+                        let off = lane * 4;
+                        let v = f32::from_le_bytes(src[off..off + 4].try_into().unwrap());
+                        let r = round64(f64::from(v)) as f32;
+                        out[off..off + 4].copy_from_slice(&r.to_le_bytes());
+                    }
+                }
+                vectors[destination] = out;
+            }
+            // AdvSIMD vector/scalar FP multiply by indexed element: FMUL, FMULX, FMLA, FMLS.
+            instruction
+                if (instruction & 0x9f80_f400 == 0x0f80_9000
+                    || instruction & 0xbf80_b400 == 0x0f80_1000
+                    || instruction & 0xdf80_f400 == 0x5f80_9000
+                    || instruction & 0xff80_b400 == 0x5f80_1000) =>
+            {
+                let scalar = instruction & (1 << 28) != 0;
+                let wide = instruction & (1 << 30) != 0;
+                let u_bit = instruction & (1 << 29) != 0;
+                let doubles = instruction & (1 << 22) != 0;
+                let l_bit = (instruction >> 21) & 1;
+                let m_bit = (instruction >> 20) & 1;
+                let h_bit = (instruction >> 11) & 1;
+                let rm = (((m_bit << 4) | ((instruction >> 16) & 15)) & 31) as usize;
+                let opcode = (instruction >> 12) & 15;
+                if !scalar && doubles && !wide {
+                    return Err(format!(
+                        "Invalid ARM64 FP multiply-by-element at {current_pc:#x}."
+                    ));
+                }
+                let lhs = vectors[source];
+                let rhs = vectors[rm];
+                let acc = vectors[destination];
+                let mut out = [0_u8; 16];
+                if doubles {
+                    let elem_idx = h_bit as usize;
+                    let elem = f64::from_le_bytes(
+                        rhs[elem_idx * 8..elem_idx * 8 + 8].try_into().unwrap(),
+                    );
+                    let count = if scalar { 1 } else { 2 };
+                    for lane in 0..count {
+                        let off = lane * 8;
+                        let a = f64::from_le_bytes(lhs[off..off + 8].try_into().unwrap());
+                        let d = f64::from_le_bytes(acc[off..off + 8].try_into().unwrap());
+                        let res = match (u_bit, opcode) {
+                            (false, 0x1) => a.mul_add(elem, d), // FMLA
+                            (false, 0x5) => (-a).mul_add(elem, d), // FMLS
+                            (true, 0x9) => {
+                                // FMULX
+                                if (a == 0.0 && elem.is_infinite())
+                                    || (elem == 0.0 && a.is_infinite())
+                                {
+                                    2.0_f64.copysign(a * elem)
+                                } else {
+                                    a * elem
+                                }
+                            }
+                            _ => a * elem, // FMUL
+                        };
+                        out[off..off + 8].copy_from_slice(&res.to_le_bytes());
+                    }
+                } else {
+                    let elem_idx = ((h_bit << 1) | l_bit) as usize;
+                    let elem = f32::from_le_bytes(
+                        rhs[elem_idx * 4..elem_idx * 4 + 4].try_into().unwrap(),
+                    );
+                    let count = if scalar {
+                        1
+                    } else if wide {
+                        4
+                    } else {
+                        2
+                    };
+                    for lane in 0..count {
+                        let off = lane * 4;
+                        let a = f32::from_le_bytes(lhs[off..off + 4].try_into().unwrap());
+                        let d = f32::from_le_bytes(acc[off..off + 4].try_into().unwrap());
+                        let res = match (u_bit, opcode) {
+                            (false, 0x1) => a.mul_add(elem, d), // FMLA
+                            (false, 0x5) => (-a).mul_add(elem, d), // FMLS
+                            (true, 0x9) => {
+                                if (a == 0.0 && elem.is_infinite())
+                                    || (elem == 0.0 && a.is_infinite())
+                                {
+                                    2.0_f32.copysign(a * elem)
+                                } else {
+                                    a * elem
+                                }
+                            }
+                            _ => a * elem, // FMUL
+                        };
+                        out[off..off + 4].copy_from_slice(&res.to_le_bytes());
+                    }
+                }
+                vectors[destination] = out;
+            }
+            // AdvSIMD vector integer multiply by indexed element: MUL, MLA, MLS (16/32-bit).
+            instruction
+                if matches!(
+                    instruction & 0xbf00_f400,
+                    0x0f00_8000 | 0x2f00_0000 | 0x2f00_4000
+                ) && matches!((instruction >> 22) & 3, 1 | 2) =>
+            {
+                let wide = instruction & (1 << 30) != 0;
+                let size = (instruction >> 22) & 3;
+                let l_bit = (instruction >> 21) & 1;
+                let m_bit = (instruction >> 20) & 1;
+                let h_bit = (instruction >> 11) & 1;
+                let opcode = (instruction >> 12) & 15;
+                let lhs = vectors[source];
+                let acc = vectors[destination];
+                let mut out = [0_u8; 16];
+                if size == 1 {
+                    let rm = ((instruction >> 16) & 15) as usize;
+                    let elem_idx = ((h_bit << 2) | (l_bit << 1) | m_bit) as usize;
+                    let rhs = vectors[rm];
+                    let elem = u16::from_le_bytes(
+                        rhs[elem_idx * 2..elem_idx * 2 + 2].try_into().unwrap(),
+                    );
+                    let count = if wide { 8 } else { 4 };
+                    for lane in 0..count {
+                        let off = lane * 2;
+                        let a = u16::from_le_bytes(lhs[off..off + 2].try_into().unwrap());
+                        let d = u16::from_le_bytes(acc[off..off + 2].try_into().unwrap());
+                        let prod = a.wrapping_mul(elem);
+                        let res = match opcode {
+                            0x0 => d.wrapping_add(prod),
+                            0x4 => d.wrapping_sub(prod),
+                            _ => prod,
+                        };
+                        out[off..off + 2].copy_from_slice(&res.to_le_bytes());
+                    }
+                } else {
+                    let rm = (((m_bit << 4) | ((instruction >> 16) & 15)) & 31) as usize;
+                    let elem_idx = ((h_bit << 1) | l_bit) as usize;
+                    let rhs = vectors[rm];
+                    let elem = u32::from_le_bytes(
+                        rhs[elem_idx * 4..elem_idx * 4 + 4].try_into().unwrap(),
+                    );
+                    let count = if wide { 4 } else { 2 };
+                    for lane in 0..count {
+                        let off = lane * 4;
+                        let a = u32::from_le_bytes(lhs[off..off + 4].try_into().unwrap());
+                        let d = u32::from_le_bytes(acc[off..off + 4].try_into().unwrap());
+                        let prod = a.wrapping_mul(elem);
+                        let res = match opcode {
+                            0x0 => d.wrapping_add(prod),
+                            0x4 => d.wrapping_sub(prod),
+                            _ => prod,
+                        };
+                        out[off..off + 4].copy_from_slice(&res.to_le_bytes());
+                    }
+                }
+                vectors[destination] = out;
+            }
+            // Scalar and vector FABD (floating-point absolute difference).
+            instruction
+                if instruction & 0xffa0_fc00 == 0x7ea0_d400
+                    || instruction & 0xbfa0_fc00 == 0x2ea0_d400 =>
+            {
+                let scalar = instruction & (1 << 28) != 0;
+                let wide = instruction & (1 << 30) != 0;
+                let doubles = instruction & (1 << 22) != 0;
+                let rm = ((instruction >> 16) & 31) as usize;
+                if !scalar && doubles && !wide {
+                    return Err(format!("Invalid ARM64 FABD at {current_pc:#x}."));
+                }
+                let lhs = vectors[source];
+                let rhs = vectors[rm];
+                let mut result = [0_u8; 16];
+                if doubles {
+                    let count = if scalar { 1 } else { 2 };
+                    for lane in 0..count {
+                        let off = lane * 8;
+                        let a = f64::from_le_bytes(lhs[off..off + 8].try_into().unwrap());
+                        let b = f64::from_le_bytes(rhs[off..off + 8].try_into().unwrap());
+                        result[off..off + 8].copy_from_slice(&(a - b).abs().to_le_bytes());
+                    }
+                } else {
+                    let count = if scalar {
+                        1
+                    } else if wide {
+                        4
+                    } else {
+                        2
+                    };
+                    for lane in 0..count {
+                        let off = lane * 4;
+                        let a = f32::from_le_bytes(lhs[off..off + 4].try_into().unwrap());
+                        let b = f32::from_le_bytes(rhs[off..off + 4].try_into().unwrap());
+                        result[off..off + 4].copy_from_slice(&(a - b).abs().to_le_bytes());
+                    }
+                }
+                vectors[destination] = result;
+            }
             // ADDP Dd, Vn.2D adds both input lanes into one scalar.
             instruction if instruction & 0xffff_fc00 == 0x5ef1_b800 => {
                 let low = u64_at(&vectors[source], 0)?;
                 let high = u64_at(&vectors[source], 8)?;
                 vectors[destination] = [0; 16];
                 vectors[destination][..8].copy_from_slice(&low.wrapping_add(high).to_le_bytes());
+            }
+            // NEON permute: UZP1, TRN1, ZIP1, UZP2, TRN2, ZIP2.
+            instruction
+                if instruction & 0xbf20_8c00 == 0x0e00_0800
+                    && matches!((instruction >> 12) & 7, 1 | 2 | 3 | 5 | 6 | 7) =>
+            {
+                let wide = instruction & (1 << 30) != 0;
+                let size = (instruction >> 22) & 3;
+                let lane_bytes = 1_usize << size;
+                let width = if wide { 16 } else { 8 };
+                if size == 3 && !wide {
+                    return Err(format!(
+                        "Invalid ARM64 SIMD permute {instruction:#010x} at {current_pc:#x}."
+                    ));
+                }
+                let lanes = width / lane_bytes;
+                let rm = ((instruction >> 16) & 31) as usize;
+                let op = (instruction >> 12) & 7;
+                let a = vectors[source];
+                let b = vectors[rm];
+                let mut out = [0_u8; 16];
+                let mut concat = [0_u8; 32];
+                concat[..width].copy_from_slice(&a[..width]);
+                concat[width..width * 2].copy_from_slice(&b[..width]);
+                for i in 0..lanes {
+                    let dst = &mut out[i * lane_bytes..(i + 1) * lane_bytes];
+                    match op {
+                        1 => {
+                            // UZP1: even lanes of concat(a, b)
+                            let src_lane = i * 2;
+                            dst.copy_from_slice(
+                                &concat[src_lane * lane_bytes..(src_lane + 1) * lane_bytes],
+                            );
+                        }
+                        5 => {
+                            // UZP2: odd lanes of concat(a, b)
+                            let src_lane = i * 2 + 1;
+                            dst.copy_from_slice(
+                                &concat[src_lane * lane_bytes..(src_lane + 1) * lane_bytes],
+                            );
+                        }
+                        2 => {
+                            // TRN1: even lanes interleaved
+                            let pair = (i / 2) * 2;
+                            let src = if i & 1 == 0 { &a } else { &b };
+                            dst.copy_from_slice(&src[pair * lane_bytes..(pair + 1) * lane_bytes]);
+                        }
+                        6 => {
+                            // TRN2: odd lanes interleaved
+                            let pair = (i / 2) * 2 + 1;
+                            let src = if i & 1 == 0 { &a } else { &b };
+                            dst.copy_from_slice(&src[pair * lane_bytes..(pair + 1) * lane_bytes]);
+                        }
+                        3 => {
+                            // ZIP1: lower half interleaved
+                            let idx = i / 2;
+                            let src = if i & 1 == 0 { &a } else { &b };
+                            dst.copy_from_slice(&src[idx * lane_bytes..(idx + 1) * lane_bytes]);
+                        }
+                        _ => {
+                            // ZIP2: upper half interleaved
+                            let idx = lanes / 2 + i / 2;
+                            let src = if i & 1 == 0 { &a } else { &b };
+                            dst.copy_from_slice(&src[idx * lane_bytes..(idx + 1) * lane_bytes]);
+                        }
+                    }
+                }
+                vectors[destination] = out;
+            }
+            // Vector across-lanes min/max: SMAXV, UMAXV, SMINV, UMINV.
+            instruction if instruction & 0x9f3e_fc00 == 0x0e30_a800 => {
+                let wide = instruction & (1 << 30) != 0;
+                let unsigned = instruction & (1 << 29) != 0;
+                let size = (instruction >> 22) & 3;
+                let is_min = instruction & (1 << 16) != 0;
+                if size == 3 || (size == 2 && !wide) {
+                    return Err(format!(
+                        "Invalid ARM64 SIMD across-lanes min/max at {current_pc:#x}."
+                    ));
+                }
+                let lane_bytes = 1_usize << size;
+                let total_bytes = if wide { 16 } else { 8 };
+                let src = vectors[source];
+                let mut best = load_word(&src, 0, lane_bytes)?;
+                for off in (lane_bytes..total_bytes).step_by(lane_bytes) {
+                    let cur = load_word(&src, off, lane_bytes)?;
+                    let better = if unsigned {
+                        if is_min { cur < best } else { cur > best }
+                    } else {
+                        let ext = 64 - lane_bytes * 8;
+                        let sc = ((cur << ext) as i64) >> ext;
+                        let sb = ((best << ext) as i64) >> ext;
+                        if is_min { sc < sb } else { sc > sb }
+                    };
+                    if better {
+                        best = cur;
+                    }
+                }
+                vectors[destination] = [0; 16];
+                vectors[destination][..lane_bytes]
+                    .copy_from_slice(&best.to_le_bytes()[..lane_bytes]);
             }
             // REV16/REV32/REV64 reverse lane order within each fixed-width group.
             instruction
@@ -9372,6 +15653,132 @@ fn execute_with_limit(
                     vectors[destination][half + offset..half + offset + lane_bytes]
                         .copy_from_slice(&input[2 * offset..2 * offset + lane_bytes]);
                 }
+            }
+            // Advanced SIMD shift by immediate (vector & scalar): SHL, SSHR, USHR, SSRA, USRA, SLI, SRI.
+            instruction
+                if (instruction & 0x0078_0000 != 0
+                    && matches!(
+                        instruction & 0x9f80_fc00,
+                        0x0f00_5400 | 0x0f00_0400 | 0x0f00_1400 | 0x0f00_4400
+                    ))
+                    || (instruction & 0x0040_0000 != 0
+                        && matches!(
+                            instruction & 0xdfc0_fc00,
+                            0x5f40_5400 | 0x5f40_0400 | 0x5f40_1400 | 0x5f40_4400
+                        )) =>
+            {
+                let scalar = instruction & (1 << 28) != 0;
+                let u = instruction & (1 << 29) != 0;
+                let q = instruction & (1 << 30) != 0;
+                let opcode = (instruction >> 10) & 0x3f;
+                let imm = (instruction >> 16) & 0x7f;
+                let immh = imm >> 3;
+                let esize: u32 = if immh & 8 != 0 {
+                    64
+                } else if immh & 4 != 0 {
+                    32
+                } else if immh & 2 != 0 {
+                    16
+                } else {
+                    8
+                };
+                if (!scalar && esize == 64 && !q) || (opcode == 0x11 && !u) {
+                    return Err(format!(
+                        "Unsupported ARM64 opcode {instruction:#010x} at guest address {current_pc:#x}."
+                    ));
+                }
+                let lane_bytes = (esize / 8) as usize;
+                let total_bytes = if scalar {
+                    lane_bytes
+                } else if q {
+                    16
+                } else {
+                    8
+                };
+                let src = vectors[source];
+                let dst_prev = vectors[destination];
+                let mut result = [0_u8; 16];
+                let lane_mask = if esize == 64 {
+                    u64::MAX
+                } else {
+                    (1_u64 << esize) - 1
+                };
+                for offset in (0..total_bytes).step_by(lane_bytes) {
+                    let raw = load_word(&src, offset, lane_bytes)?;
+                    let prev = load_word(&dst_prev, offset, lane_bytes)?;
+                    let out_val = match (opcode, u) {
+                        (0x15, false) => {
+                            // SHL
+                            let shift = imm - esize;
+                            (raw << shift) & lane_mask
+                        }
+                        (0x15, true) => {
+                            // SLI
+                            let shift = imm - esize;
+                            let low_mask = if shift == 0 {
+                                0
+                            } else {
+                                (1_u64 << shift) - 1
+                            };
+                            ((raw << shift) | (prev & low_mask)) & lane_mask
+                        }
+                        (0x01, false) => {
+                            // SSHR
+                            let shift = 2 * esize - imm;
+                            let ext = 64 - esize;
+                            let signed = ((raw << ext) as i64) >> ext;
+                            let shifted = if shift >= 64 {
+                                signed >> 63
+                            } else {
+                                signed >> shift
+                            };
+                            (shifted as u64) & lane_mask
+                        }
+                        (0x01, true) => {
+                            // USHR
+                            let shift = 2 * esize - imm;
+                            if shift >= esize {
+                                0
+                            } else {
+                                (raw >> shift) & lane_mask
+                            }
+                        }
+                        (0x05, false) => {
+                            // SSRA
+                            let shift = 2 * esize - imm;
+                            let ext = 64 - esize;
+                            let signed = ((raw << ext) as i64) >> ext;
+                            let shifted = if shift >= 64 {
+                                signed >> 63
+                            } else {
+                                signed >> shift
+                            };
+                            prev.wrapping_add(shifted as u64) & lane_mask
+                        }
+                        (0x05, true) => {
+                            // USRA
+                            let shift = 2 * esize - imm;
+                            let shifted = if shift >= esize { 0 } else { raw >> shift };
+                            prev.wrapping_add(shifted) & lane_mask
+                        }
+                        (0x11, true) => {
+                            // SRI
+                            let shift = 2 * esize - imm;
+                            let shifted = if shift >= esize { 0 } else { raw >> shift };
+                            let keep_bits = esize - shift;
+                            let high_mask = if keep_bits >= 64 {
+                                0
+                            } else {
+                                lane_mask & !((1_u64 << keep_bits) - 1)
+                            };
+                            (shifted | (prev & high_mask)) & lane_mask
+                        }
+                        _ => unreachable!(),
+                    };
+                    result[offset..offset + lane_bytes]
+                        .copy_from_slice(&out_val.to_le_bytes()[..lane_bytes]);
+                }
+                vectors[destination] = result;
             }
             // SSHLL/USHLL widen lanes from the lower or upper half of the source vector.
             instruction
@@ -9498,6 +15905,130 @@ fn execute_with_limit(
                 }
                 vector[width..].fill(0);
             }
+            // Advanced SIMD floating-point FMOV (modified immediate: 2S, 4S, 2D).
+            instruction if instruction & 0x9ff8_fc00 == 0x0f00_f400 => {
+                let wide = instruction & (1 << 30) != 0;
+                let double = instruction & (1 << 29) != 0;
+                if double && !wide {
+                    return Err(format!(
+                        "Unsupported ARM64 opcode {instruction:#010x} at guest address {current_pc:#x}."
+                    ));
+                }
+                let imm8 = (((instruction >> 16) & 7) << 5) | ((instruction >> 5) & 31);
+                let sign = (imm8 >> 7) & 1;
+                let exp3 = (imm8 >> 4) & 7;
+                let frac4 = imm8 & 15;
+                let b = (exp3 >> 2) & 1;
+                let not_b = b ^ 1;
+                let mut out = [0_u8; 16];
+                if double {
+                    let exp = (not_b << 10) | (if b == 1 { 0x3fc } else { 0 }) | (exp3 & 3);
+                    let bits =
+                        (u64::from(sign) << 63) | (u64::from(exp) << 52) | (u64::from(frac4) << 48);
+                    let bytes = bits.to_le_bytes();
+                    out[0..8].copy_from_slice(&bytes);
+                    out[8..16].copy_from_slice(&bytes);
+                } else {
+                    let exp = (not_b << 7) | (if b == 1 { 0x7c } else { 0 }) | (exp3 & 3);
+                    let bits = (sign << 31) | (exp << 23) | (frac4 << 19);
+                    let bytes = bits.to_le_bytes();
+                    let lanes = if wide { 4 } else { 2 };
+                    for lane in 0..lanes {
+                        out[lane * 4..lane * 4 + 4].copy_from_slice(&bytes);
+                    }
+                }
+                vectors[destination] = out;
+            }
+            // Vector integer SMAX, SMIN, UMAX, UMIN.
+            instruction if instruction & 0x9f20_f400 == 0x0e20_6400 => {
+                let wide = instruction & (1 << 30) != 0;
+                let unsigned = instruction & (1 << 29) != 0;
+                let size = (instruction >> 22) & 3;
+                let is_min = instruction & (1 << 11) != 0;
+                if size == 3 {
+                    return Err(format!("Invalid ARM64 SIMD min/max at {current_pc:#x}."));
+                }
+                let lane_bytes = 1_usize << size;
+                let total_bytes = if wide { 16 } else { 8 };
+                let rm = ((instruction >> 16) & 31) as usize;
+                let lhs = vectors[source];
+                let rhs = vectors[rm];
+                let mut out = [0_u8; 16];
+                for off in (0..total_bytes).step_by(lane_bytes) {
+                    let a = load_word(&lhs, off, lane_bytes)?;
+                    let b = load_word(&rhs, off, lane_bytes)?;
+                    let pick_a = if unsigned {
+                        if is_min { a < b } else { a > b }
+                    } else {
+                        let ext = 64 - lane_bytes * 8;
+                        let sa = ((a << ext) as i64) >> ext;
+                        let sb = ((b << ext) as i64) >> ext;
+                        if is_min { sa < sb } else { sa > sb }
+                    };
+                    let val = if pick_a { a } else { b };
+                    out[off..off + lane_bytes].copy_from_slice(&val.to_le_bytes()[..lane_bytes]);
+                }
+                vectors[destination] = out;
+            }
+            // Vector integer MUL, MLA, MLS.
+            instruction
+                if matches!(
+                    instruction & 0xbf20_fc00,
+                    0x0e20_9c00 | 0x0e20_9400 | 0x2e20_9400
+                ) =>
+            {
+                let wide = instruction & (1 << 30) != 0;
+                let size = (instruction >> 22) & 3;
+                if size == 3 {
+                    return Err(format!("Invalid ARM64 SIMD multiply at {current_pc:#x}."));
+                }
+                let lane_bytes = 1_usize << size;
+                let total_bytes = if wide { 16 } else { 8 };
+                let rm = ((instruction >> 16) & 31) as usize;
+                let op = instruction & 0xbf20_fc00;
+                let lhs = vectors[source];
+                let rhs = vectors[rm];
+                let acc = vectors[destination];
+                let mut out = [0_u8; 16];
+                for off in (0..total_bytes).step_by(lane_bytes) {
+                    let a = load_word(&lhs, off, lane_bytes)?;
+                    let b = load_word(&rhs, off, lane_bytes)?;
+                    let d = load_word(&acc, off, lane_bytes)?;
+                    let prod = a.wrapping_mul(b);
+                    let res = match op {
+                        0x0e20_9c00 => prod,
+                        0x0e20_9400 => d.wrapping_add(prod),
+                        _ => d.wrapping_sub(prod),
+                    };
+                    out[off..off + lane_bytes].copy_from_slice(&res.to_le_bytes()[..lane_bytes]);
+                }
+                vectors[destination] = out;
+            }
+            // Vector integer ABS and NEG.
+            instruction if instruction & 0x9f3f_fc00 == 0x0e20_b800 => {
+                let wide = instruction & (1 << 30) != 0;
+                let is_neg = instruction & (1 << 29) != 0;
+                let size = (instruction >> 22) & 3;
+                if size == 3 && !wide {
+                    return Err(format!("Invalid ARM64 SIMD ABS/NEG at {current_pc:#x}."));
+                }
+                let lane_bytes = 1_usize << size;
+                let total_bytes = if wide { 16 } else { 8 };
+                let src = vectors[source];
+                let mut out = [0_u8; 16];
+                for off in (0..total_bytes).step_by(lane_bytes) {
+                    let raw = load_word(&src, off, lane_bytes)?;
+                    let ext = 64 - lane_bytes * 8;
+                    let signed = ((raw << ext) as i64) >> ext;
+                    let res = if is_neg {
+                        signed.wrapping_neg() as u64
+                    } else {
+                        signed.wrapping_abs() as u64
+                    };
+                    out[off..off + lane_bytes].copy_from_slice(&res.to_le_bytes()[..lane_bytes]);
+                }
+                vectors[destination] = out;
+            }
             // Vector integer ADD / SUB (.8B/.16B/.4H/.8H/.2S/.4S/.2D).
             instruction if instruction & 0x9f20_fc00 == 0x0e20_8400 => {
                 let q = (instruction >> 30) & 1;
@@ -9516,6 +16047,20 @@ fn execute_with_limit(
                         a.wrapping_add(b)
                     };
                     out[off..off + lane_bytes].copy_from_slice(&res.to_le_bytes()[..lane_bytes]);
+                }
+                vectors[destination] = out;
+            }
+            // Vector NOT/MVN (.8B / .16B) and RBIT (.8B / .16B).
+            instruction
+                if instruction & 0xbfff_fc00 == 0x2e20_5800
+                    || instruction & 0xbfff_fc00 == 0x2e60_5800 =>
+            {
+                let width = if instruction & (1 << 30) != 0 { 16 } else { 8 };
+                let rbit = instruction & (1 << 22) != 0;
+                let input = vectors[source];
+                let mut out = [0_u8; 16];
+                for (o, i) in out[..width].iter_mut().zip(input.iter()) {
+                    *o = if rbit { i.reverse_bits() } else { !i };
                 }
                 vectors[destination] = out;
             }
@@ -9566,25 +16111,83 @@ fn execute_with_limit(
                 vectors[destination][..out_bytes]
                     .copy_from_slice(&result.to_le_bytes()[..out_bytes]);
             }
-            // Vector CMEQ with zero as the second operand.
-            instruction if instruction & 0xbf3f_fc00 == 0x0e20_9800 => {
+            // Vector integer comparisons against zero: CMGT, CMGE, CMEQ, CMLE, CMLT (#0).
+            instruction
+                if matches!(
+                    instruction & 0x9f3f_fc00,
+                    0x0e20_8800 | 0x2e20_8800 | 0x0e20_9800 | 0x2e20_9800 | 0x0e20_a800
+                ) =>
+            {
                 let size = (instruction >> 22) & 3;
                 let lane_bytes = 1_usize << size;
                 let width = if instruction & (1 << 30) != 0 { 16 } else { 8 };
                 if size == 3 && width == 8 {
                     return Err(format!("Invalid ARM64 SIMD comparison at {current_pc:#x}."));
                 }
+                let kind = instruction & 0x9f3f_fc00;
                 let input = vectors[source];
                 let mut result = [0; 16];
                 for offset in (0..width).step_by(lane_bytes) {
-                    if input[offset..offset + lane_bytes]
-                        .iter()
-                        .all(|&byte| byte == 0)
-                    {
+                    let raw = load_word(&input, offset, lane_bytes)?;
+                    let signed = match lane_bytes {
+                        1 => i64::from(raw as u8 as i8),
+                        2 => i64::from(raw as u16 as i16),
+                        4 => i64::from(raw as u32 as i32),
+                        _ => raw as i64,
+                    };
+                    let matched = match kind {
+                        0x0e20_8800 => signed > 0,  // CMGT #0
+                        0x2e20_8800 => signed >= 0, // CMGE #0
+                        0x0e20_9800 => signed == 0, // CMEQ #0
+                        0x2e20_9800 => signed <= 0, // CMLE #0
+                        _ => signed < 0,            // CMLT #0
+                    };
+                    if matched {
                         result[offset..offset + lane_bytes].fill(0xff);
                     }
                 }
                 vectors[destination] = result;
+            }
+            // Vector integer register comparisons: CMGT, CMGE, CMHI, CMHS.
+            instruction if instruction & 0x9f20_f400 == 0x0e20_3400 => {
+                let q = (instruction >> 30) & 1;
+                let unsigned = instruction & (1 << 29) != 0;
+                let size = (instruction >> 22) & 3;
+                let rm = ((instruction >> 16) & 31) as usize;
+                let or_equal = instruction & (1 << 11) != 0;
+                let lane_bytes = 1_usize << size;
+                let total_bytes = if q == 1 { 16 } else { 8 };
+                if size == 3 && q == 0 {
+                    return Err(format!("Invalid ARM64 SIMD comparison at {current_pc:#x}."));
+                }
+                let lhs_vec = vectors[source];
+                let rhs_vec = vectors[rm];
+                let mut out = [0_u8; 16];
+                for off in (0..total_bytes).step_by(lane_bytes) {
+                    let a = load_word(&lhs_vec, off, lane_bytes)?;
+                    let b = load_word(&rhs_vec, off, lane_bytes)?;
+                    let matched = if unsigned {
+                        if or_equal { a >= b } else { a > b }
+                    } else {
+                        let sa = match lane_bytes {
+                            1 => i64::from(a as u8 as i8),
+                            2 => i64::from(a as u16 as i16),
+                            4 => i64::from(a as u32 as i32),
+                            _ => a as i64,
+                        };
+                        let sb = match lane_bytes {
+                            1 => i64::from(b as u8 as i8),
+                            2 => i64::from(b as u16 as i16),
+                            4 => i64::from(b as u32 as i32),
+                            _ => b as i64,
+                        };
+                        if or_equal { sa >= sb } else { sa > sb }
+                    };
+                    if matched {
+                        out[off..off + lane_bytes].fill(0xff);
+                    }
+                }
+                vectors[destination] = out;
             }
             // Vector CMTST and CMEQ (8B/16B, 4H/8H, 2S/4S, 2D).
             instruction if instruction & 0x9f20_fc00 == 0x0e20_8c00 => {
@@ -9677,6 +16280,41 @@ fn execute_with_limit(
                     };
                 }
             }
+            // DUP (scalar) copies a selected source vector element into the low scalar lane.
+            instruction if instruction & 0xffe0_fc00 == 0x5e00_0400 => {
+                let selector = (instruction >> 16) & 31;
+                let size = selector.trailing_zeros();
+                if size > 3 {
+                    return Err(format!("Invalid ARM64 scalar DUP at {current_pc:#x}."));
+                }
+                let lane_bytes = 1_usize << size;
+                let offset = (selector >> (size + 1)) as usize * lane_bytes;
+                if offset + lane_bytes > 16 {
+                    return Err(format!("ARM64 scalar DUP lane out of bounds at {current_pc:#x}."));
+                }
+                let input = vectors[source];
+                let mut result = [0; 16];
+                result[..lane_bytes].copy_from_slice(&input[offset..offset + lane_bytes]);
+                vectors[destination] = result;
+            }
+            // INS (element) copies one lane from source vector into a lane of destination vector.
+            instruction if instruction & 0xffe0_8400 == 0x6e00_0400 => {
+                let imm5 = (instruction >> 16) & 31;
+                let imm4 = (instruction >> 11) & 15;
+                let size = imm5.trailing_zeros();
+                if size > 3 {
+                    return Err(format!("Invalid ARM64 element INS at {current_pc:#x}."));
+                }
+                let lane_bytes = 1_usize << size;
+                let dst_off = (imm5 >> (size + 1)) as usize * lane_bytes;
+                let src_off = (imm4 >> size) as usize * lane_bytes;
+                if dst_off + lane_bytes > 16 || src_off + lane_bytes > 16 {
+                    return Err(format!("ARM64 element INS lane out of bounds at {current_pc:#x}."));
+                }
+                let input = vectors[source];
+                vectors[destination][dst_off..dst_off + lane_bytes]
+                    .copy_from_slice(&input[src_off..src_off + lane_bytes]);
+            }
             // DUP broadcasts a selected source vector element.
             instruction if instruction & 0xbfe0_fc00 == 0x0e00_0400 => {
                 let selector = (instruction >> 16) & 31;
@@ -9725,6 +16363,254 @@ fn execute_with_limit(
                     }
                 }
             }
+            // Advanced SIMD load/store multiple structures: LD1..LD4, ST1..ST4 (no-offset and post-index).
+            instruction
+                if instruction & 0xbf20_0000 == 0x0c00_0000
+                    && (instruction & (1 << 23) != 0 || (instruction >> 16) & 31 == 0) =>
+            {
+                let wide = instruction & (1 << 30) != 0;
+                let post_index = instruction & (1 << 23) != 0;
+                let load = instruction & (1 << 22) != 0;
+                let opcode = (instruction >> 12) & 0xf;
+                let size = (instruction >> 10) & 3;
+                let (rpt, selem) = match opcode {
+                    0x0 => (1, 4), // LD4/ST4
+                    0x2 => (4, 1), // LD1/ST1 (4 regs)
+                    0x4 => (1, 3), // LD3/ST3
+                    0x6 => (3, 1), // LD1/ST1 (3 regs)
+                    0x7 => (1, 1), // LD1/ST1 (1 reg)
+                    0x8 => (1, 2), // LD2/ST2
+                    0xa => (2, 1), // LD1/ST1 (2 regs)
+                    _ => {
+                        return Err(format!(
+                            "Unsupported ARM64 opcode {instruction:#010x} at guest address {current_pc:#x}."
+                        ));
+                    }
+                };
+                if size == 3 && !wide && selem != 1 {
+                    return Err(format!(
+                        "Invalid ARM64 SIMD structure access at {current_pc:#x}."
+                    ));
+                }
+                let ebytes = 1_usize << size;
+                let reg_bytes = if wide { 16 } else { 8 };
+                let elements = reg_bytes / ebytes;
+                let base = if source == 31 { sp } else { registers[source] };
+                let total_bytes = (rpt * selem * reg_bytes) as u64;
+                if pointer_import_bloom.may_overlap(
+                    base.saturating_sub(7),
+                    base.saturating_add(total_bytes.saturating_sub(1)),
+                ) && pointer_imports
+                    .range(
+                        base.saturating_sub(7)..=base.saturating_add(total_bytes.saturating_sub(1)),
+                    )
+                    .next()
+                    .is_some()
+                {
+                    return Err(format!(
+                        "Guest SIMD structure access intersects an iOS pointer import at {base:#x}."
+                    ));
+                }
+                let mut addr = base;
+                let mut tt = destination;
+                for _ in 0..rpt {
+                    if load {
+                        for s in 0..selem {
+                            vectors[(tt + s) & 31] = [0; 16];
+                        }
+                    }
+                    for e in 0..elements {
+                        let lane_off = e * ebytes;
+                        for s in 0..selem {
+                            let reg = (tt + s) & 31;
+                            if load {
+                                let bytes = fast_read_bytes(
+                                    addr,
+                                    ebytes,
+                                    current_tid,
+                                    &mut last_data_read,
+                                    &text,
+                                    &threads,
+                                    &heap,
+                                    &data,
+                                )
+                                .ok_or_else(|| {
+                                    format!(
+                                        "Guest SIMD structure read outside mapped memory at {addr:#x}."
+                                    )
+                                })?;
+                                vectors[reg][lane_off..lane_off + ebytes].copy_from_slice(bytes);
+                            } else {
+                                let slot = fast_writable_slice(
+                                    addr,
+                                    ebytes,
+                                    current_tid,
+                                    &mut last_data_write,
+                                    &mut threads,
+                                    &mut heap,
+                                    &mut data,
+                                )
+                                .ok_or_else(|| {
+                                    format!(
+                                        "Guest SIMD structure write outside writable memory at {addr:#x}."
+                                    )
+                                })?;
+                                slot.copy_from_slice(&vectors[reg][lane_off..lane_off + ebytes]);
+                            }
+                            addr = addr.wrapping_add(ebytes as u64);
+                        }
+                    }
+                    tt = (tt + selem) & 31;
+                }
+                if post_index {
+                    let rm = ((instruction >> 16) & 31) as usize;
+                    let updated = if rm == 31 {
+                        addr
+                    } else {
+                        base.wrapping_add(registers[rm])
+                    };
+                    if source == 31 {
+                        sp = updated;
+                    } else {
+                        registers[source] = updated;
+                    }
+                }
+            }
+            // Advanced SIMD load single structure and replicate to all lanes: LD1R..LD4R.
+            instruction
+                if instruction & 0xbf40_d000 == 0x0d40_c000
+                    && (instruction & (1 << 23) != 0 || (instruction >> 16) & 31 == 0) =>
+            {
+                let wide = instruction & (1 << 30) != 0;
+                let post_index = instruction & (1 << 23) != 0;
+                let r_bit = (instruction >> 21) & 1;
+                let opcode_low = (instruction >> 13) & 1;
+                let selem = ((opcode_low << 1) | r_bit) as usize + 1;
+                let size = (instruction >> 10) & 3;
+                let ebytes = 1_usize << size;
+                let reg_bytes = if wide { 16 } else { 8 };
+                let elements = reg_bytes / ebytes;
+                let base = if source == 31 { sp } else { registers[source] };
+                let mut addr = base;
+                for s in 0..selem {
+                    let bytes = fast_read_bytes(
+                        addr,
+                        ebytes,
+                        current_tid,
+                        &mut last_data_read,
+                        &text,
+                        &threads,
+                        &heap,
+                        &data,
+                    )
+                    .ok_or_else(|| {
+                        format!("Guest SIMD replicate read outside mapped memory at {addr:#x}.")
+                    })?
+                    .to_vec();
+                    let reg = (destination + s) & 31;
+                    vectors[reg] = [0; 16];
+                    for e in 0..elements {
+                        vectors[reg][e * ebytes..(e + 1) * ebytes].copy_from_slice(&bytes);
+                    }
+                    addr = addr.wrapping_add(ebytes as u64);
+                }
+                if post_index {
+                    let rm = ((instruction >> 16) & 31) as usize;
+                    let updated = if rm == 31 {
+                        addr
+                    } else {
+                        base.wrapping_add(registers[rm])
+                    };
+                    if source == 31 {
+                        sp = updated;
+                    } else {
+                        registers[source] = updated;
+                    }
+                }
+            }
+            // Advanced SIMD load/store single structure to/from one lane: LD1..LD4, ST1..ST4.
+            instruction
+                if instruction & 0xbf00_0000 == 0x0d00_0000
+                    && ((instruction >> 14) & 3) != 3
+                    && (instruction & (1 << 23) != 0 || (instruction >> 16) & 31 == 0) =>
+            {
+                let q = (instruction >> 30) & 1;
+                let post_index = instruction & (1 << 23) != 0;
+                let load = instruction & (1 << 22) != 0;
+                let r_bit = (instruction >> 21) & 1;
+                let opcode = (instruction >> 13) & 7;
+                let s_bit = (instruction >> 12) & 1;
+                let size = (instruction >> 10) & 3;
+                let selem = (((opcode & 1) << 1) | r_bit) as usize + 1;
+                let (ebytes, index) = match opcode >> 1 {
+                    0 => (1_usize, ((q << 3) | (s_bit << 2) | size) as usize),
+                    1 if size & 1 == 0 => {
+                        (2_usize, ((q << 2) | (s_bit << 1) | (size >> 1)) as usize)
+                    }
+                    2 if size == 0 => (4_usize, ((q << 1) | s_bit) as usize),
+                    2 if size == 1 && s_bit == 0 => (8_usize, q as usize),
+                    _ => {
+                        return Err(format!(
+                            "Unsupported ARM64 opcode {instruction:#010x} at guest address {current_pc:#x}."
+                        ));
+                    }
+                };
+                let lane_off = index * ebytes;
+                let base = if source == 31 { sp } else { registers[source] };
+                let mut addr = base;
+                for s in 0..selem {
+                    let reg = (destination + s) & 31;
+                    if load {
+                        let bytes = fast_read_bytes(
+                            addr,
+                            ebytes,
+                            current_tid,
+                            &mut last_data_read,
+                            &text,
+                            &threads,
+                            &heap,
+                            &data,
+                        )
+                        .ok_or_else(|| {
+                            format!(
+                                "Guest SIMD single-lane read outside mapped memory at {addr:#x}."
+                            )
+                        })?
+                        .to_vec();
+                        vectors[reg][lane_off..lane_off + ebytes].copy_from_slice(&bytes);
+                    } else {
+                        let slot = fast_writable_slice(
+                            addr,
+                            ebytes,
+                            current_tid,
+                            &mut last_data_write,
+                            &mut threads,
+                            &mut heap,
+                            &mut data,
+                        )
+                        .ok_or_else(|| {
+                            format!(
+                                "Guest SIMD single-lane write outside writable memory at {addr:#x}."
+                            )
+                        })?;
+                        slot.copy_from_slice(&vectors[reg][lane_off..lane_off + ebytes]);
+                    }
+                    addr = addr.wrapping_add(ebytes as u64);
+                }
+                if post_index {
+                    let rm = ((instruction >> 16) & 31) as usize;
+                    let updated = if rm == 31 {
+                        addr
+                    } else {
+                        base.wrapping_add(registers[rm])
+                    };
+                    if source == 31 {
+                        sp = updated;
+                    } else {
+                        registers[source] = updated;
+                    }
+                }
+            }
             // SIMD/FP single-register loads and stores (B/H/S/D/Q) with scaled, unscaled, pre/post, or reg offset.
             instruction
                 if instruction & 0x3f00_0000 == 0x3d00_0000
@@ -9769,7 +16655,10 @@ fn execute_with_limit(
                 };
                 let updated = base.wrapping_add_signed(displacement);
                 let address = if mode == 1 { base } else { updated };
-                if pointer_imports
+                if pointer_import_bloom.may_overlap(
+                    address.saturating_sub(7),
+                    address.saturating_add(width as u64 - 1),
+                ) && pointer_imports
                     .range(address.saturating_sub(7)..=address.saturating_add(width as u64 - 1))
                     .next()
                     .is_some()
@@ -9779,20 +16668,35 @@ fn execute_with_limit(
                     ));
                 }
                 if instruction & (1 << 22) != 0 {
-                    let bytes =
-                        guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
-                            .and_then(|bytes| bytes.get(..width))
-                            .ok_or_else(|| {
-                                format!("Guest SIMD read outside mapped memory at {address:#x}.")
-                            })?;
+                    let bytes = fast_read_bytes(
+                        address,
+                        width,
+                        current_tid,
+                        &mut last_data_read,
+                        &text,
+                        &threads,
+                        &heap,
+                        &data,
+                    )
+                    .ok_or_else(|| {
+                        format!("Guest SIMD read outside mapped memory at {address:#x}.")
+                    })?;
                     vectors[destination] = [0; 16];
                     vectors[destination][..width].copy_from_slice(bytes);
                 } else {
-                    writable_slice(address, width, &mut threads, &mut heap, &mut data)
-                        .ok_or_else(|| {
-                            format!("Guest SIMD write outside writable memory at {address:#x}.")
-                        })?
-                        .copy_from_slice(&vectors[destination][..width]);
+                    fast_writable_slice(
+                        address,
+                        width,
+                        current_tid,
+                        &mut last_data_write,
+                        &mut threads,
+                        &mut heap,
+                        &mut data,
+                    )
+                    .ok_or_else(|| {
+                        format!("Guest SIMD write outside writable memory at {address:#x}.")
+                    })?
+                    .copy_from_slice(&vectors[destination][..width]);
                 }
                 if mode & 1 != 0 {
                     if source == 31 {
@@ -9911,7 +16815,9 @@ fn execute_with_limit(
                 let address = if mode == 1 { base } else { updated };
                 let load = acquire || instruction & (1 << 22) != 0;
                 if load {
-                    let value = if let Some(name) = pointer_imports.get(&address) {
+                    let value = if pointer_import_bloom.may_contain(address)
+                        && let Some(name) = pointer_imports.get(&address)
+                    {
                         if width != 8 {
                             return Err(format!(
                                 "Partial read of iOS pointer import at {address:#x}."
@@ -9936,11 +16842,16 @@ fn execute_with_limit(
                     } else if address == STACK_GUARD_ADDRESS {
                         STACK_GUARD_VALUE
                     } else {
-                        let bytes = guest_bytes_at(
+                        let bytes = fast_read_bytes(
                             address,
-                            readable_regions(&text, &threads, &heap, &data),
+                            width,
+                            current_tid,
+                            &mut last_data_read,
+                            &text,
+                            &threads,
+                            &heap,
+                            &data,
                         )
-                        .and_then(|bytes| bytes.get(..width))
                         .ok_or_else(|| {
                             format!("Guest read outside mapped memory at {address:#x}.")
                         })?;
@@ -9950,7 +16861,10 @@ fn execute_with_limit(
                         registers[destination] = value;
                     }
                 } else {
-                    if pointer_imports
+                    if pointer_import_bloom.may_overlap(
+                        address.saturating_sub(7),
+                        address.saturating_add(width as u64 - 1),
+                    ) && pointer_imports
                         .range(address.saturating_sub(7)..=address.saturating_add(width as u64 - 1))
                         .next()
                         .is_some()
@@ -9959,10 +16873,18 @@ fn execute_with_limit(
                             "Guest write to an iOS pointer import at {address:#x}."
                         ));
                     }
-                    let bytes = writable_slice(address, width, &mut threads, &mut heap, &mut data)
-                        .ok_or_else(|| {
-                            format!("Guest write outside writable memory at {address:#x}.")
-                        })?;
+                    let bytes = fast_writable_slice(
+                        address,
+                        width,
+                        current_tid,
+                        &mut last_data_write,
+                        &mut threads,
+                        &mut heap,
+                        &mut data,
+                    )
+                    .ok_or_else(|| {
+                        format!("Guest write outside writable memory at {address:#x}.")
+                    })?;
                     bytes.copy_from_slice(&registers[destination].to_le_bytes()[..width]);
                 }
                 if writeback {
@@ -9974,9 +16896,11 @@ fn execute_with_limit(
                 }
             }
             _ => {
-                return Err(format!(
-                    "Unsupported ARM64 opcode {instruction:#010x} at guest address {current_pc:#x}."
-                ));
+                if !crate::simulator_neon::execute(instruction, &mut vectors, &mut registers) {
+                    return Err(format!(
+                        "Unsupported ARM64 opcode {instruction:#010x} at guest address {current_pc:#x}."
+                    ));
+                }
             }
         }
     }
@@ -10089,7 +17013,7 @@ fn read_guest_string<'a>(
         .ok_or_else(|| format!("Invalid guest string pointer {address:#x}."))?;
     let end = bytes
         .iter()
-        .take(4096)
+        .take(1_048_576)
         .position(|byte| *byte == 0)
         .ok_or_else(|| format!("Unterminated guest string at {address:#x}."))?;
     Ok(&bytes[..end])
@@ -10196,6 +17120,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::from([(0x1000, "___stack_chk_guard"), (0x1008, "_abs")]),
         };
         let expected = call_import("_abs", STACK_GUARD_VALUE).unwrap();
@@ -10253,6 +17178,7 @@ mod tests {
                 rpaths: Vec::new(),
                 dependencies: Vec::new(),
                 binding_ordinals: BTreeMap::new(),
+            flutter_hooks: FlutterHooks::default(),
             })
         };
         assert_eq!(run(&code).unwrap(), 0x80);
@@ -10472,6 +17398,8 @@ mod tests {
                     name_address: 0,
                     read_only: 0,
                     metaclass_read_only: 0,
+                    category_instance_methods: Vec::new(),
+                    category_class_methods: Vec::new(),
                     bundle_dir: None,
                 },
             ),
@@ -10482,6 +17410,8 @@ mod tests {
                     name_address: 0,
                     read_only: 16,
                     metaclass_read_only: 0,
+                    category_instance_methods: Vec::new(),
+                    category_class_methods: Vec::new(),
                     bundle_dir: None,
                 },
             ),
@@ -10586,6 +17516,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::new(),
         };
         assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 43);
@@ -10654,6 +17585,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::from([(0x78, "__NSConcreteStackBlock")]),
         };
         assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 142);
@@ -10701,6 +17633,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::new(),
         };
         assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 0);
@@ -10727,6 +17660,8 @@ mod tests {
             name_address: 0,
             read_only: 0,
             metaclass_read_only: 0,
+            category_instance_methods: Vec::new(),
+            category_class_methods: Vec::new(),
             bundle_dir: None,
         };
         let read = |address| memory.get(address as usize..);
@@ -10768,7 +17703,18 @@ mod tests {
             bytes,
         }];
         let mut classes = BTreeMap::new();
-        register_image_classes(&image, base, &[], &data, &mut classes, None).unwrap();
+        let mut synthetic_categories = BTreeMap::new();
+        register_image_classes(
+            &image,
+            base,
+            &[],
+            &data,
+            &BTreeMap::new(),
+            &mut classes,
+            &mut synthetic_categories,
+            None,
+        )
+        .unwrap();
         assert_eq!(classes[&(base + 0x1010)].name, b"Fixture");
     }
 
@@ -10958,6 +17904,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::from([(0x1000, "__DefaultRuneLocale")]),
         };
         assert_eq!(
@@ -11010,6 +17957,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::from([(0x1000, "_OBJC_CLASS_$_NSString")]),
         };
         assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 5);
@@ -11101,6 +18049,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::from([(0x1000, "__tlv_bootstrap")]),
         };
         assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 42);
@@ -11193,6 +18142,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::new(),
         };
         assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 42);
@@ -11230,6 +18180,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::new(),
         };
         assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 2);
@@ -11253,6 +18204,7 @@ mod tests {
                 rpaths: Vec::new(),
                 dependencies: Vec::new(),
                 binding_ordinals: BTreeMap::new(),
+            flutter_hooks: FlutterHooks::default(),
                 pointer_imports: BTreeMap::new(),
             })
             .unwrap_err()
@@ -11270,10 +18222,137 @@ mod tests {
                 rpaths: Vec::new(),
                 dependencies: Vec::new(),
                 binding_ordinals: BTreeMap::new(),
+            flutter_hooks: FlutterHooks::default(),
                 pointer_imports: BTreeMap::new(),
             })
             .unwrap_err()
             .starts_with("Unsupported ARM64 opcode")
         );
+    }
+
+    #[test]
+    fn executes_neon_shift_compare_permute_fp_fma_and_structure_stores() {
+        let image = fixture(
+            PLATFORM_IOS_SIMULATOR,
+            &[
+                0xd100_83ff, // sub sp, sp, #32
+                0xd280_0020, // mov x0, #1
+                0x4e08_0c01, // dup v1.2d, x0 -> [1, 1]
+                0x4f7f_5421, // shl v1.2d, v1.2d, #63 -> [INT64_MIN, INT64_MIN]
+                0x4ee0_a821, // cmlt v1.2d, v1.2d, #0 -> [u64::MAX, u64::MAX]
+                0x4e81_1822, // uzp1 v2.4s, v1.4s, v1.4s -> [u32::MAX; 4]
+                0x0e61_2842, // xtn v2.4h, v2.4s -> [0xffff; 4]
+                0x2e70_a842, // umaxv h2, v2.4h -> 0xffff
+                0x1e26_0048, // fmov w8, s2 -> 0xffff
+                0x1e60_1003, // fmov d3, #2.0
+                0x1e61_1004, // fmov d4, #3.0
+                0x1e62_9005, // fmov d5, #5.0
+                0x1f44_1465, // fmadd d5, d3, d4, d5 -> 2*3 + 5 = 11.0
+                0x7ee3_d4a5, // fabd d5, d5, d3 -> |11.0 - 2.0| = 9.0
+                0x1e64_20a0, // fcmp d5, d4 (9.0 > 3.0 -> GT)
+                0x1e63_c4a0, // fccmp d5, d3, #0, gt -> compares 9.0 vs 2.0 (GT)
+                0x9a9f_d7e9, // cset x9, gt -> 1
+                0x9e78_00aa, // fcvtzs x10, d5 -> 9
+                0x4e08_0d46, // dup v6.2d, x10 -> [9, 9]
+                0x4e08_0d27, // dup v7.2d, x9 -> [1, 1]
+                0x4c00_8fe6, // st2 {v6.2d, v7.2d}, [sp] -> [9, 1, 9, 1]
+                0xf940_03eb, // ldr x11, [sp] -> 9
+                0xf940_07ec, // ldr x12, [sp, #8] -> 1
+                0x8b0c_0160, // add x0, x11, x12 -> 10
+                0x8b08_0000, // add x0, x0, x8 -> 10 + 0xffff = 65545
+                0x9100_83ff, // add sp, sp, #32
+                0xd65f_03c0, // ret
+            ],
+        );
+        assert_eq!(execute(load_executable(&image).unwrap()).unwrap(), 65545);
+    }
+
+    #[test]
+    fn dispatch_semaphore_try_wait_returns_nonzero_without_blocking() {
+        let code: Vec<_> = [
+            0xa9bf_7be1_u32, // stp x1, x30, [sp, #-16]!
+            0xd280_0000,     // mov x0, #0 (initial count 0)
+            0x9400_0007,     // bl _dispatch_semaphore_create (0x24)
+            0xd280_0001,     // mov x1, #0 (DISPATCH_TIME_NOW)
+            0x9400_0006,     // bl _dispatch_semaphore_wait (0x28)
+            0xa8c1_7be1,     // ldp x1, x30, [sp], #16
+            0xd65f_03c0,     // ret
+            0xd503_201f,     // 0x1c: nop
+            0xd503_201f,     // 0x20: nop
+            0xd503_201f,     // 0x24: stub _dispatch_semaphore_create
+            0xd503_201f,     // 0x28: stub _dispatch_semaphore_wait
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let image = Executable {
+            text: &code,
+            text_base: 0,
+            entry: 0,
+            imports: BTreeMap::from([
+                (0x24, "_dispatch_semaphore_create"),
+                (0x28, "_dispatch_semaphore_wait"),
+            ]),
+            data: Vec::new(),
+            exports: &[],
+            rebases: Vec::new(),
+            rpaths: Vec::new(),
+            dependencies: Vec::new(),
+            binding_ordinals: BTreeMap::new(),
+            flutter_hooks: FlutterHooks::default(),
+            pointer_imports: BTreeMap::new(),
+        };
+        assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 1);
+    }
+
+    /// Developer coverage probe: `YCODE_OPCODE_PROBE=<file of hex words>` runs each
+    /// SIMD/FP encoding once and prints those the interpreter does not decode.
+    #[test]
+    #[ignore]
+    fn probe_simd_opcode_coverage_from_file() {
+        let Some(path) = std::env::var_os("YCODE_OPCODE_PROBE") else {
+            return;
+        };
+        let list = fs::read_to_string(path).unwrap();
+        let mut missing = Vec::new();
+        for line in list.lines() {
+            let Ok(word) = u32::from_str_radix(line.trim(), 16) else {
+                continue;
+            };
+            let image = fixture(PLATFORM_IOS_SIMULATOR, &[word, 0xd65f_03c0]);
+            let loaded = load_executable(&image).unwrap();
+            if let Err(error) = execute(loaded)
+                && error.starts_with("Unsupported ARM64 opcode")
+            {
+                missing.push(word);
+            }
+        }
+        for word in &missing {
+            println!("MISSING {word:08x}");
+        }
+        println!("{} unsupported encodings", missing.len());
+    }
+
+    #[test]
+    fn executes_neon_fmov_by_element_fcvt_scalar_dup_and_ins() {
+        let image = fixture(
+            PLATFORM_IOS_SIMULATOR,
+            &[
+                0x0f03_f600, // fmov v0.2s, #1.0 -> [1.0, 1.0]
+                0x0f00_f401, // fmov v1.2s, #2.0 -> [2.0, 2.0]
+                0x0f01_f402, // fmov v2.2s, #8.0 -> [8.0, 8.0]
+                0x6e0c_0441, // ins v1.s[1], v2.s[0] -> [2.0, 8.0]
+                0x0f80_9020, // fmul v0.2s, v1.2s, v0.s[0] -> [2.0, 8.0]
+                0x0f81_9000, // fmul v0.2s, v0.2s, v1.s[0] -> [4.0, 16.0]
+                0x0e61_7800, // fcvtl v0.2d, v0.2s -> [4.0f64, 16.0f64]
+                0x0e61_6800, // fcvtn v0.2s, v0.2d -> [4.0f32, 16.0f32]
+                0x5e0c_0403, // dup s3, v0.s[1] -> 16.0f32
+                0x5e04_0404, // dup s4, v0.s[0] -> 4.0f32
+                0x1e24_2863, // fadd s3, s3, s4 -> 20.0f32
+                0x9e38_0060, // fcvtzs x0, s3 -> 20
+                0xd65f_03c0, // ret
+            ],
+        );
+        assert_eq!(execute(load_executable(&image).unwrap()).unwrap(), 20);
     }
 }

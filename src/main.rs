@@ -1,10 +1,12 @@
 mod desktop;
 mod simulator;
+mod simulator_canvas;
 mod simulator_darwin;
 mod simulator_exports;
 mod simulator_fixture;
 mod simulator_fonts;
 mod simulator_json;
+mod simulator_neon;
 mod simulator_nib;
 mod simulator_preview;
 mod simulator_rebase;
@@ -19,7 +21,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode <doctor|build> <project-path>\n    ycode simulate <freestanding-mach-o>\n    ycode preview\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
+const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o>\n    ycode preview [app-bundle]\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
     .NET MAUI: pass the app's .csproj to check support.\n\n    Set YCODE_XCROSS to the path of an xcross executable to override PATH.";
 
 fn main() -> ExitCode {
@@ -41,10 +43,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     if action == "preview" {
+        let app_path = args.next().map(PathBuf::from);
         if args.next().is_some() {
             return Err(USAGE.into());
         }
-        return simulator_preview::launch();
+        return match app_path {
+            Some(path) => simulator_preview::launch_app(path),
+            None => simulator_preview::launch(),
+        };
     }
     let path = PathBuf::from(args.next().ok_or(USAGE)?);
     if args.next().is_some() {

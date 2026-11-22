@@ -281,6 +281,18 @@ impl eframe::App for Setup {
                             Err(error) => self.status = format!("Could not open simulator demo: {error}"),
                         }
                     }
+                    if ui.button("Run iOS .app…").clicked()
+                        && let Some(app_bundle) = rfd::FileDialog::new().pick_folder()
+                    {
+                        match std::env::current_exe()
+                            .and_then(|exe| Command::new(exe).arg("preview").arg(&app_bundle).spawn())
+                        {
+                            Ok(mut process) => {
+                                thread::spawn(move || { let _ = process.wait(); });
+                            }
+                            Err(error) => self.status = format!("Could not open simulator for {}: {error}", app_bundle.display()),
+                        }
+                    }
                 });
                 ui.separator();
                 let idle = self.job.is_none();
@@ -340,6 +352,13 @@ impl eframe::App for Setup {
                             }
                         }
                     });
+                    let built_sim_app = project
+                        .root
+                        .join("build")
+                        .join("ios")
+                        .join("iphonesimulator")
+                        .join("Runner.app");
+                    let mut run_sim_app = None;
                     ui.horizontal_wrapped(|ui| {
                         if ui.add_enabled(idle, egui::Button::new("Check toolchain")).clicked() {
                             start = Some(Action::Check);
@@ -351,10 +370,30 @@ impl eframe::App for Setup {
                         {
                             start = Some(Action::Build);
                         }
+                        if built_sim_app.is_dir()
+                            && ui.button("Run Runner.app in simulator").clicked()
+                        {
+                            run_sim_app = Some(built_sim_app);
+                        }
                         ui.hyperlink_to("Toolchain setup guide", SETUP_GUIDE);
                     });
                     if save { self.save_name(); }
                     if let Some(action) = start { self.start(action); }
+                    if let Some(app_bundle) = run_sim_app {
+                        match std::env::current_exe()
+                            .and_then(|exe| Command::new(exe).arg("preview").arg(&app_bundle).spawn())
+                        {
+                            Ok(mut process) => {
+                                thread::spawn(move || { let _ = process.wait(); });
+                            }
+                            Err(error) => {
+                                self.status = format!(
+                                    "Could not open simulator for {}: {error}",
+                                    app_bundle.display()
+                                );
+                            }
+                        }
+                    }
                 } else if self.status.is_empty() {
                     ui.label("Browse to a folder containing pubspec.yaml or drop it here.");
                 }

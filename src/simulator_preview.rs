@@ -1,6 +1,19 @@
-use crate::{simulator::run_preview_event, simulator_fixture::counter_fixture};
-use eframe::egui::{self, Color32, RichText};
-use std::process::ExitCode;
+use crate::{
+    simulator::{SimulatorCommand, TouchEvent, run_app_with_channels, run_preview_event},
+    simulator_canvas::RenderedFrame,
+    simulator_fixture::counter_fixture,
+};
+use eframe::egui::{self, Color32, RichText, Sense, Vec2};
+use std::{
+    path::PathBuf,
+    process::ExitCode,
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
+const LOGICAL_SCREEN_WIDTH: f64 = 390.0;
+const LOGICAL_SCREEN_HEIGHT: f64 = 844.0;
 
 pub fn launch() -> Result<ExitCode, String> {
     let preview = Preview::new()?;
@@ -19,6 +32,236 @@ pub fn launch() -> Result<ExitCode, String> {
     )
     .map(|()| ExitCode::SUCCESS)
     .map_err(|error| format!("Could not open simulator window: {error}"))
+}
+
+pub fn launch_app(app_path: PathBuf) -> Result<ExitCode, String> {
+    let title = app_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| format!("Ycode Simulator — {name}"))
+        .unwrap_or_else(|| "Ycode Simulator".to_owned());
+    let app = AppSimulatorWindow::spawn(app_path);
+    eframe::run_native(
+        &title,
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([430.0, 910.0])
+                .with_min_inner_size([320.0, 560.0]),
+            ..Default::default()
+        },
+        Box::new(|cc| {
+            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            Ok(Box::new(app))
+        }),
+    )
+    .map(|()| ExitCode::SUCCESS)
+    .map_err(|error| format!("Could not open simulator window: {error}"))
+}
+
+struct AppSimulatorWindow {
+    app_name: String,
+    commands: mpsc::Sender<SimulatorCommand>,
+    frames: mpsc::Receiver<RenderedFrame>,
+    done: mpsc::Receiver<Result<(), String>>,
+    texture: Option<egui::TextureHandle>,
+    frame_number: u64,
+    draw_ops: u64,
+    text_glyphs: u64,
+    pointer_down: bool,
+    last_logical_pos: Option<(f64, f64)>,
+    error: Option<String>,
+    finished: bool,
+}
+
+impl AppSimulatorWindow {
+    fn spawn(app_path: PathBuf) -> Self {
+        let app_name = app_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("App")
+            .to_owned();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (frame_tx, frame_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let result = run_app_with_channels(&app_path, cmd_rx, frame_tx);
+            let _ = done_tx.send(result);
+        });
+        Self {
+            app_name,
+            commands: cmd_tx,
+            frames: frame_rx,
+            done: done_rx,
+            texture: None,
+            frame_number: 0,
+            draw_ops: 0,
+            text_glyphs: 0,
+            pointer_down: false,
+            last_logical_pos: None,
+            error: None,
+            finished: false,
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let mut latest = None;
+        while let Ok(frame) = self.frames.try_recv() {
+            latest = Some(frame);
+        }
+        if let Some(frame) = latest {
+            self.frame_number = frame.frame_number;
+            self.draw_ops = frame.draw_ops;
+            self.text_glyphs = frame.text_glyphs;
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [frame.width as usize, frame.height as usize],
+                &frame.pixels,
+            );
+            match &mut self.texture {
+                Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                None => {
+                    self.texture = Some(ctx.load_texture(
+                        "ycode-ios-framebuffer",
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+            ctx.request_repaint();
+        }
+        if let Ok(result) = self.done.try_recv() {
+            self.finished = true;
+            if let Err(error) = result {
+                self.error = Some(error);
+            }
+        }
+    }
+}
+
+impl Drop for AppSimulatorWindow {
+    fn drop(&mut self) {
+        let _ = self.commands.send(SimulatorCommand::Stop);
+    }
+}
+
+fn screen_point_to_logical(rect: egui::Rect, pos: egui::Pos2) -> (f64, f64) {
+    let w = f64::from(rect.width()).max(1.0);
+    let h = f64::from(rect.height()).max(1.0);
+    let x = ((f64::from(pos.x - rect.left()) / w) * LOGICAL_SCREEN_WIDTH)
+        .clamp(0.0, LOGICAL_SCREEN_WIDTH);
+    let y = ((f64::from(pos.y - rect.top()) / h) * LOGICAL_SCREEN_HEIGHT)
+        .clamp(0.0, LOGICAL_SCREEN_HEIGHT);
+    (x, y)
+}
+
+impl eframe::App for AppSimulatorWindow {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll(ctx);
+        if !self.finished {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&self.app_name).strong());
+                if self.frame_number > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "Frame {} ({} ops, {} glyphs)",
+                            self.frame_number, self.draw_ops, self.text_glyphs
+                        ))
+                        .small()
+                        .color(Color32::from_rgb(155, 175, 190)),
+                    );
+                } else if !self.finished {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("Booting iOS runtime…")
+                            .small()
+                            .color(Color32::from_rgb(155, 175, 190)),
+                    );
+                }
+            });
+            if let Some(error) = &self.error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(error).color(Color32::LIGHT_RED));
+            }
+            ui.add_space(6.0);
+            let aspect = (LOGICAL_SCREEN_WIDTH / LOGICAL_SCREEN_HEIGHT) as f32;
+            let avail = ui.available_size();
+            let frame_pad = 24.0_f32;
+            let max_w = (avail.x - frame_pad).max(120.0);
+            let max_h = (avail.y - frame_pad).max(200.0);
+            let (screen_w, screen_h) = if max_w / max_h > aspect {
+                (max_h * aspect, max_h)
+            } else {
+                (max_w, max_w / aspect)
+            };
+            ui.vertical_centered(|ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(18, 22, 28))
+                    .stroke(egui::Stroke::new(2.0_f32, Color32::from_rgb(67, 82, 98)))
+                    .corner_radius(28)
+                    .inner_margin(10)
+                    .show(ui, |ui| {
+                        let (rect, response) =
+                            ui.allocate_exact_size(Vec2::new(screen_w, screen_h), Sense::click_and_drag());
+                        if let Some(texture) = &self.texture {
+                            ui.painter().image(
+                                texture.id(),
+                                rect,
+                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        } else {
+                            ui.painter().rect_filled(rect, 18.0, Color32::from_rgb(24, 30, 38));
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                if self.finished {
+                                    "Simulator stopped"
+                                } else {
+                                    "Starting Flutter engine…"
+                                },
+                                egui::FontId::proportional(16.0),
+                                Color32::from_rgb(180, 195, 210),
+                            );
+                        }
+
+                        if !self.finished {
+                            let interact_pos = response.interact_pointer_pos();
+                            if response.is_pointer_button_down_on() {
+                                if let Some(pos) = interact_pos {
+                                    let (x, y) = screen_point_to_logical(rect, pos);
+                                    self.last_logical_pos = Some((x, y));
+                                    if !self.pointer_down {
+                                        self.pointer_down = true;
+                                        let _ = self
+                                            .commands
+                                            .send(SimulatorCommand::Touch(TouchEvent::Began { x, y }));
+                                    } else {
+                                        let _ = self
+                                            .commands
+                                            .send(SimulatorCommand::Touch(TouchEvent::Moved { x, y }));
+                                    }
+                                }
+                            } else if self.pointer_down {
+                                self.pointer_down = false;
+                                let (x, y) = interact_pos
+                                    .map(|pos| screen_point_to_logical(rect, pos))
+                                    .or(self.last_logical_pos)
+                                    .unwrap_or((LOGICAL_SCREEN_WIDTH * 0.5, LOGICAL_SCREEN_HEIGHT * 0.5));
+                                let focused = ctx.input(|i| i.focused);
+                                let event = if focused {
+                                    TouchEvent::Ended { x, y }
+                                } else {
+                                    TouchEvent::Cancelled { x, y }
+                                };
+                                let _ = self.commands.send(SimulatorCommand::Touch(event));
+                            }
+                        }
+                    });
+            });
+        });
+    }
 }
 
 struct Preview {
@@ -130,5 +373,21 @@ mod tests {
             assert_eq!(preview.count, expected);
             assert!(preview.error.is_none());
         }
+    }
+
+    #[test]
+    fn maps_screen_rect_coordinates_to_ios_logical_points() {
+        let rect = Rect::from_min_size(pos2(20.0, 40.0), vec2(195.0, 422.0));
+        assert_eq!(screen_point_to_logical(rect, pos2(20.0, 40.0)), (0.0, 0.0));
+        assert_eq!(
+            screen_point_to_logical(rect, pos2(117.5, 251.0)),
+            (195.0, 422.0)
+        );
+        assert_eq!(
+            screen_point_to_logical(rect, pos2(215.0, 462.0)),
+            (390.0, 844.0)
+        );
+        // Out-of-bounds positions clamp cleanly to logical bounds.
+        assert_eq!(screen_point_to_logical(rect, pos2(-50.0, 999.0)), (0.0, 844.0));
     }
 }

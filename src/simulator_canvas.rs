@@ -1,0 +1,1314 @@
+//! Portable 2D software rasterizer for Flutter DisplayList frames.
+//!
+//! Renders real Flutter `DlOpReceiver` commands (fills, strokes, rounded rects,
+//! circles, paths, shadows, clips, transforms, nested display lists, and
+//! `ttf-parser` vector glyph outlines) into a cross-platform RGBA framebuffer
+//! with zero OS graphics dependencies.
+
+use std::collections::BTreeMap;
+
+use crate::simulator_fonts::FontDescriptor;
+
+/// A completed RGBA8888 frame captured from a guest application.
+#[derive(Clone, Debug)]
+pub struct RenderedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+    pub frame_number: u64,
+    pub draw_ops: u64,
+    pub text_glyphs: u64,
+}
+
+impl RenderedFrame {
+    /// Returns the `[r, g, b, a]` pixel at `(x, y)` if inside bounds.
+    #[cfg(test)]
+    pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        Some([
+            self.pixels[idx],
+            self.pixels[idx + 1],
+            self.pixels[idx + 2],
+            self.pixels[idx + 3],
+        ])
+    }
+
+    /// Counts distinct RGB colors present in the framebuffer (capped for speed).
+    pub fn distinct_rgb_count(&self, sample_step: usize) -> usize {
+        let step = sample_step.max(1);
+        let mut seen = std::collections::BTreeSet::new();
+        for chunk in self.pixels.as_chunks::<4>().0.iter().step_by(step) {
+            seen.insert((chunk[0], chunk[1], chunk[2]));
+            if seen.len() >= 1024 {
+                break;
+            }
+        }
+        seen.len()
+    }
+
+    /// Writes the frame as a binary PPM (`P6`) image for portable inspection.
+    pub fn to_ppm(&self) -> Vec<u8> {
+        let header = format!("P6\n{} {}\n255\n", self.width, self.height);
+        let mut out = Vec::with_capacity(header.len() + (self.width * self.height * 3) as usize);
+        out.extend_from_slice(header.as_bytes());
+        for px in self.pixels.as_chunks::<4>().0 {
+            out.push(px[0]);
+            out.push(px[1]);
+            out.push(px[2]);
+        }
+        out
+    }
+}
+
+/// 2D affine matrix:
+/// `x' = a * x + c * y + tx`
+/// `y' = b * x + d * y + ty`
+#[derive(Clone, Copy, Debug)]
+pub struct Affine2D {
+    pub a: f32,
+    pub b: f32,
+    pub c: f32,
+    pub d: f32,
+    pub tx: f32,
+    pub ty: f32,
+}
+
+impl Default for Affine2D {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Affine2D {
+    pub const IDENTITY: Self = Self {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        tx: 0.0,
+        ty: 0.0,
+    };
+
+    /// Post-multiplies `self * other`.
+    pub fn concat(self, other: Self) -> Self {
+        Self {
+            a: self.a * other.a + self.c * other.b,
+            b: self.b * other.a + self.d * other.b,
+            c: self.a * other.c + self.c * other.d,
+            d: self.b * other.c + self.d * other.d,
+            tx: self.a * other.tx + self.c * other.ty + self.tx,
+            ty: self.b * other.tx + self.d * other.ty + self.ty,
+        }
+    }
+
+    pub fn map_point(self, x: f32, y: f32) -> (f32, f32) {
+        (self.a * x + self.c * y + self.tx, self.b * x + self.d * y + self.ty)
+    }
+
+    pub fn avg_scale(self) -> f32 {
+        let sx = (self.a * self.a + self.b * self.b).sqrt();
+        let sy = (self.c * self.c + self.d * self.d).sqrt();
+        0.5 * (sx + sy)
+    }
+
+    pub fn is_axis_aligned(self) -> bool {
+        self.b.abs() < 1e-4 && self.c.abs() < 1e-4 && self.a >= 0.0 && self.d >= 0.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawStyle {
+    Fill,
+    Stroke,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FillRule {
+    NonZero,
+    EvenOdd,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RgbaColor {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+impl RgbaColor {
+    pub const BLACK: Self = Self {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+
+    pub fn from_dl_argb_f32(a: f32, r: f32, g: f32, b: f32) -> Self {
+        Self {
+            r: r.clamp(0.0, 1.0),
+            g: g.clamp(0.0, 1.0),
+            b: b.clamp(0.0, 1.0),
+            a: a.clamp(0.0, 1.0),
+        }
+    }
+
+    fn with_opacity(self, opacity: f32) -> Self {
+        Self {
+            a: (self.a * opacity).clamp(0.0, 1.0),
+            ..self
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Rect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl Rect {
+    pub fn normalized(self) -> Self {
+        Self {
+            left: self.left.min(self.right),
+            top: self.top.min(self.bottom),
+            right: self.left.max(self.right),
+            bottom: self.top.max(self.bottom),
+        }
+    }
+
+    pub fn width(self) -> f32 {
+        (self.right - self.left).max(0.0)
+    }
+
+    pub fn height(self) -> f32 {
+        (self.bottom - self.top).max(0.0)
+    }
+
+    pub fn intersect(self, other: Self) -> Self {
+        let left = self.left.max(other.left);
+        let top = self.top.max(other.top);
+        let right = self.right.min(other.right);
+        let bottom = self.bottom.min(other.bottom);
+        if left >= right || top >= bottom {
+            Self {
+                left: 0.0,
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+            }
+        } else {
+            Self {
+                left,
+                top,
+                right,
+                bottom,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RoundRect {
+    pub rect: Rect,
+    pub tl: (f32, f32),
+    pub tr: (f32, f32),
+    pub bl: (f32, f32),
+    pub br: (f32, f32),
+}
+
+#[derive(Clone, Debug)]
+pub enum PathSegment {
+    MoveTo(f32, f32),
+    LineTo(f32, f32),
+    QuadTo(f32, f32, f32, f32),
+    CubicTo(f32, f32, f32, f32, f32, f32),
+    Close,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Path2D {
+    pub fill_rule: Option<FillRule>,
+    pub segments: Vec<PathSegment>,
+}
+
+impl Path2D {
+    pub fn clear(&mut self) {
+        self.fill_rule = None;
+        self.segments.clear();
+    }
+
+    pub fn move_to(&mut self, x: f32, y: f32) {
+        self.segments.push(PathSegment::MoveTo(x, y));
+    }
+
+    pub fn line_to(&mut self, x: f32, y: f32) {
+        self.segments.push(PathSegment::LineTo(x, y));
+    }
+
+    pub fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.segments.push(PathSegment::QuadTo(cx, cy, x, y));
+    }
+
+    pub fn cubic_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        self.segments
+            .push(PathSegment::CubicTo(c1x, c1y, c2x, c2y, x, y));
+    }
+
+    pub fn close(&mut self) {
+        self.segments.push(PathSegment::Close);
+    }
+
+    /// Flattens the path into screen-space polylines after applying `transform`.
+    fn flatten(&self, transform: Affine2D) -> Vec<Vec<(f32, f32)>> {
+        let mut contours: Vec<Vec<(f32, f32)>> = Vec::new();
+        let mut current: Vec<(f32, f32)> = Vec::new();
+        let mut cur = (0.0_f32, 0.0_f32);
+        let mut start = (0.0_f32, 0.0_f32);
+
+        let push_pt = |contour: &mut Vec<(f32, f32)>, pt: (f32, f32)| {
+            if let Some(&last) = contour.last()
+                && (last.0 - pt.0).abs() < 1e-3
+                && (last.1 - pt.1).abs() < 1e-3
+            {
+                return;
+            }
+            contour.push(pt);
+        };
+
+        for seg in &self.segments {
+            match *seg {
+                PathSegment::MoveTo(x, y) => {
+                    if current.len() >= 2 {
+                        contours.push(std::mem::take(&mut current));
+                    } else {
+                        current.clear();
+                    }
+                    let p = transform.map_point(x, y);
+                    cur = p;
+                    start = p;
+                    current.push(p);
+                }
+                PathSegment::LineTo(x, y) => {
+                    let p = transform.map_point(x, y);
+                    if current.is_empty() {
+                        current.push(cur);
+                    }
+                    push_pt(&mut current, p);
+                    cur = p;
+                }
+                PathSegment::QuadTo(cx, cy, x, y) => {
+                    let c = transform.map_point(cx, cy);
+                    let p = transform.map_point(x, y);
+                    if current.is_empty() {
+                        current.push(cur);
+                    }
+                    flatten_quad(cur, c, p, &mut current);
+                    cur = p;
+                }
+                PathSegment::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
+                    let c1 = transform.map_point(c1x, c1y);
+                    let c2 = transform.map_point(c2x, c2y);
+                    let p = transform.map_point(x, y);
+                    if current.is_empty() {
+                        current.push(cur);
+                    }
+                    flatten_cubic(cur, c1, c2, p, &mut current);
+                    cur = p;
+                }
+                PathSegment::Close => {
+                    if !current.is_empty() {
+                        push_pt(&mut current, start);
+                        if current.len() >= 2 {
+                            contours.push(std::mem::take(&mut current));
+                        } else {
+                            current.clear();
+                        }
+                    }
+                    cur = start;
+                }
+            }
+        }
+        if current.len() >= 2 {
+            contours.push(current);
+        }
+        contours
+    }
+}
+
+fn flatten_quad(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), out: &mut Vec<(f32, f32)>) {
+    let dist = (p1.0 - 0.5 * (p0.0 + p2.0)).hypot(p1.1 - 0.5 * (p0.1 + p2.1));
+    let steps = (dist.sqrt() * 2.0).ceil().clamp(2.0, 24.0) as usize;
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        let inv = 1.0 - t;
+        let x = inv * inv * p0.0 + 2.0 * inv * t * p1.0 + t * t * p2.0;
+        let y = inv * inv * p0.1 + 2.0 * inv * t * p1.1 + t * t * p2.1;
+        out.push((x, y));
+    }
+}
+
+fn flatten_cubic(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    out: &mut Vec<(f32, f32)>,
+) {
+    let d1 = (p1.0 - p0.0).hypot(p1.1 - p0.1);
+    let d2 = (p2.0 - p1.0).hypot(p2.1 - p1.1);
+    let d3 = (p3.0 - p2.0).hypot(p3.1 - p2.1);
+    let steps = ((d1 + d2 + d3).sqrt() * 1.5).ceil().clamp(3.0, 32.0) as usize;
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        let inv = 1.0 - t;
+        let inv2 = inv * inv;
+        let t2 = t * t;
+        let x = inv2 * inv * p0.0
+            + 3.0 * inv2 * t * p1.0
+            + 3.0 * inv * t2 * p2.0
+            + t2 * t * p3.0;
+        let y = inv2 * inv * p0.1
+            + 3.0 * inv2 * t * p1.1
+            + 3.0 * inv * t2 * p2.1
+            + t2 * t * p3.1;
+        out.push((x, y));
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PaintState {
+    color: RgbaColor,
+    style: DrawStyle,
+    stroke_width: f32,
+    blend_mode: u8,
+}
+
+impl Default for PaintState {
+    fn default() -> Self {
+        Self {
+            color: RgbaColor::BLACK,
+            style: DrawStyle::Fill,
+            stroke_width: 1.0,
+            blend_mode: 3, // SrcOver
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SavedState {
+    transform: Affine2D,
+    clip: Rect,
+    opacity: f32,
+}
+
+/// Pure-Rust software 2D canvas that receives Flutter `DlOpReceiver` ops.
+pub struct SoftwareCanvas {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    paint: PaintState,
+    transform: Affine2D,
+    base_transform: Affine2D,
+    clip: Rect,
+    opacity: f32,
+    stack: Vec<SavedState>,
+    nested_stack: Vec<(PaintState, Affine2D, usize)>,
+    draw_ops: u64,
+    text_glyphs: u64,
+}
+
+impl SoftwareCanvas {
+    pub fn new(width: u32, height: u32) -> Self {
+        let w = width.clamp(1, 2048);
+        let h = height.clamp(1, 4096);
+        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+        // Initialize opaque white canvas (matches iOS window background if transparent).
+        for px in pixels.as_chunks_mut::<4>().0 {
+            px[0] = 255;
+            px[1] = 255;
+            px[2] = 255;
+            px[3] = 255;
+        }
+        Self {
+            width: w,
+            height: h,
+            pixels,
+            paint: PaintState::default(),
+            transform: Affine2D::IDENTITY,
+            base_transform: Affine2D::IDENTITY,
+            clip: Rect {
+                left: 0.0,
+                top: 0.0,
+                right: w as f32,
+                bottom: h as f32,
+            },
+            opacity: 1.0,
+            stack: Vec::new(),
+            nested_stack: Vec::new(),
+            draw_ops: 0,
+            text_glyphs: 0,
+        }
+    }
+
+    pub fn into_frame(self, frame_number: u64) -> RenderedFrame {
+        RenderedFrame {
+            width: self.width,
+            height: self.height,
+            pixels: self.pixels,
+            frame_number,
+            draw_ops: self.draw_ops,
+            text_glyphs: self.text_glyphs,
+        }
+    }
+
+    pub fn set_color(&mut self, color: RgbaColor) {
+        self.paint.color = color;
+    }
+
+    pub fn set_draw_style(&mut self, style: DrawStyle) {
+        self.paint.style = style;
+    }
+
+    pub fn set_stroke_width(&mut self, width: f32) {
+        if width.is_finite() && width >= 0.0 {
+            self.paint.stroke_width = width;
+        }
+    }
+
+    pub fn set_blend_mode(&mut self, mode: u8) {
+        self.paint.blend_mode = mode;
+    }
+
+    pub fn save(&mut self) {
+        self.stack.push(SavedState {
+            transform: self.transform,
+            clip: self.clip,
+            opacity: self.opacity,
+        });
+    }
+
+    pub fn save_layer(&mut self, bounds: Option<Rect>, opacity: f32) {
+        self.save();
+        if let Some(rect) = bounds {
+            self.clip_rect(rect, false);
+        }
+        self.opacity = (self.opacity * opacity).clamp(0.0, 1.0);
+    }
+
+    pub fn restore(&mut self) {
+        if let Some(saved) = self.stack.pop() {
+            self.transform = saved.transform;
+            self.clip = saved.clip;
+            self.opacity = saved.opacity;
+        }
+    }
+
+    /// Saves paint + base transform when entering a nested `drawDisplayList`.
+    pub fn begin_nested_display_list(&mut self, opacity: f32) {
+        let save_depth = self.stack.len();
+        self.nested_stack
+            .push((self.paint, self.base_transform, save_depth));
+        self.save();
+        self.opacity = (self.opacity * opacity).clamp(0.0, 1.0);
+        self.base_transform = self.transform;
+        self.paint = PaintState::default();
+    }
+
+    pub fn end_nested_display_list(&mut self) {
+        if let Some((paint, base_transform, save_depth)) = self.nested_stack.pop() {
+            while self.stack.len() > save_depth {
+                self.restore();
+            }
+            self.paint = paint;
+            self.base_transform = base_transform;
+        }
+    }
+
+    pub fn translate(&mut self, tx: f32, ty: f32) {
+        self.transform = self.transform.concat(Affine2D {
+            tx,
+            ty,
+            ..Affine2D::IDENTITY
+        });
+    }
+
+    pub fn scale(&mut self, sx: f32, sy: f32) {
+        self.transform = self.transform.concat(Affine2D {
+            a: sx,
+            d: sy,
+            ..Affine2D::IDENTITY
+        });
+    }
+
+    pub fn rotate(&mut self, degrees: f32) {
+        let rad = degrees.to_radians();
+        let (s, c) = rad.sin_cos();
+        self.transform = self.transform.concat(Affine2D {
+            a: c,
+            b: s,
+            c: -s,
+            d: c,
+            tx: 0.0,
+            ty: 0.0,
+        });
+    }
+
+    pub fn skew(&mut self, sx: f32, sy: f32) {
+        self.transform = self.transform.concat(Affine2D {
+            a: 1.0,
+            b: sy,
+            c: sx,
+            d: 1.0,
+            tx: 0.0,
+            ty: 0.0,
+        });
+    }
+
+    pub fn transform_2d_affine(&mut self, a: f32, c: f32, tx: f32, b: f32, d: f32, ty: f32) {
+        self.transform = self.transform.concat(Affine2D {
+            a,
+            b,
+            c,
+            d,
+            tx,
+            ty,
+        });
+    }
+
+    pub fn transform_reset(&mut self) {
+        self.transform = self.base_transform;
+    }
+
+    pub fn clip_rect(&mut self, rect: Rect, is_difference: bool) {
+        if is_difference {
+            return;
+        }
+        let mapped = self.map_rect_bounds(rect);
+        self.clip = self.clip.intersect(mapped);
+    }
+
+    pub fn draw_color(&mut self, color: RgbaColor, blend_mode: u8) {
+        self.draw_ops += 1;
+        let color = color.with_opacity(self.opacity);
+        let (x0, y0, x1, y1) = self.clip_pixel_bounds();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                self.blend_pixel(x, y, color, 1.0, blend_mode);
+            }
+        }
+    }
+
+    pub fn draw_paint(&mut self) {
+        self.draw_color(self.paint.color, self.paint.blend_mode);
+    }
+
+    pub fn draw_rect(&mut self, rect: Rect) {
+        self.draw_ops += 1;
+        let rect = rect.normalized();
+        if self.paint.style == DrawStyle::Stroke {
+            let mut path = Path2D::default();
+            path.move_to(rect.left, rect.top);
+            path.line_to(rect.right, rect.top);
+            path.line_to(rect.right, rect.bottom);
+            path.line_to(rect.left, rect.bottom);
+            path.close();
+            self.stroke_path(&path);
+            return;
+        }
+        if self.transform.is_axis_aligned() {
+            let color = self.paint.color.with_opacity(self.opacity);
+            if color.a <= 0.0 && self.paint.blend_mode == 3 {
+                return;
+            }
+            let mapped = self.map_rect_bounds(rect).intersect(self.clip);
+            let x0 = (mapped.left.floor() as i32).clamp(0, self.width as i32) as u32;
+            let y0 = (mapped.top.floor() as i32).clamp(0, self.height as i32) as u32;
+            let x1 = (mapped.right.ceil() as i32).clamp(0, self.width as i32) as u32;
+            let y1 = (mapped.bottom.ceil() as i32).clamp(0, self.height as i32) as u32;
+            for y in y0..y1 {
+                let cy = y as f32 + 0.5;
+                let cov_y = (cy - mapped.top).min(mapped.bottom - cy).clamp(0.0, 1.0);
+                if cov_y <= 0.0 {
+                    continue;
+                }
+                for x in x0..x1 {
+                    let cx = x as f32 + 0.5;
+                    let cov_x = (cx - mapped.left).min(mapped.right - cx).clamp(0.0, 1.0);
+                    let cov = (cov_x * cov_y).min(1.0);
+                    if cov > 0.0 {
+                        self.blend_pixel(x, y, color, cov, self.paint.blend_mode);
+                    }
+                }
+            }
+            return;
+        }
+        let mut path = Path2D::default();
+        path.move_to(rect.left, rect.top);
+        path.line_to(rect.right, rect.top);
+        path.line_to(rect.right, rect.bottom);
+        path.line_to(rect.left, rect.bottom);
+        path.close();
+        self.fill_path(&path, self.paint.color.with_opacity(self.opacity));
+    }
+
+    pub fn draw_round_rect(&mut self, rrect: RoundRect) {
+        self.draw_ops += 1;
+        let rect = rrect.rect.normalized();
+        if self.paint.style == DrawStyle::Fill && self.transform.is_axis_aligned() {
+            let color = self.paint.color.with_opacity(self.opacity);
+            if color.a <= 0.0 && self.paint.blend_mode == 3 {
+                return;
+            }
+            let mapped = self.map_rect_bounds(rect);
+            let sx = self.transform.a;
+            let sy = self.transform.d;
+            let max_rx = mapped.width() * 0.5;
+            let max_ry = mapped.height() * 0.5;
+            let clamp_r = |r: (f32, f32)| -> (f32, f32) {
+                ((r.0.abs() * sx).min(max_rx), (r.1.abs() * sy).min(max_ry))
+            };
+            let tl = clamp_r(rrect.tl);
+            let tr = clamp_r(rrect.tr);
+            let bl = clamp_r(rrect.bl);
+            let br = clamp_r(rrect.br);
+            let clipped = mapped.intersect(self.clip);
+            let x0 = (clipped.left.floor() as i32).clamp(0, self.width as i32) as u32;
+            let y0 = (clipped.top.floor() as i32).clamp(0, self.height as i32) as u32;
+            let x1 = (clipped.right.ceil() as i32).clamp(0, self.width as i32) as u32;
+            let y1 = (clipped.bottom.ceil() as i32).clamp(0, self.height as i32) as u32;
+            for y in y0..y1 {
+                let py = y as f32 + 0.5;
+                for x in x0..x1 {
+                    let px = x as f32 + 0.5;
+                    let cov = rrect_coverage(px, py, mapped, tl, tr, bl, br);
+                    if cov > 0.0 {
+                        self.blend_pixel(x, y, color, cov, self.paint.blend_mode);
+                    }
+                }
+            }
+            return;
+        }
+        let path = round_rect_to_path(rrect);
+        self.draw_path_internal(&path);
+    }
+
+    pub fn draw_diff_round_rect(&mut self, outer: RoundRect, inner: RoundRect) {
+        self.draw_ops += 1;
+        let mut path = round_rect_to_path(outer);
+        let inner_path = round_rect_to_path(inner);
+        path.segments.extend(inner_path.segments);
+        path.fill_rule = Some(FillRule::EvenOdd);
+        self.draw_path_internal(&path);
+    }
+
+    pub fn draw_oval(&mut self, rect: Rect) {
+        let rect = rect.normalized();
+        let rx = rect.width() * 0.5;
+        let ry = rect.height() * 0.5;
+        self.draw_round_rect(RoundRect {
+            rect,
+            tl: (rx, ry),
+            tr: (rx, ry),
+            bl: (rx, ry),
+            br: (rx, ry),
+        });
+    }
+
+    pub fn draw_circle(&mut self, cx: f32, cy: f32, radius: f32) {
+        let r = radius.abs();
+        self.draw_oval(Rect {
+            left: cx - r,
+            top: cy - r,
+            right: cx + r,
+            bottom: cy + r,
+        });
+    }
+
+    pub fn draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
+        self.draw_ops += 1;
+        let p0 = self.transform.map_point(x0, y0);
+        let p1 = self.transform.map_point(x1, y1);
+        let width = (self.paint.stroke_width * self.transform.avg_scale()).max(1.0);
+        let color = self.paint.color.with_opacity(self.opacity);
+        self.stroke_segment(p0, p1, width, color);
+    }
+
+    pub fn draw_arc(&mut self, oval: Rect, start_deg: f32, sweep_deg: f32, use_center: bool) {
+        self.draw_ops += 1;
+        let oval = oval.normalized();
+        let cx = 0.5 * (oval.left + oval.right);
+        let cy = 0.5 * (oval.top + oval.bottom);
+        let rx = oval.width() * 0.5;
+        let ry = oval.height() * 0.5;
+        let steps = ((sweep_deg.abs() / 6.0).ceil() as usize).clamp(4, 96);
+        let mut path = Path2D::default();
+        if use_center {
+            path.move_to(cx, cy);
+        }
+        for i in 0..=steps {
+            let deg = start_deg + sweep_deg * (i as f32 / steps as f32);
+            let (s, c) = deg.to_radians().sin_cos();
+            let px = cx + rx * c;
+            let py = cy + ry * s;
+            if i == 0 && !use_center {
+                path.move_to(px, py);
+            } else {
+                path.line_to(px, py);
+            }
+        }
+        if use_center {
+            path.close();
+        }
+        self.draw_path_internal(&path);
+    }
+
+    pub fn draw_path(&mut self, path: &Path2D) {
+        self.draw_ops += 1;
+        self.draw_path_internal(path);
+    }
+
+    pub fn draw_shadow(&mut self, path: &Path2D, color: RgbaColor, elevation: f32, dpr: f32) {
+        self.draw_ops += 1;
+        let offset_y = (elevation * 0.5 * dpr.max(1.0)).clamp(1.0, 24.0);
+        let shadow_color = RgbaColor {
+            a: (color.a * 0.22 * self.opacity).clamp(0.0, 0.35),
+            ..color
+        };
+        if shadow_color.a <= 0.002 {
+            return;
+        }
+        let saved = self.transform;
+        self.transform.ty += offset_y;
+        self.fill_path(path, shadow_color);
+        self.transform = saved;
+    }
+
+    /// Rasterizes a single glyph outline from `descriptor` at `(origin_x, origin_y)`
+    /// (in local coordinates, where `y` is the baseline).
+    pub fn draw_glyph(
+        &mut self,
+        descriptor: &FontDescriptor,
+        variations: &BTreeMap<u32, f64>,
+        point_size: f32,
+        glyph_id: u16,
+        origin_x: f32,
+        origin_y: f32,
+    ) {
+        if !point_size.is_finite() || point_size <= 0.0 {
+            return;
+        }
+        let mut path = Path2D {
+            fill_rule: Some(FillRule::NonZero),
+            segments: Vec::new(),
+        };
+        let outlined = descriptor
+            .with_face(variations, |face| {
+                let upem = f32::from(face.units_per_em()).max(1.0);
+                let scale = point_size / upem;
+                let mut builder = GlyphPathBuilder {
+                    path: &mut path,
+                    scale,
+                    ox: origin_x,
+                    oy: origin_y,
+                };
+                face.outline_glyph(ttf_parser::GlyphId(glyph_id), &mut builder)
+                    .is_some()
+            })
+            .unwrap_or(false);
+        if outlined && !path.segments.is_empty() {
+            self.text_glyphs += 1;
+            self.draw_ops += 1;
+            let color = self.paint.color.with_opacity(self.opacity);
+            self.fill_path(&path, color);
+        }
+    }
+
+    fn draw_path_internal(&mut self, path: &Path2D) {
+        match self.paint.style {
+            DrawStyle::Fill => {
+                let color = self.paint.color.with_opacity(self.opacity);
+                self.fill_path(path, color);
+            }
+            DrawStyle::Stroke => self.stroke_path(path),
+        }
+    }
+
+    fn stroke_path(&mut self, path: &Path2D) {
+        let contours = path.flatten(self.transform);
+        let width = (self.paint.stroke_width * self.transform.avg_scale()).max(1.0);
+        let color = self.paint.color.with_opacity(self.opacity);
+        for contour in contours {
+            for seg in contour.windows(2) {
+                self.stroke_segment(seg[0], seg[1], width, color);
+            }
+        }
+    }
+
+    fn stroke_segment(&mut self, p0: (f32, f32), p1: (f32, f32), width: f32, color: RgbaColor) {
+        if color.a <= 0.0 && self.paint.blend_mode == 3 {
+            return;
+        }
+        let half = (width * 0.5).max(0.5);
+        let pad = half + 1.0;
+        let rect = Rect {
+            left: p0.0.min(p1.0) - pad,
+            top: p0.1.min(p1.1) - pad,
+            right: p0.0.max(p1.0) + pad,
+            bottom: p0.1.max(p1.1) + pad,
+        }
+        .intersect(self.clip);
+        let x0 = (rect.left.floor() as i32).clamp(0, self.width as i32) as u32;
+        let y0 = (rect.top.floor() as i32).clamp(0, self.height as i32) as u32;
+        let x1 = (rect.right.ceil() as i32).clamp(0, self.width as i32) as u32;
+        let y1 = (rect.bottom.ceil() as i32).clamp(0, self.height as i32) as u32;
+        let dx = p1.0 - p0.0;
+        let dy = p1.1 - p0.1;
+        let len_sq = dx * dx + dy * dy;
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let t = if len_sq > 1e-6 {
+                    (((px - p0.0) * dx + (py - p0.1) * dy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cx = p0.0 + t * dx;
+                let cy = p0.1 + t * dy;
+                let dist = (px - cx).hypot(py - cy);
+                let cov = (half + 0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(x, y, color, cov, self.paint.blend_mode);
+                }
+            }
+        }
+    }
+
+    fn fill_path(&mut self, path: &Path2D, color: RgbaColor) {
+        if color.a <= 0.0 && self.paint.blend_mode == 3 {
+            return;
+        }
+        let contours = path.flatten(self.transform);
+        if contours.is_empty() {
+            return;
+        }
+        let fill_rule = path.fill_rule.unwrap_or(FillRule::NonZero);
+
+        // Collect directed edges (x0, y0, x1, y1, dir) and bounding box.
+        let mut edges: Vec<(f32, f32, f32, f32, i32)> = Vec::new();
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+
+        for contour in &contours {
+            if contour.len() < 2 {
+                continue;
+            }
+            for i in 0..contour.len() {
+                let a = contour[i];
+                let b = contour[(i + 1) % contour.len()];
+                min_x = min_x.min(a.0);
+                min_y = min_y.min(a.1);
+                max_x = max_x.max(a.0);
+                max_y = max_y.max(a.1);
+                if (a.1 - b.1).abs() < 1e-5 {
+                    continue;
+                }
+                if a.1 < b.1 {
+                    edges.push((a.0, a.1, b.0, b.1, 1));
+                } else {
+                    edges.push((b.0, b.1, a.0, a.1, -1));
+                }
+            }
+        }
+        if edges.is_empty() {
+            return;
+        }
+        let bounds = Rect {
+            left: min_x,
+            top: min_y,
+            right: max_x,
+            bottom: max_y,
+        }
+        .intersect(self.clip);
+        let x0 = (bounds.left.floor() as i32).clamp(0, self.width as i32) as u32;
+        let y0 = (bounds.top.floor() as i32).clamp(0, self.height as i32) as u32;
+        let x1 = (bounds.right.ceil() as i32).clamp(0, self.width as i32) as u32;
+        let y1 = (bounds.bottom.ceil() as i32).clamp(0, self.height as i32) as u32;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        // 4x vertical supersampling scanline rasterizer for crisp text and shapes.
+        const SUB_Y: usize = 4;
+        let row_len = (x1 - x0) as usize;
+        let mut coverage = vec![0.0_f32; row_len];
+        let mut crossings: Vec<(f32, i32)> = Vec::new();
+
+        for y in y0..y1 {
+            coverage.fill(0.0);
+            for sub in 0..SUB_Y {
+                let sy = y as f32 + (sub as f32 + 0.5) / SUB_Y as f32;
+                crossings.clear();
+                for &(ex0, ey0, ex1, ey1, dir) in &edges {
+                    if sy >= ey0 && sy < ey1 {
+                        let t = (sy - ey0) / (ey1 - ey0);
+                        crossings.push((ex0 + t * (ex1 - ex0), dir));
+                    }
+                }
+                if crossings.is_empty() {
+                    continue;
+                }
+                crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+                let mut winding = 0i32;
+                let mut inside = false;
+                let mut span_start = 0.0_f32;
+                for &(cx, dir) in &crossings {
+                    let prev_inside = inside;
+                    winding += dir;
+                    inside = match fill_rule {
+                        FillRule::NonZero => winding != 0,
+                        FillRule::EvenOdd => (winding & 1) != 0,
+                    };
+                    if !prev_inside && inside {
+                        span_start = cx;
+                    } else if prev_inside && !inside {
+                        accumulate_span(&mut coverage, x0, span_start, cx, 1.0 / SUB_Y as f32);
+                    }
+                }
+            }
+            for (i, &cov) in coverage.iter().enumerate() {
+                if cov > 0.0 {
+                    self.blend_pixel(x0 + i as u32, y, color, cov.min(1.0), self.paint.blend_mode);
+                }
+            }
+        }
+    }
+
+    fn map_rect_bounds(&self, rect: Rect) -> Rect {
+        let p0 = self.transform.map_point(rect.left, rect.top);
+        let p1 = self.transform.map_point(rect.right, rect.top);
+        let p2 = self.transform.map_point(rect.left, rect.bottom);
+        let p3 = self.transform.map_point(rect.right, rect.bottom);
+        Rect {
+            left: p0.0.min(p1.0).min(p2.0).min(p3.0),
+            top: p0.1.min(p1.1).min(p2.1).min(p3.1),
+            right: p0.0.max(p1.0).max(p2.0).max(p3.0),
+            bottom: p0.1.max(p1.1).max(p2.1).max(p3.1),
+        }
+    }
+
+    fn clip_pixel_bounds(&self) -> (u32, u32, u32, u32) {
+        let x0 = (self.clip.left.floor() as i32).clamp(0, self.width as i32) as u32;
+        let y0 = (self.clip.top.floor() as i32).clamp(0, self.height as i32) as u32;
+        let x1 = (self.clip.right.ceil() as i32).clamp(0, self.width as i32) as u32;
+        let y1 = (self.clip.bottom.ceil() as i32).clamp(0, self.height as i32) as u32;
+        (x0, y0, x1, y1)
+    }
+
+    #[inline]
+    fn blend_pixel(&mut self, x: u32, y: u32, src: RgbaColor, coverage: f32, blend_mode: u8) {
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        let sa = (src.a * coverage).clamp(0.0, 1.0);
+        match blend_mode {
+            // Clear
+            0 => {
+                let inv = 1.0 - coverage;
+                self.pixels[idx] = (f32::from(self.pixels[idx]) * inv).round() as u8;
+                self.pixels[idx + 1] = (f32::from(self.pixels[idx + 1]) * inv).round() as u8;
+                self.pixels[idx + 2] = (f32::from(self.pixels[idx + 2]) * inv).round() as u8;
+                self.pixels[idx + 3] = (f32::from(self.pixels[idx + 3]) * inv).round() as u8;
+            }
+            // Src
+            1 => {
+                if coverage >= 0.999 {
+                    self.pixels[idx] = (src.r * 255.0).round() as u8;
+                    self.pixels[idx + 1] = (src.g * 255.0).round() as u8;
+                    self.pixels[idx + 2] = (src.b * 255.0).round() as u8;
+                    self.pixels[idx + 3] = (src.a * 255.0).round() as u8;
+                } else {
+                    let inv = 1.0 - coverage;
+                    self.pixels[idx] =
+                        (src.r * 255.0 * coverage + f32::from(self.pixels[idx]) * inv).round()
+                            as u8;
+                    self.pixels[idx + 1] =
+                        (src.g * 255.0 * coverage + f32::from(self.pixels[idx + 1]) * inv).round()
+                            as u8;
+                    self.pixels[idx + 2] =
+                        (src.b * 255.0 * coverage + f32::from(self.pixels[idx + 2]) * inv).round()
+                            as u8;
+                    self.pixels[idx + 3] =
+                        (src.a * 255.0 * coverage + f32::from(self.pixels[idx + 3]) * inv).round()
+                            as u8;
+                }
+            }
+            // Dst (no-op)
+            2 => {}
+            // Default: SrcOver
+            _ => {
+                if sa <= 0.0 {
+                    return;
+                }
+                if sa >= 0.999 {
+                    self.pixels[idx] = (src.r * 255.0).round() as u8;
+                    self.pixels[idx + 1] = (src.g * 255.0).round() as u8;
+                    self.pixels[idx + 2] = (src.b * 255.0).round() as u8;
+                    self.pixels[idx + 3] = 255;
+                    return;
+                }
+                let inv = 1.0 - sa;
+                let dr = f32::from(self.pixels[idx]) / 255.0;
+                let dg = f32::from(self.pixels[idx + 1]) / 255.0;
+                let db = f32::from(self.pixels[idx + 2]) / 255.0;
+                let da = f32::from(self.pixels[idx + 3]) / 255.0;
+                let out_a = sa + da * inv;
+                if out_a <= 1e-6 {
+                    return;
+                }
+                let out_r = (src.r * sa + dr * da * inv) / out_a;
+                let out_g = (src.g * sa + dg * da * inv) / out_a;
+                let out_b = (src.b * sa + db * da * inv) / out_a;
+                self.pixels[idx] = (out_r.clamp(0.0, 1.0) * 255.0).round() as u8;
+                self.pixels[idx + 1] = (out_g.clamp(0.0, 1.0) * 255.0).round() as u8;
+                self.pixels[idx + 2] = (out_b.clamp(0.0, 1.0) * 255.0).round() as u8;
+                self.pixels[idx + 3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+    }
+}
+
+fn accumulate_span(coverage: &mut [f32], x0: u32, start_x: f32, end_x: f32, weight: f32) {
+    if end_x <= start_x {
+        return;
+    }
+    let min_x = x0 as f32;
+    let max_x = min_x + coverage.len() as f32;
+    let s = start_x.max(min_x);
+    let e = end_x.min(max_x);
+    if e <= s {
+        return;
+    }
+    let first = (s - min_x).floor() as usize;
+    let last = ((e - min_x).ceil() as usize).min(coverage.len());
+    for (i, slot) in coverage[first..last].iter_mut().enumerate() {
+        let px_left = min_x + (first + i) as f32;
+        let px_right = px_left + 1.0;
+        let overlap = (e.min(px_right) - s.max(px_left)).max(0.0);
+        *slot += overlap * weight;
+    }
+}
+
+fn rrect_coverage(
+    px: f32,
+    py: f32,
+    rect: Rect,
+    tl: (f32, f32),
+    tr: (f32, f32),
+    bl: (f32, f32),
+    br: (f32, f32),
+) -> f32 {
+    if px < rect.left - 0.5
+        || px > rect.right + 0.5
+        || py < rect.top - 0.5
+        || py > rect.bottom + 0.5
+    {
+        return 0.0;
+    }
+    let corner = if px < rect.left + tl.0 && py < rect.top + tl.1 {
+        Some((rect.left + tl.0, rect.top + tl.1, tl.0, tl.1))
+    } else if px > rect.right - tr.0 && py < rect.top + tr.1 {
+        Some((rect.right - tr.0, rect.top + tr.1, tr.0, tr.1))
+    } else if px < rect.left + bl.0 && py > rect.bottom - bl.1 {
+        Some((rect.left + bl.0, rect.bottom - bl.1, bl.0, bl.1))
+    } else if px > rect.right - br.0 && py > rect.bottom - br.1 {
+        Some((rect.right - br.0, rect.bottom - br.1, br.0, br.1))
+    } else {
+        None
+    };
+    if let Some((cx, cy, rx, ry)) = corner
+        && rx > 0.0
+        && ry > 0.0
+    {
+        let nx = (px - cx) / rx;
+        let ny = (py - cy) / ry;
+        let norm = (nx * nx + ny * ny).sqrt();
+        let approx_r = 0.5 * (rx + ry);
+        let dist = (norm - 1.0) * approx_r;
+        return (0.5 - dist).clamp(0.0, 1.0);
+    }
+    let dx = (px - rect.left).min(rect.right - px);
+    let dy = (py - rect.top).min(rect.bottom - py);
+    (dx.min(dy) + 0.5).clamp(0.0, 1.0)
+}
+
+fn round_rect_to_path(rrect: RoundRect) -> Path2D {
+    const K: f32 = 0.552_284_8;
+    let r = rrect.rect.normalized();
+    let max_rx = r.width() * 0.5;
+    let max_ry = r.height() * 0.5;
+    let tl = (rrect.tl.0.abs().min(max_rx), rrect.tl.1.abs().min(max_ry));
+    let tr = (rrect.tr.0.abs().min(max_rx), rrect.tr.1.abs().min(max_ry));
+    let bl = (rrect.bl.0.abs().min(max_rx), rrect.bl.1.abs().min(max_ry));
+    let br = (rrect.br.0.abs().min(max_rx), rrect.br.1.abs().min(max_ry));
+    let mut path = Path2D::default();
+    path.move_to(r.left + tl.0, r.top);
+    path.line_to(r.right - tr.0, r.top);
+    if tr.0 > 0.0 || tr.1 > 0.0 {
+        path.cubic_to(
+            r.right - tr.0 * (1.0 - K),
+            r.top,
+            r.right,
+            r.top + tr.1 * (1.0 - K),
+            r.right,
+            r.top + tr.1,
+        );
+    }
+    path.line_to(r.right, r.bottom - br.1);
+    if br.0 > 0.0 || br.1 > 0.0 {
+        path.cubic_to(
+            r.right,
+            r.bottom - br.1 * (1.0 - K),
+            r.right - br.0 * (1.0 - K),
+            r.bottom,
+            r.right - br.0,
+            r.bottom,
+        );
+    }
+    path.line_to(r.left + bl.0, r.bottom);
+    if bl.0 > 0.0 || bl.1 > 0.0 {
+        path.cubic_to(
+            r.left + bl.0 * (1.0 - K),
+            r.bottom,
+            r.left,
+            r.bottom - bl.1 * (1.0 - K),
+            r.left,
+            r.bottom - bl.1,
+        );
+    }
+    path.line_to(r.left, r.top + tl.1);
+    if tl.0 > 0.0 || tl.1 > 0.0 {
+        path.cubic_to(
+            r.left,
+            r.top + tl.1 * (1.0 - K),
+            r.left + tl.0 * (1.0 - K),
+            r.top,
+            r.left + tl.0,
+            r.top,
+        );
+    }
+    path.close();
+    path
+}
+
+struct GlyphPathBuilder<'a> {
+    path: &'a mut Path2D,
+    scale: f32,
+    ox: f32,
+    oy: f32,
+}
+
+impl ttf_parser::OutlineBuilder for GlyphPathBuilder<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.path
+            .move_to(self.ox + x * self.scale, self.oy - y * self.scale);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.path
+            .line_to(self.ox + x * self.scale, self.oy - y * self.scale);
+    }
+
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.path.quad_to(
+            self.ox + x1 * self.scale,
+            self.oy - y1 * self.scale,
+            self.ox + x * self.scale,
+            self.oy - y * self.scale,
+        );
+    }
+
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.path.cubic_to(
+            self.ox + x1 * self.scale,
+            self.oy - y1 * self.scale,
+            self.ox + x2 * self.scale,
+            self.oy - y2 * self.scale,
+            self.ox + x * self.scale,
+            self.oy - y * self.scale,
+        );
+    }
+
+    fn close(&mut self) {
+        self.path.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rasterizes_rect_circle_clip_and_text_glyphs() {
+        let mut canvas = SoftwareCanvas::new(120, 80);
+        canvas.draw_color(RgbaColor::from_dl_argb_f32(1.0, 1.0, 1.0, 1.0), 3);
+
+        // Draw a purple header bar
+        canvas.set_color(RgbaColor::from_dl_argb_f32(1.0, 0.4, 0.2, 0.8));
+        canvas.draw_rect(Rect {
+            left: 0.0,
+            top: 0.0,
+            right: 120.0,
+            bottom: 24.0,
+        });
+
+        // Draw a clipped circle
+        canvas.save();
+        canvas.clip_rect(
+            Rect {
+                left: 60.0,
+                top: 30.0,
+                right: 110.0,
+                bottom: 75.0,
+            },
+            false,
+        );
+        canvas.set_color(RgbaColor::from_dl_argb_f32(1.0, 0.1, 0.7, 0.3));
+        canvas.draw_circle(85.0, 52.0, 16.0);
+        canvas.restore();
+
+        // Draw a real glyph ('0') using the embedded Ubuntu font
+        let catalog = crate::simulator_fonts::discover();
+        let font = &catalog[0];
+        let glyph_id = font
+            .with_face(&BTreeMap::new(), |face| face.glyph_index('0').map(|g| g.0))
+            .unwrap()
+            .unwrap();
+        canvas.set_color(RgbaColor::BLACK);
+        canvas.draw_glyph(font, &BTreeMap::new(), 32.0, glyph_id, 14.0, 62.0);
+
+        let frame = canvas.into_frame(1);
+        assert_eq!(frame.pixel(10, 10).unwrap(), [102, 51, 204, 255]);
+        assert_eq!(frame.pixel(85, 52).unwrap(), [26, 179, 77, 255]);
+        assert_eq!(frame.pixel(2, 75).unwrap(), [255, 255, 255, 255]);
+        assert_eq!(frame.text_glyphs, 1);
+        // Verify dark pixels were rendered in the glyph bounding box
+        let mut dark = 0;
+        for y in 34..66 {
+            for x in 12..36 {
+                let px = frame.pixel(x, y).unwrap();
+                if px[0] < 128 && px[1] < 128 && px[2] < 128 {
+                    dark += 1;
+                }
+            }
+        }
+        assert!(dark > 20, "expected rendered glyph pixels, got {dark}");
+    }
+}

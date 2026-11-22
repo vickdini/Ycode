@@ -19,9 +19,16 @@ pub struct FontDescriptor {
 enum FontSource {
     Embedded(&'static [u8]),
     File(PathBuf),
+    Owned(std::sync::Arc<[u8]>),
 }
 
 impl FontDescriptor {
+    pub fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
+        let shared: std::sync::Arc<[u8]> = bytes.into();
+        let copy = shared.clone();
+        font_names(&copy, 0, FontSource::Owned(shared))
+    }
+
     pub fn with_face<T>(
         &self,
         variations: &std::collections::BTreeMap<u32, f64>,
@@ -32,6 +39,7 @@ impl FontDescriptor {
             FontSource::File(path) => {
                 Cow::Owned(read_font_file(path).ok_or("Installed font is unavailable.")?)
             }
+            FontSource::Owned(bytes) => Cow::Borrowed(bytes.as_ref()),
         };
         let mut face = ttf_parser::Face::parse(&bytes, self.face_index)
             .map_err(|error| format!("Could not parse the selected font: {error}."))?;
