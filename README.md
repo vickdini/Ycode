@@ -1,8 +1,21 @@
 # Ycode
 
-Ycode is a Rust command-line tool for building Flutter and Tauri 2 iOS release packages locally. It uses `xcross` for Flutter and `tauri-xtool` with `xtool` for Tauri. Ycode has no hosted build service.
+Ycode is a Rust desktop app and command-line tool for building Flutter and Tauri 2 iOS release packages locally. It uses `xcross` for Flutter and `tauri-xtool` with `xtool` for Tauri. Ycode has no hosted build service.
 
 ## Flutter
+
+From the Ycode source directory, launch the setup window with `cargo run --locked`.
+Choose the folder that contains `pubspec.yaml` or open it directly:
+
+```sh
+cargo run --locked -- open "/path/to/flutter/project"
+```
+
+The window shows the Runner project, bundle identifiers and deployment targets declared in its build settings, and the display name from `ios/Runner/Info.plist`. **Save display name** applies that edit to the project. **Check toolchain** and **Build release IPA** stream the backend output in the window. If the project has no `ios/` folder, add the Flutter iOS platform before building.
+
+The desktop version needs a graphical session. On Debian or Ubuntu, install `pkg-config libgl1-mesa-dev libxkbcommon-dev libwayland-dev` to build from source. The folder picker uses the desktop file chooser, and the path field can also open a project directly.
+
+### Toolchain and CLI
 
 1. Install Flutter and follow the [xcross installation instructions](https://github.com/arxdeus/xcross#installation) for your OS and architecture.
 2. Follow the [xcross setup instructions](https://github.com/arxdeus/xcross#quick-start) to configure its local Swift/LLVM toolchain and import the iOS SDK from an Apple Xcode archive. The SDK is extracted locally. You do not need to run the Xcode application.
@@ -51,13 +64,13 @@ The Rust launcher can be tested independently of the iOS toolchain. Real IPA bui
 
 ## Experimental iOS compatibility runtime
 
-The primary host targets are x86-64 Windows and Linux. Build Ycode for the host and the test executable for the ARM64 iOS simulator target. Ycode decodes the guest instructions in software, so an x86-64 host does not need an ARM CPU. The CI workflow builds and runs the ARM64 guest fixture tests on both x86-64 host targets.
+The primary host targets are x86-64 Windows and Linux. Build Ycode for the host and the test executable for the ARM64 iOS simulator target. Ycode decodes the guest instructions in software, so an x86-64 host does not need an ARM CPU. The CI workflow builds and runs the ARM64 guest fixture tests on both x86-64 host targets. The CLI test generates an ARM64 Mach-O fixture in Rust, then runs it with the Ycode executable. The test requires neither Apple’s Simulator nor an iOS SDK.
 
-`ycode simulate <mach-o>` runs the entry point of a thin ARM64 Mach-O built for the iOS simulator platform. Give it the executable inside a simulator bundle, or a standalone fixture. The current interpreter only implements MOVZ, NOP, immediate B, and RET X30. It reads the executable segment and executes guest instructions in Rust. It does not launch the Mach-O as a host process or load Apple frameworks.
+`ycode simulate <mach-o>` runs the entry point of a thin ARM64 Mach-O built for the iOS simulator platform. Give it the executable inside a simulator bundle, or a standalone fixture. The current interpreter implements MOVZ, NOP, direct B and BL, RET, 64-bit immediate ADD/SUB, and 64-bit LDR/STR with unsigned immediate offsets. It maps the file-backed executable segment read-only and gives the guest a bounded, 16-byte-aligned stack. Guest addresses are separate from host pointers. It does not launch the Mach-O as a host process or load Apple frameworks.
 
 ```sh
 cargo run --locked -- simulate /path/to/arm64-simulator-executable
 cargo test --locked
 ```
 
-The runtime milestone is execution of freestanding code. Framework-dependent apps still need guest memory and stack support, a dynamic loader and imports, core Darwin and Objective-C services, then UIKit rendering and input. Ycode's existing Flutter and Tauri IPA build commands target devices and produce a different artifact.
+Ycode resolves calls through Mach-O import stubs and currently implements the C function `abs` in Rust. Reaching any other imported symbol reports its name. Framework-dependent apps still need additional memory mappings and instructions, broader dynamic loading and import support, core Darwin and Objective-C services, then UIKit rendering and input. Ycode's existing Flutter and Tauri IPA build commands target devices and produce a different artifact.

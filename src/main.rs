@@ -1,3 +1,4 @@
+mod desktop;
 mod simulator;
 
 use std::{
@@ -8,7 +9,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const USAGE: &str = "Usage: ycode <doctor|build> <project-path>\n    ycode simulate <freestanding-mach-o>\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
+const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode <doctor|build> <project-path>\n    ycode simulate <freestanding-mach-o>\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
     .NET MAUI: pass the app's .csproj to check support.\n\n    Set YCODE_XCROSS to the path of an xcross executable to override PATH.";
 
 fn main() -> ExitCode {
@@ -22,7 +23,9 @@ fn main() -> ExitCode {
 }
 
 fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
-    let action = args.next().ok_or(USAGE)?;
+    let Some(action) = args.next() else {
+        return desktop::launch(None);
+    };
     if action == "--help" || action == "-h" {
         println!("{USAGE}");
         return Ok(ExitCode::SUCCESS);
@@ -31,12 +34,15 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     if args.next().is_some() {
         return Err(USAGE.into());
     }
+    if action == "open" {
+        return desktop::launch(Some(path));
+    }
     if action == "simulate" {
         return simulator::run(&path);
     }
-    let command: &[&str] = match action.to_str() {
-        Some("doctor") => &["flutter", "doctor"],
-        Some("build") => &["flutter", "build", "--release", "--ipa"],
+    let flutter_action = match action.to_str() {
+        Some("doctor") => FlutterAction::Check,
+        Some("build") => FlutterAction::Build,
         _ => return Err(USAGE.into()),
     };
     let project = fs::canonicalize(&path)
@@ -56,6 +62,25 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         );
     }
     let root = flutter_root(&project)?;
+    run_backend(&mut flutter_command(root, flutter_action)?, "xcross")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlutterAction {
+    Check,
+    Build,
+}
+
+impl FlutterAction {
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Check => &["flutter", "doctor"],
+            Self::Build => &["flutter", "build", "--release", "--ipa"],
+        }
+    }
+}
+
+fn flutter_command(root: &Path, action: FlutterAction) -> Result<Command, String> {
     let backend = env::var_os("YCODE_XCROSS").unwrap_or_else(|| "xcross".into());
     let executable = if Path::new(&backend).components().count() > 1 {
         fs::canonicalize(&backend)
@@ -65,23 +90,28 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         backend
     };
 
-    run_backend(
-        Command::new(executable).args(command).current_dir(root),
-        "xcross",
-    )
+    let mut command = Command::new(executable);
+    command.args(action.args()).current_dir(root);
+    Ok(command)
 }
 
 fn run_backend(command: &mut Command, name: &str) -> Result<ExitCode, String> {
-    let status = command.status().map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound if name == "xcross" => {
-            "xcross was not found. Install it and add it to PATH, or set YCODE_XCROSS.".into()
-        }
-        _ => format!("Could not start {name}: {error}"),
-    })?;
+    let status = command
+        .status()
+        .map_err(|error| backend_error(name, error))?;
     Ok(status
         .code()
         .and_then(|code| u8::try_from(code).ok())
         .map_or(ExitCode::FAILURE, ExitCode::from))
+}
+
+fn backend_error(name: &str, error: io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::NotFound if name == "xcross" => {
+            "xcross was not found. Install it and add it to PATH, or set YCODE_XCROSS.".into()
+        }
+        _ => format!("Could not start {name}: {error}"),
+    }
 }
 
 fn flutter_root(path: &Path) -> Result<&Path, String> {
