@@ -44,7 +44,7 @@ In VS Code 1.85 or later, open the Command Palette and run **Extensions: Install
 - **Ycode: Open Flutter Project** opens the active Flutter workspace folder in Ycode. If the extension cannot identify a project, select a folder with `pubspec.yaml`.
 - **Ycode: Preview iOS Simulator App** opens a folder picker for an existing `.app` and launches the simulator.
 
-Both commands run Ycode locally and show process output in the VS Code task terminal. Use a trusted local workspace.
+The commands run Ycode locally. To inspect process output, open the **Ycode** channel in VS Code’s **Output** panel. Use a trusted local workspace.
 
 ## Troubleshoot the Simulator
 

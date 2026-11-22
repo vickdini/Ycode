@@ -1,5 +1,6 @@
 const fs = require("node:fs/promises");
 const { X_OK } = require("node:fs").constants;
+const { spawn } = require("node:child_process");
 const path = require("node:path");
 const vscode = require("vscode");
 const releases = "https://github.com/vickdini/Ycode/releases";
@@ -83,7 +84,7 @@ async function resolveExecutable() {
   }
 }
 
-async function launch(action, folder, name) {
+async function launch(action, folder, output) {
   if (folder) {
     if (folder.scheme !== "file") {
       throw new Error("Choose a folder on this computer.");
@@ -96,16 +97,19 @@ async function launch(action, folder, name) {
   const executable = await resolveExecutable();
   if (!executable) return;
   const args = folder ? [action, folder.fsPath] : [action];
-  await vscode.tasks.executeTask(
-    new vscode.Task(
-      { type: "ycode", action },
-      vscode.TaskScope.Global,
-      name,
-      "Ycode",
-      new vscode.ProcessExecution(executable, args),
-      [],
-    ),
-  );
+  const child = spawn(executable, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  child.stdout.setEncoding("utf8").on("data", text => output.append(text));
+  child.stderr.setEncoding("utf8").on("data", text => output.append(text));
+  child.on("exit", code => {
+    if (code) {
+      output.appendLine(`Ycode exited with code ${code}.`);
+      output.show(true);
+    }
+  });
+  return new Promise((resolve, reject) => {
+    child.once("spawn", () => resolve(child.pid));
+    child.once("error", reject);
+  });
 }
 
 function activeFolder() {
@@ -118,10 +122,12 @@ function activeFolder() {
 }
 
 function activate(context) {
+  const output = vscode.window.createOutputChannel("Ycode");
+  context.subscriptions.push(output);
   const register = (command, handler) =>
     context.subscriptions.push(vscode.commands.registerCommand(command, async () => {
       try {
-        await handler();
+        return await handler();
       } catch (error) {
         vscode.window.showErrorMessage(`Ycode: ${error.message}`);
       }
@@ -132,13 +138,13 @@ function activate(context) {
     const folder = active?.scheme === "file" && await hasFile(active, "pubspec.yaml")
       ? active
       : await pickFolder("Open Flutter Project", active);
-    if (folder) await launch("open", folder, "Open Flutter Project");
+    if (folder) await launch("open", folder, output);
   });
   register("ycode.previewIosApp", async () => {
     const folder = await pickFolder("Select Simulator App", activeFolder(), process.platform === "darwin");
-    if (folder) await launch("preview", folder, "Preview iOS Simulator App");
+    if (folder) await launch("preview", folder, output);
   });
-  register("ycode.runSimulatorDemo", () => launch("preview", undefined, "Run Simulator Demo"));
+  register("ycode.runSimulatorDemo", () => launch("preview", undefined, output));
 }
 
 module.exports = { activate };
