@@ -1,5 +1,7 @@
 //! Swift's 64-bit immortal UTF-8 representation for guest-owned class names.
 
+use unicode_segmentation::UnicodeSegmentation;
+
 pub const UTF8_BIAS: u64 = 32;
 const IMMORTAL: u64 = 1 << 63;
 const ASCII_NFC: u64 = 3 << 62;
@@ -48,6 +50,25 @@ pub fn display_class_name(name: &[u8]) -> Vec<u8> {
     name.to_vec()
 }
 
+/// Expands a UTF-16 range to include complete composed characters.
+pub fn composed_range(value: &str, location: usize, length: usize) -> (usize, usize) {
+    let end = location.saturating_add(length.max(1));
+    let mut start = None;
+    let mut edge = 0;
+    for cluster in value.graphemes(true) {
+        let next = edge + cluster.encode_utf16().count();
+        if location < next && start.is_none() {
+            start = Some(edge);
+        }
+        edge = next;
+        if edge >= end {
+            break;
+        }
+    }
+    let start = start.unwrap_or(edge);
+    (start, edge - start)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,5 +81,14 @@ mod tests {
         assert_eq!(words, [0xd000_0000_0000_0012, 0x8000_0000_0000_1000]);
         assert_eq!(utf8_location(words), Some((0x1020, bytes.len())));
         assert_eq!(display_class_name(b"PlainClass"), b"PlainClass");
+    }
+
+    #[test]
+    fn composed_range_counts_utf16_units() {
+        let value = "Ae\u{301}😀Z";
+        assert_eq!(composed_range(value, 2, 0), (1, 2));
+        assert_eq!(composed_range(value, 2, 2), (1, 4));
+        assert_eq!(composed_range(value, 6, 0), (6, 0));
+        assert_eq!(composed_range("", 0, 0), (0, 0));
     }
 }

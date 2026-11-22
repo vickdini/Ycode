@@ -61,6 +61,9 @@ pub enum SyntheticClass {
     UiEvent = 44,
     CaMetalLayer = 45,
     NsNetService = 46,
+    UiPasteboard = 47,
+    NsTimer = 48,
+    NsMutableString = 49,
 }
 
 impl SyntheticClass {
@@ -68,7 +71,8 @@ impl SyntheticClass {
         match symbol {
             "_OBJC_CLASS_$_NSObject" => Some(Self::NsObject),
             "_OBJC_CLASS_$_UIResponder" => Some(Self::UiResponder),
-            "_OBJC_CLASS_$_NSString" | "_OBJC_CLASS_$_NSMutableString" => Some(Self::NsString),
+            "_OBJC_CLASS_$_NSString" => Some(Self::NsString),
+            "_OBJC_CLASS_$_NSMutableString" => Some(Self::NsMutableString),
             "_OBJC_CLASS_$_NSFileManager" => Some(Self::NsFileManager),
             "_OBJC_CLASS_$_NSURL" => Some(Self::NsUrl),
             "_OBJC_CLASS_$_NSNumber" => Some(Self::NsNumber),
@@ -112,6 +116,8 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_UITouch" => Some(Self::UiTouch),
             "_OBJC_CLASS_$_UIEvent" => Some(Self::UiEvent),
             "_OBJC_CLASS_$_NSNetService" => Some(Self::NsNetService),
+            "_OBJC_CLASS_$_UIPasteboard" => Some(Self::UiPasteboard),
+            "_OBJC_CLASS_$_NSTimer" => Some(Self::NsTimer),
             "_OBJC_CLASS_$_UIFont" => Some(Self::CtFont),
             "_OBJC_CLASS_$_NSSet" => Some(Self::NsMutableSet),
             "_OBJC_CLASS_$_NSAttributedString" | "_OBJC_CLASS_$_NSMutableAttributedString" => {
@@ -133,7 +139,6 @@ impl SyntheticClass {
             | "_OBJC_CLASS_$_CASpringAnimation"
             | "_OBJC_CLASS_$_NSCharacterSet"
             | "_OBJC_CLASS_$_NSPredicate"
-            | "_OBJC_CLASS_$_NSTimer"
             | "_OBJC_CLASS_$_UIBlurEffect"
             | "_OBJC_CLASS_$_UICommand"
             | "_OBJC_CLASS_$_UIEditMenuConfiguration"
@@ -142,7 +147,6 @@ impl SyntheticClass {
             | "_OBJC_CLASS_$_UIImpactFeedbackGenerator"
             | "_OBJC_CLASS_$_UIIndirectScribbleInteraction"
             | "_OBJC_CLASS_$_UIMenu"
-            | "_OBJC_CLASS_$_UIPasteboard"
             | "_OBJC_CLASS_$_UIScribbleInteraction"
             | "_OBJC_CLASS_$_UISelectionFeedbackGenerator"
             | "_OBJC_CLASS_$_UITextChecker"
@@ -214,6 +218,9 @@ impl SyntheticClass {
             44 => Some(Self::UiEvent),
             45 => Some(Self::CaMetalLayer),
             46 => Some(Self::NsNetService),
+            47 => Some(Self::UiPasteboard),
+            48 => Some(Self::NsTimer),
+            49 => Some(Self::NsMutableString),
             _ => None,
         }
     }
@@ -221,6 +228,7 @@ impl SyntheticClass {
     pub fn superclass(self) -> Option<Self> {
         match self {
             Self::NsObject => None,
+            Self::NsMutableString => Some(Self::NsString),
             Self::UiScrollView | Self::UiWindow => Some(Self::UiView),
             Self::CaMetalLayer => Some(Self::CaLayer),
             Self::UiView | Self::UiViewController | Self::UiApplication | Self::UiWindowScene => {
@@ -242,6 +250,7 @@ pub struct ScrollViewProperties {
 /// Payload for a synthetic Foundation/UIKit object instance.
 #[derive(Clone, Debug)]
 pub enum SyntheticObjectKind {
+    Pasteboard { string: u64 },
     FileManager,
     Url {
         path: Vec<u8>,
@@ -315,6 +324,7 @@ pub enum SyntheticObjectKind {
     RunLoopTimer {
         callout: u64,
         info: u64,
+        target_selector: Option<(u64, u64)>,
         deadline: Option<u64>,
         interval: Option<u64>,
         valid: bool,
@@ -385,6 +395,7 @@ impl SyntheticObjectKind {
             Self::Storyboard { .. } => SyntheticClass::UiStoryboard,
             Self::DisplayLink { .. } => SyntheticClass::CaDisplayLink,
             Self::RunLoop => SyntheticClass::CfRunLoop,
+            Self::RunLoopTimer { target_selector: Some(_), .. } => SyntheticClass::NsTimer,
             Self::RunLoopTimer { .. } => SyntheticClass::CfRunLoopTimer,
             Self::Thread { .. } => SyntheticClass::NsThread,
             Self::NotificationCenter => SyntheticClass::NsNotificationCenter,
@@ -404,6 +415,7 @@ impl SyntheticObjectKind {
             Self::Touch { .. } => SyntheticClass::UiTouch,
             Self::Event { .. } => SyntheticClass::UiEvent,
             Self::PlainObject => SyntheticClass::NsObject,
+            Self::Pasteboard { .. } => SyntheticClass::UiPasteboard,
         }
     }
 }

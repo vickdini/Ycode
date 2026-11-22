@@ -1919,10 +1919,22 @@ fn intern_nsstring(
 ) -> Result<u64, String> {
     if let Some((&address, _)) = object_strings
         .iter()
-        .find(|(_, existing)| existing.as_slice() == value)
+        .find(|(address, existing)| {
+            existing.as_slice() == value
+                && !data.iter().any(|segment| segment.address == **address && segment.writable)
+        })
     {
         return Ok(address);
     }
+    allocate_nsstring(value, false, object_strings, data)
+}
+
+fn allocate_nsstring(
+    value: &[u8],
+    mutable: bool,
+    object_strings: &mut BTreeMap<u64, Vec<u8>>,
+    data: &mut Vec<MappedData>,
+) -> Result<u64, String> {
     if object_strings.len() >= MAX_GUEST_STRINGS {
         return Err("Guest Objective-C string limit exceeded.".into());
     }
@@ -1937,11 +1949,29 @@ fn intern_nsstring(
     object_strings.insert(address, value.to_vec());
     data.push(MappedData {
         address,
-        writable: false,
+        writable: mutable,
         executable: false,
         bytes,
     });
     Ok(address)
+}
+
+fn replace_nsstring(
+    receiver: u64,
+    value: Vec<u8>,
+    object_strings: &mut BTreeMap<u64, Vec<u8>>,
+    data: &mut [MappedData],
+) -> Result<(), String> {
+    if value.len() + simulator_strings::UTF8_BIAS as usize + 1 > STRING_SLOT_BYTES as usize {
+        return Err("Guest mutable string exceeds slot size.".into());
+    }
+    let segment = data.iter_mut().find(|entry| entry.address == receiver && entry.writable)
+        .ok_or("Cannot edit an immutable guest string.")?;
+    segment.bytes.truncate(simulator_strings::UTF8_BIAS as usize);
+    segment.bytes.extend_from_slice(&value);
+    segment.bytes.push(0);
+    object_strings.insert(receiver, value);
+    Ok(())
 }
 
 fn is_cfstring(address: u64, pointer_imports: &BTreeMap<u64, String>) -> bool {
@@ -2797,6 +2827,7 @@ fn execute_with_io(
     let mut root_view_controller: Option<u64> = None;
     let mut root_controller_view: u64 = 0;
     let mut first_responder: Option<u64> = None;
+    let mut guest_pasteboard: Option<u64> = None;
     let mut root_view_lifecycle = ROOT_VIEW_LIFECYCLE.iter();
     let mut guest_views = BTreeMap::<u64, GuestViewProperties>::new();
     let mut view_hierarchy = ViewHierarchy::default();
@@ -4460,6 +4491,7 @@ fn execute_with_io(
                 let Some(SyntheticObjectKind::RunLoopTimer {
                     callout,
                     info,
+                    target_selector,
                     deadline,
                     interval,
                     valid,
@@ -4477,8 +4509,14 @@ fn execute_with_io(
                     *valid = false;
                     *deadline = None;
                 }
-                registers[0] = timer;
-                registers[1] = *info;
+                if let Some((target, selector)) = *target_selector {
+                    registers[0] = target;
+                    registers[1] = selector;
+                    registers[2] = timer;
+                } else {
+                    registers[0] = timer;
+                    registers[1] = *info;
+                }
                 registers[30] = MAIN_EVENT_LOOP_RETURN;
                 pc = *callout;
             } else if let Some(touch_event) = (rendered_frame_count >= 1)
@@ -5671,6 +5709,9 @@ fn execute_with_io(
                             SyntheticClass::NsString => {
                                 intern_nsstring(b"", &mut object_strings, &mut data)?
                             }
+                            SyntheticClass::NsMutableString => {
+                                allocate_nsstring(b"", true, &mut object_strings, &mut data)?
+                            }
                             SyntheticClass::NsUrl => {
                                 foundation.alloc(
                                     SyntheticObjectKind::Url { path: Vec::new() },
@@ -6430,7 +6471,17 @@ fn execute_with_io(
                                     SyntheticClass::NsString,
                                     b"string" | b"stringWithCapacity:",
                                 ) => intern_nsstring(b"", &mut object_strings, &mut data)?,
-                                (SyntheticClass::NsString, b"stringWithString:") => registers[2],
+                                (SyntheticClass::NsString, b"stringWithString:") => {
+                                    let bytes = read_nsstring(
+                                        registers[2],
+                                        &object_strings,
+                                        &pointer_imports,
+                                        |addr| guest_bytes_at(
+                                            addr, readable_regions(&text, &threads, &heap, &data),
+                                        ),
+                                    )?;
+                                    intern_nsstring(&bytes, &mut object_strings, &mut data)?
+                                }
                                 (SyntheticClass::NsData, b"dataWithLength:") => {
                                     let len = usize::try_from(registers[2])
                                         .unwrap_or(0)
@@ -6629,6 +6680,46 @@ fn execute_with_io(
                                         false,
                                     )?
                                 }
+                                (SyntheticClass::NsTimer, b"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:") => {
+                                    let seconds = f64::from_bits(read_rect(&vectors)[0]);
+                                    let delay = duration_ns(seconds).unwrap_or(0).max(1);
+                                    let run_loop = if let Some(rl) = threads[current_tid].run_loop {
+                                        rl
+                                    } else {
+                                        let rl = foundation.alloc(SyntheticObjectKind::RunLoop, true)?;
+                                        threads[current_tid].run_loop = Some(rl);
+                                        rl
+                                    };
+                                    let callout = imports.iter().find_map(|(&address, name)| (name == "_objc_msgSend").then_some(address))
+                                        .ok_or("NSTimer callback cannot find Objective-C dispatch.")?;
+                                    let timer = foundation.alloc(
+                                        SyntheticObjectKind::RunLoopTimer {
+                                            callout,
+                                            info: registers[4],
+                                            target_selector: Some((registers[2], registers[3])),
+                                            deadline: guest_time_ns.checked_add(delay),
+                                            interval: (registers[5] != 0).then_some(delay),
+                                            valid: true,
+                                        },
+                                        false,
+                                    )?;
+                                    sync.timer_run_loop.insert(timer, run_loop);
+                                    sync.run_loops.entry(run_loop).or_insert_with(RunLoopRecord::new)
+                                        .timers.push(timer);
+                                    timer
+                                }
+                                (SyntheticClass::UiPasteboard, b"generalPasteboard") => {
+                                    if let Some(address) = guest_pasteboard {
+                                        address
+                                    } else {
+                                        let address = foundation.alloc(
+                                            SyntheticObjectKind::Pasteboard { string: 0 },
+                                            true,
+                                        )?;
+                                        guest_pasteboard = Some(address);
+                                        address
+                                    }
+                                }
                                 (SyntheticClass::NsData, b"dataWithData:") => {
                                     let bytes = match foundation
                                         .objects
@@ -6727,6 +6818,46 @@ fn execute_with_io(
                                     0
                                 }
                                 (SyntheticObjectKind::DisplayLink { paused, .. }, b"isPaused") => u64::from(paused),
+                                (SyntheticObjectKind::RunLoopTimer { valid, .. }, b"isValid") => u64::from(valid),
+                                (SyntheticObjectKind::RunLoopTimer { info, .. }, b"userInfo") => info,
+                                (SyntheticObjectKind::RunLoopTimer { .. }, b"invalidate") => {
+                                    if let Some(SyntheticObjectKind::RunLoopTimer { valid, .. }) =
+                                        foundation.objects.get_mut(&receiver).map(|object| &mut object.kind)
+                                    {
+                                        *valid = false;
+                                    }
+                                    if let Some(run_loop) = sync.timer_run_loop.remove(&receiver)
+                                        && let Some(record) = sync.run_loops.get_mut(&run_loop)
+                                    {
+                                        record.timers.retain(|&timer| timer != receiver);
+                                    }
+                                    0
+                                }
+                                (SyntheticObjectKind::Pasteboard { string }, b"string") => string,
+                                (SyntheticObjectKind::Pasteboard { string }, b"hasStrings") => {
+                                    u64::from(string != 0
+                                        && object_strings.get(&string)
+                                            .is_some_and(|value| !value.is_empty()))
+                                }
+                                (SyntheticObjectKind::Pasteboard { .. }, b"setString:") => {
+                                    let string = if registers[2] == 0 {
+                                        0
+                                    } else {
+                                        let bytes = read_nsstring(
+                                            registers[2],
+                                            &object_strings,
+                                            &pointer_imports,
+                                            |addr| guest_bytes_at(
+                                                addr, readable_regions(&text, &threads, &heap, &data),
+                                            ),
+                                        )?;
+                                        intern_nsstring(&bytes, &mut object_strings, &mut data)?
+                                    };
+                                    if let Some(object) = foundation.objects.get_mut(&receiver) {
+                                        object.kind = SyntheticObjectKind::Pasteboard { string };
+                                    }
+                                    0
+                                }
                                 (SyntheticObjectKind::FileManager, b"fileExistsAtPath:") => {
                                     if registers[2] == 0 {
                                         0
@@ -8782,6 +8913,7 @@ fn execute_with_io(
                         } else if object_strings.contains_key(&receiver)
                             || is_cfstring(receiver, &pointer_imports)
                         {
+                            let mutable = data.iter().any(|segment| segment.address == receiver && segment.writable);
                             match selector.as_slice() {
                                 b"UTF8String" => {
                                     if object_strings.contains_key(&receiver) {
@@ -8807,12 +8939,38 @@ fn execute_with_io(
                                             )
                                         },
                                     )?;
-                                    bytes.len() as u64
+                                    String::from_utf8_lossy(&bytes).encode_utf16().count() as u64
                                 }
-                                b"copy"
-                                | b"copyWithZone:"
-                                | b"mutableCopy"
-                                | b"mutableCopyWithZone:"
+                                b"copy" | b"copyWithZone:" if mutable => {
+                                    let value = object_strings[&receiver].clone();
+                                    intern_nsstring(&value, &mut object_strings, &mut data)?
+                                }
+                                b"mutableCopy" | b"mutableCopyWithZone:" => {
+                                    let value = read_nsstring(receiver, &object_strings, &pointer_imports, |addr| {
+                                        guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                                    })?;
+                                    allocate_nsstring(&value, true, &mut object_strings, &mut data)?
+                                }
+                                b"setString:" | b"replaceCharactersInRange:withString:" if mutable => {
+                                    let in_range = selector != b"setString:";
+                                    let argument = if in_range { registers[4] } else { registers[2] };
+                                    let replacement = read_nsstring(argument, &object_strings, &pointer_imports, |addr| {
+                                        guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                                    })?;
+                                    let value = if in_range {
+                                        let mut units: Vec<_> = String::from_utf8_lossy(&object_strings[&receiver])
+                                            .encode_utf16().collect();
+                                        let start = (registers[2] as usize).min(units.len());
+                                        let end = start.saturating_add(registers[3] as usize).min(units.len());
+                                        units.splice(start..end, String::from_utf8_lossy(&replacement).encode_utf16());
+                                        String::from_utf16_lossy(&units).into_bytes()
+                                    } else {
+                                        replacement
+                                    };
+                                    replace_nsstring(receiver, value, &mut object_strings, &mut data)?;
+                                    0
+                                }
+                                b"copy" | b"copyWithZone:"
                                 | b"init"
                                 | b"string"
                                 | b"description"
@@ -9003,7 +9161,8 @@ fn execute_with_io(
                                     allocate_foundation_data(&bytes, &mut foundation, &mut heap)?
                                 }
                                 b"class" => {
-                                    SyntheticClass::NsString.address(GUEST_SYNTHETIC_CLASS_BASE)
+                                    (if mutable { SyntheticClass::NsMutableString } else { SyntheticClass::NsString })
+                                        .address(GUEST_SYNTHETIC_CLASS_BASE)
                                 }
                                 b"isKindOfClass:" => {
                                     let target = SyntheticClass::from_address(
@@ -9013,7 +9172,7 @@ fn execute_with_io(
                                     u64::from(matches!(
                                         target,
                                         Some(SyntheticClass::NsString | SyntheticClass::NsObject)
-                                    ))
+                                    ) || (mutable && target == Some(SyntheticClass::NsMutableString)))
                                 }
                                 b"isEqualToString:" => {
                                     if registers[2] == 0 {
@@ -9199,6 +9358,24 @@ fn execute_with_io(
                                         &mut data,
                                     )?
                                 }
+                                b"rangeOfComposedCharacterSequencesForRange:"
+                                | b"rangeOfComposedCharacterSequenceAtIndex:" => {
+                                    let bytes = read_nsstring(
+                                        receiver, &object_strings, &pointer_imports, |addr| {
+                                            guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                                        },
+                                    )?;
+                                    let length = if selector == b"rangeOfComposedCharacterSequenceAtIndex:" {
+                                        1
+                                    } else {
+                                        registers[3] as usize
+                                    };
+                                    let (start, len) = simulator_strings::composed_range(
+                                        &String::from_utf8_lossy(&bytes), registers[2] as usize, length,
+                                    );
+                                    registers[1] = len as u64;
+                                    start as u64
+                                }
                                 b"characterAtIndex:" => {
                                     let bytes = read_nsstring(
                                         receiver,
@@ -9212,7 +9389,7 @@ fn execute_with_io(
                                         },
                                     )?;
                                     let idx = usize::try_from(registers[2]).unwrap_or(usize::MAX);
-                                    u64::from(bytes.get(idx).copied().unwrap_or(0))
+                                    u64::from(String::from_utf8_lossy(&bytes).encode_utf16().nth(idx).unwrap_or(0))
                                 }
                                 _ => {
                                     return Err(format!(
@@ -9436,7 +9613,9 @@ fn execute_with_io(
                             let mut current = *class;
                             let mut method = None;
                             let mut synthetic_super = None;
+                            let mut is_kind = false;
                             for _ in 0..256 {
+                                is_kind |= current == registers[2];
                                 let record = classes
                                     .get(&current)
                                     .ok_or("Objective-C class is not registered.")?;
@@ -9470,6 +9649,7 @@ fn execute_with_io(
                             if method.is_none() {
                                 let mut synth_cur = synthetic_super;
                                 while let Some(sc) = synth_cur {
+                                    is_kind |= sc.address(GUEST_SYNTHETIC_CLASS_BASE) == registers[2];
                                     if let Some((inst_lists, _)) = synthetic_categories.get(&sc) {
                                         for &list in inst_lists.iter().rev() {
                                             if let Some((_, addr)) =
@@ -9492,6 +9672,8 @@ fn execute_with_io(
                             }
                             match selector.as_slice() {
                                 b"class" => *class,
+                                b"isKindOfClass:" => u64::from(is_kind),
+                                b"isMemberOfClass:" => u64::from(*class == registers[2]),
                                 b"view" | b"viewIfLoaded"
                                     if root_view_controller == Some(receiver) =>
                                 {
@@ -10107,6 +10289,7 @@ fn execute_with_io(
                         SyntheticObjectKind::RunLoopTimer {
                             callout,
                             info,
+                            target_selector: None,
                             deadline: duration_ns(fire_date - CF_CLOCK_EPOCH),
                             interval: (interval > 0.0)
                                 .then(|| duration_ns(interval).unwrap_or(u64::MAX).max(1)),
@@ -10220,7 +10403,7 @@ fn execute_with_io(
                         && fire_date <= guest_time_ns
                         && timeout.is_none_or(|limit| fire_date <= limit)
                     {
-                        let Some(SyntheticObjectKind::RunLoopTimer { callout, info, deadline, interval, valid }) =
+                        let Some(SyntheticObjectKind::RunLoopTimer { callout, info, target_selector, deadline, interval, valid }) =
                             foundation.objects.get_mut(&timer).map(|object| &mut object.kind)
                         else { unreachable!(); };
                         if let Some(interval) = *interval {
@@ -10231,8 +10414,14 @@ fn execute_with_io(
                             *deadline = None;
                         }
                         cxx_frames.push((4, Vec::new(), registers[30]));
-                        registers[0] = timer;
-                        registers[1] = *info;
+                        if let Some((target, selector)) = *target_selector {
+                            registers[0] = target;
+                            registers[1] = selector;
+                            registers[2] = timer;
+                        } else {
+                            registers[0] = timer;
+                            registers[1] = *info;
+                        }
                         registers[30] = HOST_CONTINUATION_RETURN;
                         pc = *callout;
                         continue;
@@ -19109,6 +19298,7 @@ mod tests {
                 SyntheticObjectKind::RunLoopTimer {
                     callout: 0x200,
                     info: 0,
+                    target_selector: None,
                     deadline: Some(200),
                     interval: Some(100),
                     valid: true,
@@ -20025,5 +20215,21 @@ mod tests {
             ],
         );
         assert_eq!(execute(load_executable(&image).unwrap()).unwrap(), 20);
+    }
+
+    #[test]
+    fn mutable_nsstrings_do_not_alias_interned_strings() {
+        let mut strings = BTreeMap::new();
+        let mut memory = Vec::new();
+        let editable = allocate_nsstring(b"old", true, &mut strings, &mut memory).unwrap();
+        let snapshot = intern_nsstring(b"old", &mut strings, &mut memory).unwrap();
+        assert_ne!(editable, snapshot);
+        replace_nsstring(editable, "néw".as_bytes().to_vec(), &mut strings, &mut memory).unwrap();
+        assert_eq!(strings[&snapshot], b"old");
+        assert_eq!(strings[&editable], "néw".as_bytes());
+        assert_eq!(
+            &memory[0].bytes[simulator_strings::UTF8_BIAS as usize..],
+            b"n\xc3\xa9w\0",
+        );
     }
 }
