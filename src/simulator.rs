@@ -1,8 +1,8 @@
 use crate::{
     simulator_bitmap::{Bitmap, MAX_BITMAP_BYTES},
     simulator_canvas::{
-        self, Affine2D, DrawStyle, FillRule, Gradient, GradientGeometry, Path2D, Rect,
-        RenderedFrame, RgbaColor, RoundRect, SoftwareCanvas, TileMode,
+        self, Affine2D, BitmapOptions, DrawStyle, FillRule, Gradient, GradientGeometry, Path2D,
+        Rect, RenderedFrame, RgbaColor, RoundRect, SoftwareCanvas, TileMode,
     },
     simulator_darwin::{
         self, FoundationState, GuestFdKind, GuestHeap, GuestVfs, KEVENT_BYTES,
@@ -3714,8 +3714,8 @@ fn execute_with_io(
                         canvas.draw_arc(oval, f_arg(0), f_arg(1), (registers[2] & 1) != 0);
                     }
                 }
-                45 | 46 => {
-                    // drawImage / drawImageRect pass the sk_sp by address.
+                45..=48 => {
+                    // Image operations pass the sk_sp by address.
                     let image = guest_bytes_at(
                         registers[1],
                         readable_regions(&text, &threads, &heap, &data),
@@ -3737,22 +3737,108 @@ fn execute_with_io(
                                         right: point[0] + bitmap.width as f32,
                                         bottom: point[1] + bitmap.height as f32,
                                     },
-                                    registers[3] as u32 != 0,
-                                    false,
-                                    registers[4] & 1 != 0,
+                                    BitmapOptions {
+                                        linear: registers[3] as u32 != 0,
+                                        strict: false,
+                                        with_attributes: registers[4] & 1 != 0,
+                                        tint: None,
+                                    },
                                 );
                             }
-                        } else if let (Some(src), Some(dst)) =
-                            (read_rect_f(registers[2]), read_rect_f(registers[3]))
-                        {
-                            canvas.draw_bitmap(
-                                bitmap,
-                                src,
-                                dst,
-                                registers[4] as u32 != 0,
-                                registers[6] as u32 == 0,
-                                registers[5] & 1 != 0,
-                            );
+                        } else if slot == 46 {
+                            if let (Some(src), Some(dst)) =
+                                (read_rect_f(registers[2]), read_rect_f(registers[3]))
+                            {
+                                canvas.draw_bitmap(
+                                    bitmap,
+                                    src,
+                                    dst,
+                                    BitmapOptions {
+                                        linear: registers[4] as u32 != 0,
+                                        strict: registers[6] as u32 == 0,
+                                        with_attributes: registers[5] & 1 != 0,
+                                        tint: None,
+                                    },
+                                );
+                            }
+                        } else if slot == 47 {
+                            // drawImageNine takes a four-i32 source rectangle.
+                            let center = guest_bytes_at(
+                                registers[2],
+                                readable_regions(&text, &threads, &heap, &data),
+                            )
+                            .and_then(|bytes| {
+                                let edge = |offset| Some(u32_at(bytes, offset).ok()? as i32 as f32);
+                                Some(Rect {
+                                    left: edge(0)?,
+                                    top: edge(4)?,
+                                    right: edge(8)?,
+                                    bottom: edge(12)?,
+                                })
+                            });
+                            if let (Some(center), Some(dst)) = (center, read_rect_f(registers[3])) {
+                                canvas.draw_bitmap_nine(
+                                    bitmap,
+                                    center,
+                                    dst,
+                                    BitmapOptions {
+                                        linear: registers[4] as u32 != 0,
+                                        strict: true,
+                                        with_attributes: registers[5] & 1 != 0,
+                                        tint: None,
+                                    },
+                                );
+                            }
+                        } else {
+                            // drawAtlas receives a cull hint on the stack
+                            // followed by the render-with-attributes flag.
+                            let with_attributes = guest_bytes_at(
+                                sp.wrapping_add(8),
+                                readable_regions(&text, &threads, &heap, &data),
+                            )
+                            .and_then(|bytes| bytes.first())
+                            .is_some_and(|flag| flag & 1 != 0);
+                            let count = (registers[5] as i32).clamp(0, 65_536) as u64;
+                            for index in 0..count {
+                                let Some(xform) = regions_read_f32s(
+                                    registers[2].wrapping_add(index * 16),
+                                    4,
+                                ) else {
+                                    break;
+                                };
+                                let Some(src) = read_rect_f(registers[3].wrapping_add(index * 16))
+                                else {
+                                    break;
+                                };
+                                let tint = if registers[4] == 0 {
+                                    None
+                                } else {
+                                    let Some(color) =
+                                        read_dl_color(registers[4].wrapping_add(index * 20))
+                                    else {
+                                        break;
+                                    };
+                                    Some((color, registers[6] as u8))
+                                };
+                                canvas.draw_atlas_sprite(
+                                    bitmap,
+                                    src,
+                                    Affine2D {
+                                        a: xform[0],
+                                        b: xform[1],
+                                        c: -xform[1],
+                                        d: xform[0],
+                                        tx: xform[2],
+                                        ty: xform[3],
+                                    },
+                                    BitmapOptions {
+                                        linear: registers[7] as u32 != 0,
+                                        strict: true,
+                                        with_attributes,
+                                        tint,
+                                    },
+                                );
+                            }
                         }
                     }
                 }

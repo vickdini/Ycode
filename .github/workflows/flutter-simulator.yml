@@ -15,6 +15,10 @@ on:
         description: Also test the Flutter bitmap fixture
         default: false
         type: boolean
+      slices:
+        description: Also test nine-patches and texture atlases
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -78,6 +82,18 @@ jobs:
       - name: Render the Flutter bitmap fixture
         if: inputs.bitmaps
         run: python tests/flutter_bitmaps.py target/${{ matrix.target }}/release/${{ matrix.executable }} bitmap-fixture/Runner.app frames/bitmaps.ppm
+      - name: Download the slice fixture
+        if: inputs.slices
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_TAG: ${{ inputs.fixture_tag }}
+        shell: bash
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern flutter-slices.zip -- "$FIXTURE_TAG"
+          python -m zipfile -e flutter-slices.zip slice-fixture
+      - name: Render Flutter nine-patches and atlas sprites
+        if: inputs.slices
+        run: python tests/flutter_slices.py target/${{ matrix.target }}/release/${{ matrix.executable }} slice-fixture/Runner.app frames/slices.ppm
       - uses: actions/upload-artifact@v4
         if: always()
         with:

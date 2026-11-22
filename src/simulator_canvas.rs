@@ -277,6 +277,70 @@ pub struct Rect {
     pub bottom: f32,
 }
 
+#[derive(Clone, Copy)]
+pub struct BitmapOptions {
+    pub linear: bool,
+    pub strict: bool,
+    pub with_attributes: bool,
+    pub tint: Option<(RgbaColor, u8)>,
+}
+
+fn nine_patch_axis(size: f32, start: f32, end: f32, lo: f32, hi: f32) -> ([f32; 4], [f32; 4]) {
+    let extent = hi - lo;
+    if extent == size {
+        return ([0.0, size, size, size], [lo, hi, hi, hi]);
+    }
+    let far_edge = size - end;
+    let edges = start + far_edge;
+    let (inside_lo, inside_hi) = if extent < edges {
+        let split = lo + extent * start / edges;
+        (split, split)
+    } else {
+        (lo + start, hi - far_edge)
+    };
+    ([0.0, start, end, size], [lo, inside_lo, inside_hi, hi])
+}
+
+fn blend_atlas_tint(src: RgbaColor, dst: RgbaColor, mode: u8) -> RgbaColor {
+    let (sa, da) = (src.a, dst.a);
+    if mode == 13 {
+        return RgbaColor {
+            r: src.r * dst.r,
+            g: src.g * dst.g,
+            b: src.b * dst.b,
+            a: sa * da,
+        };
+    }
+    let (sf, df) = match mode {
+        0 => return RgbaColor::TRANSPARENT,
+        1 => return src,
+        2 => return dst,
+        3 => (1.0, 1.0 - sa),
+        4 => (1.0 - da, 1.0),
+        5 => (da, 0.0),
+        6 => (0.0, sa),
+        7 => (1.0 - da, 0.0),
+        8 => (0.0, 1.0 - sa),
+        9 => (da, 1.0 - sa),
+        10 => (1.0 - da, sa),
+        11 => (1.0 - da, 1.0 - sa),
+        12 => (1.0, 1.0),
+        _ => return src,
+    };
+    let (sw, dw) = (sa * sf, da * df);
+    let a = (sw + dw).min(1.0);
+    if a <= 0.0 {
+        return RgbaColor::TRANSPARENT;
+    }
+    let mix = |s: f32, d: f32| ((s * sw + d * dw) / a).min(1.0);
+    RgbaColor {
+        r: mix(src.r, dst.r),
+        g: mix(src.g, dst.g),
+        b: mix(src.b, dst.b),
+        a,
+    }
+}
+
 impl Rect {
     pub fn normalized(self) -> Self {
         Self {
@@ -803,9 +867,7 @@ impl SoftwareCanvas {
         bitmap: &Bitmap,
         src: Rect,
         dst: Rect,
-        linear: bool,
-        strict: bool,
-        with_attributes: bool,
+        options: BitmapOptions,
     ) {
         let source_bounds = src.intersect(bitmap.bounds());
         if source_bounds.width() == 0.0
@@ -818,12 +880,12 @@ impl SoftwareCanvas {
         let Some(inverse) = self.transform.inverse() else {
             return;
         };
-        let sampling_bounds = if strict {
+        let sampling_bounds = if options.strict {
             source_bounds
         } else {
             bitmap.bounds()
         };
-        let (opacity, blend_mode) = if with_attributes {
+        let (opacity, blend_mode) = if options.with_attributes {
             (self.paint.color.a, self.paint.blend_mode)
         } else {
             (1.0, 3)
@@ -847,11 +909,76 @@ impl SoftwareCanvas {
                 {
                     continue;
                 }
-                let mut color = bitmap.sample(sx, sy, linear, sampling_bounds);
+                let mut color = bitmap.sample(sx, sy, options.linear, sampling_bounds);
+                if let Some((tint, mode)) = options.tint {
+                    color = blend_atlas_tint(color, tint, mode);
+                }
                 color.a *= opacity;
                 self.blend_pixel(x, y, color, 1.0, blend_mode);
             }
         }
+    }
+
+    pub fn draw_bitmap_nine(
+        &mut self,
+        bitmap: &Bitmap,
+        center: Rect,
+        dst: Rect,
+        options: BitmapOptions,
+    ) {
+        let bounds = bitmap.bounds();
+        let left = center.left.clamp(0.0, bounds.right);
+        let top = center.top.clamp(0.0, bounds.bottom);
+        let right = center.right.clamp(left, bounds.right);
+        let bottom = center.bottom.clamp(top, bounds.bottom);
+        if dst.width() <= 0.0 || dst.height() <= 0.0 {
+            return;
+        }
+        let (sx, dx) = nine_patch_axis(bounds.right, left, right, dst.left, dst.right);
+        let (sy, dy) = nine_patch_axis(bounds.bottom, top, bottom, dst.top, dst.bottom);
+        for y in 0..3 {
+            for x in 0..3 {
+                self.draw_bitmap(
+                    bitmap,
+                    Rect {
+                        left: sx[x],
+                        top: sy[y],
+                        right: sx[x + 1],
+                        bottom: sy[y + 1],
+                    },
+                    Rect {
+                        left: dx[x],
+                        top: dy[y],
+                        right: dx[x + 1],
+                        bottom: dy[y + 1],
+                    },
+                    options,
+                );
+            }
+        }
+    }
+
+    pub fn draw_atlas_sprite(
+        &mut self,
+        bitmap: &Bitmap,
+        src: Rect,
+        transform: Affine2D,
+        options: BitmapOptions,
+    ) {
+        let saved = self.transform;
+        self.transform = saved.concat(transform);
+        self.draw_bitmap(
+            bitmap,
+            src,
+            Rect {
+                left: 0.0,
+                top: 0.0,
+                right: src.width(),
+                bottom: src.height(),
+            },
+            options,
+        );
+        self.transform = saved;
     }
 
     pub fn draw_paint(&mut self) {
