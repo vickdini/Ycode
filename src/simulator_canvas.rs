@@ -155,13 +155,6 @@ impl RgbaColor {
             a: a.clamp(0.0, 1.0),
         }
     }
-
-    fn with_opacity(self, opacity: f32) -> Self {
-        Self {
-            a: (self.a * opacity).clamp(0.0, 1.0),
-            ..self
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -400,12 +393,20 @@ impl Default for PaintState {
     }
 }
 
-#[derive(Clone, Debug)]
 struct SavedState {
     transform: Affine2D,
     clip: Rect,
-    opacity: f32,
+    layer: Option<OffscreenLayer>,
 }
+
+struct OffscreenLayer {
+    parent_pixels: Vec<u8>,
+    bounds: (u32, u32, u32, u32),
+    opacity: f32,
+    blend_mode: u8,
+}
+
+const MAX_OFFSCREEN_BYTES: usize = 128 * 1024 * 1024;
 
 /// Pure-Rust software 2D canvas that receives Flutter `DlOpReceiver` ops.
 pub struct SoftwareCanvas {
@@ -416,7 +417,7 @@ pub struct SoftwareCanvas {
     transform: Affine2D,
     base_transform: Affine2D,
     clip: Rect,
-    opacity: f32,
+    offscreen_bytes: usize,
     stack: Vec<SavedState>,
     nested_stack: Vec<(PaintState, Affine2D, usize)>,
     draw_ops: u64,
@@ -448,7 +449,7 @@ impl SoftwareCanvas {
                 right: w as f32,
                 bottom: h as f32,
             },
-            opacity: 1.0,
+            offscreen_bytes: 0,
             stack: Vec::new(),
             nested_stack: Vec::new(),
             draw_ops: 0,
@@ -456,7 +457,10 @@ impl SoftwareCanvas {
         }
     }
 
-    pub fn into_frame(self, frame_number: u64) -> RenderedFrame {
+    pub fn into_frame(mut self, frame_number: u64) -> RenderedFrame {
+        while !self.stack.is_empty() {
+            self.restore();
+        }
         RenderedFrame {
             width: self.width,
             height: self.height,
@@ -489,35 +493,94 @@ impl SoftwareCanvas {
         self.stack.push(SavedState {
             transform: self.transform,
             clip: self.clip,
-            opacity: self.opacity,
+            layer: None,
         });
     }
 
-    pub fn save_layer(&mut self, bounds: Option<Rect>, opacity: f32) {
+    fn push_layer(
+        &mut self,
+        bounds: Option<Rect>,
+        opacity: f32,
+        blend_mode: u8,
+    ) -> Result<(), String> {
+        let bytes = self.pixels.len();
+        if self.offscreen_bytes + bytes > MAX_OFFSCREEN_BYTES {
+            return Err("Flutter frame exceeded the software compositing memory limit.".into());
+        }
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(bytes)
+            .map_err(|_| "Could not allocate Flutter offscreen layer.")?;
+        pixels.resize(bytes, 0);
         self.save();
         if let Some(rect) = bounds {
             self.clip_rect(rect, false);
         }
-        self.opacity = (self.opacity * opacity).clamp(0.0, 1.0);
+        let layer = OffscreenLayer {
+            bounds: self.clip_pixel_bounds(),
+            parent_pixels: std::mem::replace(&mut self.pixels, pixels),
+            opacity: opacity.clamp(0.0, 1.0),
+            blend_mode,
+        };
+        self.offscreen_bytes += bytes;
+        self.stack.last_mut().unwrap().layer = Some(layer);
+        Ok(())
+    }
+
+    pub fn save_layer(
+        &mut self,
+        bounds: Option<Rect>,
+        with_attributes: bool,
+    ) -> Result<(), String> {
+        let (opacity, blend_mode) = if with_attributes {
+            (self.paint.color.a, self.paint.blend_mode)
+        } else {
+            (1.0, 3)
+        };
+        self.push_layer(bounds, opacity, blend_mode)
     }
 
     pub fn restore(&mut self) {
         if let Some(saved) = self.stack.pop() {
             self.transform = saved.transform;
             self.clip = saved.clip;
-            self.opacity = saved.opacity;
+            if let Some(layer) = saved.layer {
+                let pixels = std::mem::replace(&mut self.pixels, layer.parent_pixels);
+                self.offscreen_bytes -= pixels.len();
+                let (x0, y0, x1, y1) = layer.bounds;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let idx = ((y * self.width + x) * 4) as usize;
+                        let a = f32::from(pixels[idx + 3]) / 255.0 * layer.opacity;
+                        if a == 0.0 && layer.blend_mode >= 3 {
+                            continue;
+                        }
+                        let color = RgbaColor {
+                            r: f32::from(pixels[idx]) / 255.0,
+                            g: f32::from(pixels[idx + 1]) / 255.0,
+                            b: f32::from(pixels[idx + 2]) / 255.0,
+                            a,
+                        };
+                        self.blend_pixel(x, y, color, 1.0, layer.blend_mode);
+                    }
+                }
+            }
         }
     }
 
     /// Saves paint + base transform when entering a nested `drawDisplayList`.
-    pub fn begin_nested_display_list(&mut self, opacity: f32) {
+    pub fn begin_nested_display_list(&mut self, opacity: f32) -> Result<(), String> {
         let save_depth = self.stack.len();
+        if opacity < 1.0 {
+            self.push_layer(None, opacity, 3)?;
+        } else {
+            self.save();
+        }
         self.nested_stack
             .push((self.paint, self.base_transform, save_depth));
-        self.save();
-        self.opacity = (self.opacity * opacity).clamp(0.0, 1.0);
         self.base_transform = self.transform;
         self.paint = PaintState::default();
+        Ok(())
     }
 
     pub fn end_nested_display_list(&mut self) {
@@ -595,7 +658,6 @@ impl SoftwareCanvas {
 
     pub fn draw_color(&mut self, color: RgbaColor, blend_mode: u8) {
         self.draw_ops += 1;
-        let color = color.with_opacity(self.opacity);
         let (x0, y0, x1, y1) = self.clip_pixel_bounds();
         for y in y0..y1 {
             for x in x0..x1 {
@@ -622,7 +684,7 @@ impl SoftwareCanvas {
             return;
         }
         if self.transform.is_axis_aligned() {
-            let color = self.paint.color.with_opacity(self.opacity);
+            let color = self.paint.color;
             if color.a <= 0.0 && self.paint.blend_mode == 3 {
                 return;
             }
@@ -654,14 +716,14 @@ impl SoftwareCanvas {
         path.line_to(rect.right, rect.bottom);
         path.line_to(rect.left, rect.bottom);
         path.close();
-        self.fill_path(&path, self.paint.color.with_opacity(self.opacity));
+        self.fill_path(&path, self.paint.color);
     }
 
     pub fn draw_round_rect(&mut self, rrect: RoundRect) {
         self.draw_ops += 1;
         let rect = rrect.rect.normalized();
         if self.paint.style == DrawStyle::Fill && self.transform.is_axis_aligned() {
-            let color = self.paint.color.with_opacity(self.opacity);
+            let color = self.paint.color;
             if color.a <= 0.0 && self.paint.blend_mode == 3 {
                 return;
             }
@@ -735,7 +797,7 @@ impl SoftwareCanvas {
         let p0 = self.transform.map_point(x0, y0);
         let p1 = self.transform.map_point(x1, y1);
         let width = (self.paint.stroke_width * self.transform.avg_scale()).max(1.0);
-        let color = self.paint.color.with_opacity(self.opacity);
+        let color = self.paint.color;
         self.stroke_segment(p0, p1, width, color);
     }
 
@@ -777,7 +839,7 @@ impl SoftwareCanvas {
         self.draw_ops += 1;
         let offset_y = (elevation * 0.5 * dpr.max(1.0)).clamp(1.0, 24.0);
         let shadow_color = RgbaColor {
-            a: (color.a * 0.22 * self.opacity).clamp(0.0, 0.35),
+            a: (color.a * 0.22).clamp(0.0, 0.35),
             ..color
         };
         if shadow_color.a <= 0.002 {
@@ -824,7 +886,7 @@ impl SoftwareCanvas {
         if outlined && !path.segments.is_empty() {
             self.text_glyphs += 1;
             self.draw_ops += 1;
-            let color = self.paint.color.with_opacity(self.opacity);
+            let color = self.paint.color;
             self.fill_path(&path, color);
         }
     }
@@ -832,7 +894,7 @@ impl SoftwareCanvas {
     fn draw_path_internal(&mut self, path: &Path2D) {
         match self.paint.style {
             DrawStyle::Fill => {
-                let color = self.paint.color.with_opacity(self.opacity);
+                let color = self.paint.color;
                 self.fill_path(path, color);
             }
             DrawStyle::Stroke => self.stroke_path(path),
@@ -842,7 +904,7 @@ impl SoftwareCanvas {
     fn stroke_path(&mut self, path: &Path2D) {
         let contours = path.flatten(self.transform);
         let width = (self.paint.stroke_width * self.transform.avg_scale()).max(1.0);
-        let color = self.paint.color.with_opacity(self.opacity);
+        let color = self.paint.color;
         for contour in contours {
             for seg in contour.windows(2) {
                 self.stroke_segment(seg[0], seg[1], width, color);
@@ -1022,10 +1084,10 @@ impl SoftwareCanvas {
             // Clear
             0 => {
                 let inv = 1.0 - coverage;
-                self.pixels[idx] = (f32::from(self.pixels[idx]) * inv).round() as u8;
-                self.pixels[idx + 1] = (f32::from(self.pixels[idx + 1]) * inv).round() as u8;
-                self.pixels[idx + 2] = (f32::from(self.pixels[idx + 2]) * inv).round() as u8;
                 self.pixels[idx + 3] = (f32::from(self.pixels[idx + 3]) * inv).round() as u8;
+                if self.pixels[idx + 3] == 0 {
+                    self.pixels[idx..idx + 3].fill(0);
+                }
             }
             // Src
             1 => {
@@ -1035,19 +1097,20 @@ impl SoftwareCanvas {
                     self.pixels[idx + 2] = (src.b * 255.0).round() as u8;
                     self.pixels[idx + 3] = (src.a * 255.0).round() as u8;
                 } else {
-                    let inv = 1.0 - coverage;
-                    self.pixels[idx] =
-                        (src.r * 255.0 * coverage + f32::from(self.pixels[idx]) * inv).round()
-                            as u8;
-                    self.pixels[idx + 1] =
-                        (src.g * 255.0 * coverage + f32::from(self.pixels[idx + 1]) * inv).round()
-                            as u8;
-                    self.pixels[idx + 2] =
-                        (src.b * 255.0 * coverage + f32::from(self.pixels[idx + 2]) * inv).round()
-                            as u8;
-                    self.pixels[idx + 3] =
-                        (src.a * 255.0 * coverage + f32::from(self.pixels[idx + 3]) * inv).round()
-                            as u8;
+                    let dst_weight = f32::from(self.pixels[idx + 3]) / 255.0 * (1.0 - coverage);
+                    let out_a = sa + dst_weight;
+                    for (dst, src) in self.pixels[idx..idx + 3]
+                        .iter_mut()
+                        .zip([src.r, src.g, src.b])
+                    {
+                        *dst = if out_a > 0.0 {
+                            ((src * 255.0 * sa + f32::from(*dst) * dst_weight) / out_a).round()
+                                as u8
+                        } else {
+                            0
+                        };
+                    }
+                    self.pixels[idx + 3] = (out_a * 255.0).round() as u8;
                 }
             }
             // Dst (no-op)
@@ -1254,6 +1317,61 @@ impl ttf_parser::OutlineBuilder for GlyphPathBuilder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composites_a_clipped_layer_once_using_saved_paint_alpha() {
+        let mut canvas = SoftwareCanvas::new(4, 1);
+        let bounds = Rect {
+            left: 0.0,
+            top: 0.0,
+            right: 3.0,
+            bottom: 1.0,
+        };
+        canvas.set_color(RgbaColor::from_dl_argb_f32(0.5, 0.0, 0.0, 0.0));
+        canvas.save_layer(Some(bounds), true).unwrap();
+        canvas.save();
+        canvas.clip_rect(
+            Rect {
+                right: 2.0,
+                ..bounds
+            },
+            false,
+        );
+        canvas.draw_color(RgbaColor::from_dl_argb_f32(1.0, 1.0, 0.0, 0.0), 3);
+        canvas.restore();
+        canvas.clip_rect(Rect { left: 1.0, ..bounds }, false);
+        canvas.draw_color(RgbaColor::from_dl_argb_f32(1.0, 0.0, 0.0, 1.0), 3);
+        canvas.restore();
+        let frame = canvas.into_frame(1);
+        assert_eq!(frame.pixel(0, 0), Some([255, 128, 128, 255]));
+        assert_eq!(frame.pixel(1, 0), Some([128, 128, 255, 255]));
+        assert_eq!(frame.pixel(2, 0), frame.pixel(1, 0));
+        assert_eq!(frame.pixel(3, 0), Some([255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn nested_opacity_and_clear_leave_the_parent_intact() {
+        let mut canvas = SoftwareCanvas::new(2, 1);
+        canvas.begin_nested_display_list(0.5).unwrap();
+        canvas.draw_color(RgbaColor::BLACK, 3);
+        canvas.save_layer(None, false).unwrap();
+        canvas.draw_color(RgbaColor::from_dl_argb_f32(1.0, 1.0, 0.0, 0.0), 3);
+        canvas.clip_rect(
+            Rect {
+                left: 1.0,
+                top: 0.0,
+                right: 2.0,
+                bottom: 1.0,
+            },
+            false,
+        );
+        canvas.draw_color(RgbaColor::BLACK, 0);
+        canvas.restore();
+        canvas.end_nested_display_list();
+        let frame = canvas.into_frame(1);
+        assert_eq!(frame.pixel(0, 0), Some([255, 128, 128, 255]));
+        assert_eq!(frame.pixel(1, 0), Some([128, 128, 128, 255]));
+    }
 
     #[test]
     fn rasterizes_rect_circle_clip_and_text_glyphs() {

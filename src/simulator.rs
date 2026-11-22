@@ -3170,17 +3170,19 @@ fn execute_with_io(
                     }
                 }
                 15 | 16 | 18 => {
-                    // saveLayer(...)
-                    let has_bounds = if slot == 15 {
-                        registers[1] != 0
-                            && guest_bytes_at(
-                                registers[2],
-                                readable_regions(&text, &threads, &heap, &data),
-                            )
-                            .is_some_and(|b| !b.is_empty() && (b[0] & 0x04) != 0)
-                    } else {
-                        registers[1] != 0
-                    };
+                    // SaveLayerOptions is passed indirectly even on the
+                    // by-value overloads because it has a C++ copy constructor.
+                    let flags = guest_bytes_at(
+                        registers[2],
+                        readable_regions(&text, &threads, &heap, &data),
+                    )
+                    .and_then(|bytes| u32_at(bytes, 0).ok())
+                    .unwrap_or(0);
+                    let with_attributes = flags & 1 != 0;
+                    let caller_bounds = flags & (1 << 2) != 0;
+                    let unbounded_content = flags & (1 << 5) != 0;
+                    let has_bounds = registers[1] != 0
+                        && (slot == 18 || caller_bounds || !unbounded_content);
                     let bounds = has_bounds
                         .then(|| read_rect_f(registers[1]))
                         .flatten();
@@ -3188,7 +3190,7 @@ fn execute_with_io(
                         .get_mut(&current_tid)
                         .and_then(|c| c.canvas.as_mut())
                     {
-                        canvas.save_layer(bounds, 1.0);
+                        canvas.save_layer(bounds, with_attributes)?;
                     }
                 }
                 17 => {
@@ -3444,7 +3446,7 @@ fn execute_with_io(
                         && cap.nested_dl_lrs.len() < 32
                     {
                         if let Some(canvas) = cap.canvas.as_mut() {
-                            canvas.begin_nested_display_list(opacity);
+                            canvas.begin_nested_display_list(opacity)?;
                         }
                         cap.nested_dl_lrs.push(registers[30]);
                         registers[0] = child_dl;
