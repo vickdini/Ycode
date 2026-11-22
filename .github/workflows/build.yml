@@ -14,6 +14,8 @@ jobs:
             target: x86_64-pc-windows-msvc
             profile: release
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v5
       - name: Install Linux desktop libraries

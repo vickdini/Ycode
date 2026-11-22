@@ -205,14 +205,40 @@ fn call_import(name: &str, argument: u64) -> Result<u64, String> {
 }
 
 fn execute(image: Executable<'_>) -> Result<u64, String> {
+    execute_entry(&image, [0, 0], call_import)
+}
+
+pub fn run_preview_event(image: &[u8], count: u64, tapped: bool) -> Result<u64, String> {
+    let mut presented = None;
+    execute_entry(
+        &load_executable(image)?,
+        [count, u64::from(tapped)],
+        |name, value| {
+            if name == "_ycode_present_counter" {
+                presented = Some(value);
+                Ok(0)
+            } else {
+                call_import(name, value)
+            }
+        },
+    )?;
+    presented.ok_or_else(|| "Guest did not present a counter.".into())
+}
+
+fn execute_entry(
+    image: &Executable<'_>,
+    arguments: [u64; 2],
+    mut host_call: impl FnMut(&str, u64) -> Result<u64, String>,
+) -> Result<u64, String> {
     let mut pc = image.entry;
     let mut registers = [0_u64; 32];
     let mut sp = STACK_TOP;
     let mut stack = vec![0; STACK_SIZE];
+    registers[..arguments.len()].copy_from_slice(&arguments);
     registers[30] = HOST_RETURN;
     for _ in 0..MAX_STEPS {
         if let Some(name) = image.imports.get(&pc) {
-            registers[0] = call_import(name, registers[0])?;
+            registers[0] = host_call(name, registers[0])?;
             pc = registers[30];
             if pc == HOST_RETURN {
                 return Ok(registers[0]);
@@ -253,6 +279,13 @@ fn execute(image: Executable<'_>) -> Result<u64, String> {
                     registers[30] = pc;
                 }
                 pc = current_pc.wrapping_add_signed(displacement);
+            }
+            // 64-bit ADD (shifted-register form with no shift). X31 is zero.
+            instruction if instruction & 0xffe0_fc00 == 0x8b00_0000 => {
+                if destination != 31 {
+                    let other = ((instruction >> 16) & 31) as usize;
+                    registers[destination] = registers[source].wrapping_add(registers[other]);
+                }
             }
             // 64-bit ADD/SUB immediate without flags. Register 31 denotes SP.
             instruction if instruction & 0xbf80_0000 == 0x9100_0000 => {

@@ -1,3 +1,4 @@
+#[path = "../src/simulator_fixture.rs"]
 mod support;
 
 use std::{fs, process::Command};

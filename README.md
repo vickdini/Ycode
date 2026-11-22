@@ -66,7 +66,9 @@ The Rust launcher can be tested independently of the iOS toolchain. Real IPA bui
 
 The primary host targets are x86-64 Windows and Linux. Build Ycode for the host and the test executable for the ARM64 iOS simulator target. Ycode decodes the guest instructions in software, so an x86-64 host does not need an ARM CPU. The CI workflow builds and runs the ARM64 guest fixture tests on both x86-64 host targets. The CLI test generates an ARM64 Mach-O fixture in Rust, then runs it with the Ycode executable. The test requires neither Apple’s Simulator nor an iOS SDK.
 
-`ycode simulate <mach-o>` runs the entry point of a thin ARM64 Mach-O built for the iOS simulator platform. Give it the executable inside a simulator bundle, or a standalone fixture. The current interpreter implements MOVZ, NOP, direct B and BL, RET, 64-bit immediate ADD/SUB, and 64-bit LDR/STR with unsigned immediate offsets. It maps the file-backed executable segment read-only and gives the guest a bounded, 16-byte-aligned stack. Guest addresses are separate from host pointers. It does not launch the Mach-O as a host process or load Apple frameworks.
+Open **Open simulator demo** from the Ycode desktop app, or run `ycode preview`. The phone-sized window runs an embedded ARM64 Mach-O built for Ycode’s experimental UI import. Each click passes an event to the guest, which updates the counter and presents the result through the import. The host draws the widget. The demo needs neither Flutter nor Apple frameworks.
+
+`ycode simulate <mach-o>` runs the entry point of a thin ARM64 Mach-O built for the iOS simulator platform. Give it the executable inside a simulator bundle, or a standalone fixture. The current interpreter implements MOVZ, NOP, direct B and BL, RET, 64-bit unshifted register ADD, 64-bit immediate ADD/SUB, and 64-bit LDR/STR with unsigned immediate offsets. It maps the file-backed executable segment read-only and gives the guest a bounded, 16-byte-aligned stack. Guest addresses are separate from host pointers. It does not launch the Mach-O as a host process or load Apple frameworks.
 
 ```sh
 cargo run --locked -- simulate /path/to/arm64-simulator-executable

@@ -6,7 +6,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{ExitCode, Stdio},
+    process::{Command, ExitCode, Stdio},
     sync::mpsc::{self, Receiver, SyncSender},
     thread,
     time::Duration,
@@ -271,7 +271,17 @@ impl eframe::App for Setup {
                 ui.set_max_width(970.0);
                 ui.add_space(9.0);
                 ui.label(RichText::new("Ycode").size(30.0).strong().color(Color32::from_rgb(120, 222, 191)));
-                ui.heading("Flutter iOS setup");
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading("Flutter iOS setup");
+                    if ui.button("Open simulator demo").clicked() {
+                        match std::env::current_exe().and_then(|exe| Command::new(exe).arg("preview").spawn()) {
+                            Ok(mut process) => {
+                                thread::spawn(move || { let _ = process.wait(); });
+                            }
+                            Err(error) => self.status = format!("Could not open simulator demo: {error}"),
+                        }
+                    }
+                });
                 ui.separator();
                 let idle = self.job.is_none();
                 ui.add_enabled_ui(idle, |ui| {

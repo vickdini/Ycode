@@ -1,4 +1,4 @@
-#[path = "../tests/support/mod.rs"]
+#[path = "../src/simulator_fixture.rs"]
 mod support;
 
 use std::{env, fs, io};

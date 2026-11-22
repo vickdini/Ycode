@@ -1,5 +1,7 @@
 mod desktop;
 mod simulator;
+mod simulator_fixture;
+mod simulator_preview;
 
 use std::{
     env,
@@ -9,7 +11,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode <doctor|build> <project-path>\n    ycode simulate <freestanding-mach-o>\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
+const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode <doctor|build> <project-path>\n    ycode simulate <freestanding-mach-o>\n    ycode preview\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
     .NET MAUI: pass the app's .csproj to check support.\n\n    Set YCODE_XCROSS to the path of an xcross executable to override PATH.";
 
 fn main() -> ExitCode {
@@ -29,6 +31,12 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     if action == "--help" || action == "-h" {
         println!("{USAGE}");
         return Ok(ExitCode::SUCCESS);
+    }
+    if action == "preview" {
+        if args.next().is_some() {
+            return Err(USAGE.into());
+        }
+        return simulator_preview::launch();
     }
     let path = PathBuf::from(args.next().ok_or(USAGE)?);
     if args.next().is_some() {
