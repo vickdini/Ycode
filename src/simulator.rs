@@ -9177,6 +9177,44 @@ fn execute_with_limit(
                     }
                 }
             }
+            // SSHL/USHL use a signed 8-bit shift count from each corresponding lane.
+            instruction if instruction & 0x9f20_fc00 == 0x0e20_4400 => {
+                let size = (instruction >> 22) & 3;
+                let lane_bytes = 1_usize << size;
+                let width = if instruction & (1 << 30) != 0 { 16 } else { 8 };
+                if size == 3 && width == 8 {
+                    return Err(format!(
+                        "Invalid ARM64 SIMD variable shift at {current_pc:#x}."
+                    ));
+                }
+                let unsigned = instruction & (1 << 29) != 0;
+                let data = vectors[source];
+                let shifts = vectors[((instruction >> 16) & 31) as usize];
+                let mut result = [0; 16];
+                for offset in (0..width).step_by(lane_bytes) {
+                    let value = load_word(&data, offset, lane_bytes)?;
+                    let shift = i16::from(shifts[offset] as i8);
+                    let shifted = if shift >= 0 {
+                        value.checked_shl(shift as u32).unwrap_or(0)
+                    } else if unsigned {
+                        value.checked_shr((-shift) as u32).unwrap_or(0)
+                    } else {
+                        let extend = 64 - lane_bytes * 8;
+                        let signed = ((value << extend) as i64) >> extend;
+                        (signed >> (-shift).min(63)) as u64
+                    };
+                    result[offset..offset + lane_bytes]
+                        .copy_from_slice(&shifted.to_le_bytes()[..lane_bytes]);
+                }
+                vectors[destination] = result;
+            }
+            // ADDP Dd, Vn.2D adds both input lanes into one scalar.
+            instruction if instruction & 0xffff_fc00 == 0x5ef1_b800 => {
+                let low = u64_at(&vectors[source], 0)?;
+                let high = u64_at(&vectors[source], 8)?;
+                vectors[destination] = [0; 16];
+                vectors[destination][..8].copy_from_slice(&low.wrapping_add(high).to_le_bytes());
+            }
             // XTN writes the low bits of each source lane into either half of the destination.
             instruction if instruction & 0xbf3f_fc00 == 0x0e21_2800 => {
                 let size = (instruction >> 22) & 3;
@@ -9386,6 +9424,26 @@ fn execute_with_limit(
                 vectors[destination] = [0; 16];
                 vectors[destination][..out_bytes]
                     .copy_from_slice(&result.to_le_bytes()[..out_bytes]);
+            }
+            // Vector CMEQ with zero as the second operand.
+            instruction if instruction & 0xbf3f_fc00 == 0x0e20_9800 => {
+                let size = (instruction >> 22) & 3;
+                let lane_bytes = 1_usize << size;
+                let width = if instruction & (1 << 30) != 0 { 16 } else { 8 };
+                if size == 3 && width == 8 {
+                    return Err(format!("Invalid ARM64 SIMD comparison at {current_pc:#x}."));
+                }
+                let input = vectors[source];
+                let mut result = [0; 16];
+                for offset in (0..width).step_by(lane_bytes) {
+                    if input[offset..offset + lane_bytes]
+                        .iter()
+                        .all(|&byte| byte == 0)
+                    {
+                        result[offset..offset + lane_bytes].fill(0xff);
+                    }
+                }
+                vectors[destination] = result;
             }
             // Vector CMTST and CMEQ (8B/16B, 4H/8H, 2S/4S, 2D).
             instruction if instruction & 0x9f20_fc00 == 0x0e20_8c00 => {
@@ -10042,6 +10100,43 @@ mod tests {
         assert_eq!(run(&code).unwrap(), 0x80);
         code[4..8].copy_from_slice(&0x3880_0100_u32.to_le_bytes()); // ldursb x0, [x8]
         assert_eq!(run(&code).unwrap(), (-128_i64) as u64);
+    }
+
+    #[test]
+    fn neon_variable_right_shift_uses_lane_signedness() {
+        for (shift, expected) in [
+            (0x6ea3_4487, 0x4000_0000_4000_0000),
+            (0x4ea3_4487, 0xc000_0000_c000_0000),
+        ] {
+            let image = fixture(
+                PLATFORM_IOS_SIMULATOR,
+                &[
+                    0x4f04_6404, // movi v4.4s, #0x80, lsl #24
+                    0x4f07_07e3, // movi v3.4s, #0xff
+                    shift,
+                    0x9e66_00e0, // fmov x0, d7
+                    0xd65f_03c0, // ret
+                ],
+            );
+            assert_eq!(execute(load_executable(&image).unwrap()).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn neon_addp_wraps_when_combining_two_doubleword_lanes() {
+        let image = fixture(
+            PLATFORM_IOS_SIMULATOR,
+            &[
+                0x6f07_e7e0, // movi v0.2d, #0xffffffffffffffff
+                0x5ef1_b800, // addp d0, v0.2d
+                0x9e66_0000, // fmov x0, d0
+                0xd65f_03c0, // ret
+            ],
+        );
+        assert_eq!(
+            execute(load_executable(&image).unwrap()).unwrap(),
+            u64::MAX - 1
+        );
     }
 
     #[test]
