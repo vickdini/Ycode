@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 pub const MAX_GUEST_THREADS: usize = 32;
-pub const THREAD_STACK_SIZE: usize = 256 * 1024;
-pub const THREAD_STACK_STRIDE: u64 = 512 * 1024;
+pub const THREAD_STACK_SIZE: usize = 2 * 1024 * 1024;
+pub const THREAD_STACK_STRIDE: u64 = 4 * 1024 * 1024;
 pub const TIME_SLICE_STEPS: u64 = 4_000;
 
 #[derive(Clone, Default)]

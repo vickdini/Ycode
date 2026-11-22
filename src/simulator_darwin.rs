@@ -113,6 +113,46 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_UIEvent" => Some(Self::UiEvent),
             "_OBJC_CLASS_$_NSNetService" => Some(Self::NsNetService),
             "_OBJC_CLASS_$_UIFont" => Some(Self::CtFont),
+            "_OBJC_CLASS_$_NSSet" => Some(Self::NsMutableSet),
+            "_OBJC_CLASS_$_NSAttributedString" | "_OBJC_CLASS_$_NSMutableAttributedString" => {
+                Some(Self::NsString)
+            }
+            "_OBJC_CLASS_$_CAShapeLayer" => Some(Self::CaLayer),
+            "_OBJC_CLASS_$_NSValue" => Some(Self::NsNumber),
+            "_OBJC_CLASS_$_UILabel"
+            | "_OBJC_CLASS_$_UITextField"
+            | "_OBJC_CLASS_$_UISwitch"
+            | "_OBJC_CLASS_$_UIVisualEffectView"
+            | "_OBJC_CLASS_$_WKWebView" => Some(Self::UiView),
+            "_OBJC_CLASS_$_UIActivityViewController"
+            | "_OBJC_CLASS_$_UIInputViewController"
+            | "_OBJC_CLASS_$_UIReferenceLibraryViewController" => Some(Self::UiViewController),
+            "_OBJC_CLASS_$_UIAccessibilityElement"
+            | "_OBJC_CLASS_$_UIAccessibilityCustomAction"
+            | "_OBJC_CLASS_$_CATransaction"
+            | "_OBJC_CLASS_$_CASpringAnimation"
+            | "_OBJC_CLASS_$_NSCharacterSet"
+            | "_OBJC_CLASS_$_NSPredicate"
+            | "_OBJC_CLASS_$_NSTimer"
+            | "_OBJC_CLASS_$_UIBlurEffect"
+            | "_OBJC_CLASS_$_UICommand"
+            | "_OBJC_CLASS_$_UIEditMenuConfiguration"
+            | "_OBJC_CLASS_$_UIEditMenuInteraction"
+            | "_OBJC_CLASS_$_UIImage"
+            | "_OBJC_CLASS_$_UIImpactFeedbackGenerator"
+            | "_OBJC_CLASS_$_UIIndirectScribbleInteraction"
+            | "_OBJC_CLASS_$_UIMenu"
+            | "_OBJC_CLASS_$_UIPasteboard"
+            | "_OBJC_CLASS_$_UIScribbleInteraction"
+            | "_OBJC_CLASS_$_UISelectionFeedbackGenerator"
+            | "_OBJC_CLASS_$_UITextChecker"
+            | "_OBJC_CLASS_$_UITextInputStringTokenizer"
+            | "_OBJC_CLASS_$_UITextInteraction"
+            | "_OBJC_CLASS_$_UITextPlaceholder"
+            | "_OBJC_CLASS_$_UITextPosition"
+            | "_OBJC_CLASS_$_UITextRange"
+            | "_OBJC_CLASS_$_UITextSelectionRect"
+            | "_OBJC_CLASS_$_UIWindowSceneGeometryPreferencesIOS" => Some(Self::NsObject),
             _ => None,
         }
     }
@@ -808,6 +848,44 @@ pub const SYNTHETIC_STRING_GLOBALS: &[(&str, &[u8])] = &[
     (
         "_UIAccessibilitySpeechAttributeSpellOut",
         b"UIAccessibilitySpeechAttributeSpellOut",
+    ),
+    ("_UITextContentTypeName", b"name"),
+    ("_UITextContentTypeNamePrefix", b"namePrefix"),
+    ("_UITextContentTypeGivenName", b"givenName"),
+    ("_UITextContentTypeMiddleName", b"middleName"),
+    ("_UITextContentTypeFamilyName", b"familyName"),
+    ("_UITextContentTypeNameSuffix", b"nameSuffix"),
+    ("_UITextContentTypeNickname", b"nickname"),
+    ("_UITextContentTypeJobTitle", b"jobTitle"),
+    ("_UITextContentTypeOrganizationName", b"organizationName"),
+    ("_UITextContentTypeLocation", b"location"),
+    ("_UITextContentTypeFullStreetAddress", b"fullStreetAddress"),
+    ("_UITextContentTypeStreetAddressLine1", b"streetAddressLine1"),
+    ("_UITextContentTypeStreetAddressLine2", b"streetAddressLine2"),
+    ("_UITextContentTypeAddressCity", b"addressCity"),
+    ("_UITextContentTypeAddressState", b"addressState"),
+    ("_UITextContentTypeAddressCityAndState", b"addressCityAndState"),
+    ("_UITextContentTypeSublocality", b"sublocality"),
+    ("_UITextContentTypeCountryName", b"countryName"),
+    ("_UITextContentTypePostalCode", b"postalCode"),
+    ("_UITextContentTypeTelephoneNumber", b"telephoneNumber"),
+    ("_UITextContentTypeEmailAddress", b"emailAddress"),
+    ("_UITextContentTypeURL", b"URL"),
+    ("_UITextContentTypeCreditCardNumber", b"creditCardNumber"),
+    ("_UITextContentTypeUsername", b"username"),
+    ("_UITextContentTypePassword", b"password"),
+    ("_UITextContentTypeNewPassword", b"newPassword"),
+    ("_UITextContentTypeOneTimeCode", b"oneTimeCode"),
+    ("_kIOSurfaceAllocSize", b"IOSurfaceAllocSize"),
+    ("_kIOSurfaceBytesPerElement", b"IOSurfaceBytesPerElement"),
+    ("_kIOSurfaceBytesPerRow", b"IOSurfaceBytesPerRow"),
+    ("_kIOSurfaceColorSpace", b"IOSurfaceColorSpace"),
+    ("_kIOSurfaceHeight", b"IOSurfaceHeight"),
+    ("_kIOSurfacePixelFormat", b"IOSurfacePixelFormat"),
+    ("_kIOSurfaceWidth", b"IOSurfaceWidth"),
+    (
+        "_MTLCommandBufferEncoderInfoErrorKey",
+        b"MTLCommandBufferEncoderInfoErrorKey",
     ),
 ];
 
