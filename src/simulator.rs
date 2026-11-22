@@ -3,7 +3,7 @@ use crate::{
         self, FoundationState, GuestFdKind, GuestHeap, GuestVfs, NotificationObserver,
         RUNE_LOCALE_SIZE, SYNTHETIC_STRING_GLOBALS, SyntheticClass, SyntheticObjectKind,
     },
-    simulator_exports, simulator_nib, simulator_rebase, simulator_strings,
+    simulator_exports, simulator_json, simulator_nib, simulator_rebase, simulator_strings,
     simulator_threads::{
         Flags, GuestThread, MAX_GUEST_THREADS, QsortFrame, RunLoopRecord, SyncState,
         THREAD_STACK_SIZE, THREAD_STACK_STRIDE, TIME_SLICE_STEPS, ThreadState,
@@ -69,6 +69,15 @@ const STORYBOARD_INIT_CODER_RETURN: u64 = u64::MAX - 4;
 const STORYBOARD_AWAKE_RETURN: u64 = u64::MAX - 5;
 const THREAD_EXIT_RETURN: u64 = u64::MAX - 6;
 const QSORT_COMPARE_RETURN: u64 = u64::MAX - 7;
+const CF_ARRAY_CALLBACK_RETURN: u64 = u64::MAX - 8;
+const BLOCK_HELPER_RETURN: u64 = u64::MAX - 9;
+const BLOCK_NEEDS_FREE: u32 = 1 << 24;
+const BLOCK_HAS_COPY_DISPOSE: u32 = 1 << 25;
+const DEFAULT_LOCALE: &[u8] = b"en_US";
+const DEFAULT_LANGUAGE: &[u8] = b"en-US";
+const SCREEN_SIZE: [f64; 2] = [390.0, 844.0];
+const SCREEN_SCALE: f64 = 3.0;
+const SCREEN_FPS: u64 = 60;
 const STACK_GUARD_VALUE: u64 = 0x2e64_09d1_3bfa_a900;
 const STACK_BASE: u64 = STACK_TOP - (MAX_GUEST_THREADS as u64 * THREAD_STACK_STRIDE);
 const MAX_DATA_BYTES: usize = 128 * 1024 * 1024;
@@ -1317,6 +1326,92 @@ fn read_nsstring<'a>(
     Err(format!("Unknown NSString object at {address:#x}."))
 }
 
+struct CfArrayCallback {
+    remaining: std::collections::VecDeque<u64>,
+    callback: u64,
+    context: u64,
+    return_pc: u64,
+}
+
+enum BlockHelperResult {
+    Copy {
+        block: u64,
+        destination: Option<u64>,
+    },
+    Dispose(u64),
+}
+
+fn store_block_capture(
+    destination: u64,
+    value: u64,
+    threads: &mut [GuestThread],
+    heap: &mut GuestHeap,
+    data: &mut [MappedData],
+) -> Result<(), String> {
+    writable_slice(destination, 8, threads, heap, data)
+        .ok_or("Unwritable guest block capture.")?
+        .copy_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+fn locale_component<'a>(identifier: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let base = identifier
+        .split(|byte| *byte == b'@')
+        .next()
+        .unwrap_or(identifier);
+    let mut components = base.split(|byte| matches!(*byte, b'-' | b'_')).peekable();
+    let language = components.next().filter(|part| !part.is_empty());
+    let script =
+        components.next_if(|part| part.len() == 4 && part.iter().all(u8::is_ascii_alphabetic));
+    let country = components.next_if(|part| {
+        (part.len() == 2 && part.iter().all(u8::is_ascii_alphabetic))
+            || (part.len() == 3 && part.iter().all(u8::is_ascii_digit))
+    });
+    match key {
+        b"languageCode" | b"kCFLocaleLanguageCode" => language,
+        b"scriptCode" | b"kCFLocaleScriptCode" => script,
+        b"countryCode" | b"kCFLocaleCountryCode" => country,
+        b"variantCode" | b"kCFLocaleVariantCode" => {
+            components.next().filter(|part| !part.is_empty())
+        }
+        b"localeIdentifier" => Some(identifier),
+        _ => None,
+    }
+}
+
+fn allocate_foundation_data(
+    bytes: &[u8],
+    foundation: &mut FoundationState,
+    heap: &mut GuestHeap,
+) -> Result<u64, String> {
+    let length = bytes.len();
+    let address = heap.alloc(length, 16, false)?;
+    let result = foundation.alloc(SyntheticObjectKind::Data { address, length }, false);
+    if result.is_err() {
+        heap.free(address)?;
+    } else {
+        let offset = (address - heap.base()) as usize;
+        heap.bytes_mut()[offset..offset + length].copy_from_slice(bytes);
+    }
+    result
+}
+
+fn release_foundation_object(
+    address: u64,
+    foundation: &mut FoundationState,
+    heap: &mut GuestHeap,
+) -> Result<(), String> {
+    if let Some(object) = foundation.objects.get(&address)
+        && object.refcount == 1
+        && !object.immortal
+        && let SyntheticObjectKind::Data { address, .. } = object.kind
+    {
+        heap.free(address)?;
+    }
+    foundation.release(address);
+    Ok(())
+}
+
 fn execute_with_path(
     image: &Executable<'_>,
     arguments: [u64; 2],
@@ -1407,6 +1502,8 @@ fn execute_with_limit(
         &mut classes,
         app_bundle_dir.as_deref(),
     )?;
+    let mut array_callbacks = BTreeMap::<usize, Vec<CfArrayCallback>>::new();
+    let mut fonts = None;
     let mut logs = Vec::new();
     let mut object_strings = BTreeMap::<u64, Vec<u8>>::new();
     let mut synthetic_globals = BTreeMap::<&'static str, u64>::new();
@@ -1417,9 +1514,21 @@ fn execute_with_limit(
         global_bytes.extend_from_slice(&string_address.to_le_bytes());
         synthetic_globals.insert(symbol, cell_address);
     }
+    // Block ISA symbols denote distinct opaque runtime class objects.
+    for symbol in [
+        "__NSConcreteStackBlock",
+        "__NSConcreteGlobalBlock",
+        "__NSConcreteMallocBlock",
+    ] {
+        let address = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
+        global_bytes.extend_from_slice(&[0; 256]);
+        synthetic_globals.insert(symbol, address);
+    }
     let bg_task_address = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
     global_bytes.extend_from_slice(&0_u64.to_le_bytes());
     synthetic_globals.insert("_UIBackgroundTaskInvalid", bg_task_address);
+    synthetic_globals.insert("_kCFTypeSetCallBacks", bg_task_address);
+    synthetic_globals.insert("_kCFTypeArrayCallBacks", bg_task_address);
     synthetic_globals.insert("_kCFAllocatorDefault", bg_task_address);
     synthetic_globals.insert("___stdinp", bg_task_address);
     synthetic_globals.insert("___stderrp", bg_task_address);
@@ -1509,6 +1618,8 @@ fn execute_with_limit(
         pc = first;
     }
     let mut objects = GuestObjects::default();
+    let mut block_references = BTreeMap::<u64, usize>::new();
+    let mut block_helpers = BTreeMap::<usize, Vec<(u64, BlockHelperResult)>>::new();
     let mut delegate_started = false;
     let mut slice_steps: u64 = 0;
     macro_rules! yield_to_next_thread {
@@ -1571,6 +1682,50 @@ fn execute_with_limit(
                 }
             }
             yield_to_next_thread!();
+            continue;
+        }
+        if pc == BLOCK_HELPER_RETURN {
+            let (return_pc, result) = block_helpers
+                .get_mut(&current_tid)
+                .and_then(Vec::pop)
+                .ok_or("Unexpected guest block helper return.")?;
+            registers[0] = match result {
+                BlockHelperResult::Copy { block, destination } => {
+                    if let Some(destination) = destination {
+                        store_block_capture(
+                            destination,
+                            block,
+                            &mut threads,
+                            &mut heap,
+                            &mut data,
+                        )?;
+                    }
+                    block
+                }
+                BlockHelperResult::Dispose(block) => {
+                    heap.free(block)?;
+                    0
+                }
+            };
+            pc = return_pc;
+            continue;
+        }
+        if pc == CF_ARRAY_CALLBACK_RETURN {
+            let frames = array_callbacks
+                .get_mut(&current_tid)
+                .ok_or("Unexpected CFArray callback return.")?;
+            let frame = frames
+                .last_mut()
+                .ok_or("Unexpected CFArray callback return.")?;
+            if let Some(item) = frame.remaining.pop_front() {
+                registers[0] = item;
+                registers[1] = frame.context;
+                registers[30] = CF_ARRAY_CALLBACK_RETURN;
+                pc = frame.callback;
+            } else {
+                pc = frame.return_pc;
+                frames.pop();
+            }
             continue;
         }
         if pc == QSORT_COMPARE_RETURN {
@@ -2074,19 +2229,123 @@ fn execute_with_limit(
                         intern_nsstring(&name, &mut object_strings, &mut data)?
                     }
                 }
+                "_objc_retainBlock" | "__Block_copy" | "__Block_object_assign"
+                    if name != "__Block_object_assign" || registers[2] as u32 == 7 =>
+                {
+                    let destination = (name == "__Block_object_assign").then_some(registers[0]);
+                    let block = if destination.is_some() {
+                        registers[1]
+                    } else {
+                        registers[0]
+                    };
+                    let copy_address = if block == 0 {
+                        0
+                    } else if let Some(count) = block_references.get_mut(&block) {
+                        *count = count
+                            .checked_add(1)
+                            .ok_or("Guest block reference count overflow.")?;
+                        block
+                    } else {
+                        let memory = |address| {
+                            guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                        };
+                        let bytes = memory(block).ok_or("Unmapped guest block.")?;
+                        let isa = u64_at(bytes, 0)?;
+                        if isa == synthetic_globals["__NSConcreteGlobalBlock"] {
+                            block
+                        } else {
+                            if isa != synthetic_globals["__NSConcreteStackBlock"] {
+                                return Err(format!(
+                                    "Unsupported guest block class {isa:#x} at {block:#x}."
+                                ));
+                            }
+                            let flags = u32_at(bytes, 8)?;
+                            let descriptor = memory(u64_at(bytes, 24)?)
+                                .ok_or("Unmapped guest block descriptor.")?;
+                            let helper = if flags & BLOCK_HAS_COPY_DISPOSE != 0 {
+                                Some(u64_at(descriptor, 16)?)
+                            } else {
+                                None
+                            };
+                            let size = usize::try_from(u64_at(descriptor, 8)?)
+                                .map_err(|_| "Guest block size overflow.")?;
+                            let mut copy = bytes
+                                .get(..size)
+                                .filter(|bytes| bytes.len() >= 32)
+                                .ok_or("Invalid guest block size.")?
+                                .to_vec();
+                            copy[..8].copy_from_slice(
+                                &synthetic_globals["__NSConcreteMallocBlock"].to_le_bytes(),
+                            );
+                            copy[8..12].copy_from_slice(&(flags | BLOCK_NEEDS_FREE).to_le_bytes());
+                            let address = heap.alloc(size, 16, false)?;
+                            let offset = (address - heap.base()) as usize;
+                            heap.bytes_mut()[offset..offset + size].copy_from_slice(&copy);
+                            block_references.insert(address, 1);
+                            if let Some(helper) = helper {
+                                block_helpers.entry(current_tid).or_default().push((
+                                    registers[30],
+                                    BlockHelperResult::Copy {
+                                        block: address,
+                                        destination,
+                                    },
+                                ));
+                                registers[0] = address;
+                                registers[1] = block;
+                                registers[30] = BLOCK_HELPER_RETURN;
+                                pc = helper;
+                                continue;
+                            }
+                            address
+                        }
+                    };
+                    if let Some(destination) = destination {
+                        store_block_capture(
+                            destination,
+                            copy_address,
+                            &mut threads,
+                            &mut heap,
+                            &mut data,
+                        )?;
+                    }
+                    copy_address
+                }
+                "__Block_object_assign" if registers[2] as u32 != 3 => {
+                    return Err(format!(
+                        "Unsupported guest block capture flags {:#x}.",
+                        registers[2] as u32
+                    ));
+                }
+                "__Block_object_dispose" if !matches!(registers[1] as u32, 3 | 7) => {
+                    return Err(format!(
+                        "Unsupported guest block dispose flags {:#x}.",
+                        registers[1] as u32
+                    ));
+                }
                 "_objc_retainAutoreleasedReturnValue"
                 | "_objc_retain"
                 | "_objc_release"
+                | "__Block_release"
+                | "__Block_object_assign"
+                | "__Block_object_dispose"
                 | "_objc_retainAutorelease"
                 | "_objc_autoreleaseReturnValue"
                 | "_objc_retainAutoreleaseReturnValue"
                 | "_objc_unsafeClaimAutoreleasedReturnValue"
                 | "_swift_unknownObjectRetain"
                 | "_swift_unknownObjectRelease" => {
-                    let value = registers[0];
+                    let destination = (name == "__Block_object_assign").then_some(registers[0]);
+                    let value = if destination.is_some() {
+                        registers[1]
+                    } else {
+                        registers[0]
+                    };
                     let is_release = matches!(
                         name.as_str(),
-                        "_objc_release" | "_swift_unknownObjectRelease"
+                        "_objc_release"
+                            | "_swift_unknownObjectRelease"
+                            | "__Block_release"
+                            | "__Block_object_dispose"
                     );
                     let is_retain = matches!(
                         name.as_str(),
@@ -2096,6 +2355,7 @@ fn execute_with_limit(
                             | "_objc_retainAutoreleaseReturnValue"
                             | "_objc_unsafeClaimAutoreleasedReturnValue"
                             | "_swift_unknownObjectRetain"
+                            | "__Block_object_assign"
                     );
                     if let Some((_, count)) = objects.live.get_mut(&value) {
                         if is_release {
@@ -2111,19 +2371,66 @@ fn execute_with_limit(
                         }
                     } else if foundation.objects.contains_key(&value) {
                         if is_release {
-                            foundation.release(value);
+                            release_foundation_object(value, &mut foundation, &mut heap)?;
                         } else if is_retain {
                             foundation.retain(value);
+                        }
+                    } else if let Some(count) = block_references.get_mut(&value) {
+                        if is_release {
+                            *count -= 1;
+                            if *count == 0 {
+                                block_references.remove(&value);
+                                let memory = |address| {
+                                    guest_bytes_at(
+                                        address,
+                                        readable_regions(&text, &threads, &heap, &data),
+                                    )
+                                };
+                                let bytes = memory(value).ok_or("Unmapped guest heap block.")?;
+                                if u32_at(bytes, 8)? & BLOCK_HAS_COPY_DISPOSE != 0 {
+                                    let descriptor = memory(u64_at(bytes, 24)?)
+                                        .ok_or("Unmapped guest block descriptor.")?;
+                                    let helper = u64_at(descriptor, 24)?;
+                                    block_helpers
+                                        .entry(current_tid)
+                                        .or_default()
+                                        .push((registers[30], BlockHelperResult::Dispose(value)));
+                                    registers[0] = value;
+                                    registers[30] = BLOCK_HELPER_RETURN;
+                                    pc = helper;
+                                    continue;
+                                }
+                                heap.free(value)?;
+                            }
+                        } else if is_retain {
+                            *count = count
+                                .checked_add(1)
+                                .ok_or("Guest block reference count overflow.")?;
                         }
                     } else if value != 0
                         && !object_strings.contains_key(&value)
                         && !is_cfstring(value, &pointer_imports)
                         && !classes.contains_key(&value)
                         && SyntheticClass::from_address(value, GUEST_SYNTHETIC_CLASS_BASE).is_none()
+                        && !guest_bytes_at(value, readable_regions(&text, &threads, &heap, &data))
+                            .and_then(|bytes| u64_at(bytes, 0).ok())
+                            .is_some_and(|isa| {
+                                isa == synthetic_globals["__NSConcreteStackBlock"]
+                                    || isa == synthetic_globals["__NSConcreteGlobalBlock"]
+                            })
                     {
                         return Err(format!(
                             "Unsupported Objective-C reference counting for object {value:#x}."
                         ));
+                    }
+                    if let Some(destination) = destination {
+                        store_block_capture(
+                            destination,
+                            value,
+                            &mut threads,
+                            &mut heap,
+                            &mut data,
+                        )?;
                     }
                     value
                 }
@@ -2169,7 +2476,7 @@ fn execute_with_limit(
                                 *count -= 1;
                             }
                         } else {
-                            foundation.release(old_value);
+                            release_foundation_object(old_value, &mut foundation, &mut heap)?;
                         }
                     }
                     0
@@ -2279,7 +2586,7 @@ fn execute_with_limit(
                                 *count -= 1;
                             }
                         } else {
-                            foundation.release(old_value);
+                            release_foundation_object(old_value, &mut foundation, &mut heap)?;
                         }
                     }
                     0
@@ -2308,9 +2615,23 @@ fn execute_with_limit(
                             SyntheticClass::CaLayer => {
                                 foundation.alloc(SyntheticObjectKind::Layer, false)?
                             }
+                            SyntheticClass::UiView => foundation.alloc(
+                                SyntheticObjectKind::View {
+                                    frame: [0; 4],
+                                    bounds: [0; 4],
+                                    layer: None,
+                                },
+                                false,
+                            )?,
                             SyntheticClass::NsDictionary => foundation.alloc(
                                 SyntheticObjectKind::Dictionary {
                                     entries: plist::Dictionary::new(),
+                                },
+                                false,
+                            )?,
+                            SyntheticClass::NsLocale => foundation.alloc(
+                                SyntheticObjectKind::Locale {
+                                    identifier: DEFAULT_LOCALE.to_vec(),
                                 },
                                 false,
                             )?,
@@ -2375,7 +2696,7 @@ fn execute_with_limit(
                                             run_loop: None,
                                             paused: false,
                                             invalidated: false,
-                                            preferred_fps: 60,
+                                            preferred_fps: SCREEN_FPS,
                                             timestamp_ns: 0,
                                         },
                                         false,
@@ -2734,6 +3055,71 @@ fn execute_with_limit(
                                     |s| &mut s.main_screen,
                                     SyntheticObjectKind::Screen,
                                 )?,
+                                (
+                                    SyntheticClass::NsLocale,
+                                    b"currentLocale" | b"autoupdatingCurrentLocale",
+                                ) => foundation.singleton(
+                                    |s| &mut s.current_locale,
+                                    SyntheticObjectKind::Locale {
+                                        identifier: DEFAULT_LOCALE.to_vec(),
+                                    },
+                                )?,
+                                (SyntheticClass::NsLocale, b"preferredLanguages") => {
+                                    let language = intern_nsstring(
+                                        DEFAULT_LANGUAGE,
+                                        &mut object_strings,
+                                        &mut data,
+                                    )?;
+                                    foundation.alloc(
+                                        SyntheticObjectKind::Array {
+                                            items: vec![language],
+                                        },
+                                        false,
+                                    )?
+                                }
+                                (SyntheticClass::NsLocale, b"localeWithLocaleIdentifier:") => {
+                                    let memory = |address| {
+                                        guest_bytes_at(
+                                            address,
+                                            readable_regions(&text, &threads, &heap, &data),
+                                        )
+                                    };
+                                    let identifier = read_nsstring(
+                                        registers[2],
+                                        &object_strings,
+                                        &pointer_imports,
+                                        memory,
+                                    )?;
+                                    foundation
+                                        .alloc(SyntheticObjectKind::Locale { identifier }, false)?
+                                }
+                                (SyntheticClass::NsNull, b"null") => foundation
+                                    .singleton(|s| &mut s.null, SyntheticObjectKind::Null)?,
+                                (
+                                    SyntheticClass::NsJsonSerialization,
+                                    b"dataWithJSONObject:options:error:",
+                                ) => {
+                                    let memory = |address| {
+                                        guest_bytes_at(
+                                            address,
+                                            readable_regions(&text, &threads, &heap, &data),
+                                        )
+                                    };
+                                    let bytes = simulator_json::encode(
+                                        &foundation,
+                                        registers[2],
+                                        registers[3],
+                                        |address| {
+                                            read_nsstring(
+                                                address,
+                                                &object_strings,
+                                                &pointer_imports,
+                                                memory,
+                                            )
+                                        },
+                                    )?;
+                                    allocate_foundation_data(&bytes, &mut foundation, &mut heap)?
+                                }
                                 (SyntheticClass::NsAssertionHandler, b"currentHandler") => {
                                     foundation.alloc(SyntheticObjectKind::AssertionHandler, true)?
                                 }
@@ -2876,7 +3262,7 @@ fn execute_with_limit(
                                     0
                                 }
                                 (SyntheticObjectKind::DisplayLink { timestamp_ns, preferred_fps, .. }, b"timestamp" | b"targetTimestamp" | b"duration") => {
-                                    let duration = 1.0 / if preferred_fps == 0 { 60.0 } else { preferred_fps as f64 };
+                                    let duration = 1.0 / if preferred_fps == 0 { SCREEN_FPS } else { preferred_fps } as f64;
                                     let timestamp = timestamp_ns as f64 * 1e-9;
                                     let value = match selector.as_slice() {
                                         b"timestamp" => timestamp,
@@ -3303,11 +3689,12 @@ fn execute_with_limit(
                                     SyntheticObjectKind::Application,
                                     b"userInterfaceLayoutDirection",
                                 ) => 0,
-                                (SyntheticObjectKind::Screen, b"scale") => {
+                                (SyntheticObjectKind::Screen, b"scale" | b"nativeScale") => {
                                     vectors[0] = [0; 16];
-                                    vectors[0][..8].copy_from_slice(&3.0_f64.to_le_bytes());
+                                    vectors[0][..8].copy_from_slice(&SCREEN_SCALE.to_le_bytes());
                                     0
                                 }
+                                (SyntheticObjectKind::Screen, b"maximumFramesPerSecond") => SCREEN_FPS,
                                 (
                                     SyntheticObjectKind::MutableDictionary { .. },
                                     b"init" | b"initWithCapacity:",
@@ -3318,11 +3705,49 @@ fn execute_with_limit(
                                     b"init" | b"initWithCapacity:",
                                 )
                                 | (SyntheticObjectKind::Layer, b"init")
+                                | (SyntheticObjectKind::View { .. }, b"init")
                                 | (SyntheticObjectKind::PlainObject, b"init")
                                 | (
                                     SyntheticObjectKind::Array { .. },
                                     b"init" | b"initWithCapacity:",
                                 ) => receiver,
+                                (SyntheticObjectKind::View { .. }, b"initWithFrame:" | b"setFrame:" | b"setBounds:") => {
+                                    let geometry: [u64; 4] = std::array::from_fn(|i| {
+                                        u64::from_le_bytes(vectors[i][..8].try_into().unwrap())
+                                    });
+                                    if let Some(SyntheticObjectKind::View { frame, bounds, .. }) =
+                                        foundation.objects.get_mut(&receiver).map(|object| &mut object.kind)
+                                    {
+                                        if selector == b"setBounds:" {
+                                            *bounds = geometry;
+                                        } else {
+                                            *frame = geometry;
+                                            bounds[2..].copy_from_slice(&geometry[2..]);
+                                        }
+                                    }
+                                    if selector == b"initWithFrame:" { receiver } else { 0 }
+                                }
+                                (SyntheticObjectKind::View { frame, bounds, .. }, b"frame" | b"bounds") => {
+                                    let geometry = if selector == b"frame" { frame } else { bounds };
+                                    for (vector, component) in vectors.iter_mut().zip(geometry) {
+                                        *vector = [0; 16];
+                                        vector[..8].copy_from_slice(&component.to_le_bytes());
+                                    }
+                                    0
+                                }
+                                (SyntheticObjectKind::View { layer, .. }, b"layer") => {
+                                    if let Some(layer) = layer {
+                                        layer
+                                    } else {
+                                        let address = foundation.alloc(SyntheticObjectKind::Layer, false)?;
+                                        if let Some(SyntheticObjectKind::View { layer, .. }) =
+                                            foundation.objects.get_mut(&receiver).map(|object| &mut object.kind)
+                                        {
+                                            *layer = Some(address);
+                                        }
+                                        address
+                                    }
+                                }
                                 (SyntheticObjectKind::MutableSet { items }, b"count") => {
                                     items.len() as u64
                                 }
@@ -3425,12 +3850,46 @@ fn execute_with_limit(
                                     };
                                     return Err(format!("Guest NSAssert failed: {desc}"));
                                 }
-                                (SyntheticObjectKind::Screen, b"bounds") => {
-                                    for (i, val) in [0.0_f64, 0.0, 390.0, 844.0].into_iter().enumerate() {
-                                        vectors[i] = [0; 16];
-                                        vectors[i][..8].copy_from_slice(&val.to_le_bytes());
+                                (SyntheticObjectKind::Screen, b"bounds" | b"nativeBounds") => {
+                                    let scale = if selector == b"nativeBounds" { SCREEN_SCALE } else { 1.0 };
+                                    let rect = [0.0, 0.0, SCREEN_SIZE[0] * scale, SCREEN_SIZE[1] * scale];
+                                    for (vector, component) in vectors.iter_mut().zip(rect) {
+                                        *vector = [0; 16];
+                                        vector[..8].copy_from_slice(&component.to_le_bytes());
                                     }
                                     0
+                                }
+                                (SyntheticObjectKind::Data { address, .. }, b"bytes") => address,
+                                (SyntheticObjectKind::Data { length, .. }, b"length") => length as u64,
+                                (SyntheticObjectKind::Data { address, length }, b"subdataWithRange:") => {
+                                    let start = usize::try_from(registers[2]).map_err(|_| "NSData range start overflow.")?;
+                                    let count = usize::try_from(registers[3]).map_err(|_| "NSData range length overflow.")?;
+                                    let end = start.checked_add(count).filter(|&end| end <= length)
+                                        .ok_or("NSData range exceeds its length.")?;
+                                    let offset = (address - heap.base()) as usize;
+                                    let bytes = heap.bytes()[offset + start..offset + end].to_vec();
+                                    allocate_foundation_data(&bytes, &mut foundation, &mut heap)?
+                                }
+                                (SyntheticObjectKind::Locale { .. }, b"initWithLocaleIdentifier:") => {
+                                    let memory = |address| guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data));
+                                    let identifier = read_nsstring(registers[2], &object_strings, &pointer_imports, memory)?;
+                                    if let Some(object) = foundation.objects.get_mut(&receiver) {
+                                        object.kind = SyntheticObjectKind::Locale { identifier };
+                                    }
+                                    receiver
+                                }
+                                (SyntheticObjectKind::Locale { identifier }, b"localeIdentifier" | b"languageCode" | b"countryCode" | b"scriptCode" | b"variantCode" | b"objectForKey:") => {
+                                    let key = if selector == b"objectForKey:" {
+                                        let memory = |address| guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data));
+                                        read_nsstring(registers[2], &object_strings, &pointer_imports, memory)?
+                                    } else {
+                                        selector.clone()
+                                    };
+                                    if let Some(value) = locale_component(&identifier, &key) {
+                                        intern_nsstring(value, &mut object_strings, &mut data)?
+                                    } else {
+                                        0
+                                    }
                                 }
                                 (
                                     SyntheticObjectKind::NotificationCenter,
@@ -4014,6 +4473,32 @@ fn execute_with_limit(
                     0
                 }
                 "__tlv_atexit" | "___cxa_atexit" | "_atexit" => 0,
+                "_CFLocaleCopyCurrent" => foundation.singleton(
+                    |s| &mut s.current_locale,
+                    SyntheticObjectKind::Locale {
+                        identifier: DEFAULT_LOCALE.to_vec(),
+                    },
+                )?,
+                "_CFLocaleCopyPreferredLanguages" => {
+                    let language =
+                        intern_nsstring(DEFAULT_LANGUAGE, &mut object_strings, &mut data)?;
+                    foundation.alloc(
+                        SyntheticObjectKind::Array {
+                            items: vec![language],
+                        },
+                        false,
+                    )?
+                }
+                "_CFLocaleGetIdentifier" => {
+                    let Some(SyntheticObjectKind::Locale { identifier }) = foundation
+                        .objects
+                        .get(&registers[0])
+                        .map(|object| &object.kind)
+                    else {
+                        return Err("CFLocaleGetIdentifier requires a guest locale.".into());
+                    };
+                    intern_nsstring(identifier, &mut object_strings, &mut data)?
+                }
                 "_CFRunLoopGetCurrent" | "_CFRunLoopGetMain" => {
                     let tid = if name == "_CFRunLoopGetMain" {
                         0
@@ -4144,7 +4629,7 @@ fn execute_with_limit(
                         let SyntheticObjectKind::DisplayLink { target, selector, preferred_fps, timestamp_ns, .. } = &mut object.kind
                             else { unreachable!() };
                         let (target, selector) = (*target, *selector);
-                        let fps = if *preferred_fps == 0 { 60 } else { *preferred_fps };
+                        let fps = if *preferred_fps == 0 { SCREEN_FPS } else { *preferred_fps };
                         guest_time_ns = guest_time_ns.saturating_add(1_000_000_000 / fps.max(1));
                         *timestamp_ns = guest_time_ns;
                         // Re-enter the ordinary Objective-C dispatcher with a guest callback.
@@ -4191,11 +4676,206 @@ fn execute_with_limit(
                     guest_time_ns = guest_time_ns.saturating_add(1_000);
                     guest_time_ns
                 }
+                "_CFArrayCreate" => {
+                    let count = usize::try_from(registers[2])
+                        .ok()
+                        .filter(|count| *count <= 4096)
+                        .ok_or("CFArray length exceeds the simulator budget.")?;
+                    let mut items = Vec::new();
+                    if count != 0 {
+                        let bytes = guest_bytes_at(
+                            registers[1],
+                            readable_regions(&text, &threads, &heap, &data),
+                        )
+                        .and_then(|bytes| bytes.get(..count * 8))
+                        .ok_or("CFArray item pointers are outside guest memory.")?;
+                        items.extend(
+                            bytes
+                                .as_chunks::<8>()
+                                .0
+                                .iter()
+                                .map(|word| u64::from_le_bytes(*word)),
+                        );
+                    }
+                    foundation.alloc(SyntheticObjectKind::Array { items }, false)?
+                }
+                "_CFArrayGetCount" | "_CFArrayGetValueAtIndex" | "_CFArrayApplyFunction" => {
+                    let Some(SyntheticObjectKind::Array { items }) = foundation
+                        .objects
+                        .get(&registers[0])
+                        .map(|object| &object.kind)
+                    else {
+                        return Err("Invalid CFArray handle.".into());
+                    };
+                    match name.as_str() {
+                        "_CFArrayGetCount" => items.len() as u64,
+                        "_CFArrayGetValueAtIndex" => *items
+                            .get(registers[1] as usize)
+                            .ok_or("CFArray index is out of bounds.")?,
+                        _ => {
+                            let offset = usize::try_from(registers[1])
+                                .map_err(|_| "CFArray range offset overflow.")?;
+                            let count = usize::try_from(registers[2])
+                                .map_err(|_| "CFArray range length overflow.")?;
+                            let end = offset.checked_add(count).ok_or("CFArray range overflow.")?;
+                            let selected = items
+                                .get(offset..end)
+                                .ok_or("CFArray range is out of bounds.")?;
+                            if let Some((&first, rest)) = selected.split_first() {
+                                let callback = registers[3];
+                                let context = registers[4];
+                                let frames = array_callbacks.entry(current_tid).or_default();
+                                if callback == 0 || frames.len() >= 64 {
+                                    return Err(
+                                        "Invalid or excessively nested CFArray callback.".into()
+                                    );
+                                }
+                                frames.push(CfArrayCallback {
+                                    remaining: rest.iter().copied().collect(),
+                                    callback,
+                                    context,
+                                    return_pc: registers[30],
+                                });
+                                registers[0] = first;
+                                registers[1] = context;
+                                registers[30] = CF_ARRAY_CALLBACK_RETURN;
+                                pc = callback;
+                                continue;
+                            }
+                            0
+                        }
+                    }
+                }
+                "_CFStringCompare" => {
+                    let read = |object| {
+                        read_nsstring(object, &object_strings, &pointer_imports, |address| {
+                            guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                        })
+                    };
+                    let left = read(registers[0])?;
+                    let right = read(registers[1])?;
+                    let left = std::str::from_utf8(&left).map_err(|_| "Invalid CFString UTF-8.")?;
+                    let right =
+                        std::str::from_utf8(&right).map_err(|_| "Invalid CFString UTF-8.")?;
+                    let ordering = match registers[2] {
+                        0 => left.encode_utf16().cmp(right.encode_utf16()),
+                        1 => left
+                            .to_lowercase()
+                            .encode_utf16()
+                            .cmp(right.to_lowercase().encode_utf16()),
+                        flags => {
+                            return Err(format!(
+                                "Unsupported CFString comparison flags {flags:#x}."
+                            ));
+                        }
+                    };
+                    match ordering {
+                        std::cmp::Ordering::Less => u64::MAX,
+                        std::cmp::Ordering::Equal => 0,
+                        std::cmp::Ordering::Greater => 1,
+                    }
+                }
+                "_CFSetCreateMutable" => foundation
+                    .alloc(SyntheticObjectKind::MutableSet { items: Vec::new() }, false)?,
+                "_CFSetGetCount" | "_CFSetAddValue" | "_CFSetGetValues" => {
+                    let Some(SyntheticObjectKind::MutableSet { items }) = foundation
+                        .objects
+                        .get_mut(&registers[0])
+                        .map(|object| &mut object.kind)
+                    else {
+                        return Err("Invalid CFSet handle.".into());
+                    };
+                    match name.as_str() {
+                        "_CFSetGetCount" => items.len() as u64,
+                        "_CFSetAddValue" => {
+                            if !items.contains(&registers[1]) {
+                                if items.len() >= 4096 {
+                                    return Err("CFSet exceeds the simulator budget.".into());
+                                }
+                                items.push(registers[1]);
+                            }
+                            0
+                        }
+                        _ => {
+                            if !items.is_empty() {
+                                let target = writable_slice(
+                                    registers[1],
+                                    items.len() * 8,
+                                    &mut threads,
+                                    &mut heap,
+                                    &mut data,
+                                )
+                                .ok_or("CFSet output is outside guest memory.")?;
+                                for (word, value) in
+                                    target.as_chunks_mut::<8>().0.iter_mut().zip(items.iter())
+                                {
+                                    *word = value.to_le_bytes();
+                                }
+                            }
+                            0
+                        }
+                    }
+                }
+                "_CTFontCollectionCreateFromAvailableFonts" => {
+                    fonts.get_or_insert_with(crate::simulator_fonts::discover);
+                    foundation.alloc(SyntheticObjectKind::FontCollection, false)?
+                }
+                "_CTFontCollectionCreateMatchingFontDescriptors" => {
+                    if !matches!(
+                        foundation
+                            .objects
+                            .get(&registers[0])
+                            .map(|object| &object.kind),
+                        Some(SyntheticObjectKind::FontCollection)
+                    ) {
+                        return Err("Invalid CoreText font collection.".into());
+                    }
+                    let count = fonts.as_ref().map_or(0, Vec::len);
+                    let mut items = Vec::with_capacity(count);
+                    for index in 0..count {
+                        items.push(
+                            foundation
+                                .alloc(SyntheticObjectKind::FontDescriptor { index }, true)?,
+                        );
+                    }
+                    foundation.alloc(SyntheticObjectKind::Array { items }, false)?
+                }
+                "_CTFontDescriptorCopyAttribute" => {
+                    let Some(SyntheticObjectKind::FontDescriptor { index }) = foundation
+                        .objects
+                        .get(&registers[0])
+                        .map(|object| &object.kind)
+                    else {
+                        return Err("Invalid CoreText font descriptor.".into());
+                    };
+                    let attribute = read_nsstring(
+                        registers[1],
+                        &object_strings,
+                        &pointer_imports,
+                        |address| {
+                            guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                        },
+                    )?;
+                    let descriptor = &fonts
+                        .as_ref()
+                        .ok_or("CoreText catalog is not initialized.")?[*index];
+                    let value = match attribute.as_slice() {
+                        b"NSFontFamilyAttribute" => Some(&descriptor.family),
+                        b"NSFontDisplayNameAttribute" => Some(&descriptor.full_name),
+                        b"NSFontNameAttribute" => Some(&descriptor.postscript_name),
+                        _ => None,
+                    };
+                    if let Some(name) = value {
+                        intern_nsstring(name.as_bytes(), &mut object_strings, &mut data)?
+                    } else {
+                        0
+                    }
+                }
                 "_CFRetain" | "_CFRelease" => {
                     let value = registers[0];
                     if value != 0 {
                         if name == "_CFRelease" {
-                            foundation.release(value);
+                            release_foundation_object(value, &mut foundation, &mut heap)?;
                         } else {
                             foundation.retain(value);
                         }
@@ -7877,6 +8557,74 @@ mod tests {
         assert_eq!(image.bytes.len(), 32);
         assert_eq!(u64_at(&image.bytes, 0).unwrap(), 0x100);
         assert_eq!(objects.live[&image.address], (0x100, 1));
+    }
+
+    #[test]
+    fn runs_guest_stack_block_copy_and_dispose_helpers() {
+        let code: Vec<_> = [
+            // Build a 48-byte stack block with a captured value of 7.
+            0xa9bc_7bf3_u32,
+            0x9100_43f3,
+            0x1000_0388,
+            0xf940_0108,
+            0xf900_0268,
+            0x52a0_4008,
+            0xb900_0a68,
+            0x1000_0328,
+            0xf900_0e68,
+            0xd280_00e8,
+            0xf900_1268,
+            0xaa13_03e0,
+            // Copy the block, read its capture, then release the heap block.
+            0x9400_0010,
+            0xf940_1008,
+            0xf900_1668,
+            0xf900_1413,
+            0x9400_000d,
+            0xf940_1660,
+            0xa8c4_7bf3,
+            0xd65f_03c0,
+            // Copy helper at 0x50 changes the capture to 42.
+            0xd280_0548,
+            0xf900_1008,
+            0xd65f_03c0,
+            // Dispose helper at 0x5c adds 100 to the result on the stack.
+            0xf940_1408,
+            0xf940_1509,
+            0x9101_9129,
+            0xf900_1509,
+            0xd65f_03c0,
+            // Import stubs, ISA slot, then block descriptor.
+            0xd503_201f,
+            0xd503_201f,
+            0,
+            0,
+            0,
+            0,
+            48,
+            0,
+            0x50,
+            0,
+            0x5c,
+            0,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let image = Executable {
+            text: &code,
+            text_base: 0,
+            entry: 0,
+            imports: BTreeMap::from([(0x70, "__Block_copy"), (0x74, "__Block_release")]),
+            data: Vec::new(),
+            exports: &[],
+            rebases: Vec::new(),
+            rpaths: Vec::new(),
+            dependencies: Vec::new(),
+            binding_ordinals: BTreeMap::new(),
+            pointer_imports: BTreeMap::from([(0x78, "__NSConcreteStackBlock")]),
+        };
+        assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 142);
     }
 
     #[test]

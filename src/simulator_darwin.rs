@@ -41,6 +41,12 @@ pub enum SyntheticClass {
     NsThread = 24,
     CaDisplayLink = 25,
     NsRunLoop = 26,
+    CtFontCollection = 27,
+    CtFontDescriptor = 28,
+    NsLocale = 29,
+    NsJsonSerialization = 30,
+    NsData = 31,
+    NsNull = 32,
 }
 
 impl SyntheticClass {
@@ -71,6 +77,10 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_NSThread" => Some(Self::NsThread),
             "_OBJC_CLASS_$_CADisplayLink" => Some(Self::CaDisplayLink),
             "_OBJC_CLASS_$_NSRunLoop" => Some(Self::NsRunLoop),
+            "_OBJC_CLASS_$_NSLocale" => Some(Self::NsLocale),
+            "_OBJC_CLASS_$_NSJSONSerialization" => Some(Self::NsJsonSerialization),
+            "_OBJC_CLASS_$_NSData" => Some(Self::NsData),
+            "_OBJC_CLASS_$_NSNull" => Some(Self::NsNull),
             _ => None,
         }
     }
@@ -112,6 +122,12 @@ impl SyntheticClass {
             24 => Some(Self::NsThread),
             25 => Some(Self::CaDisplayLink),
             26 => Some(Self::NsRunLoop),
+            27 => Some(Self::CtFontCollection),
+            28 => Some(Self::CtFontDescriptor),
+            29 => Some(Self::NsLocale),
+            30 => Some(Self::NsJsonSerialization),
+            31 => Some(Self::NsData),
+            32 => Some(Self::NsNull),
             _ => None,
         }
     }
@@ -127,6 +143,11 @@ pub enum SyntheticObjectKind {
     NumberBool(bool),
     NumberInt(i64),
     NumberFloat(f64),
+    Data {
+        address: u64,
+        length: usize,
+    },
+    Null,
     Bundle {
         dir: Option<PathBuf>,
         info: Option<plist::Dictionary>,
@@ -141,6 +162,15 @@ pub enum SyntheticObjectKind {
         items: Vec<u64>,
     },
     Layer,
+    View {
+        frame: [u64; 4],
+        bounds: [u64; 4],
+        layer: Option<u64>,
+    },
+    FontCollection,
+    FontDescriptor {
+        index: usize,
+    },
     DisplayLink {
         target: u64,
         selector: u64,
@@ -168,6 +198,9 @@ pub enum SyntheticObjectKind {
     },
     Application,
     ProcessInfo,
+    Locale {
+        identifier: Vec<u8>,
+    },
     Screen,
     AssertionHandler,
     PlainObject,
@@ -181,11 +214,16 @@ impl SyntheticObjectKind {
             Self::NumberBool(_) | Self::NumberInt(_) | Self::NumberFloat(_) => {
                 SyntheticClass::NsNumber
             }
+            Self::Data { .. } => SyntheticClass::NsData,
+            Self::Null => SyntheticClass::NsNull,
             Self::Bundle { .. } => SyntheticClass::NsBundle,
             Self::Dictionary { .. } => SyntheticClass::NsDictionary,
             Self::MutableDictionary { .. } => SyntheticClass::NsMutableDictionary,
             Self::MutableSet { .. } => SyntheticClass::NsMutableSet,
+            Self::FontCollection => SyntheticClass::CtFontCollection,
+            Self::FontDescriptor { .. } => SyntheticClass::CtFontDescriptor,
             Self::Layer => SyntheticClass::CaLayer,
+            Self::View { .. } => SyntheticClass::UiView,
             Self::DisplayLink { .. } => SyntheticClass::CaDisplayLink,
             Self::RunLoop => SyntheticClass::CfRunLoop,
             Self::RunLoopTimer { .. } => SyntheticClass::CfRunLoopTimer,
@@ -195,6 +233,7 @@ impl SyntheticObjectKind {
             Self::Array { .. } => SyntheticClass::NsArray,
             Self::Application => SyntheticClass::UiApplication,
             Self::ProcessInfo => SyntheticClass::NsProcessInfo,
+            Self::Locale { .. } => SyntheticClass::NsLocale,
             Self::Screen => SyntheticClass::UiScreen,
             Self::AssertionHandler => SyntheticClass::NsAssertionHandler,
             Self::PlainObject => SyntheticClass::NsObject,
@@ -234,6 +273,8 @@ pub struct FoundationState {
     pub shared_application: Option<u64>,
     pub process_info: Option<u64>,
     pub main_screen: Option<u64>,
+    pub current_locale: Option<u64>,
+    pub null: Option<u64>,
 }
 
 impl FoundationState {
@@ -250,6 +291,8 @@ impl FoundationState {
             shared_application: None,
             process_info: None,
             main_screen: None,
+            current_locale: None,
+            null: None,
         }
     }
 
@@ -299,7 +342,14 @@ impl FoundationState {
         };
         if !object.immortal {
             if object.refcount <= 1 {
+                let layer = match object.kind {
+                    SyntheticObjectKind::View { layer, .. } => layer,
+                    _ => None,
+                };
                 self.objects.remove(&address);
+                if let Some(layer) = layer {
+                    self.release(layer);
+                }
             } else {
                 object.refcount -= 1;
             }
@@ -310,6 +360,42 @@ impl FoundationState {
 
 /// Global Foundation/UIKit constant pointer symbols backed by guest memory cells.
 pub const SYNTHETIC_STRING_GLOBALS: &[(&str, &[u8])] = &[
+    ("_NSLocaleLanguageCode", b"kCFLocaleLanguageCode"),
+    ("_NSLocaleCountryCode", b"kCFLocaleCountryCode"),
+    ("_NSLocaleScriptCode", b"kCFLocaleScriptCode"),
+    ("_NSLocaleVariantCode", b"kCFLocaleVariantCode"),
+    (
+        "_NSCurrentLocaleDidChangeNotification",
+        b"NSCurrentLocaleDidChangeNotification",
+    ),
+    (
+        "_UIKeyboardWillShowNotification",
+        b"UIKeyboardWillShowNotification",
+    ),
+    (
+        "_UIKeyboardWillHideNotification",
+        b"UIKeyboardWillHideNotification",
+    ),
+    (
+        "_UIKeyboardWillChangeFrameNotification",
+        b"UIKeyboardWillChangeFrameNotification",
+    ),
+    (
+        "_UIKeyboardIsLocalUserInfoKey",
+        b"UIKeyboardIsLocalUserInfoKey",
+    ),
+    (
+        "_UIKeyboardFrameBeginUserInfoKey",
+        b"UIKeyboardFrameBeginUserInfoKey",
+    ),
+    (
+        "_UIKeyboardFrameEndUserInfoKey",
+        b"UIKeyboardFrameEndUserInfoKey",
+    ),
+    (
+        "_UIKeyboardAnimationDurationUserInfoKey",
+        b"UIKeyboardAnimationDurationUserInfoKey",
+    ),
     (
         "_NSURLIsExcludedFromBackupKey",
         b"NSURLIsExcludedFromBackupKey",
@@ -350,6 +436,12 @@ pub const SYNTHETIC_STRING_GLOBALS: &[(&str, &[u8])] = &[
         "_UISceneDidEnterBackgroundNotification",
         b"UISceneDidEnterBackgroundNotification",
     ),
+    ("_kCTFontFamilyNameAttribute", b"NSFontFamilyAttribute"),
+    (
+        "_kCTFontDisplayNameAttribute",
+        b"NSFontDisplayNameAttribute",
+    ),
+    ("_kCTFontNameAttribute", b"NSFontNameAttribute"),
     ("_NSRunLoopCommonModes", b"kCFRunLoopCommonModes"),
     ("_NSDefaultRunLoopMode", b"kCFRunLoopDefaultMode"),
     ("_kCFRunLoopCommonModes", b"kCFRunLoopCommonModes"),

@@ -3,6 +3,8 @@ mod simulator;
 mod simulator_darwin;
 mod simulator_exports;
 mod simulator_fixture;
+mod simulator_fonts;
+mod simulator_json;
 mod simulator_nib;
 mod simulator_preview;
 mod simulator_rebase;
