@@ -30,10 +30,13 @@ fn runs_arm64_guest_with_an_import_without_apple_tools() {
 fn reports_unsupported_imports_and_truncated_binaries() {
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("unsupported");
-    let fixture = support::import_fixture("_getpid");
+    let fixture = support::import_fixture("_ycode_test_missing_import");
 
     for (input, error) in [
-        (fixture.as_slice(), "Unsupported iOS import _getpid."),
+        (
+            fixture.as_slice(),
+            "Unsupported iOS import _ycode_test_missing_import.",
+        ),
         (&fixture[..fixture.len() - 1], "out of bounds"),
     ] {
         fs::write(&binary, input).unwrap();

@@ -1,10 +1,13 @@
 mod desktop;
 mod simulator;
+mod simulator_darwin;
 mod simulator_exports;
 mod simulator_fixture;
+mod simulator_nib;
 mod simulator_preview;
 mod simulator_rebase;
 mod simulator_strings;
+mod simulator_threads;
 
 use std::{
     env,
