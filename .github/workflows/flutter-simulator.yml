@@ -1,0 +1,53 @@
+name: Flutter simulator compatibility
+
+on:
+  workflow_dispatch:
+    inputs:
+      fixture_tag:
+        description: Release tag holding the Flutter counter fixture
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  flutter-counter:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            executable: ycode
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            executable: ycode.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Linux desktop libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libwayland-dev
+      - name: Download the counter fixture
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_TAG: ${{ inputs.fixture_tag }}
+        shell: bash
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern flutter-counter.zip -- "$FIXTURE_TAG"
+          python -m zipfile -e flutter-counter.zip fixture
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Render and tap the Flutter counter
+        run: python tests/flutter_counter.py target/${{ matrix.target }}/release/${{ matrix.executable }} fixture/Runner.app frames
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: flutter-counter-${{ matrix.target }}
+          path: frames/

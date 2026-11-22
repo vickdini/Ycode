@@ -84,4 +84,22 @@ YCODE_SCREENSHOT_PPM=frame1.ppm YCODE_TAP="346,780" cargo run --release --locked
 cargo test --locked
 ```
 
+### Flutter counter compatibility test
+
+The test uses the unmodified Flutter 3.32.8 counter template built in debug mode for the iOS simulator with Xcode 16.4. Prepare the bundle on a local Mac with that toolchain:
+
+```sh
+flutter create --platforms=ios ycode_flutter_fixture
+cd ycode_flutter_fixture
+flutter build ios --simulator --debug
+```
+
+Copy `build/ios/iphonesimulator/Runner.app` and remove any copied `libswift*.dylib` files from the copy's `Frameworks` directory. Keep the Flutter and app frameworks bundled with the template. On the host under test, use Python 3.10 or later:
+
+```sh
+python tests/flutter_counter.py /path/to/ycode /path/to/Runner.app frames
+```
+
+On Windows, pass the path to `ycode.exe`. The test saves two 1170×2532 screenshots in `frames` and checks the shape of the counter digit before and after a tap. The GitHub Actions workflow **Flutter simulator compatibility** runs the same test on x86-64 Linux and Windows. It takes a repository release tag whose `flutter-counter.zip` asset contains a top-level `Runner.app` directory prepared as above.
+
 Ycode resolves calls through Mach-O import stubs and function-pointer imports, supplies a guest-only stack guard, and implements bounded guest memory copies, a bounded guest heap (`malloc`/`calloc`/`realloc`/`free`/`posix_memalign`), bundle-confined POSIX VFS/pipes, virtual `/dev/urandom` and `/dev/null`, and page-granular `mmap`/`munmap`/`mprotect` (including `PROT_EXEC` JIT code pages), a portable Darwin C `_DefaultRuneLocale` table, `<math.h>` intrinsics, in-place guest `qsort`, cooperative multi-threaded `pthread` scheduling with per-thread stacks, TLS (`__tlv_bootstrap`), mutexes, condition variables, semaphores, and per-thread `CFRunLoop`/`CFRunLoopTimer` task wakeups, `dispatch_once`/`dispatch_once_f`, a guest-only environment with a virtual home directory, and logging handles. Reaching any other imported symbol reports its name. The runtime can look up regular symbols exported by the loaded executable through `dlsym` and preloads bundle-local `@rpath` dependencies for both executables and dynamically loaded libraries into guest memory. The loader applies legacy pointer rebases, identifies regular bindings by symbol name, resolves imported Objective-C superclasses against requested library exports, and executes Mach-O `__mod_init_func` C++ static initializers. Ycode indexes Objective-C classes and metaclasses declared by loaded images, runs `.cxx_construct` on allocated guest Objective-C++ objects, and provides guest-only Swift command-line arguments. A stock Flutter `.app` bundle reaches `UIApplicationMain`, runs all 363 `Flutter.framework` static initializers, initializes `AppDelegate`, `FlutterAppDelegate`, and `FlutterPluginAppLifeCycleDelegate`, completes `application:didFinishLaunchingWithOptions:` returning `YES`, parses its compiled `Main.storyboardc` (`NIBArchive`), instantiates `FlutterViewController` (`initWithCoder:` and `awakeFromNib`), configures `FlutterDartProject` from `App.framework` and `Flutter.framework`, initializes `FlutterEngine` and `FlutterView`, spawns Flutter's `ui`/`raster`/`io` threads via `flutter::ThreadHost`, initializes the Dart VM (snapshot deserialization, ARM64 JIT stub compilation, and VM isolate creation), creates a software-captured noop GPU surface on `io.flutter.1.raster`, drives `CADisplayLink` frame callbacks, shapes and lays out text via CoreText-compatible font descriptors and OpenType table/glyph/metric queries (including bundled fonts such as `MaterialIcons-Regular.otf`), intercepts `flutter::SurfaceFrame::Submit` to dispatch Flutter `DisplayList`, `DlPath`, and `TextFrame` operations into Ycode's portable software rasterizer, and delivers interactive `UITouch`/`UIEvent` taps to `FlutterViewController` to update application state and re-render frames. Ycode's existing Flutter and Tauri IPA build commands target devices and produce a different artifact.

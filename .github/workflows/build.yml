@@ -9,7 +9,7 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            profile: dev
+            profile: release
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             profile: release
@@ -42,4 +42,14 @@ jobs:
         with:
           name: ycode-windows-x64
           path: dist/
+          if-no-files-found: error
+      - name: Package Linux executable
+        if: runner.os == 'Linux'
+        run: tar -czf ycode-linux-x64.tar.gz -C target/x86_64-unknown-linux-gnu/release ycode
+      - name: Upload Linux executable
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ycode-linux-x64
+          path: ycode-linux-x64.tar.gz
           if-no-files-found: error

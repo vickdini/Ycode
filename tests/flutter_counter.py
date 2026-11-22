@@ -1,0 +1,102 @@
+"""Exercise the stock Flutter 3.32.8 counter through the Ycode CLI."""
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+
+
+WIDTH, HEIGHT = 1170, 2532
+COUNTER_MASKS = (
+    """
+......#####......
+.....##...###....
+....##......##...
+...##.......##...
+...##........#...
+...##........##..
+...#.........##..
+..##.........##..
+...#.........##..
+...##........##..
+...##........##..
+...##.......##...
+....##......##...
+....###....##....
+......######.....
+""",
+    """
+.........##......
+........###......
+......#####......
+....###..##......
+.........##......
+.........##......
+.........##......
+.........##......
+.........##......
+.........##......
+.........##......
+.........##......
+.........##......
+.........##......
+.........##......
+""",
+)
+
+
+def verify_counter(path, digit):
+    magic, size, levels, pixels = path.read_bytes().split(b"\n", 3)
+    if (magic, size, levels) != (b"P6", f"{WIDTH} {HEIGHT}".encode(), b"255"):
+        raise ValueError(f"{path}: unexpected screenshot format or dimensions")
+    if len(pixels) != WIDTH * HEIGHT * 3:
+        raise ValueError(f"{path}: unexpected pixel data length")
+
+    # Sample the counter glyph rather than matching the entire frame. Allow a
+    # few edge pixels to vary with rasterization across host platforms.
+    rows = []
+    for y in range(1352, 1410, 4):
+        row = []
+        for x in range(560, 611, 3):
+            offset = 3 * (y * WIDTH + x)
+            row.append("#" if max(pixels[offset : offset + 3]) < 120 else ".")
+        rows.append("".join(row))
+    actual = "\n".join(rows)
+    expected = COUNTER_MASKS[digit].strip()
+    errors = sum(a != b for a, b in zip(actual, expected, strict=True))
+    if errors > 8:
+        raise ValueError(f"{path}: expected counter {digit}, got mask:\n{actual}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("ycode", type=Path)
+    parser.add_argument("bundle", type=Path)
+    parser.add_argument("frames", type=Path)
+    args = parser.parse_args()
+    args.frames.mkdir(parents=True, exist_ok=True)
+    first = args.frames / "frame-1.ppm"
+    second = args.frames / "frame-2.ppm"
+    for screenshot in (first, second):
+        screenshot.unlink(missing_ok=True)
+    env = os.environ.copy()
+    env.pop("YCODE_MAX_STEPS", None)
+    env.update(
+        YCODE_TAP="346,800",
+        YCODE_TARGET_FRAMES="2",
+        YCODE_SCREENSHOT_FRAME1_PPM=str(first.resolve()),
+        YCODE_SCREENSHOT_PPM=str(second.resolve()),
+    )
+    subprocess.run(
+        [args.ycode.resolve(), "simulate", args.bundle.resolve()],
+        env=env,
+        check=True,
+        timeout=600,
+    )
+    verify_counter(first, 0)
+    verify_counter(second, 1)
+    print("Flutter counter rendered 0 before touch and 1 after touch.")
+
+
+if __name__ == "__main__":
+    main()
