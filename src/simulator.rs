@@ -9215,6 +9215,23 @@ fn execute_with_limit(
                 vectors[destination] = [0; 16];
                 vectors[destination][..8].copy_from_slice(&low.wrapping_add(high).to_le_bytes());
             }
+            // EXT extracts bytes from the concatenated source vectors.
+            instruction if instruction & 0xbfe0_8400 == 0x2e00_0000 => {
+                let width = if instruction & (1 << 30) != 0 { 16 } else { 8 };
+                let offset = ((instruction >> 11) & 15) as usize;
+                if offset >= width {
+                    return Err(format!(
+                        "Invalid ARM64 SIMD extract offset at {current_pc:#x}."
+                    ));
+                }
+                let left = vectors[source];
+                let right = vectors[((instruction >> 16) & 31) as usize];
+                let mut result = [0; 16];
+                let split = width - offset;
+                result[..split].copy_from_slice(&left[offset..width]);
+                result[split..width].copy_from_slice(&right[..offset]);
+                vectors[destination] = result;
+            }
             // XTN writes the low bits of each source lane into either half of the destination.
             instruction if instruction & 0xbf3f_fc00 == 0x0e21_2800 => {
                 let size = (instruction >> 22) & 3;
@@ -9535,6 +9552,23 @@ fn execute_with_limit(
                         }
                     };
                 }
+            }
+            // DUP broadcasts a selected source vector element.
+            instruction if instruction & 0xbfe0_fc00 == 0x0e00_0400 => {
+                let selector = (instruction >> 16) & 31;
+                let size = selector.trailing_zeros();
+                let width = if instruction & (1 << 30) != 0 { 16 } else { 8 };
+                if size > 3 || (size == 3 && width == 8) {
+                    return Err(format!("Invalid ARM64 vector DUP at {current_pc:#x}."));
+                }
+                let lane_bytes = 1_usize << size;
+                let offset = (selector >> (size + 1)) as usize * lane_bytes;
+                let input = vectors[source];
+                let mut result = [0; 16];
+                for lane in result[..width].chunks_exact_mut(lane_bytes) {
+                    lane.copy_from_slice(&input[offset..offset + lane_bytes]);
+                }
+                vectors[destination] = result;
             }
             // DUP (general -> vector) and INS (general -> vector element).
             instruction
@@ -10119,6 +10153,45 @@ mod tests {
                 ],
             );
             assert_eq!(execute(load_executable(&image).unwrap()).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn neon_dup_broadcasts_the_selected_source_element() {
+        let image = fixture(
+            PLATFORM_IOS_SIMULATOR,
+            &[
+                0x4f05_e540, // movi v0.16b, #0xaa
+                0x4f02_e6a1, // movi v1.16b, #0x55
+                0x6e016000,  // ext v0.16b, v0.16b, v1.16b, #12
+                0x4e18_0400, // dup v0.2d, v0.d[1]
+                0x9e66_0000, // fmov x0, d0
+                0xd65f_03c0, // ret
+            ],
+        );
+        assert_eq!(
+            execute(load_executable(&image).unwrap()).unwrap(),
+            0x5555_5555_5555_5555
+        );
+    }
+
+    #[test]
+    fn neon_ext_extracts_across_both_sources_with_an_aliased_destination() {
+        for extract in [0x6e01_6000, 0x2e01_2000] {
+            let image = fixture(
+                PLATFORM_IOS_SIMULATOR,
+                &[
+                    0x4f05_e540, // movi v0.16b, #0xaa
+                    0x4f02_e6a1, // movi v1.16b, #0x55
+                    extract,
+                    0x9e66_0000, // fmov x0, d0
+                    0xd65f_03c0, // ret
+                ],
+            );
+            assert_eq!(
+                execute(load_executable(&image).unwrap()).unwrap(),
+                0x5555_5555_aaaa_aaaa
+            );
         }
     }
 
