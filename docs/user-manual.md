@@ -4,10 +4,13 @@ Use Ycode to preview an existing ARM64 iOS Simulator app on x86-64 Windows or Li
 
 ## Get Ycode
 
-Open the [Build Ycode runs](https://github.com/vickdini/Ycode/actions/workflows/build.yml), select a successful run, and download the artifact for your computer. Sign in to GitHub with access to the repository.
+Sign in to GitHub with repository access. When a packaged preview is available, open [Ycode releases](https://github.com/vickdini/Ycode/releases) and choose a Ycode version preview.
 
-- On Windows, extract `ycode-windows-x64` and run `ycode.exe`.
-- On Linux, extract the downloaded artifact, then run `tar -xzf ycode-linux-x64.tar.gz`. Open a terminal in that directory and run `./ycode`. Use a graphical desktop session to open the app or simulator window.
+- On Windows, run `Ycode-Setup-x64.exe`. The installer adds **Ycode** and **Ycode Simulator Demo** to the Start menu. If it finds Visual Studio Code, it offers to install the extension.
+- On Ubuntu or Debian, install `ycode-linux-x64.deb` with your package installer or run `sudo apt install ./ycode-linux-x64.deb`. Open **Ycode** from the applications menu.
+- On other Linux distributions, download `ycode-linux-x64.tar.gz`, extract it with `tar -xzf ycode-linux-x64.tar.gz`, then run `./ycode` from a graphical session.
+
+The [Build Ycode runs](https://github.com/vickdini/Ycode/actions/workflows/build.yml) also provide portable builds for individual commits.
 
 ## Run an iOS Simulator App
 
@@ -35,18 +38,9 @@ For Tauri 2 device builds, follow the [Tauri setup](../README.md#tauri-2). On Wi
 
 ## Use Ycode in Visual Studio Code
 
-The extension is available in this repository for development testing. Install VS Code 1.85 or later and enable the `code` command. From the Ycode checkout, start a VS Code Extension Development Host:
+In VS Code 1.85 or later, open the Command Palette and run **Extensions: Install from VSIX…**. Select `ycode.vsix` from the same Ycode release. If the Windows installer already connected VS Code, you can open the Command Palette and run a Ycode command immediately. The extension finds standard installations and offers a file picker for custom locations.
 
-```powershell
-code --extensionDevelopmentPath="$PWD/editors/vscode" "C:\path\to\your_flutter_project"
-```
-
-```sh
-code --extensionDevelopmentPath="$PWD/editors/vscode" /path/to/your_flutter_project
-```
-
-In the new window, open **User Settings** and set **Ycode: Executable Path** to the full path to `ycode.exe` or `ycode`. Leave the setting empty if the executable is already on PATH. Open the Command Palette and run one of these commands:
-
+- **Ycode: Run Simulator Demo** opens the built-in interactive counter and verifies the connection.
 - **Ycode: Open Flutter Project** opens the active Flutter workspace folder in Ycode. If the extension cannot identify a project, select a folder with `pubspec.yaml`.
 - **Ycode: Preview iOS Simulator App** opens a folder picker for an existing `.app` and launches the simulator.
 
@@ -55,7 +49,7 @@ Both commands run Ycode locally and show process output in the VS Code task term
 ## Troubleshoot the Simulator
 
 - If the bundle fails to load, check that it contains `Info.plist`, that its executable targets the iOS Simulator, and that it includes an ARM64 slice. Device IPAs use a different target.
-- If launching from VS Code fails, check the executable path in User Settings and try `ycode preview` with the same bundle from a regular terminal.
+- If launching from VS Code fails, use **Locate Executable…** or update **Ycode: Executable Path** in User Settings, then try `ycode preview` with the same bundle from a regular terminal.
 - If rendering stops with an unsupported opcode or import, save the error text and include your Ycode build, operating system, and Flutter version when reporting the issue.
 
 To run the automated counter check and save the two frames, see the [Flutter counter compatibility test](../README.md#flutter-counter-compatibility-test).

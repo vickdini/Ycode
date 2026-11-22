@@ -1,0 +1,122 @@
+name: Package Ycode
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_preview:
+        description: Publish a GitHub prerelease after smoke tests
+        default: false
+        type: boolean
+      release_tag:
+        description: New preview release tag such as v0.2.0-preview.1
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  extension:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build VS Code extension
+        working-directory: editors/vscode
+        run: npx --yes @vscode/vsce@3.6.2 package --no-dependencies --skip-license --out ycode.vsix
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ycode-vsix
+          path: editors/vscode/ycode.vsix
+          if-no-files-found: error
+
+  windows:
+    needs: extension
+    runs-on: windows-latest
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: ycode-vsix
+          path: extension-package
+      - run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - name: Build the per-user Windows installer
+        shell: pwsh
+        run: |
+          choco install innosetup --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $compiler = Get-ChildItem -Path ${env:ProgramFiles(x86)}, $env:ProgramFiles -Directory -Filter 'Inno Setup *' |
+            ForEach-Object { Join-Path $_.FullName 'ISCC.exe' } |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+          if (!$compiler) { throw 'Inno Setup compiler was not found.' }
+          & $compiler packaging/windows.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install silently and smoke-test
+        shell: pwsh
+        run: |
+          $setup = Start-Process -FilePath ./dist/Ycode-Setup-x64.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Installer failed: $($setup.ExitCode)" }
+          $installed = Join-Path $env:LOCALAPPDATA 'Programs\Ycode\ycode.exe'
+          cargo run --locked --release --target x86_64-pc-windows-msvc --example simulator_fixture -- simulator-demo.macho
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $result = & $installed simulate simulator-demo.macho
+          if ($LASTEXITCODE -ne 0 -or $result -ne 'Simulator entry point returned 42') {
+            throw "Installed simulator smoke test failed: $result"
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ycode-windows-installer
+          path: dist/Ycode-Setup-x64.exe
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libwayland-dev
+      - run: cargo build --locked --release --target x86_64-unknown-linux-gnu
+      - name: Build and install the Debian package
+        run: |
+          install -Dm755 target/x86_64-unknown-linux-gnu/release/ycode package/usr/bin/ycode
+          install -Dm644 packaging/ycode.desktop package/usr/share/applications/ycode.desktop
+          mkdir -p package/DEBIAN dist
+          cp packaging/debian-control package/DEBIAN/control
+          dpkg-deb --root-owner-group --build package dist/ycode-linux-x64.deb
+          sudo apt-get install -y ./dist/ycode-linux-x64.deb
+          cargo run --locked --release --target x86_64-unknown-linux-gnu --example simulator_fixture -- simulator-demo.macho
+          test "$(ycode simulate simulator-demo.macho)" = 'Simulator entry point returned 42'
+          tar -czf dist/ycode-linux-x64.tar.gz -C package/usr/bin ycode
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ycode-linux-packages
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: [extension, windows, linux]
+    if: inputs.publish_preview
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: release
+          merge-multiple: true
+      - name: Publish checksummed preview packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        working-directory: release
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9]+$ ]]
+          sha256sum Ycode-Setup-x64.exe ycode-linux-x64.deb ycode-linux-x64.tar.gz ycode.vsix > SHA256SUMS
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --latest=false --title "Ycode $RELEASE_TAG" \
+            --notes "Local iOS Simulator compatibility preview for x86-64 Windows and Linux. Install ycode.vsix in Visual Studio Code and run Ycode: Run Simulator Demo." \
+            Ycode-Setup-x64.exe ycode-linux-x64.deb ycode-linux-x64.tar.gz ycode.vsix SHA256SUMS

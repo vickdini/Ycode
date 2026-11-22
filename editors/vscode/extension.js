@@ -1,5 +1,8 @@
+const fs = require("node:fs/promises");
+const { X_OK } = require("node:fs").constants;
 const path = require("node:path");
 const vscode = require("vscode");
+const releases = "https://github.com/vickdini/Ycode/releases";
 
 async function pickFolder(label, defaultUri, canSelectFiles = false) {
   const folders = await vscode.window.showOpenDialog({
@@ -22,27 +25,84 @@ async function hasFile(folder, name) {
   }
 }
 
+async function isExecutable(filename) {
+  try {
+    if (!(await fs.stat(filename)).isFile()) return false;
+    await fs.access(filename, X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveExecutable() {
+  const config = vscode.workspace.getConfiguration("ycode");
+  const configuredPath = config.get("executablePath");
+  if (configuredPath && path.isAbsolute(configuredPath) && await isExecutable(configuredPath)) {
+    return configuredPath;
+  }
+  if (!configuredPath) {
+    const windows = process.platform === "win32";
+    const filename = windows ? "ycode.exe" : "ycode";
+    const directories = (process.env.PATH || "").split(path.delimiter);
+    if (windows && process.env.LOCALAPPDATA) {
+      directories.unshift(path.join(process.env.LOCALAPPDATA, "Programs", "Ycode"));
+    } else if (process.platform === "linux") {
+      directories.unshift("/usr/bin", "/usr/local/bin");
+    }
+    for (const directory of directories) {
+      if (!path.isAbsolute(directory)) continue;
+      const candidate = path.join(directory, filename);
+      if (await isExecutable(candidate)) return candidate;
+    }
+  }
+
+  const choice = await vscode.window.showWarningMessage(
+    configuredPath
+      ? "The configured Ycode executable could not be run."
+      : "Install Ycode to open the simulator.",
+    "Download Ycode",
+    "Locate Executable…",
+  );
+  if (choice === "Download Ycode") {
+    await vscode.env.openExternal(vscode.Uri.parse(releases));
+  } else if (choice === "Locate Executable…") {
+    const picked = await vscode.window.showOpenDialog({
+      canSelectFiles: true,
+      canSelectFolders: false,
+      canSelectMany: false,
+      openLabel: "Select Ycode Executable",
+    });
+    const executable = picked?.[0]?.fsPath;
+    if (!executable) return;
+    if (picked[0].scheme !== "file" || !await isExecutable(executable)) {
+      throw new Error("Select a local, executable Ycode binary.");
+    }
+    await config.update("executablePath", executable, vscode.ConfigurationTarget.Global);
+    return executable;
+  }
+}
+
 async function launch(action, folder, name) {
-  if (!folder) return;
-  if (folder.scheme !== "file") {
-    throw new Error("Choose a folder on this computer.");
+  if (folder) {
+    if (folder.scheme !== "file") {
+      throw new Error("Choose a folder on this computer.");
+    }
+    const marker = action === "open" ? "pubspec.yaml" : "Info.plist";
+    if (!(await hasFile(folder, marker))) {
+      throw new Error(`Choose a folder that contains ${marker}.`);
+    }
   }
-  const marker = action === "open" ? "pubspec.yaml" : "Info.plist";
-  if (!(await hasFile(folder, marker))) {
-    throw new Error(`Choose a folder that contains ${marker}.`);
-  }
-  const configuredPath = vscode.workspace.getConfiguration("ycode").get("executablePath");
-  if (configuredPath && !path.isAbsolute(configuredPath)) {
-    throw new Error("Set Ycode: Executable Path to an absolute path in User Settings.");
-  }
-  const executable = configuredPath || (process.platform === "win32" ? "ycode.exe" : "ycode");
+  const executable = await resolveExecutable();
+  if (!executable) return;
+  const args = folder ? [action, folder.fsPath] : [action];
   await vscode.tasks.executeTask(
     new vscode.Task(
       { type: "ycode", action },
       vscode.TaskScope.Global,
       name,
       "Ycode",
-      new vscode.ProcessExecution(executable, [action, folder.fsPath]),
+      new vscode.ProcessExecution(executable, args),
       [],
     ),
   );
@@ -72,12 +132,13 @@ function activate(context) {
     const folder = active?.scheme === "file" && await hasFile(active, "pubspec.yaml")
       ? active
       : await pickFolder("Open Flutter Project", active);
-    await launch("open", folder, "Open Flutter Project");
+    if (folder) await launch("open", folder, "Open Flutter Project");
   });
   register("ycode.previewIosApp", async () => {
     const folder = await pickFolder("Select Simulator App", activeFolder(), process.platform === "darwin");
-    await launch("preview", folder, "Preview iOS Simulator App");
+    if (folder) await launch("preview", folder, "Preview iOS Simulator App");
   });
+  register("ycode.runSimulatorDemo", () => launch("preview", undefined, "Run Simulator Demo"));
 }
 
 module.exports = { activate };

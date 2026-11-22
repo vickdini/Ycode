@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Ycode
+Comment=Open Flutter projects and preview iOS Simulator apps
+Exec=ycode
+Terminal=false
+Categories=Development;
+Actions=SimulatorDemo;
+
+[Desktop Action SimulatorDemo]
+Name=Run Simulator Demo
+Exec=ycode preview

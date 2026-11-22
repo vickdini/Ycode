@@ -2,13 +2,15 @@
   "name": "ycode",
   "displayName": "Ycode",
   "description": "Open Flutter projects and preview iOS simulator bundles with Ycode.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "vickdini",
+  "repository": { "type": "git", "url": "https://github.com/vickdini/Ycode.git" },
   "engines": {
     "vscode": "^1.85.0"
   },
   "categories": ["Other"],
   "main": "./extension.js",
+  "files": ["extension.js"],
   "extensionKind": ["ui"],
   "capabilities": {
     "untrustedWorkspaces": { "supported": false },
@@ -17,7 +19,8 @@
   "contributes": {
     "commands": [
       { "command": "ycode.openFlutterProject", "title": "Ycode: Open Flutter Project" },
-      { "command": "ycode.previewIosApp", "title": "Ycode: Preview iOS Simulator App" }
+      { "command": "ycode.previewIosApp", "title": "Ycode: Preview iOS Simulator App" },
+      { "command": "ycode.runSimulatorDemo", "title": "Ycode: Run Simulator Demo" }
     ],
     "configuration": {
       "title": "Ycode",
@@ -26,7 +29,7 @@
           "type": "string",
           "default": "",
           "scope": "machine",
-          "description": "Absolute path to the Ycode executable. Leave empty to use Ycode from PATH."
+          "description": "Optional absolute path to Ycode. Leave empty to find a standard installation or use PATH."
         }
       }
     }
