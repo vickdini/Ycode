@@ -1,6 +1,6 @@
 //! Classify ARM64 instruction words for the simulator's interpreter.
 
-const CACHE_SIZE: usize = 16 * 1024;
+const CACHE_SIZE: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
