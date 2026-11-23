@@ -341,6 +341,11 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
                 refcount_ops(state, call, false, None, &[(RELEASE, object)])
             }
         }
+        // Dynamic exclusivity checks in debug builds. The simulator does not
+        // enforce exclusivity; the access record buffer stays untouched.
+        "_swift_beginAccess" | "_swift_endAccess" => Ok(Outcome::Return),
+        // Objective-C classes are realized when the simulator loads them.
+        "_swift_getInitializedObjCClass" => Ok(Outcome::Return),
         "_swift_once" => once(state, call),
         "__swift_stdlib_operatingSystemVersion" => operating_system_version(call),
         _ => return None,
