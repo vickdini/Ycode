@@ -8,10 +8,10 @@ import subprocess
 from flutter_counter import DEVICE_PROFILES, read_frame
 
 
-# The FutureBuilder shows "Loading" in the first frame. It rebuilds with the
-# result in a later frame, after the plugin's platform channel replies and the
-# file round trip finishes.
-DEFAULT_FRAMES = 2
+# The plugin call and file round trip finish before Ycode's first frame, so the
+# FutureBuilder already shows the result. The app is idle afterwards and never
+# produces a second frame.
+DEFAULT_FRAMES = 1
 
 
 def ink_bands(pixels, width, scale, rows, columns):
