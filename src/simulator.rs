@@ -1326,13 +1326,31 @@ impl PageBloom {
     }
 }
 
+/// Remembers which `data` segment last served each 64 KiB window of guest
+/// addresses. Every hint is checked against the segment before use, so a stale
+/// hint after `data` changes only costs one rescan.
+struct SegmentHints(Box<[u32; SEGMENT_HINTS]>);
+
+const SEGMENT_HINTS: usize = 4096;
+
+impl SegmentHints {
+    fn new() -> Self {
+        Self(Box::new([0; SEGMENT_HINTS]))
+    }
+
+    #[inline(always)]
+    fn slot(&mut self, address: u64) -> &mut u32 {
+        &mut self.0[(address >> 16) as usize & (SEGMENT_HINTS - 1)]
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn fast_read_bytes<'a>(
     address: u64,
     width: usize,
     current_tid: usize,
-    last_data: &mut usize,
+    hints: &mut SegmentHints,
     text: &'a [(u64, Cow<'_, [u8]>)],
     threads: &'a [GuestThread],
     heap: &'a GuestHeap,
@@ -1346,14 +1364,15 @@ fn fast_read_bytes<'a>(
     if let Some(offset) = guest_offset(address, heap.base(), heap_bytes.len(), width) {
         return Some(&heap_bytes[offset..offset + width]);
     }
-    if let Some(seg) = data.get(*last_data)
+    let hint = hints.slot(address);
+    if let Some(seg) = data.get(*hint as usize)
         && let Some(offset) = guest_offset(address, seg.address, seg.bytes.len(), width)
     {
         return Some(&seg.bytes[offset..offset + width]);
     }
     for (idx, seg) in data.iter().enumerate() {
         if let Some(offset) = guest_offset(address, seg.address, seg.bytes.len(), width) {
-            *last_data = idx;
+            *hint = idx as u32;
             return Some(&seg.bytes[offset..offset + width]);
         }
     }
@@ -1378,7 +1397,7 @@ fn fast_writable_slice<'a>(
     address: u64,
     width: usize,
     current_tid: usize,
-    last_data: &mut usize,
+    hints: &mut SegmentHints,
     threads: &'a mut [GuestThread],
     heap: &'a mut GuestHeap,
     data: &'a mut [MappedData],
@@ -1392,11 +1411,12 @@ fn fast_writable_slice<'a>(
     if let Some(offset) = guest_offset(address, heap_base, heap_bytes.len(), width) {
         return Some(&mut heap_bytes[offset..offset + width]);
     }
-    if let Some(seg) = data.get(*last_data)
+    let hint = hints.slot(address);
+    if let Some(seg) = data.get(*hint as usize)
         && seg.writable
         && guest_offset(address, seg.address, seg.bytes.len(), width).is_some()
     {
-        let seg = &mut data[*last_data];
+        let seg = &mut data[*hint as usize];
         let offset = (address - seg.address) as usize;
         return Some(&mut seg.bytes[offset..offset + width]);
     }
@@ -1405,7 +1425,7 @@ fn fast_writable_slice<'a>(
             continue;
         }
         if let Some(offset) = guest_offset(address, seg.address, seg.bytes.len(), width) {
-            *last_data = idx;
+            *hint = idx as u32;
             return Some(&mut seg.bytes[offset..offset + width]);
         }
     }
@@ -3378,8 +3398,8 @@ fn execute_with_io(
     let (mut import_bloom, mut pointer_import_bloom) =
         PageBloom::rebuild_imports(&imports, &pointer_imports);
     let mut last_fetch: (bool, usize) = (true, 0);
-    let mut last_data_read: usize = 0;
-    let mut last_data_write: usize = 0;
+    let mut last_data_read = SegmentHints::new();
+    let mut last_data_write = SegmentHints::new();
     macro_rules! yield_to_next_thread {
         () => {{
             threads[current_tid].pc = pc;
