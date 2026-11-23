@@ -185,7 +185,7 @@ fn nsarray_to_array(state: &SwiftState, call: &mut SwiftCall<'_>) -> Result<(), 
         array => call.host.nsarray_elements(array)?,
     };
     if items.is_empty()
-        && let Some(empty) = state.data_symbol("_swiftEmptyArrayStorage")
+        && let Some(empty) = state.data_symbol("__swiftEmptyArrayStorage")
     {
         call.x[0] = empty;
         return Ok(());

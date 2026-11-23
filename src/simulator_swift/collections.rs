@@ -147,6 +147,12 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
             (REQ_INSTANCE_METHOD, raw_hash_default),
         ],
     );
+    // Strings installs Int's conformances first, before these protocols exist.
+    for (conformance, protocol) in [("_$sSiSQsMc", equatable), ("_$sSiSHsMc", hashable)] {
+        if let Some(conformance) = data.existing(conformance) {
+            data.set_relative(conformance, protocol);
+        }
+    }
     data.alias("_$sSHSQTb", requirement(hashable, 1, 0));
     data.alias("_$sSH9hashValueSivgTq", requirement(hashable, 1, 1));
     data.alias(
