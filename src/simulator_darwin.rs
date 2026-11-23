@@ -1,5 +1,13 @@
 //! Portable Darwin runtime tables and bounded guest heap allocation.
 
+#[cfg(test)]
+use crate::simulator_container::STAT_BYTES;
+use crate::simulator_container::{
+    CONTAINER_ROOT, Container, DIRENT_BYTES, DT_DIR, DT_REG, EACCES, EBADF, EEXIST, EFBIG, EINVAL,
+    EISDIR, ENOENT, ENOTDIR, EPERM, O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY,
+    O_RDWR, O_TRUNC, O_WRONLY, StatInfo, is_container_ancestor, is_container_path,
+    normalize_guest_path, write_dirent,
+};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
@@ -1092,13 +1100,58 @@ pub fn default_rune_locale() -> Vec<u8> {
     bytes
 }
 
-/// Bundle-confined read-only POSIX virtual file table for Darwin guests.
+/// An open guest file descriptor: a read-only bundle file or device whose bytes
+/// are held in `bytes`, or an entry of the writable app container.
 pub struct GuestFile {
     pub path: PathBuf,
     pub bytes: Vec<u8>,
     pub pos: usize,
     pub is_dir: bool,
+    /// Container inode whose bytes back this descriptor instead of `bytes`.
+    pub node: Option<u64>,
+    /// Guest path of a descriptor in the container namespace (the container and
+    /// the directories above it) rather than a host bundle path.
+    pub guest_path: Option<String>,
+    pub readable: bool,
+    pub writable: bool,
+    pub append: bool,
 }
+
+impl GuestFile {
+    fn read_only(path: PathBuf, bytes: Vec<u8>, is_dir: bool) -> Self {
+        Self {
+            path,
+            bytes,
+            pos: 0,
+            is_dir,
+            node: None,
+            guest_path: None,
+            readable: true,
+            writable: false,
+            append: false,
+        }
+    }
+}
+
+/// Where a guest path resolves: a virtual device, the writable container, a
+/// read-only directory above it, or a candidate inside the read-only bundle.
+enum GuestTarget {
+    Device(String),
+    Container { path: String, trailing: bool },
+    Ancestor(String),
+    Bundle { candidate: PathBuf, root: PathBuf },
+    Missing,
+}
+
+struct DirStream {
+    fd: i32,
+    entries: Vec<(Vec<u8>, u64, u8)>,
+    next: usize,
+}
+
+const AT_FDCWD: i32 = -2;
+const W_OK: i32 = 2;
+const UMASK: u16 = 0o022;
 
 pub struct GuestSocket {
     pub domain: i32,
@@ -1132,6 +1185,9 @@ pub struct GuestVfs {
     pub files: BTreeMap<i32, GuestFile>,
     pub extra_fds: BTreeMap<i32, GuestFdKind>,
     pub pipes: Vec<VecDeque<u8>>,
+    pub container: Container,
+    dir_streams: BTreeMap<u64, DirStream>,
+    next_temp: u64,
 }
 
 impl GuestVfs {
@@ -1142,6 +1198,9 @@ impl GuestVfs {
             files: BTreeMap::new(),
             extra_fds: BTreeMap::new(),
             pipes: Vec::new(),
+            container: Container::new(),
+            dir_streams: BTreeMap::new(),
+            next_temp: 0,
         }
     }
 
@@ -1270,7 +1329,11 @@ impl GuestVfs {
     }
 
     pub fn close_fd(&mut self, fd: i32) {
-        self.files.remove(&fd);
+        if let Some(ino) = self.files.remove(&fd).and_then(|file| file.node) {
+            self.container.flush(ino);
+            let still_open = self.files.values().any(|file| file.node == Some(ino));
+            self.container.collect(ino, still_open);
+        }
         self.extra_fds.remove(&fd);
         for entry in self.extra_fds.values_mut() {
             if let GuestFdKind::Kqueue(watches) = entry {
@@ -1354,114 +1417,610 @@ impl GuestVfs {
         }))
     }
 
-    pub fn open_at(
-        &mut self,
+    fn locate(
+        &self,
         dir_fd: i32,
         requested: &str,
         bundle_root: Option<&Path>,
-    ) -> Result<i32, i32> {
+    ) -> Result<GuestTarget, i32> {
+        if requested.is_empty() {
+            return Err(ENOENT);
+        }
         if matches!(requested, "/dev/urandom" | "/dev/random" | "/dev/null") {
-            let bytes = if requested == "/dev/null" {
-                Vec::new()
-            } else {
-                let mut state = 0x9e37_79b9_7f4a_7c15_u64
-                    ^ (self.next_fd as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                let mut out = vec![0_u8; 4096];
-                for chunk in out.chunks_mut(8) {
-                    state = state
-                        .wrapping_mul(6_364_136_223_846_793_005)
-                        .wrapping_add(1_442_695_040_888_963_407);
-                    chunk.copy_from_slice(&state.to_le_bytes());
-                }
-                out
-            };
-            let fd = self.next_fd;
-            self.next_fd += 1;
-            self.files.insert(
-                fd,
-                GuestFile {
-                    path: PathBuf::from(requested),
-                    bytes,
-                    pos: 0,
-                    is_dir: false,
-                },
-            );
-            return Ok(fd);
+            return Ok(GuestTarget::Device(requested.to_owned()));
+        }
+        let absolute = requested.starts_with('/');
+        let dir = if absolute || dir_fd == AT_FDCWD {
+            None
+        } else {
+            let dir = self.files.get(&dir_fd).ok_or(EBADF)?;
+            if !dir.is_dir {
+                return Err(ENOTDIR);
+            }
+            Some(dir)
+        };
+        let guest = match dir {
+            None if absolute => Some(requested.to_owned()),
+            Some(dir) => dir
+                .guest_path
+                .as_ref()
+                .map(|base| format!("{base}/{requested}")),
+            None => None,
+        };
+        if let Some(guest) = guest {
+            let (path, trailing) = normalize_guest_path(&guest);
+            let in_bundle = bundle_root.is_some_and(|root| {
+                let root = path_to_guest_posix(root);
+                path.strip_prefix(root.trim_end_matches('/'))
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            });
+            if !in_bundle && is_container_path(&path) {
+                return Ok(GuestTarget::Container { path, trailing });
+            }
+            if !in_bundle && is_container_ancestor(&path) {
+                return Ok(GuestTarget::Ancestor(path));
+            }
+            if dir.is_some() {
+                return Ok(GuestTarget::Missing);
+            }
         }
         let Some(root) = bundle_root else {
-            return Err(2); // ENOENT
+            return Ok(GuestTarget::Missing);
         };
-        let base = if dir_fd == -2 {
-            // AT_FDCWD
-            root.to_path_buf()
-        } else if let Some(dir) = self.files.get(&dir_fd) {
-            if !dir.is_dir {
-                return Err(20); // ENOTDIR
-            }
-            dir.path.clone()
-        } else {
-            return Err(9); // EBADF
+        let base = dir.map_or_else(|| root.to_path_buf(), |dir| dir.path.clone());
+        Ok(GuestTarget::Bundle {
+            candidate: resolve_guest_bundle_path(&base, root, requested),
+            root: root.to_path_buf(),
+        })
+    }
+
+    /// `openat` with Darwin flags: container entries honor `O_CREAT`, `O_EXCL`,
+    /// `O_TRUNC` and `O_APPEND`; the bundle and the directories above the
+    /// container are read-only.
+    pub fn open_with(
+        &mut self,
+        dir_fd: i32,
+        requested: &str,
+        flags: i32,
+        mode: u16,
+        bundle_root: Option<&Path>,
+    ) -> Result<i32, i32> {
+        let access = flags & O_ACCMODE;
+        let writable = match access {
+            O_RDONLY => false,
+            O_WRONLY | O_RDWR => true,
+            _ => return Err(EINVAL),
         };
-        let candidate = resolve_guest_bundle_path(&base, root, requested);
-        let Ok(canon) = fs::canonicalize(&candidate) else {
-            return Err(2); // ENOENT
+        let exclusive = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
+        let mut file = match self.locate(dir_fd, requested, bundle_root)? {
+            GuestTarget::Device(name) => {
+                let bytes = if name == "/dev/null" {
+                    Vec::new()
+                } else {
+                    let mut state = 0x9e37_79b9_7f4a_7c15_u64
+                        ^ (self.next_fd as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    let mut out = vec![0_u8; 4096];
+                    for chunk in out.chunks_mut(8) {
+                        state = state
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1_442_695_040_888_963_407);
+                        chunk.copy_from_slice(&state.to_le_bytes());
+                    }
+                    out
+                };
+                GuestFile::read_only(PathBuf::from(name), bytes, false)
+            }
+            GuestTarget::Container { path, trailing } => {
+                let ino = match self.container.lookup(&path) {
+                    Ok(_) if exclusive => return Err(EEXIST),
+                    Ok(ino) => ino,
+                    Err(ENOENT) if flags & O_CREAT != 0 => {
+                        if trailing {
+                            return Err(EISDIR);
+                        }
+                        self.container.create_file(&path, mode & 0o777 & !UMASK)?
+                    }
+                    Err(error) => return Err(error),
+                };
+                let is_dir = self.container.is_dir(ino);
+                if is_dir && writable {
+                    return Err(EISDIR);
+                }
+                if !is_dir && (trailing || flags & O_DIRECTORY != 0) {
+                    return Err(ENOTDIR);
+                }
+                if !is_dir && writable && flags & O_TRUNC != 0 {
+                    self.container.truncate(ino, 0)?;
+                }
+                let mut file = GuestFile::read_only(PathBuf::from(&path), Vec::new(), is_dir);
+                file.node = Some(ino);
+                file.guest_path = Some(path);
+                file
+            }
+            GuestTarget::Ancestor(path) => {
+                if exclusive {
+                    return Err(EEXIST);
+                }
+                if writable {
+                    return Err(EISDIR);
+                }
+                let mut file = GuestFile::read_only(PathBuf::from(&path), Vec::new(), true);
+                file.guest_path = Some(path);
+                file
+            }
+            GuestTarget::Bundle { candidate, root } => {
+                let Ok(canon) = bundle_canonical(&candidate, &root) else {
+                    return Err(bundle_create_error(&candidate, &root, flags & O_CREAT != 0));
+                };
+                if exclusive {
+                    return Err(EEXIST);
+                }
+                let metadata = fs::metadata(&canon).map_err(|_| ENOENT)?;
+                let is_dir = metadata.is_dir();
+                if writable || flags & O_TRUNC != 0 {
+                    return Err(if is_dir { EISDIR } else { EACCES });
+                }
+                if !is_dir && flags & O_DIRECTORY != 0 {
+                    return Err(ENOTDIR);
+                }
+                let bytes = if is_dir {
+                    Vec::new()
+                } else {
+                    if !metadata.is_file() {
+                        return Err(EACCES);
+                    }
+                    let used = self
+                        .files
+                        .values()
+                        .map(|file| file.bytes.len())
+                        .sum::<usize>();
+                    let available = MAX_OPEN_FILE_BYTES.saturating_sub(used);
+                    if metadata.len() > available as u64 {
+                        return Err(EFBIG);
+                    }
+                    let mut bytes = Vec::new();
+                    fs::File::open(&canon)
+                        .map_err(|_| 5_i32)?
+                        .take(available as u64 + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(|_| 5_i32)?;
+                    if bytes.len() > available {
+                        return Err(EFBIG);
+                    }
+                    bytes
+                };
+                GuestFile::read_only(canon, bytes, is_dir)
+            }
+            GuestTarget::Missing => return Err(ENOENT),
         };
-        if !canon.starts_with(root) {
-            return Err(2); // ENOENT (never expose files outside bundle)
-        }
-        let metadata = fs::metadata(&canon).map_err(|_| 2_i32)?;
-        let is_dir = metadata.is_dir();
-        let bytes = if is_dir {
-            Vec::new()
-        } else {
-            if !metadata.is_file() {
-                return Err(13); // EACCES
-            }
-            let used = self
-                .files
-                .values()
-                .map(|file| file.bytes.len())
-                .sum::<usize>();
-            let available = MAX_OPEN_FILE_BYTES.saturating_sub(used);
-            if metadata.len() > available as u64 {
-                return Err(27); // EFBIG
-            }
-            let mut bytes = Vec::new();
-            fs::File::open(&canon)
-                .map_err(|_| 5_i32)?
-                .take(available as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| 5_i32)?;
-            if bytes.len() > available {
-                return Err(27);
-            }
-            bytes
-        };
+        file.readable = access != O_WRONLY;
+        file.writable = writable;
+        file.append = flags & O_APPEND != 0;
         let fd = self.next_fd;
         self.next_fd += 1;
-        self.files.insert(
-            fd,
-            GuestFile {
-                path: canon,
-                bytes,
-                pos: 0,
-                is_dir,
-            },
-        );
+        self.files.insert(fd, file);
         Ok(fd)
     }
 
-    pub fn fill_darwin_stat(file: &GuestFile, out: &mut [u8]) {
-        out.fill(0);
-        let mode: u16 = if file.is_dir { 0o040755 } else { 0o100644 };
-        out[4..6].copy_from_slice(&mode.to_le_bytes());
-        out[6..8].copy_from_slice(&1_u16.to_le_bytes());
-        let size = file.bytes.len() as i64;
-        out[96..104].copy_from_slice(&size.to_le_bytes());
-        let blocks = (size + 511) / 512;
-        out[104..112].copy_from_slice(&blocks.to_le_bytes());
-        out[112..116].copy_from_slice(&4096_i32.to_le_bytes());
+    /// `fstatat`/`stat`/`lstat` into a Darwin `struct stat` (the container has no
+    /// symbolic links, so `lstat` matches `stat`).
+    pub fn stat_at(
+        &self,
+        dir_fd: i32,
+        requested: &str,
+        bundle_root: Option<&Path>,
+        out: &mut [u8],
+    ) -> Result<(), i32> {
+        let info = match self.locate(dir_fd, requested, bundle_root)? {
+            GuestTarget::Device(_) => StatInfo::device(),
+            GuestTarget::Container { path, trailing } => {
+                let ino = self.container.lookup(&path)?;
+                if trailing && !self.container.is_dir(ino) {
+                    return Err(ENOTDIR);
+                }
+                self.container.stat(ino).ok_or(ENOENT)?
+            }
+            GuestTarget::Ancestor(_) => StatInfo::directory(),
+            GuestTarget::Bundle { candidate, root } => {
+                let canon = bundle_canonical(&candidate, &root)?;
+                let metadata = fs::metadata(&canon).map_err(|_| ENOENT)?;
+                let size = if metadata.is_dir() { 0 } else { metadata.len() };
+                StatInfo::read_only(metadata.is_dir(), size, host_inode(&canon))
+            }
+            GuestTarget::Missing => return Err(ENOENT),
+        };
+        info.write_darwin(out);
+        Ok(())
     }
+
+    pub fn fstat_fd(&self, fd: i32, out: &mut [u8]) -> Result<(), i32> {
+        let file = self.files.get(&fd).ok_or(EBADF)?;
+        let info = match (file.node, &file.guest_path) {
+            (Some(ino), _) => self.container.stat(ino).ok_or(EBADF)?,
+            (None, Some(_)) => StatInfo::directory(),
+            (None, None) if file.path.starts_with("/dev") => StatInfo::device(),
+            (None, None) => {
+                StatInfo::read_only(file.is_dir, file.bytes.len() as u64, host_inode(&file.path))
+            }
+        };
+        info.write_darwin(out);
+        Ok(())
+    }
+
+    /// Bytes an open regular file currently holds, for `mmap`.
+    pub fn fd_contents(&self, fd: i32) -> Option<&[u8]> {
+        let file = self.files.get(&fd)?;
+        Some(match file.node {
+            Some(ino) => self.container.contents(ino),
+            None => &file.bytes,
+        })
+    }
+
+    /// `read`/`pread`: reads at the descriptor offset, or at `offset` without moving it.
+    pub fn read_fd(
+        &mut self,
+        fd: i32,
+        count: usize,
+        offset: Option<usize>,
+    ) -> Result<Vec<u8>, i32> {
+        let file = self.files.get_mut(&fd).ok_or(EBADF)?;
+        if !file.readable {
+            return Err(EBADF);
+        }
+        if file.is_dir && file.guest_path.is_some() {
+            return Err(EISDIR);
+        }
+        let bytes = match file.node {
+            Some(ino) => self.container.contents(ino),
+            None => &file.bytes,
+        };
+        let start = offset.unwrap_or(file.pos).min(bytes.len());
+        let end = start.saturating_add(count).min(bytes.len());
+        if offset.is_none() {
+            file.pos = end.max(file.pos);
+        }
+        Ok(bytes[start..end].to_vec())
+    }
+
+    /// `write`/`pwrite`: `O_APPEND` descriptors always write at the end; devices
+    /// discard the bytes.
+    pub fn write_fd(&mut self, fd: i32, bytes: &[u8], offset: Option<usize>) -> Result<usize, i32> {
+        let file = self.files.get_mut(&fd).ok_or(EBADF)?;
+        if !file.writable {
+            return Err(EBADF);
+        }
+        let Some(ino) = file.node else {
+            return Ok(bytes.len());
+        };
+        let start = match offset {
+            Some(offset) => offset,
+            None if file.append => self.container.contents(ino).len(),
+            None => file.pos,
+        };
+        let written = self.container.write(ino, start, bytes)?;
+        if offset.is_none() {
+            file.pos = start + written;
+        }
+        Ok(written)
+    }
+
+    pub fn seek_fd(&mut self, fd: i32, offset: i64, whence: i32) -> Result<u64, i32> {
+        let file = self.files.get_mut(&fd).ok_or(EBADF)?;
+        let size = match file.node {
+            Some(ino) => self.container.contents(ino).len(),
+            None => file.bytes.len(),
+        };
+        let base = match whence {
+            0 => 0,
+            1 => file.pos as i64,
+            2 => size as i64,
+            _ => return Err(EINVAL),
+        };
+        let next = base
+            .checked_add(offset)
+            .filter(|&next| next >= 0)
+            .ok_or(EINVAL)?;
+        file.pos = next as usize;
+        Ok(next as u64)
+    }
+
+    pub fn truncate_fd(&mut self, fd: i32, len: i64) -> Result<(), i32> {
+        let file = self.files.get(&fd).ok_or(EBADF)?;
+        if !file.writable {
+            return Err(EBADF);
+        }
+        let len = usize::try_from(len).map_err(|_| EINVAL)?;
+        let ino = file.node.ok_or(EINVAL)?;
+        self.container.truncate(ino, len)
+    }
+
+    pub fn sync_fd(&mut self, fd: i32) -> Result<(), i32> {
+        let file = self.files.get(&fd).ok_or(EBADF)?;
+        if let Some(ino) = file.node {
+            self.container.flush(ino);
+        }
+        Ok(())
+    }
+
+    pub fn mkdir_at(
+        &mut self,
+        dir_fd: i32,
+        requested: &str,
+        mode: u16,
+        bundle_root: Option<&Path>,
+    ) -> Result<(), i32> {
+        match self.locate(dir_fd, requested, bundle_root)? {
+            GuestTarget::Container { path, .. } => self.container.mkdir(&path, mode & !UMASK),
+            GuestTarget::Device(_) | GuestTarget::Ancestor(_) => Err(EEXIST),
+            GuestTarget::Bundle { candidate, root } => {
+                if bundle_canonical(&candidate, &root).is_ok() {
+                    Err(EEXIST)
+                } else {
+                    Err(bundle_create_error(&candidate, &root, true))
+                }
+            }
+            GuestTarget::Missing => Err(ENOENT),
+        }
+    }
+
+    /// `unlinkat`: removes a file, or an empty directory when `remove_dir` is set
+    /// (`rmdir`). Open descriptors keep an unlinked file's bytes until closed.
+    pub fn unlink_at(
+        &mut self,
+        dir_fd: i32,
+        requested: &str,
+        remove_dir: bool,
+        bundle_root: Option<&Path>,
+    ) -> Result<(), i32> {
+        match self.locate(dir_fd, requested, bundle_root)? {
+            GuestTarget::Container { path, .. } if remove_dir => self.container.rmdir(&path),
+            GuestTarget::Container { path, trailing } => {
+                if trailing {
+                    let ino = self.container.lookup(&path)?;
+                    return Err(if self.container.is_dir(ino) {
+                        EPERM
+                    } else {
+                        ENOTDIR
+                    });
+                }
+                let ino = self.container.unlink(&path)?;
+                let still_open = self.files.values().any(|file| file.node == Some(ino));
+                self.container.collect(ino, still_open);
+                Ok(())
+            }
+            GuestTarget::Device(_) | GuestTarget::Ancestor(_) => Err(EACCES),
+            GuestTarget::Bundle { candidate, root } => {
+                bundle_canonical(&candidate, &root)?;
+                Err(EACCES)
+            }
+            GuestTarget::Missing => Err(ENOENT),
+        }
+    }
+
+    pub fn rename_at(
+        &mut self,
+        from_fd: i32,
+        from: &str,
+        to_fd: i32,
+        to: &str,
+        bundle_root: Option<&Path>,
+    ) -> Result<(), i32> {
+        let source = self.locate(from_fd, from, bundle_root)?;
+        let target = self.locate(to_fd, to, bundle_root)?;
+        match (source, target) {
+            (
+                GuestTarget::Container { path: from, .. },
+                GuestTarget::Container { path: to, .. },
+            ) => {
+                if let Some(replaced) = self.container.rename(&from, &to)? {
+                    let still_open = self.files.values().any(|file| file.node == Some(replaced));
+                    self.container.collect(replaced, still_open);
+                }
+                let prefix = format!("{from}/");
+                for file in self.files.values_mut() {
+                    if let Some(path) = &mut file.guest_path
+                        && (*path == from || path.starts_with(&prefix))
+                    {
+                        *path = format!("{to}{}", &path[from.len()..]);
+                        file.path = PathBuf::from(path.as_str());
+                    }
+                }
+                Ok(())
+            }
+            (GuestTarget::Container { path, .. }, _) => {
+                self.container.lookup(&path)?;
+                Err(EACCES)
+            }
+            (GuestTarget::Bundle { candidate, root }, _) => {
+                bundle_canonical(&candidate, &root)?;
+                Err(EACCES)
+            }
+            (GuestTarget::Device(_) | GuestTarget::Ancestor(_), _) => Err(EACCES),
+            (GuestTarget::Missing, _) => Err(ENOENT),
+        }
+    }
+
+    /// `faccessat`: everything that exists is readable; only the container is writable.
+    pub fn access_at(
+        &self,
+        dir_fd: i32,
+        requested: &str,
+        mode: i32,
+        bundle_root: Option<&Path>,
+    ) -> Result<(), i32> {
+        let writable = match self.locate(dir_fd, requested, bundle_root)? {
+            GuestTarget::Container { path, .. } => {
+                self.container.lookup(&path)?;
+                true
+            }
+            GuestTarget::Device(_) => true,
+            GuestTarget::Ancestor(_) => false,
+            GuestTarget::Bundle { candidate, root } => {
+                bundle_canonical(&candidate, &root)?;
+                false
+            }
+            GuestTarget::Missing => return Err(ENOENT),
+        };
+        if mode & W_OK != 0 && !writable {
+            Err(EACCES)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// `realpath`: the canonical guest path of an existing file.
+    pub fn real_path(&self, requested: &str, bundle_root: Option<&Path>) -> Result<String, i32> {
+        match self.locate(AT_FDCWD, requested, bundle_root)? {
+            GuestTarget::Container { path, trailing } => {
+                let ino = self.container.lookup(&path)?;
+                if trailing && !self.container.is_dir(ino) {
+                    return Err(ENOTDIR);
+                }
+                Ok(path)
+            }
+            GuestTarget::Ancestor(path) | GuestTarget::Device(path) => Ok(path),
+            GuestTarget::Bundle { candidate, root } => {
+                Ok(path_to_guest_posix(&bundle_canonical(&candidate, &root)?))
+            }
+            GuestTarget::Missing => Err(ENOENT),
+        }
+    }
+
+    /// `mkdtemp`: replaces the trailing `X`s of `template` with a deterministic
+    /// unique suffix and creates that directory.
+    pub fn make_temp_dir(
+        &mut self,
+        template: &str,
+        bundle_root: Option<&Path>,
+    ) -> Result<String, i32> {
+        const ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let stem = template.trim_end_matches('X');
+        let width = template.len() - stem.len();
+        for _ in 0..1024 {
+            let mut seed = self.next_temp;
+            self.next_temp += 1;
+            let mut path = stem.to_owned();
+            for _ in 0..width {
+                path.push(ALPHABET[(seed % ALPHABET.len() as u64) as usize] as char);
+                seed /= ALPHABET.len() as u64;
+            }
+            match self.mkdir_at(AT_FDCWD, &path, 0o700, bundle_root) {
+                Ok(()) => return Ok(path),
+                Err(EEXIST) if width > 0 => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(EEXIST)
+    }
+
+    /// Starts a directory stream over an open directory descriptor, as
+    /// `fdopendir` does. `handle` is the guest `DIR *` the stream is known by.
+    pub fn open_dir_stream(&mut self, handle: u64, fd: i32) -> Result<(), i32> {
+        let file = self.files.get(&fd).ok_or(EBADF)?;
+        if !file.is_dir {
+            return Err(ENOTDIR);
+        }
+        let mut entries = vec![
+            (b".".to_vec(), file.node.unwrap_or(1), DT_DIR),
+            (b"..".to_vec(), 1, DT_DIR),
+        ];
+        match (file.node, &file.guest_path) {
+            (Some(_), Some(path)) => {
+                for (name, ino, kind) in self.container.children(path) {
+                    entries.push((name.into_bytes(), ino, kind));
+                }
+            }
+            (_, Some(path)) => {
+                // Directories above the container only lead toward it.
+                let rest = CONTAINER_ROOT[path.len()..].trim_start_matches('/');
+                if let Some(next) = rest.split('/').next() {
+                    entries.push((next.as_bytes().to_vec(), 1, DT_DIR));
+                }
+            }
+            (_, None) => {
+                let mut listed: Vec<_> = fs::read_dir(&file.path)
+                    .map_err(|_| ENOENT)?
+                    .flatten()
+                    .filter_map(|entry| {
+                        let name = entry.file_name().into_string().ok()?;
+                        let path = entry.path();
+                        let kind = if path.is_dir() { DT_DIR } else { DT_REG };
+                        Some((name.into_bytes(), host_inode(&path), kind))
+                    })
+                    .collect();
+                listed.sort();
+                entries.extend(listed);
+            }
+        }
+        self.dir_streams.insert(
+            handle,
+            DirStream {
+                fd,
+                entries,
+                next: 0,
+            },
+        );
+        Ok(())
+    }
+
+    /// Next Darwin `struct dirent` of a stream, or `None` at its end.
+    pub fn read_dir_stream(&mut self, handle: u64) -> Result<Option<[u8; DIRENT_BYTES]>, i32> {
+        let stream = self.dir_streams.get_mut(&handle).ok_or(EBADF)?;
+        let Some((name, ino, kind)) = stream.entries.get(stream.next) else {
+            return Ok(None);
+        };
+        stream.next += 1;
+        let mut dirent = [0_u8; DIRENT_BYTES];
+        write_dirent(&mut dirent, *ino, stream.next as u64, name, *kind);
+        Ok(Some(dirent))
+    }
+
+    pub fn rewind_dir_stream(&mut self, handle: u64) {
+        if let Some(stream) = self.dir_streams.get_mut(&handle) {
+            stream.next = 0;
+        }
+    }
+
+    pub fn dir_stream_fd(&self, handle: u64) -> Option<i32> {
+        self.dir_streams.get(&handle).map(|stream| stream.fd)
+    }
+
+    /// Ends a directory stream and closes its descriptor.
+    pub fn close_dir_stream(&mut self, handle: u64) -> Result<(), i32> {
+        let stream = self.dir_streams.remove(&handle).ok_or(EBADF)?;
+        self.close_fd(stream.fd);
+        Ok(())
+    }
+}
+
+/// Canonical host path of a bundle candidate, confined to the bundle.
+fn bundle_canonical(candidate: &Path, root: &Path) -> Result<PathBuf, i32> {
+    fs::canonicalize(candidate)
+        .ok()
+        .filter(|canon| canon.starts_with(root))
+        .ok_or(ENOENT) // never expose files outside the bundle
+}
+
+/// Error for creating a missing bundle entry: the bundle is read-only, so a
+/// create inside an existing bundle directory is refused with `EACCES`.
+fn bundle_create_error(candidate: &Path, root: &Path, creating: bool) -> i32 {
+    let parent_exists = candidate
+        .parent()
+        .is_some_and(|parent| bundle_canonical(parent, root).is_ok_and(|parent| parent.is_dir()));
+    if creating && parent_exists {
+        EACCES
+    } else {
+        ENOENT
+    }
+}
+
+/// Stable inode number for a host bundle path, distinct from container inodes.
+fn host_inode(path: &Path) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in path.to_string_lossy().bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    hash | 1 << 63
 }
 
 /// Bounded guest heap backed by a single contiguous byte buffer with coalescing free-list reuse.
@@ -1784,5 +2343,243 @@ mod tests {
         assert!(sample.len() >= 32);
         assert!(sample.iter().any(|&b| b != 0));
         vfs.close_fd(fd_rand);
+    }
+
+    const DOCS: &str = "/home/ycode/Documents";
+    const CREATE: i32 = O_CREAT | O_WRONLY | O_TRUNC;
+
+    fn stat_size_and_mode(
+        vfs: &GuestVfs,
+        path: &str,
+        root: Option<&Path>,
+    ) -> Result<(i64, u16), i32> {
+        let mut out = [0_u8; STAT_BYTES];
+        vfs.stat_at(-2, path, root, &mut out)?;
+        Ok((
+            i64::from_le_bytes(out[96..104].try_into().unwrap()),
+            u16::from_le_bytes([out[4], out[5]]),
+        ))
+    }
+
+    fn list_dir(vfs: &mut GuestVfs, path: &str, root: Option<&Path>) -> Vec<(String, u8)> {
+        let fd = vfs.open_with(-2, path, O_DIRECTORY, 0, root).unwrap();
+        vfs.open_dir_stream(0x1000, fd).unwrap();
+        let mut names = Vec::new();
+        while let Some(dirent) = vfs.read_dir_stream(0x1000).unwrap() {
+            let len = u16::from_le_bytes([dirent[18], dirent[19]]) as usize;
+            names.push((
+                String::from_utf8(dirent[21..21 + len].to_vec()).unwrap(),
+                dirent[20],
+            ));
+        }
+        vfs.close_dir_stream(0x1000).unwrap();
+        assert!(!vfs.files.contains_key(&fd));
+        names
+    }
+
+    #[test]
+    fn container_files_round_trip_through_descriptors() {
+        let mut vfs = GuestVfs::new();
+        // `mkdir -p`: each level is created in turn, and existing levels report EEXIST.
+        assert_eq!(
+            vfs.mkdir_at(-2, &format!("{DOCS}/a/b"), 0o777, None),
+            Err(ENOENT)
+        );
+        assert_eq!(vfs.mkdir_at(-2, DOCS, 0o777, None), Err(EEXIST));
+        vfs.mkdir_at(-2, &format!("{DOCS}/a"), 0o777, None).unwrap();
+        vfs.mkdir_at(-2, &format!("{DOCS}/a/b/"), 0o777, None)
+            .unwrap();
+        let path = format!("{DOCS}/a/b/probe.txt");
+
+        let fd = vfs.open_with(-2, &path, CREATE, 0o666, None).unwrap();
+        assert_eq!(vfs.write_fd(fd, b"Read/write OK", None), Ok(13));
+        assert_eq!(vfs.read_fd(fd, 4, None), Err(EBADF));
+        vfs.close_fd(fd);
+        assert_eq!(stat_size_and_mode(&vfs, &path, None), Ok((13, 0o100644)));
+
+        let fd = vfs.open_with(-2, &path, O_RDONLY, 0, None).unwrap();
+        assert_eq!(vfs.read_fd(fd, 64, None).unwrap(), b"Read/write OK");
+        assert_eq!(vfs.read_fd(fd, 64, None).unwrap(), b"");
+        assert_eq!(vfs.seek_fd(fd, -2, 2), Ok(11));
+        assert_eq!(vfs.read_fd(fd, 64, None).unwrap(), b"OK");
+        assert_eq!(vfs.read_fd(fd, 4, Some(4)).unwrap(), b"/wri");
+        assert_eq!(vfs.seek_fd(fd, -1, 0), Err(EINVAL));
+        assert_eq!(vfs.write_fd(fd, b"x", None), Err(EBADF));
+        assert_eq!(vfs.truncate_fd(fd, 0), Err(EBADF));
+        vfs.close_fd(fd);
+
+        let fd = vfs
+            .open_with(-2, &path, O_WRONLY | O_APPEND, 0, None)
+            .unwrap();
+        vfs.write_fd(fd, b"!", None).unwrap();
+        assert_eq!(vfs.seek_fd(fd, 0, 0), Ok(0));
+        vfs.write_fd(fd, b"?", None).unwrap();
+        vfs.close_fd(fd);
+        let fd = vfs.open_with(-2, &path, O_RDWR, 0, None).unwrap();
+        vfs.write_fd(fd, b"r", Some(0)).unwrap();
+        assert_eq!(vfs.read_fd(fd, 64, None).unwrap(), b"read/write OK!?");
+        vfs.truncate_fd(fd, 4).unwrap();
+        let mut out = [0_u8; STAT_BYTES];
+        vfs.fstat_fd(fd, &mut out).unwrap();
+        assert_eq!(i64::from_le_bytes(out[96..104].try_into().unwrap()), 4);
+        vfs.close_fd(fd);
+
+        // O_TRUNC empties an existing file; a relative openat resolves against a directory fd.
+        let dir = vfs
+            .open_with(-2, &format!("{DOCS}/a/b"), O_DIRECTORY, 0, None)
+            .unwrap();
+        let fd = vfs
+            .open_with(dir, "probe.txt", CREATE, 0o644, None)
+            .unwrap();
+        vfs.close_fd(fd);
+        assert_eq!(stat_size_and_mode(&vfs, &path, None), Ok((0, 0o100644)));
+        let fd = vfs
+            .open_with(dir, "../../a/b/./probe.txt", O_RDONLY, 0, None)
+            .unwrap();
+        vfs.close_fd(fd);
+        vfs.close_fd(dir);
+
+        assert_eq!(
+            vfs.real_path("/home/ycode/Documents/a/../a/b/", None)
+                .unwrap(),
+            format!("{DOCS}/a/b")
+        );
+        let names = list_dir(&mut vfs, &format!("{DOCS}/a/b"), None);
+        assert_eq!(
+            names,
+            [
+                (".".into(), DT_DIR),
+                ("..".into(), DT_DIR),
+                ("probe.txt".into(), DT_REG)
+            ]
+        );
+    }
+
+    #[test]
+    fn container_calls_report_darwin_errno() {
+        let mut vfs = GuestVfs::new();
+        let file = format!("{DOCS}/file");
+        let missing = format!("{DOCS}/missing");
+        let fd = vfs.open_with(-2, &file, CREATE, 0o644, None).unwrap();
+        vfs.close_fd(fd);
+        assert_eq!(vfs.open_with(-2, &missing, O_RDONLY, 0, None), Err(ENOENT));
+        assert_eq!(
+            vfs.open_with(-2, &file, CREATE | O_EXCL, 0o644, None),
+            Err(EEXIST)
+        );
+        assert_eq!(vfs.open_with(-2, DOCS, O_WRONLY, 0, None), Err(EISDIR));
+        assert_eq!(vfs.open_with(-2, &file, O_DIRECTORY, 0, None), Err(ENOTDIR));
+        assert_eq!(
+            vfs.open_with(-2, &format!("{file}/"), O_RDONLY, 0, None),
+            Err(ENOTDIR)
+        );
+        let child = format!("{file}/child");
+        assert_eq!(vfs.open_with(-2, &child, CREATE, 0o644, None), Err(ENOTDIR));
+        let orphan = format!("{DOCS}/no/child");
+        assert_eq!(vfs.open_with(-2, &orphan, CREATE, 0o644, None), Err(ENOENT));
+        assert_eq!(vfs.open_with(-2, DOCS, O_ACCMODE, 0, None), Err(EINVAL));
+        assert_eq!(stat_size_and_mode(&vfs, &child, None), Err(ENOTDIR));
+        assert_eq!(vfs.mkdir_at(-2, &file, 0o755, None), Err(EEXIST));
+        assert_eq!(vfs.mkdir_at(-2, "/home", 0o755, None), Err(EEXIST));
+        assert_eq!(vfs.unlink_at(-2, DOCS, false, None), Err(EPERM));
+        assert_eq!(vfs.unlink_at(-2, &file, true, None), Err(ENOTDIR));
+        assert_eq!(vfs.unlink_at(-2, "/home/ycode", true, None), Err(EACCES));
+        assert_eq!(vfs.unlink_at(-2, &missing, false, None), Err(ENOENT));
+        assert_eq!(vfs.rename_at(-2, &file, -2, DOCS, None), Err(EISDIR));
+        assert_eq!(vfs.access_at(-2, &file, W_OK, None), Ok(()));
+        assert_eq!(vfs.access_at(-2, "/home", W_OK, None), Err(EACCES));
+        assert_eq!(vfs.access_at(-2, &missing, 0, None), Err(ENOENT));
+        assert_eq!(vfs.real_path(&missing, None), Err(ENOENT));
+        assert_eq!(vfs.read_fd(99, 1, None), Err(EBADF));
+        assert_eq!(vfs.open_with(99, "relative", O_RDONLY, 0, None), Err(EBADF));
+        let dir = vfs.open_with(-2, DOCS, O_RDONLY, 0, None).unwrap();
+        assert_eq!(vfs.read_fd(dir, 1, None), Err(EISDIR));
+        assert_eq!(stat_size_and_mode(&vfs, "/", None), Ok((0, 0o040755)));
+        assert_eq!(
+            list_dir(&mut vfs, "/home", None)[2],
+            ("ycode".into(), DT_DIR)
+        );
+    }
+
+    #[test]
+    fn open_descriptors_survive_rename_and_unlink() {
+        let mut vfs = GuestVfs::new();
+        let path = format!("{DOCS}/probe.txt");
+        let renamed = format!("{DOCS}/renamed.txt");
+        let fd = vfs
+            .open_with(-2, &path, O_CREAT | O_RDWR, 0o644, None)
+            .unwrap();
+        vfs.write_fd(fd, b"kept", None).unwrap();
+        vfs.rename_at(-2, &path, -2, &renamed, None).unwrap();
+        assert_eq!(stat_size_and_mode(&vfs, &path, None), Err(ENOENT));
+        assert_eq!(stat_size_and_mode(&vfs, &renamed, None), Ok((4, 0o100644)));
+        vfs.unlink_at(-2, &renamed, false, None).unwrap();
+        assert_eq!(vfs.read_fd(fd, 16, Some(0)).unwrap(), b"kept");
+        vfs.close_fd(fd);
+        assert_eq!(list_dir(&mut vfs, DOCS, None).len(), 2);
+
+        let template = "/home/ycode/tmp/probe.XXXXXX";
+        let temp = vfs.make_temp_dir(template, None).unwrap();
+        assert_eq!(temp.len(), template.len());
+        assert_eq!(stat_size_and_mode(&vfs, &temp, None), Ok((0, 0o040700)));
+        assert_ne!(vfs.make_temp_dir(template, None).unwrap(), temp);
+    }
+
+    #[test]
+    fn app_bundle_stays_read_only() {
+        let bundle = std::env::temp_dir().join(format!("ycode-vfs-bundle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&bundle);
+        fs::create_dir_all(bundle.join("Frameworks")).unwrap();
+        fs::write(bundle.join("Info.plist"), b"plist").unwrap();
+        let canonical = fs::canonicalize(&bundle).unwrap();
+        let root = Some(canonical.as_path());
+        let info = format!("{}/Info.plist", path_to_guest_posix(&canonical));
+        let stolen = format!("{DOCS}/stolen");
+        let mine = format!("{DOCS}/mine");
+        let mut vfs = GuestVfs::new();
+
+        let fd = vfs.open_with(-2, &info, O_RDONLY, 0, root).unwrap();
+        assert_eq!(vfs.read_fd(fd, 16, None).unwrap(), b"plist");
+        assert_eq!(vfs.write_fd(fd, b"x", None), Err(EBADF));
+        vfs.close_fd(fd);
+        assert_eq!(stat_size_and_mode(&vfs, &info, root), Ok((5, 0o100644)));
+        assert_eq!(
+            stat_size_and_mode(&vfs, "Frameworks", root),
+            Ok((0, 0o040755))
+        );
+        assert_eq!(vfs.open_with(-2, &info, O_WRONLY, 0, root), Err(EACCES));
+        assert_eq!(
+            vfs.open_with(-2, &info, O_RDWR | O_APPEND, 0, root),
+            Err(EACCES)
+        );
+        assert_eq!(
+            vfs.open_with(-2, "Frameworks", O_WRONLY, 0, root),
+            Err(EISDIR)
+        );
+        assert_eq!(
+            vfs.open_with(-2, "new.txt", CREATE, 0o644, root),
+            Err(EACCES)
+        );
+        assert_eq!(
+            vfs.open_with(-2, "missing/new.txt", CREATE, 0o644, root),
+            Err(ENOENT)
+        );
+        assert_eq!(vfs.mkdir_at(-2, "Frameworks", 0o755, root), Err(EEXIST));
+        assert_eq!(vfs.mkdir_at(-2, "Created", 0o755, root), Err(EACCES));
+        assert_eq!(vfs.unlink_at(-2, &info, false, root), Err(EACCES));
+        assert_eq!(vfs.unlink_at(-2, "Frameworks", true, root), Err(EACCES));
+        assert_eq!(vfs.rename_at(-2, &info, -2, &stolen, root), Err(EACCES));
+        let fd = vfs.open_with(-2, &mine, CREATE, 0o644, root).unwrap();
+        vfs.close_fd(fd);
+        assert_eq!(vfs.rename_at(-2, &mine, -2, &info, root), Err(EACCES));
+        assert_eq!(vfs.access_at(-2, &info, W_OK, root), Err(EACCES));
+        assert_eq!(vfs.access_at(-2, &info, 4, root), Ok(()));
+        assert_eq!(vfs.real_path("Info.plist", root), Ok(info.clone()));
+        let names = list_dir(&mut vfs, ".", root);
+        assert!(names.contains(&("Info.plist".into(), DT_REG)));
+        assert!(names.contains(&("Frameworks".into(), DT_DIR)));
+        assert_eq!(fs::read(bundle.join("Info.plist")).unwrap(), b"plist");
+        assert!(!bundle.join("new.txt").exists() && !bundle.join("Created").exists());
+        fs::remove_dir_all(&bundle).unwrap();
     }
 }

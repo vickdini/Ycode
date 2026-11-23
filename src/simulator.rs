@@ -10,6 +10,7 @@ use crate::{
         NotificationObserver, RUNE_LOCALE_SIZE, SYNTHETIC_STRING_GLOBALS, SyntheticClass,
         SyntheticObjectKind,
     },
+    simulator_container::{DIRENT_BYTES, EBADF, ENAMETOOLONG, EPERM, O_CREAT, O_DIRECTORY, STAT_BYTES},
     simulator_exports, simulator_json, simulator_nib, simulator_rebase, simulator_strings,
     simulator_swift::{SWIFT_CONTINUATION_RETURN, SWIFT_DATA_BASE, SwiftCall, SwiftHost, SwiftState},
     simulator_threads::{
@@ -59,6 +60,8 @@ const GUEST_ARGV: u64 = LOG_HANDLE_BASE + MAX_LOG_HANDLES as u64 * 8;
 const GUEST_ARGV_SIZE: usize = 1024;
 const GUEST_HOME: u64 = GUEST_ARGV + GUEST_ARGV_SIZE as u64;
 const GUEST_HOME_PATH: &[u8] = b"/home/ycode\0";
+const GUEST_TMPDIR: u64 = GUEST_HOME + 16;
+const GUEST_TMPDIR_PATH: &[u8] = b"/home/ycode/tmp/\0";
 const STRING_BASE: u64 = GUEST_HOME + 64;
 const STRING_SLOT_BYTES: u64 = 4096;
 const MAX_GUEST_STRINGS: usize = 4096;
@@ -3067,11 +3070,14 @@ fn execute_with_io(
         executable: false,
         bytes: argv,
     });
+    let mut home_strings = GUEST_HOME_PATH.to_vec();
+    home_strings.resize((GUEST_TMPDIR - GUEST_HOME) as usize, 0);
+    home_strings.extend_from_slice(GUEST_TMPDIR_PATH);
     data.push(MappedData {
         address: GUEST_HOME,
         writable: false,
         executable: false,
-        bytes: GUEST_HOME_PATH.to_vec(),
+        bytes: home_strings,
     });
     data.push(MappedData {
         address: GUEST_DEFAULT_RUNE_LOCALE,
@@ -3275,6 +3281,9 @@ fn execute_with_io(
     let mut active_touch: Option<u64> = None;
     let mut sync = SyncState::default();
     let mut vfs = GuestVfs::new();
+    if let Some(dir) = std::env::var_os("YCODE_APP_CONTAINER").filter(|dir| !dir.is_empty()) {
+        vfs.container.persist_to(Path::new(&dir))?;
+    }
     let mut next_mmap_addr = GUEST_MMAP_BASE;
     let mut total_mmap_bytes: usize = 0;
     let mut thread_errno_addrs: BTreeMap<usize, u64> = BTreeMap::new();
@@ -3480,6 +3489,29 @@ fn execute_with_io(
             flags = threads[current_tid].flags.clone();
             cxx_frames = std::mem::take(&mut threads[current_tid].cxx_frames);
             slice_steps = 0;
+        }};
+    }
+    // Returns a POSIX call's value, or stores the Darwin errno and returns -1.
+    macro_rules! posix_result {
+        ($result:expr) => {{
+            let result: Result<u64, i32> = $result;
+            match result {
+                Ok(value) => value,
+                Err(code) => {
+                    let location = match thread_errno_addrs.get(&current_tid) {
+                        Some(&location) => location,
+                        None => {
+                            let location = heap.alloc(16, 16, true)?;
+                            thread_errno_addrs.insert(current_tid, location);
+                            location
+                        }
+                    };
+                    writable_slice(location, 4, &mut threads, &mut heap, &mut data)
+                        .ok_or("Unwritable guest errno.")?
+                        .copy_from_slice(&code.to_le_bytes());
+                    u64::MAX
+                }
+            }
         }};
     }
     let mut opcode_cache = OpcodeCache::new();
@@ -12203,28 +12235,12 @@ fn execute_with_io(
                 | "_rewind"
                 | "_setbuf"
                 | "_perror"
-                | "_opendir"
-                | "_fdopendir"
-                | "_readdir"
-                | "_readdir_r"
-                | "_closedir"
-                | "_rewinddir"
                 | "_chdir"
-                | "_faccessat"
                 | "_readlink"
-                | "_mkdir"
-                | "_mkdirat"
-                | "_mkdtemp"
-                | "_remove"
-                | "_rename"
-                | "_rmdir"
                 | "_symlink"
-                | "_unlink"
                 | "_copyfile"
                 | "_dup"
                 | "_dup2"
-                | "_fsync"
-                | "_ftruncate"
                 | "_ioctl"
                 | "_tcsetattr"
                 | "_getpeername"
@@ -14532,33 +14548,211 @@ fn execute_with_io(
                     }
                 }
                 "_open" | "_openat" => {
-                    let (dir_fd, path_ptr) = if name == "_open" {
-                        (-2_i32, registers[0])
+                    let (dir_fd, path_ptr, flags) = if name == "_open" {
+                        (-2_i32, registers[0], registers[1] as i32)
                     } else {
-                        (registers[0] as i32, registers[1])
+                        (registers[0] as i32, registers[1], registers[2] as i32)
                     };
-                    let path_bytes = guest_string(path_ptr)?;
-                    let path_str = String::from_utf8_lossy(path_bytes);
-                    match vfs.open_at(dir_fd, &path_str, app_bundle_dir.as_deref()) {
-                        Ok(fd) => fd as u64,
-                        Err(err) => {
-                            let errno_addr =
-                                if let Some(&addr) = thread_errno_addrs.get(&current_tid) {
-                                    addr
-                                } else {
-                                    let addr = heap.alloc(16, 16, true)?;
-                                    thread_errno_addrs.insert(current_tid, addr);
-                                    addr
-                                };
-                            if let Some(slot) =
-                                writable_slice(errno_addr, 4, &mut threads, &mut heap, &mut data)
-                            {
-                                slot.copy_from_slice(&err.to_le_bytes());
-                            }
-                            u64::MAX
+                    // The creation mode is variadic, so arm64 Darwin passes it on the stack.
+                    let mode = if flags & O_CREAT != 0 {
+                        guest_bytes_at(sp, readable_regions(&text, &threads, &heap, &data))
+                            .and_then(|bytes| u64_at(bytes, 0).ok())
+                            .unwrap_or(0o644) as u16
+                    } else {
+                        0
+                    };
+                    let path = String::from_utf8_lossy(guest_string(path_ptr)?).into_owned();
+                    vfs.container.clock_ns = guest_time_ns;
+                    posix_result!(
+                        vfs.open_with(dir_fd, &path, flags, mode, app_bundle_dir.as_deref())
+                            .map(|fd| fd as u64)
+                    )
+                }
+                "_mkdir" | "_mkdirat" => {
+                    let (dir_fd, args) = if name == "_mkdir" {
+                        (-2_i32, &registers[..2])
+                    } else {
+                        (registers[0] as i32, &registers[1..3])
+                    };
+                    let (path_ptr, mode) = (args[0], args[1] as u16);
+                    let path = String::from_utf8_lossy(guest_string(path_ptr)?).into_owned();
+                    vfs.container.clock_ns = guest_time_ns;
+                    posix_result!(
+                        vfs.mkdir_at(dir_fd, &path, mode, app_bundle_dir.as_deref())
+                            .map(|()| 0)
+                    )
+                }
+                "_unlink" | "_rmdir" | "_remove" | "_unlinkat" => {
+                    let (dir_fd, path_ptr) = if name == "_unlinkat" {
+                        (registers[0] as i32, registers[1])
+                    } else {
+                        (-2_i32, registers[0])
+                    };
+                    let path = String::from_utf8_lossy(guest_string(path_ptr)?).into_owned();
+                    let root = app_bundle_dir.as_deref();
+                    // AT_REMOVEDIR is 0x80 on Darwin.
+                    let remove_dir = name == "_rmdir" || (name == "_unlinkat" && registers[2] & 0x80 != 0);
+                    vfs.container.clock_ns = guest_time_ns;
+                    let result = match vfs.unlink_at(dir_fd, &path, remove_dir, root) {
+                        Err(EPERM) if name == "_remove" => vfs.unlink_at(dir_fd, &path, true, root),
+                        result => result,
+                    };
+                    posix_result!(result.map(|()| 0))
+                }
+                "_rename" | "_renameat" => {
+                    let (from_fd, from_ptr, to_fd, to_ptr) = if name == "_rename" {
+                        (-2_i32, registers[0], -2_i32, registers[1])
+                    } else {
+                        (registers[0] as i32, registers[1], registers[2] as i32, registers[3])
+                    };
+                    let from = String::from_utf8_lossy(guest_string(from_ptr)?).into_owned();
+                    let to = String::from_utf8_lossy(guest_string(to_ptr)?).into_owned();
+                    vfs.container.clock_ns = guest_time_ns;
+                    posix_result!(
+                        vfs.rename_at(from_fd, &from, to_fd, &to, app_bundle_dir.as_deref())
+                            .map(|()| 0)
+                    )
+                }
+                "_access" | "_faccessat" => {
+                    let (dir_fd, path_ptr, mode) = if name == "_access" {
+                        (-2_i32, registers[0], registers[1] as i32)
+                    } else {
+                        (registers[0] as i32, registers[1], registers[2] as i32)
+                    };
+                    let path = String::from_utf8_lossy(guest_string(path_ptr)?).into_owned();
+                    posix_result!(
+                        vfs.access_at(dir_fd, &path, mode, app_bundle_dir.as_deref())
+                            .map(|()| 0)
+                    )
+                }
+                "_realpath" | "_realpath$DARWIN_EXTSN" => {
+                    let path = String::from_utf8_lossy(guest_string(registers[0])?).into_owned();
+                    let resolved = vfs
+                        .real_path(&path, app_bundle_dir.as_deref())
+                        .and_then(|path| {
+                            // PATH_MAX is 1024 bytes including the terminator.
+                            if path.len() < 1024 { Ok(path) } else { Err(ENAMETOOLONG) }
+                        });
+                    match resolved {
+                        Ok(path) => {
+                            let out = match registers[1] {
+                                0 => heap.alloc(1024, 16, true)?,
+                                out => out,
+                            };
+                            let slot = writable_slice(out, path.len() + 1, &mut threads, &mut heap, &mut data)
+                                .ok_or_else(|| format!("realpath writes outside writable memory at {out:#x}."))?;
+                            slot[..path.len()].copy_from_slice(path.as_bytes());
+                            slot[path.len()] = 0;
+                            out
+                        }
+                        Err(code) => {
+                            posix_result!(Err(code));
+                            0
                         }
                     }
                 }
+                "_mkdtemp" => {
+                    let template_ptr = registers[0];
+                    let template = String::from_utf8_lossy(guest_string(template_ptr)?).into_owned();
+                    vfs.container.clock_ns = guest_time_ns;
+                    match vfs.make_temp_dir(&template, app_bundle_dir.as_deref()) {
+                        Ok(path) if path.len() == template.len() => {
+                            writable_slice(template_ptr, path.len(), &mut threads, &mut heap, &mut data)
+                                .ok_or("mkdtemp template is not writable.")?
+                                .copy_from_slice(path.as_bytes());
+                            template_ptr
+                        }
+                        Ok(_) | Err(_) => {
+                            posix_result!(Err(22));
+                            0
+                        }
+                    }
+                }
+                "_ftruncate" => {
+                    vfs.container.clock_ns = guest_time_ns;
+                    posix_result!(vfs.truncate_fd(registers[0] as i32, registers[1] as i64).map(|()| 0))
+                }
+                "_fsync" => {
+                    let fd = registers[0] as i32;
+                    if vfs.files.contains_key(&fd) {
+                        posix_result!(vfs.sync_fd(fd).map(|()| 0))
+                    } else {
+                        0
+                    }
+                }
+                "_opendir" | "_fdopendir" => {
+                    let opened = if name == "_opendir" {
+                        let path = String::from_utf8_lossy(guest_string(registers[0])?).into_owned();
+                        vfs.open_with(-2, &path, O_DIRECTORY, 0, app_bundle_dir.as_deref())
+                    } else {
+                        Ok(registers[0] as i32)
+                    };
+                    // The guest `DIR *` doubles as the buffer `readdir` returns.
+                    let handle = heap.alloc(DIRENT_BYTES, 16, true)?;
+                    let result = opened.and_then(|fd| {
+                        vfs.open_dir_stream(handle, fd).inspect_err(|_| {
+                            if name == "_opendir" {
+                                vfs.close_fd(fd);
+                            }
+                        })
+                    });
+                    if result.is_err() {
+                        heap.free(handle)?;
+                        posix_result!(result.map(|()| 0));
+                        0
+                    } else {
+                        handle
+                    }
+                }
+                "_readdir" => {
+                    let handle = registers[0];
+                    match vfs.read_dir_stream(handle) {
+                        Ok(Some(dirent)) => {
+                            writable_slice(handle, DIRENT_BYTES, &mut threads, &mut heap, &mut data)
+                                .ok_or("Unwritable guest directory stream.")?
+                                .copy_from_slice(&dirent);
+                            handle
+                        }
+                        Ok(None) => 0,
+                        Err(code) => {
+                            posix_result!(Err(code));
+                            0
+                        }
+                    }
+                }
+                "_readdir_r" => {
+                    let (entry, result_ptr) = (registers[1], registers[2]);
+                    match vfs.read_dir_stream(registers[0]) {
+                        Ok(next) => {
+                            let found = if let Some(dirent) = next {
+                                writable_slice(entry, DIRENT_BYTES, &mut threads, &mut heap, &mut data)
+                                    .ok_or("Unwritable readdir_r entry.")?
+                                    .copy_from_slice(&dirent);
+                                entry
+                            } else {
+                                0
+                            };
+                            writable_slice(result_ptr, 8, &mut threads, &mut heap, &mut data)
+                                .ok_or("Unwritable readdir_r result.")?
+                                .copy_from_slice(&found.to_le_bytes());
+                            0
+                        }
+                        Err(code) => code as u64,
+                    }
+                }
+                "_closedir" => {
+                    let handle = registers[0];
+                    let result = vfs.close_dir_stream(handle);
+                    if result.is_ok() {
+                        heap.free(handle)?;
+                    }
+                    posix_result!(result.map(|()| 0))
+                }
+                "_rewinddir" => {
+                    vfs.rewind_dir_stream(registers[0]);
+                    0
+                }
+                "_dirfd" => posix_result!(vfs.dir_stream_fd(registers[0]).map(|fd| fd as u64).ok_or(22)),
                 "_close" => {
                     vfs.close_fd(registers[0] as i32);
                     0
@@ -14696,9 +14890,32 @@ fn execute_with_io(
                             vfs.pipes[pipe_id].extend(bytes);
                         }
                         count as u64
+                    } else if vfs.files.contains_key(&fd) {
+                        let bytes = guest_bytes_at(
+                            buf_ptr,
+                            readable_regions(&text, &threads, &heap, &data),
+                        )
+                        .and_then(|b| b.get(..count))
+                        .ok_or_else(|| format!("write reads outside mapped memory at {buf_ptr:#x}."))?
+                        .to_vec();
+                        vfs.container.clock_ns = guest_time_ns;
+                        posix_result!(vfs.write_fd(fd, &bytes, None).map(|n| n as u64))
                     } else {
                         u64::MAX
                     }
+                }
+                "_pwrite" => {
+                    let buf_ptr = registers[1];
+                    let count = usize::try_from(registers[2]).unwrap_or(0).min(1_048_576);
+                    let bytes = guest_bytes_at(buf_ptr, readable_regions(&text, &threads, &heap, &data))
+                        .and_then(|b| b.get(..count))
+                        .ok_or_else(|| format!("pwrite reads outside mapped memory at {buf_ptr:#x}."))?
+                        .to_vec();
+                    vfs.container.clock_ns = guest_time_ns;
+                    let offset = usize::try_from(registers[3] as i64).map_err(|_| 22);
+                    posix_result!(offset.and_then(|offset| {
+                        vfs.write_fd(registers[0] as i32, &bytes, Some(offset)).map(|n| n as u64)
+                    }))
                 }
                 "_getaddrinfo" => {
                     let node_ptr = registers[0];
@@ -15478,40 +15695,36 @@ fn execute_with_io(
                         u64::MAX
                     }
                 }
-                "_fstat" => {
-                    let fd = registers[0] as i32;
+                "_fstat" | "_fstat64" => {
                     let stat_ptr = registers[1];
-                    if let Some(file) = vfs.files.get(&fd) {
-                        let mut buf = [0_u8; 144];
-                        GuestVfs::fill_darwin_stat(file, &mut buf);
-                        writable_slice(stat_ptr, 144, &mut threads, &mut heap, &mut data)
+                    let mut buf = [0_u8; STAT_BYTES];
+                    let result = vfs.fstat_fd(registers[0] as i32, &mut buf);
+                    if result.is_ok() {
+                        writable_slice(stat_ptr, STAT_BYTES, &mut threads, &mut heap, &mut data)
                             .ok_or_else(|| {
                                 format!("fstat writes outside writable memory at {stat_ptr:#x}.")
                             })?
                             .copy_from_slice(&buf);
-                        0
-                    } else {
-                        u64::MAX
                     }
+                    posix_result!(result.map(|()| 0))
                 }
-                "_stat" | "_lstat" => {
-                    let path_bytes = guest_string(registers[0])?;
-                    let path_str = String::from_utf8_lossy(path_bytes);
-                    let stat_ptr = registers[1];
-                    match vfs.open_at(-2, &path_str, app_bundle_dir.as_deref()) {
-                        Ok(fd) => {
-                            let file = vfs.files.remove(&fd).unwrap();
-                            let mut buf = [0_u8; 144];
-                            GuestVfs::fill_darwin_stat(&file, &mut buf);
-                            writable_slice(stat_ptr, 144, &mut threads, &mut heap, &mut data)
-                                .ok_or_else(|| {
-                                    format!("stat writes outside writable memory at {stat_ptr:#x}.")
-                                })?
-                                .copy_from_slice(&buf);
-                            0
-                        }
-                        Err(_) => u64::MAX,
+                "_stat" | "_lstat" | "_stat64" | "_lstat64" | "_fstatat" | "_fstatat64" => {
+                    let (dir_fd, path_ptr, stat_ptr) = if name.starts_with("_fstatat") {
+                        (registers[0] as i32, registers[1], registers[2])
+                    } else {
+                        (-2_i32, registers[0], registers[1])
+                    };
+                    let path = String::from_utf8_lossy(guest_string(path_ptr)?).into_owned();
+                    let mut buf = [0_u8; STAT_BYTES];
+                    let result = vfs.stat_at(dir_fd, &path, app_bundle_dir.as_deref(), &mut buf);
+                    if result.is_ok() {
+                        writable_slice(stat_ptr, STAT_BYTES, &mut threads, &mut heap, &mut data)
+                            .ok_or_else(|| {
+                                format!("stat writes outside writable memory at {stat_ptr:#x}.")
+                            })?
+                            .copy_from_slice(&buf);
                     }
+                    posix_result!(result.map(|()| 0))
                 }
                 "_read" | "_pread" => {
                     let fd = registers[0] as i32;
@@ -15520,23 +15733,20 @@ fn execute_with_io(
                         .unwrap_or(0)
                         .min(16 * 1024 * 1024);
                     let explicit_offset = (name == "_pread").then_some(registers[3] as usize);
-                    if let Some(file) = vfs.files.get_mut(&fd) {
-                        let start = explicit_offset.unwrap_or(file.pos);
-                        let avail = file.bytes.len().saturating_sub(start).min(count);
-                        if avail > 0 {
-                            let slice = file.bytes[start..start + avail].to_vec();
-                            writable_slice(buf_ptr, avail, &mut threads, &mut heap, &mut data)
+                    if vfs.files.contains_key(&fd) {
+                        let result = vfs.read_fd(fd, count, explicit_offset);
+                        if let Ok(bytes) = &result
+                            && !bytes.is_empty()
+                        {
+                            writable_slice(buf_ptr, bytes.len(), &mut threads, &mut heap, &mut data)
                                 .ok_or_else(|| {
                                     format!(
                                         "{name} writes outside writable memory at {buf_ptr:#x}."
                                     )
                                 })?
-                                .copy_from_slice(&slice);
-                            if explicit_offset.is_none() {
-                                file.pos += avail;
-                            }
+                                .copy_from_slice(bytes);
                         }
-                        avail as u64
+                        posix_result!(result.map(|bytes| bytes.len() as u64))
                     } else if explicit_offset.is_none()
                         && let Some(GuestFdKind::PipeRead(pipe_id)) = vfs.extra_fds.get(&fd)
                     {
@@ -15552,27 +15762,14 @@ fn execute_with_io(
                         }
                         avail as u64
                     } else {
-                        u64::MAX
+                        posix_result!(Err(EBADF))
                     }
                 }
-                "_lseek" => {
-                    let fd = registers[0] as i32;
-                    let offset = registers[1] as i64;
-                    let whence = registers[2] as i32;
-                    if let Some(file) = vfs.files.get_mut(&fd) {
-                        let base = match whence {
-                            0 => 0_i64,
-                            1 => file.pos as i64,
-                            2 => file.bytes.len() as i64,
-                            _ => return Ok(u64::MAX),
-                        };
-                        let next = (base + offset).max(0) as usize;
-                        file.pos = next;
-                        next as u64
-                    } else {
-                        u64::MAX
-                    }
-                }
+                "_lseek" => posix_result!(vfs.seek_fd(
+                    registers[0] as i32,
+                    registers[1] as i64,
+                    registers[2] as i32
+                )),
                 "_fcntl" => 0,
                 "_mmap" => {
                     let hint = registers[0];
@@ -15635,13 +15832,13 @@ fn execute_with_io(
                     let mut bytes = vec![0_u8; aligned_len];
                     let is_anon = (flags & 0x1000) != 0 || fd < 0;
                     if !is_anon {
-                        let Some(file) = vfs.files.get(&fd) else {
+                        let Some(contents) = vfs.fd_contents(fd) else {
                             return Err(format!("Guest mmap of unknown fd {fd}."));
                         };
-                        if file_offset < file.bytes.len() {
-                            let avail = (file.bytes.len() - file_offset).min(len);
+                        if file_offset < contents.len() {
+                            let avail = (contents.len() - file_offset).min(len);
                             bytes[..avail]
-                                .copy_from_slice(&file.bytes[file_offset..file_offset + avail]);
+                                .copy_from_slice(&contents[file_offset..file_offset + avail]);
                         }
                     }
                     total_mmap_bytes += aligned_len;
@@ -15784,10 +15981,10 @@ fn execute_with_io(
                 },
                 "_getenv" => {
                     // Guest environment is explicit and never reads host variables.
-                    if guest_string(registers[0])? == b"HOME" {
-                        GUEST_HOME
-                    } else {
-                        0
+                    match guest_string(registers[0])? {
+                        b"HOME" => GUEST_HOME,
+                        b"TMPDIR" => GUEST_TMPDIR,
+                        _ => 0,
                     }
                 }
                 name if simulator_darwin::call_math_import(name, &mut vectors) => 0,
@@ -20977,6 +21174,66 @@ mod tests {
             pointer_imports: BTreeMap::new(),
         };
         let expected = "/home/ycode/Documents".len() as u64;
+        assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), expected);
+    }
+
+    fn guest_program<'a>(code: &'a [u8], imports: BTreeMap<u64, &'a str>) -> Executable<'a> {
+        Executable {
+            text: code,
+            text_base: 0,
+            entry: 0,
+            imports,
+            data: Vec::new(),
+            exports: &[],
+            rebases: Vec::new(),
+            rpaths: Vec::new(),
+            dependencies: Vec::new(),
+            binding_ordinals: BTreeMap::new(),
+            flutter_hooks: FlutterHooks::default(),
+            pointer_imports: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn guest_mkdir_of_an_existing_container_directory_sets_eexist() {
+        let mut code: Vec<_> = [
+            0xa9bf_7be0_u32, // 0x00: stp x0, x30, [sp, #-16]!
+            0x1000_0120,     // 0x04: adr x0, "/home/ycode/Documents" (0x28)
+            0xd280_3da1,     // 0x08: mov x1, #0o755
+            0x9400_0005,     // 0x0c: bl _mkdir (0x20)
+            0x9400_0005,     // 0x10: bl ___error (0x24)
+            0xb940_0000,     // 0x14: ldr w0, [x0]
+            0xa8c1_7be1,     // 0x18: ldp x1, x30, [sp], #16
+            0xd65f_03c0,     // 0x1c: ret
+            0xd503_201f,     // 0x20: stub (_mkdir)
+            0xd503_201f,     // 0x24: stub (___error)
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        code.extend_from_slice(b"/home/ycode/Documents\0");
+        let image = guest_program(&code, BTreeMap::from([(0x20, "_mkdir"), (0x24, "___error")]));
+        assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 17);
+    }
+
+    #[test]
+    fn guest_tmpdir_points_into_the_app_container() {
+        let mut code: Vec<_> = [
+            0xa9bf_7be0_u32, // 0x00: stp x0, x30, [sp, #-16]!
+            0x1000_00e0,     // 0x04: adr x0, "TMPDIR" (0x20)
+            0x9400_0004,     // 0x08: bl _getenv (0x18)
+            0x9400_0004,     // 0x0c: bl _strlen (0x1c)
+            0xa8c1_7be1,     // 0x10: ldp x1, x30, [sp], #16
+            0xd65f_03c0,     // 0x14: ret
+            0xd503_201f,     // 0x18: stub (_getenv)
+            0xd503_201f,     // 0x1c: stub (_strlen)
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        code.extend_from_slice(b"TMPDIR\0");
+        let image = guest_program(&code, BTreeMap::from([(0x18, "_getenv"), (0x1c, "_strlen")]));
+        let expected = "/home/ycode/tmp/".len() as u64;
         assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), expected);
     }
 
