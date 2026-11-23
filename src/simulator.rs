@@ -19631,6 +19631,7 @@ fn extend_register(value: u64, option: u32) -> u64 {
     }
 }
 
+#[inline(always)]
 fn load_word(bytes: &[u8], offset: usize, width: usize) -> Result<u64, String> {
     match width {
         1 => Ok(u64::from(

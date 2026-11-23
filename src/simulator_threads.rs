@@ -16,6 +16,7 @@ pub struct Flags {
 }
 
 impl Flags {
+    #[inline]
     pub fn arithmetic(&mut self, left: u64, right: u64, subtract: bool, wide: bool) -> u64 {
         let mask = if wide { u64::MAX } else { u64::from(u32::MAX) };
         let sign = (mask >> 1) + 1;
@@ -41,6 +42,7 @@ impl Flags {
         result
     }
 
+    #[inline]
     pub fn matches(&self, condition: u32) -> bool {
         let satisfied = match condition >> 1 {
             0 => self.zero,
