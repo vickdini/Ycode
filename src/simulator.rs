@@ -14,6 +14,7 @@ use crate::{
         DIRENT_BYTES, EBADF, ENAMETOOLONG, EPERM, O_CREAT, O_DIRECTORY, STAT_BYTES,
     },
     simulator_exports, simulator_json, simulator_nib, simulator_rebase, simulator_strings,
+    simulator_urls::{self, UrlSchemes},
     simulator_swift::{SWIFT_CONTINUATION_RETURN, SWIFT_DATA_BASE, SwiftCall, SwiftHost, SwiftState},
     simulator_threads::{
         Flags, GuestThread, MAX_GUEST_THREADS, QsortFrame, RunLoopRecord, SyncState,
@@ -1506,6 +1507,11 @@ impl SwiftHost for SwiftGuest<'_, '_> {
             .alloc(SyntheticObjectKind::NumberInt(value), false)
     }
 
+    fn make_nsnumber_bool(&mut self, value: bool) -> Result<u64, String> {
+        self.foundation
+            .alloc(SyntheticObjectKind::NumberBool(value), false)
+    }
+
     fn make_swift_value(&mut self, metadata: u64, storage: u64) -> Result<u64, String> {
         self.foundation
             .alloc(SyntheticObjectKind::SwiftValue { metadata, storage }, false)
@@ -1514,6 +1520,27 @@ impl SwiftHost for SwiftGuest<'_, '_> {
     fn nsnull(&mut self) -> Result<u64, String> {
         self.foundation
             .singleton(|s| &mut s.null, SyntheticObjectKind::Null)
+    }
+
+    fn make_nsdictionary(&mut self, pairs: &[(u64, u64)]) -> Result<u64, String> {
+        let mut entries = BTreeMap::new();
+        for &(key, value) in pairs {
+            let key = dict_key_bytes(
+                key,
+                self.object_strings,
+                self.pointer_imports,
+                self.foundation,
+                |address| {
+                    guest_bytes_at(
+                        address,
+                        readable_regions(self.text, self.threads, self.heap, self.data),
+                    )
+                },
+            );
+            entries.insert(key, value);
+        }
+        self.foundation
+            .alloc(SyntheticObjectKind::MutableDictionary { entries }, false)
     }
 
     fn make_nsarray(&mut self, items: &[u64]) -> Result<u64, String> {
@@ -1543,6 +1570,15 @@ impl SwiftHost for SwiftGuest<'_, '_> {
             SyntheticObjectKind::NumberFloat(value) => Ok(value as i64),
             _ => Err(format!("Foundation object {object:#x} is not an NSNumber.")),
         }
+    }
+
+    fn make_nsurl(&mut self, text: &[u8]) -> Result<u64, String> {
+        self.foundation.alloc(
+            SyntheticObjectKind::Url {
+                path: text.to_vec(),
+            },
+            false,
+        )
     }
 
     fn nsurl_string(&self, object: u64) -> Result<Vec<u8>, String> {
@@ -1585,10 +1621,15 @@ impl SwiftHost for SwiftGuest<'_, '_> {
     }
 
     fn object_class(&self, object: u64) -> Result<u64, String> {
-        match self.foundation.objects.get(&object) {
-            Some(object) => Ok(object.kind.class().address(GUEST_SYNTHETIC_CLASS_BASE)),
-            None => self.read_u64(object),
+        if let Some(object) = self.foundation.objects.get(&object) {
+            return Ok(object.kind.class().address(GUEST_SYNTHETIC_CLASS_BASE));
         }
+        // Host strings and constant CFStrings have no guest class object.
+        if self.object_strings.contains_key(&object) || is_cfstring(object, self.pointer_imports)
+        {
+            return Ok(SyntheticClass::NsString.address(GUEST_SYNTHETIC_CLASS_BASE));
+        }
+        self.read_u64(object)
     }
 
     fn class_superclass(&self, class: u64) -> Result<u64, String> {
@@ -1630,6 +1671,112 @@ impl SwiftHost for SwiftGuest<'_, '_> {
                     .filter(|synthetic| synthetic_class_name(*synthetic).as_bytes() == name)
                     .map(|synthetic| synthetic.address(GUEST_SYNTHETIC_CLASS_BASE))
             })
+    }
+}
+
+/// What follows presenting or dismissing a view controller.
+#[derive(Debug, PartialEq)]
+enum ControllerCallback {
+    None,
+    /// Invoke a completion block that takes no arguments.
+    Block(u64),
+    /// Tell an `SFSafariViewController`'s delegate that the page loaded.
+    LoadCompleted { delegate: u64, controller: u64 },
+}
+
+/// Presents `controller` or dismisses the presented controller. Ycode shows no
+/// other screens, so presentation finishes at once. Presenting an
+/// `SFSafariViewController` reports its URL; its delegate then hears that the
+/// initial load succeeded, in place of the presentation completion block.
+fn present_or_dismiss(
+    foundation: &FoundationState,
+    controller: u64,
+    presented: bool,
+    completion: u64,
+) -> ControllerCallback {
+    if presented
+        && let Some(SyntheticObjectKind::SafariViewController { url, delegate }) =
+            foundation.objects.get(&controller).map(|object| &object.kind)
+    {
+        simulator_urls::show_in_app(url);
+        if *delegate != 0 {
+            return ControllerCallback::LoadCompleted {
+                delegate: *delegate,
+                controller,
+            };
+        }
+    }
+    if completion == 0 {
+        ControllerCallback::None
+    } else {
+        ControllerCallback::Block(completion)
+    }
+}
+
+/// The text of a synthetic `NSURL`, or `None` for anything else.
+fn foundation_url_text(foundation: &FoundationState, url: u64) -> Option<Vec<u8>> {
+    match foundation.objects.get(&url).map(|object| &object.kind) {
+        Some(SyntheticObjectKind::Url { path }) => Some(path.clone()),
+        _ => None,
+    }
+}
+
+/// Whether `openURL:options:completionHandler:` options set
+/// `UIApplicationOpenURLOptionUniversalLinksOnly` to true.
+fn open_options_universal_links_only(foundation: &FoundationState, options: u64) -> bool {
+    let value = match foundation.objects.get(&options).map(|object| &object.kind) {
+        Some(SyntheticObjectKind::MutableDictionary { entries }) => entries
+            .get(b"UIApplicationOpenURLOptionUniversalLinksOnly".as_slice())
+            .copied(),
+        _ => None,
+    };
+    matches!(
+        value.and_then(|value| foundation.objects.get(&value)).map(|object| &object.kind),
+        Some(SyntheticObjectKind::NumberBool(true) | SyntheticObjectKind::NumberInt(1..))
+    )
+}
+
+/// Decodes the bytes of a CFString external representation to UTF-8, as
+/// `CFStringCreateFromExternalRepresentation` does. Returns `None` for invalid
+/// input or an unsupported encoding, which CF reports as a NULL string.
+fn external_string_utf8(bytes: &[u8], encoding: u32) -> Option<Vec<u8>> {
+    const UTF8: u32 = 0x0800_0100;
+    const ASCII: u32 = 0x0600;
+    const UTF16: u32 = 0x0100;
+    const UTF16_BE: u32 = 0x1000_0100;
+    const UTF16_LE: u32 = 0x1400_0100;
+    match encoding {
+        UTF8 => {
+            let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+            std::str::from_utf8(bytes).ok().map(|text| text.as_bytes().to_vec())
+        }
+        ASCII => bytes.is_ascii().then(|| bytes.to_vec()),
+        UTF16 | UTF16_BE | UTF16_LE => {
+            if !bytes.len().is_multiple_of(2) {
+                return None;
+            }
+            // Plain UTF-16 is big-endian unless a byte order mark says otherwise.
+            let (little, body) = match (encoding, bytes) {
+                (UTF16, [0xff, 0xfe, rest @ ..]) => (true, rest),
+                (UTF16, [0xfe, 0xff, rest @ ..]) => (false, rest),
+                (UTF16_LE, _) => (true, bytes),
+                _ => (false, bytes),
+            };
+            let units: Vec<u16> = body
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| {
+                    if little {
+                        u16::from_le_bytes(pair)
+                    } else {
+                        u16::from_be_bytes(pair)
+                    }
+                })
+                .collect();
+            String::from_utf16(&units).ok().map(String::into_bytes)
+        }
+        _ => None,
     }
 }
 
@@ -1687,6 +1834,7 @@ fn synthetic_class_name(class: SyntheticClass) -> &'static str {
         SyntheticClass::NsTimer => "NSTimer",
         SyntheticClass::NsMutableString => "NSMutableString",
         SyntheticClass::SwiftValue => "__SwiftValue",
+        SyntheticClass::SfSafariViewController => "SFSafariViewController",
     }
 }
 
@@ -3275,6 +3423,7 @@ fn execute_with_io(
         .map(|dir| dir.join("Info.plist"))
         .and_then(|path| plist::Value::from_file(path).ok())
         .and_then(plist::Value::into_dictionary);
+    let url_schemes = UrlSchemes::from_info_plist(info_plist.as_ref());
     let mut binding_libraries = BTreeMap::<u64, PathBuf>::new();
     let mut flutter_hooks = image.flutter_hooks;
     let mut flutter_captures: BTreeMap<usize, FlutterFrameCapture> = BTreeMap::new();
@@ -3373,6 +3522,19 @@ fn execute_with_io(
     });
     for (address, name) in swift.stubs() {
         imports.insert(address, name.to_owned());
+    }
+    // Guest loads resolve pointer imports by name, but the host Swift runtime reads
+    // some slots directly, such as indirect context descriptor references in mangled
+    // type names. Store the Swift data symbol addresses in their slots for those reads.
+    for (&slot, name) in &pointer_imports {
+        if let Some(value) = swift.data_symbol(name)
+            && let Some(segment) = data.iter_mut().find(|segment| {
+                slot >= segment.address && slot + 8 <= segment.address + segment.bytes.len() as u64
+            })
+        {
+            let offset = (slot - segment.address) as usize;
+            segment.bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        }
     }
     let (mut import_bloom, mut pointer_import_bloom) =
         PageBloom::rebuild_imports(&imports, &pointer_imports);
@@ -6245,6 +6407,13 @@ fn execute_with_io(
                                 SyntheticObjectKind::MutableSet { items: Vec::new() },
                                 false,
                             )?,
+                            SyntheticClass::SfSafariViewController => foundation.alloc(
+                                SyntheticObjectKind::SafariViewController {
+                                    url: Vec::new(),
+                                    delegate: 0,
+                                },
+                                false,
+                            )?,
                             SyntheticClass::NsObject => {
                                 foundation.alloc(SyntheticObjectKind::PlainObject, false)?
                             }
@@ -8045,6 +8214,124 @@ fn execute_with_io(
                                         SyntheticObjectKind::Window,
                                     )?,
                                 (SyntheticObjectKind::Application, b"delegate") => app_delegate,
+                                (
+                                    SyntheticObjectKind::SafariViewController { .. },
+                                    b"initWithURL:"
+                                    | b"initWithURL:configuration:"
+                                    | b"initWithURL:entersReaderIfAvailable:",
+                                ) => {
+                                    let text = foundation_url_text(&foundation, registers[2])
+                                        .ok_or("SFSafariViewController requires an NSURL.")?;
+                                    if let Some(SyntheticObjectKind::SafariViewController {
+                                        url,
+                                        ..
+                                    }) = foundation
+                                        .objects
+                                        .get_mut(&receiver)
+                                        .map(|object| &mut object.kind)
+                                    {
+                                        *url = text;
+                                    }
+                                    receiver
+                                }
+                                (
+                                    SyntheticObjectKind::SafariViewController { .. },
+                                    b"setDelegate:",
+                                ) => {
+                                    if let Some(SyntheticObjectKind::SafariViewController {
+                                        delegate,
+                                        ..
+                                    }) = foundation
+                                        .objects
+                                        .get_mut(&receiver)
+                                        .map(|object| &mut object.kind)
+                                    {
+                                        *delegate = registers[2];
+                                    }
+                                    0
+                                }
+                                (
+                                    SyntheticObjectKind::SafariViewController { delegate, .. },
+                                    b"delegate",
+                                ) => delegate,
+                                (
+                                    SyntheticObjectKind::SafariViewController { .. }
+                                    | SyntheticObjectKind::ViewController { .. },
+                                    b"presentViewController:animated:completion:"
+                                    | b"dismissViewControllerAnimated:completion:",
+                                ) => {
+                                    let presented = selector.starts_with(b"present");
+                                    let (target, argument) = if presented {
+                                        (registers[2], registers[4])
+                                    } else {
+                                        (receiver, registers[3])
+                                    };
+                                    match present_or_dismiss(&foundation, target, presented, argument) {
+                                        ControllerCallback::None => 0,
+                                        ControllerCallback::Block(block) => {
+                                            let invoke = guest_bytes_at(
+                                                block,
+                                                readable_regions(&text, &threads, &heap, &data),
+                                            )
+                                            .ok_or_else(|| "Unmapped presentation completion block.".to_owned())
+                                            .and_then(|bytes| u64_at(bytes, 16))?;
+                                            registers[0] = block;
+                                            pc = invoke;
+                                            continue;
+                                        }
+                                        ControllerCallback::LoadCompleted { delegate, controller } => {
+                                            let selector = intern_nsstring(
+                                                b"safariViewController:didCompleteInitialLoad:",
+                                                &mut object_strings,
+                                                &mut data,
+                                            )? + simulator_strings::UTF8_BIAS;
+                                            registers[0] = delegate;
+                                            registers[1] = selector;
+                                            registers[2] = controller;
+                                            registers[3] = 1;
+                                            pc = imports
+                                                .iter()
+                                                .find_map(|(&address, name)| (name == "_objc_msgSend").then_some(address))
+                                                .ok_or("SFSafariViewController needs objc_msgSend.")?;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                (SyntheticObjectKind::Application, b"canOpenURL:") => {
+                                    let url = foundation_url_text(&foundation, registers[2]);
+                                    u64::from(url.is_some_and(|url| url_schemes.can_open(&url)))
+                                }
+                                (
+                                    SyntheticObjectKind::Application,
+                                    b"openURL:" | b"openURL:options:completionHandler:",
+                                ) => {
+                                    let universal_links_only = selector != b"openURL:"
+                                        && open_options_universal_links_only(
+                                            &foundation,
+                                            registers[3],
+                                        );
+                                    let opened = foundation_url_text(&foundation, registers[2])
+                                        .is_some_and(|url| {
+                                            url_schemes.open(&url, universal_links_only)
+                                        });
+                                    let completion = registers[4];
+                                    if selector == b"openURL:" || completion == 0 {
+                                        u64::from(opened)
+                                    } else {
+                                        // Call the completion block in place of returning,
+                                        // so it runs before openURL returns to the caller.
+                                        let invoke = guest_bytes_at(
+                                            completion,
+                                            readable_regions(&text, &threads, &heap, &data),
+                                        )
+                                        .ok_or_else(|| "Unmapped openURL completion block.".to_owned())
+                                        .and_then(|bytes| u64_at(bytes, 16))?;
+                                        registers[0] = completion;
+                                        registers[1] = u64::from(opened);
+                                        pc = invoke;
+                                        continue;
+                                    }
+                                }
                                 (
                                     SyntheticObjectKind::Application,
                                     b"setStatusBarStyle:"
@@ -10544,6 +10831,45 @@ fn execute_with_io(
                                     1
                                 }
                                 b"isFirstResponder" => u64::from(first_responder == Some(receiver)),
+                                b"presentViewController:animated:completion:"
+                                | b"dismissViewControllerAnimated:completion:" => {
+                                    let presented = selector.starts_with(b"present");
+                                    let (target, argument) = if presented {
+                                        (registers[2], registers[4])
+                                    } else {
+                                        (receiver, registers[3])
+                                    };
+                                    match present_or_dismiss(&foundation, target, presented, argument) {
+                                        ControllerCallback::None => 0,
+                                        ControllerCallback::Block(block) => {
+                                            let invoke = guest_bytes_at(
+                                                block,
+                                                readable_regions(&text, &threads, &heap, &data),
+                                            )
+                                            .ok_or_else(|| "Unmapped presentation completion block.".to_owned())
+                                            .and_then(|bytes| u64_at(bytes, 16))?;
+                                            registers[0] = block;
+                                            pc = invoke;
+                                            continue;
+                                        }
+                                        ControllerCallback::LoadCompleted { delegate, controller } => {
+                                            let selector = intern_nsstring(
+                                                b"safariViewController:didCompleteInitialLoad:",
+                                                &mut object_strings,
+                                                &mut data,
+                                            )? + simulator_strings::UTF8_BIAS;
+                                            registers[0] = delegate;
+                                            registers[1] = selector;
+                                            registers[2] = controller;
+                                            registers[3] = 1;
+                                            pc = imports
+                                                .iter()
+                                                .find_map(|(&address, name)| (name == "_objc_msgSend").then_some(address))
+                                                .ok_or("SFSafariViewController needs objc_msgSend.")?;
+                                            continue;
+                                        }
+                                    }
+                                }
                                 b"copy"
                                 | b"copyWithZone:"
                                 | b"mutableCopy"
@@ -12100,8 +12426,31 @@ fn execute_with_io(
                         false,
                     )?
                 }
-                "_CFPropertyListCreateWithData"
-                | "_CFStringCreateFromExternalRepresentation" => 0,
+                "_CFStringCreateFromExternalRepresentation" => {
+                    // CFStringCreateFromExternalRepresentation(alloc, data, encoding). The
+                    // Flutter standard codec decodes UTF-8 strings this way.
+                    let bytes = match foundation.objects.get(&registers[1]).map(|o| &o.kind) {
+                        Some(SyntheticObjectKind::Data { address, length }) => {
+                            if *length == 0 {
+                                Vec::new()
+                            } else {
+                                guest_bytes_at(
+                                    *address,
+                                    readable_regions(&text, &threads, &heap, &data),
+                                )
+                                .and_then(|bytes| bytes.get(..*length))
+                                .ok_or("Unmapped CFString external representation.")?
+                                .to_vec()
+                            }
+                        }
+                        _ => return Err("CFString external representation is not CFData.".into()),
+                    };
+                    match external_string_utf8(&bytes, registers[2] as u32) {
+                        Some(utf8) => intern_nsstring(&utf8, &mut object_strings, &mut data)?,
+                        None => 0,
+                    }
+                }
+                "_CFPropertyListCreateWithData" => 0,
                 "_CFDictionaryApplyFunction" => 0,
                 "_modff" => {
                     let s0 = f32::from_le_bytes(vectors[0][..4].try_into().unwrap());
@@ -21351,5 +21700,213 @@ mod tests {
         assert!(!guest.foundation.objects.contains_key(&url));
         // Interned strings are not Foundation objects and are left alone.
         guest.foundation_release(string).unwrap();
+    }
+
+    #[test]
+    fn cfstring_external_representations_decode_to_utf8() {
+        const UTF8: u32 = 0x0800_0100;
+        assert_eq!(
+            external_string_utf8("né".as_bytes(), UTF8).unwrap(),
+            "né".as_bytes()
+        );
+        assert_eq!(external_string_utf8(b"\xef\xbb\xbfhi", UTF8).unwrap(), b"hi");
+        assert_eq!(external_string_utf8(b"\xff", UTF8), None);
+        assert_eq!(external_string_utf8(b"abc", 0x0600).unwrap(), b"abc");
+        assert_eq!(external_string_utf8(b"\x80", 0x0600), None);
+        // UTF-16 is big-endian unless a byte order mark or the encoding says otherwise.
+        assert_eq!(external_string_utf8(b"\x00h\x00i", 0x0100).unwrap(), b"hi");
+        assert_eq!(external_string_utf8(b"\xff\xfeh\x00", 0x0100).unwrap(), b"h");
+        assert_eq!(external_string_utf8(b"h\x00", 0x1400_0100).unwrap(), b"h");
+        assert_eq!(external_string_utf8(b"h", 0x0100), None);
+        assert_eq!(external_string_utf8(b"h", 0x0500_0100), None);
+    }
+
+    #[test]
+    fn swift_guest_makes_urls_dictionaries_and_booleans() {
+        let mut threads = Vec::new();
+        let mut heap = GuestHeap::new(GUEST_HEAP_BASE, 1 << 20);
+        let mut data = Vec::new();
+        let mut object_strings = BTreeMap::new();
+        let pointer_imports = BTreeMap::new();
+        let classes = BTreeMap::new();
+        let mut foundation = FoundationState::new(GUEST_SYNTHETIC_OBJECT_BASE);
+        let mut guest = SwiftGuest {
+            text: &[],
+            threads: &mut threads,
+            heap: &mut heap,
+            data: &mut data,
+            object_strings: &mut object_strings,
+            pointer_imports: &pointer_imports,
+            classes: &classes,
+            foundation: &mut foundation,
+        };
+        let url = guest.make_nsurl(b"tel:+15555550123").unwrap();
+        assert_eq!(guest.nsurl_string(url).unwrap(), b"tel:+15555550123");
+        let yes = guest.make_nsnumber_bool(true).unwrap();
+        assert!(matches!(
+            guest.foundation_kind(yes).unwrap(),
+            SyntheticObjectKind::NumberBool(true)
+        ));
+        assert_eq!(guest.nsnumber_int(yes).unwrap(), 1);
+        // Host strings have no isa; they report the NSString class.
+        let key = guest
+            .make_nsstring(b"UIApplicationOpenURLOptionUniversalLinksOnly")
+            .unwrap();
+        assert_eq!(
+            guest.object_class(key).unwrap(),
+            SyntheticClass::NsString.address(GUEST_SYNTHETIC_CLASS_BASE)
+        );
+        let options = guest.make_nsdictionary(&[(key, yes)]).unwrap();
+        let SyntheticObjectKind::MutableDictionary { entries } =
+            guest.foundation_kind(options).unwrap()
+        else {
+            panic!("expected a dictionary");
+        };
+        assert_eq!(
+            entries.get(b"UIApplicationOpenURLOptionUniversalLinksOnly".as_slice()),
+            Some(&yes)
+        );
+        assert!(open_options_universal_links_only(guest.foundation, options));
+        let no = guest.make_nsnumber_bool(false).unwrap();
+        let options = guest.make_nsdictionary(&[(key, no)]).unwrap();
+        assert!(!open_options_universal_links_only(guest.foundation, options));
+        assert!(!open_options_universal_links_only(guest.foundation, 0));
+        assert_eq!(
+            foundation_url_text(guest.foundation, url).as_deref(),
+            Some(b"tel:+15555550123".as_slice())
+        );
+        assert_eq!(foundation_url_text(guest.foundation, options), None);
+    }
+
+    #[test]
+    fn presenting_a_safari_view_controller_reports_its_url_and_loads() {
+        let mut foundation = FoundationState::new(GUEST_SYNTHETIC_OBJECT_BASE);
+        let safari = foundation
+            .alloc(
+                SyntheticObjectKind::SafariViewController {
+                    url: b"https://example.com/in-app".to_vec(),
+                    delegate: 0x1234,
+                },
+                false,
+            )
+            .unwrap();
+        let plain = foundation
+            .alloc(SyntheticObjectKind::ViewController { view: 0 }, false)
+            .unwrap();
+        assert_eq!(
+            present_or_dismiss(&foundation, safari, true, 0x99),
+            ControllerCallback::LoadCompleted {
+                delegate: 0x1234,
+                controller: safari
+            }
+        );
+        assert_eq!(simulator_urls::take_opened(), ["https://example.com/in-app"]);
+        // Dismissing, or presenting anything else, only runs the completion block.
+        assert_eq!(
+            present_or_dismiss(&foundation, safari, false, 0x99),
+            ControllerCallback::Block(0x99)
+        );
+        assert_eq!(
+            present_or_dismiss(&foundation, plain, true, 0),
+            ControllerCallback::None
+        );
+        assert_eq!(
+            SyntheticClass::from_symbol("_OBJC_CLASS_$_SFSafariViewController")
+                .and_then(SyntheticClass::superclass),
+            Some(SyntheticClass::UiViewController)
+        );
+    }
+
+    /// Encodes `adr`, `ldr` (literal), and `bl` relative to `at`.
+    fn adr(at: usize, target: usize, register: u32) -> u32 {
+        let offset = (target as i64 - at as i64) as u32;
+        0x1000_0000 | ((offset & 3) << 29) | (((offset >> 2) & 0x7_ffff) << 5) | register
+    }
+
+    fn ldr_literal(at: usize, target: usize, register: u32) -> u32 {
+        0x5800_0000 | ((((target - at) / 4) as u32 & 0x7_ffff) << 5) | register
+    }
+
+    fn bl(at: usize, target: usize) -> u32 {
+        0x9400_0000 | (((target as i64 - at as i64) / 4) as u32 & 0x03ff_ffff)
+    }
+
+    /// Runs `[[UIApplication sharedApplication] openURL:[NSURL URLWithString:url]
+    /// options:@{} completionHandler:^(BOOL ok) { return ok + 40; }]` and returns the
+    /// block's result, which openURL passes back to its caller.
+    fn open_url_in_guest(url: &str) -> u64 {
+        const MSG_SEND: usize = 0x60;
+        const CLASSES: usize = 0x68;
+        const BLOCK: usize = 0x80;
+        const STRINGS: usize = 0xa0;
+        let strings = [
+            "sharedApplication",
+            "stringWithUTF8String:",
+            url,
+            "URLWithString:",
+            "openURL:options:completionHandler:",
+        ];
+        let mut offsets = Vec::new();
+        let mut text = Vec::new();
+        for string in strings {
+            offsets.push(STRINGS + text.len());
+            text.extend_from_slice(string.as_bytes());
+            text.push(0);
+        }
+        let words = [
+            0xa9be_7bfd,                             // 0x00: stp x29, x30, [sp, #-32]!
+            0xa901_53f3,                             // 0x04: stp x19, x20, [sp, #16]
+            ldr_literal(0x08, CLASSES, 0),           // 0x08: UIApplication
+            adr(0x0c, offsets[0], 1),                // 0x0c: sharedApplication
+            bl(0x10, MSG_SEND),                      // 0x10
+            0xaa00_03f3,                             // 0x14: mov x19, x0
+            ldr_literal(0x18, CLASSES + 8, 0),       // 0x18: NSString
+            adr(0x1c, offsets[1], 1),                // 0x1c: stringWithUTF8String:
+            adr(0x20, offsets[2], 2),                // 0x20: the URL text
+            bl(0x24, MSG_SEND),                      // 0x24
+            0xaa00_03e2,                             // 0x28: mov x2, x0
+            ldr_literal(0x2c, CLASSES + 16, 0),      // 0x2c: NSURL
+            adr(0x30, offsets[3], 1),                // 0x30: URLWithString:
+            bl(0x34, MSG_SEND),                      // 0x34
+            0xaa00_03e2,                             // 0x38: mov x2, x0
+            0xaa13_03e0,                             // 0x3c: mov x0, x19
+            adr(0x40, offsets[4], 1),                // 0x40: openURL:options:completionHandler:
+            0xd280_0003,                             // 0x44: mov x3, #0 (no options)
+            adr(0x48, BLOCK, 4),                     // 0x48: the completion block
+            bl(0x4c, MSG_SEND),                      // 0x4c
+            0xa941_53f3,                             // 0x50: ldp x19, x20, [sp, #16]
+            0xa8c2_7bfd,                             // 0x54: ldp x29, x30, [sp], #32
+            0xd65f_03c0,                             // 0x58: ret
+            0xd503_201f,                             // 0x5c: nop
+            0xd503_201f,                             // 0x60: stub (_objc_msgSend)
+            0xd503_201f,                             // 0x64: nop
+        ];
+        let mut code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        // Class objects at 0x68.
+        for class in [
+            SyntheticClass::UiApplication,
+            SyntheticClass::NsString,
+            SyntheticClass::NsUrl,
+        ] {
+            code.extend_from_slice(&class.address(GUEST_SYNTHETIC_CLASS_BASE).to_le_bytes());
+        }
+        // Block literal at 0x80: isa, flags and reserved, then the invoke function at
+        // 0x98, whose code takes the place of the unused descriptor.
+        code.extend_from_slice(&0_u64.to_le_bytes());
+        code.extend_from_slice(&0_u64.to_le_bytes());
+        code.extend_from_slice(&0x98_u64.to_le_bytes());
+        code.extend_from_slice(&0x9100_a020_u32.to_le_bytes()); // 0x98: add x0, x1, #40
+        code.extend_from_slice(&0xd65f_03c0_u32.to_le_bytes()); // 0x9c: ret
+        assert_eq!(code.len(), STRINGS);
+        code.extend_from_slice(&text);
+        let image = guest_program(&code, BTreeMap::from([(MSG_SEND as u64, "_objc_msgSend")]));
+        execute_entry(&image, [0, 0], call_import).unwrap()
+    }
+
+    #[test]
+    fn guest_open_url_reports_the_result_to_its_completion_block() {
+        assert_eq!(open_url_in_guest("https://example.com/ycode"), 41);
+        assert_eq!(open_url_in_guest("ycode-unregistered://probe"), 40);
+        assert_eq!(simulator_urls::take_opened(), ["https://example.com/ycode"]);
     }
 }

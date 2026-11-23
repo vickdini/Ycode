@@ -16,6 +16,7 @@ mod simulator_rebase;
 mod simulator_strings;
 mod simulator_swift;
 mod simulator_threads;
+mod simulator_urls;
 
 use std::{
     env,
