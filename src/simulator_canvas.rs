@@ -623,9 +623,17 @@ pub struct SoftwareCanvas {
 }
 
 impl SoftwareCanvas {
+    pub fn bounded_size(width: u32, height: u32) -> (u32, u32) {
+        let (max_width, max_height) = if width > height {
+            (4096, 2048)
+        } else {
+            (2048, 4096)
+        };
+        (width.clamp(1, max_width), height.clamp(1, max_height))
+    }
+
     pub fn new(width: u32, height: u32) -> Self {
-        let w = width.clamp(1, 2048);
-        let h = height.clamp(1, 4096);
+        let (w, h) = Self::bounded_size(width, height);
         let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
         // Initialize opaque white canvas (matches iOS window background if transparent).
         for px in pixels.as_chunks_mut::<4>().0 {

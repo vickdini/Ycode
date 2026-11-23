@@ -161,6 +161,51 @@ pub enum TextInputEvent {
 pub enum SimulatorCommand {
     Touch(TouchEvent),
     Text(TextInputEvent),
+    Rotate(DeviceOrientation),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeviceOrientation {
+    #[default]
+    Portrait,
+    Landscape,
+}
+
+impl DeviceOrientation {
+    pub fn from_frame(frame: &RenderedFrame) -> Self {
+        if frame.width > frame.height {
+            Self::Landscape
+        } else {
+            Self::Portrait
+        }
+    }
+
+    pub fn rotated(self) -> Self {
+        match self {
+            Self::Portrait => Self::Landscape,
+            Self::Landscape => Self::Portrait,
+        }
+    }
+
+    pub fn logical_size(self, device: DeviceProfile) -> [f64; 2] {
+        let [width, height] = device.logical_size();
+        match self {
+            Self::Portrait => [width, height],
+            Self::Landscape => [height, width],
+        }
+    }
+
+    fn screen_rect(self, device: DeviceProfile) -> [u64; 4] {
+        let [width, height] = self.logical_size(device);
+        [0.0, 0.0, width, height].map(f64::to_bits)
+    }
+
+    fn interface_orientation(self) -> u64 {
+        match self {
+            Self::Portrait => 1,
+            Self::Landscape => 3,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -270,6 +315,27 @@ struct InteractiveIo<'a> {
     on_frame: Box<dyn FnMut(RenderedFrame, bool) -> bool + 'a>,
     pending_taps: VecDeque<TouchEvent>,
     pending_text: VecDeque<TextInputEvent>,
+    pending_orientation: Option<DeviceOrientation>,
+}
+
+impl InteractiveIo<'_> {
+    /// Returns false when the preview has closed.
+    fn poll_commands(&mut self) -> bool {
+        let Some(commands) = self.commands else {
+            return true;
+        };
+        loop {
+            match commands.try_recv() {
+                Ok(SimulatorCommand::Touch(touch)) => self.pending_taps.push_back(touch),
+                Ok(SimulatorCommand::Text(text)) => self.pending_text.push_back(text),
+                Ok(SimulatorCommand::Rotate(orientation)) => {
+                    self.pending_orientation = Some(orientation);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return false,
+                Err(mpsc::TryRecvError::Empty) => return true,
+            }
+        }
+    }
 }
 
 fn parse_touch_point(point: &str) -> Option<(f64, f64)> {
@@ -323,6 +389,11 @@ pub fn run(path: &Path, screenshot_png: Option<&Path>) -> Result<ExitCode, Strin
     let text_spec = std::env::var("YCODE_TEXT").ok().filter(|s| !s.is_empty());
     let screenshot_path = std::env::var("YCODE_SCREENSHOT_PPM").ok();
     let frame1_screenshot_path = std::env::var("YCODE_SCREENSHOT_FRAME1_PPM").ok();
+    let scripted_orientation = match std::env::var_os("YCODE_ROTATE_AFTER_FIRST_FRAME").as_deref() {
+        None => None,
+        Some(value) if value == "landscape" => Some(DeviceOrientation::Landscape),
+        Some(_) => return Err("YCODE_ROTATE_AFTER_FIRST_FRAME must be landscape.".into()),
+    };
     let mut target_frames = 1;
     let mut queued_taps = VecDeque::new();
     let mut queued_text = VecDeque::new();
@@ -347,6 +418,7 @@ pub fn run(path: &Path, screenshot_png: Option<&Path>) -> Result<ExitCode, Strin
         queued_text.push_back(TextInputEvent::Insert(spec.clone()));
         target_frames += 1;
     }
+    target_frames += u64::from(scripted_orientation.is_some());
     if let Some(override_frames) = std::env::var("YCODE_TARGET_FRAMES")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -382,12 +454,16 @@ pub fn run(path: &Path, screenshot_png: Option<&Path>) -> Result<ExitCode, Strin
                     let _ = fs::write(out, frame.to_ppm());
                 }
                 let done = frame.frame_number >= target_frames
-                    && ((drag_spec.is_none() && text_spec.is_none()) || input_complete);
+                    && ((drag_spec.is_none()
+                        && text_spec.is_none()
+                        && scripted_orientation.is_none())
+                        || input_complete);
                 rendered = Some(frame);
                 done
             }),
             pending_taps: queued_taps,
             pending_text: queued_text,
+            pending_orientation: scripted_orientation,
         };
         execute_with_io(
             &loaded,
@@ -452,6 +528,7 @@ pub fn run_app_with_channels(
         on_frame: Box::new(move |frame, _| frames.send(frame).is_err()),
         pending_taps: VecDeque::new(),
         pending_text: VecDeque::new(),
+        pending_orientation: None,
     };
     let _ = execute_with_io(
         &loaded,
@@ -495,6 +572,7 @@ pub fn run_app_capture_frames(
             }),
             pending_taps,
             pending_text: VecDeque::new(),
+            pending_orientation: None,
         };
         let _ = execute_with_io(
             &loaded,
@@ -3564,9 +3642,10 @@ fn execute_with_io(
     let device_profile = interactive
         .as_ref()
         .map_or_else(DeviceProfile::default, |io| io.device_profile);
-    let [screen_width, screen_height] = device_profile.logical_size();
+    let mut orientation = DeviceOrientation::default();
+    let mut waiting_for_orientation_frame = false;
     let display_scale = device_profile.display_scale();
-    let screen_rect = [0.0, 0.0, screen_width, screen_height].map(f64::to_bits);
+    let mut screen_rect = orientation.screen_rect(device_profile);
     let mut threads = vec![GuestThread::new(
         0,
         GUEST_MAIN_THREAD,
@@ -3948,20 +4027,16 @@ fn execute_with_io(
                 threads[0].state = ThreadState::Runnable;
             }
             if let Some(io) = interactive.as_deref_mut() {
-                if let Some(rx) = io.commands {
-                    loop {
-                        match rx.try_recv() {
-                            Ok(SimulatorCommand::Touch(touch)) => io.pending_taps.push_back(touch),
-                            Ok(SimulatorCommand::Text(text)) => io.pending_text.push_back(text),
-                            Err(mpsc::TryRecvError::Disconnected) => return Ok(0),
-                            Err(mpsc::TryRecvError::Empty) => break,
-                        }
-                    }
+                if !io.poll_commands() {
+                    return Ok(0);
                 }
-                let has_ready_text =
-                    io.pending_taps.is_empty() && !io.pending_text.is_empty() && first_responder.is_some();
-                if ((rendered_frame_count > last_touch_frame && !io.pending_taps.is_empty())
-                    || (rendered_frame_count >= 1 && has_ready_text))
+                let has_touch = rendered_frame_count > last_touch_frame && !io.pending_taps.is_empty();
+                let has_text = io.pending_taps.is_empty()
+                    && !io.pending_text.is_empty()
+                    && first_responder.is_some();
+                if rendered_frame_count >= 1
+                    && !waiting_for_orientation_frame
+                    && (has_touch || has_text || io.pending_orientation.is_some())
                     && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
                 {
                     threads[0].state = ThreadState::Runnable;
@@ -3977,18 +4052,13 @@ fn execute_with_io(
                 && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
             {
                 std::thread::sleep(std::time::Duration::from_millis(4));
-                if let Some(rx) = io.commands {
-                    loop {
-                        match rx.try_recv() {
-                            Ok(SimulatorCommand::Touch(touch)) => io.pending_taps.push_back(touch),
-                            Ok(SimulatorCommand::Text(text)) => io.pending_text.push_back(text),
-                            Err(mpsc::TryRecvError::Disconnected) => return Ok(0),
-                            Err(mpsc::TryRecvError::Empty) => break,
-                        }
-                    }
+                if !io.poll_commands() {
+                    return Ok(0);
                 }
-                if !io.pending_taps.is_empty()
-                    || (!io.pending_text.is_empty() && first_responder.is_some())
+                if !waiting_for_orientation_frame
+                    && (io.pending_orientation.is_some()
+                        || !io.pending_taps.is_empty()
+                        || (!io.pending_text.is_empty() && first_responder.is_some()))
                 {
                     threads[0].state = ThreadState::Runnable;
                     next_tid = Some(0);
@@ -4201,14 +4271,14 @@ fn execute_with_io(
                         let w = (r - l).round();
                         let h = (bot - t).round();
                         if w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0 {
-                            Some((w.clamp(1.0, 2048.0) as u32, h.clamp(1.0, 4096.0) as u32))
+                            Some(SoftwareCanvas::bounded_size(w as u32, h as u32))
                         } else {
                             None
                         }
                     })
                     .unwrap_or((
-                        (screen_width * display_scale) as u32,
-                        (screen_height * display_scale) as u32,
+                        (f64::from_bits(screen_rect[2]) * display_scale) as u32,
+                        (f64::from_bits(screen_rect[3]) * display_scale) as u32,
                     ));
                 let out_slot = sp.wrapping_sub(16);
                 if let Some(slot) = writable_slice(out_slot, 16, &mut threads, &mut heap, &mut data)
@@ -4402,23 +4472,34 @@ fn execute_with_io(
                 slot[1] = 1; // encoded_ = true
             }
             if let Some(canvas) = cap.canvas {
-                rendered_frame_count += 1;
-                last_frame_ns = guest_time_ns;
-                let frame = canvas.into_frame(rendered_frame_count);
-                if report_steps {
-                    let per_thread: Vec<_> = threads
-                        .iter()
-                        .map(|thread| format!("{}={}", thread.name, thread.executed_steps))
-                        .collect();
-                    println!(
-                        "Ycode timing frame={rendered_frame_count} steps={step} threads={}",
-                        per_thread.join(",")
-                    );
-                }
-                if let Some(io) = interactive.as_deref_mut()
-                    && (io.on_frame)(frame, io.pending_taps.is_empty() && io.pending_text.is_empty())
+                let frame = canvas.into_frame(rendered_frame_count + 1);
+                // The raster thread may still submit a frame already queued before rotation.
+                if !waiting_for_orientation_frame
+                    || DeviceOrientation::from_frame(&frame) == orientation
                 {
-                    return Ok(0);
+                    waiting_for_orientation_frame = false;
+                    rendered_frame_count += 1;
+                    last_frame_ns = guest_time_ns;
+                    if report_steps {
+                        let per_thread: Vec<_> = threads
+                            .iter()
+                            .map(|thread| format!("{}={}", thread.name, thread.executed_steps))
+                            .collect();
+                        println!(
+                            "Ycode timing frame={rendered_frame_count} steps={step} threads={}",
+                            per_thread.join(",")
+                        );
+                    }
+                    if let Some(io) = interactive.as_deref_mut()
+                        && (io.on_frame)(
+                            frame,
+                            io.pending_taps.is_empty()
+                                && io.pending_text.is_empty()
+                                && io.pending_orientation.is_none(),
+                        )
+                    {
+                        return Ok(0);
+                    }
                 }
             }
             sp = cap.saved_sp;
@@ -5634,7 +5715,51 @@ fn execute_with_io(
                 }
                 registers[30] = MAIN_EVENT_LOOP_RETURN;
                 pc = *callout;
-            } else if let Some(touch_event) = (rendered_frame_count >= 1)
+            } else if rendered_frame_count >= 1
+                && !waiting_for_orientation_frame
+                && active_touch.is_none()
+                && let Some(vc_address) = root_view_controller
+                && let Some(&(vc_class, _)) = objects.live.get(&vc_address)
+                && let Some(requested) = interactive
+                    .as_deref_mut()
+                    .filter(|io| io.commands.is_none() || io.pending_taps.is_empty())
+                    .and_then(|io| io.pending_orientation.take())
+                && requested != orientation
+            {
+                let memory = |address| {
+                    guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                };
+                let parent_lookup = |class| {
+                    guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+                };
+                let (selector, method) = inherited_guest_method(
+                    vc_class,
+                    b"viewDidLayoutSubviews",
+                    &classes,
+                    memory,
+                    parent_lookup,
+                )?
+                .ok_or("The app has no root view layout callback for rotation.")?;
+                orientation = requested;
+                screen_rect = orientation.screen_rect(device_profile);
+                if let Some(view) = guest_views.get_mut(&root_controller_view) {
+                    view.set_frame(screen_rect);
+                } else if let Some(SyntheticObjectKind::View { frame, bounds, .. }) = foundation
+                    .objects
+                    .get_mut(&root_controller_view)
+                    .map(|object| &mut object.kind)
+                {
+                    *frame = screen_rect;
+                    bounds[2..].copy_from_slice(&screen_rect[2..]);
+                } else {
+                    return Err("The app has no root view to resize.".into());
+                }
+                waiting_for_orientation_frame = true;
+                registers[0] = vc_address;
+                registers[1] = selector;
+                registers[30] = MAIN_EVENT_LOOP_RETURN;
+                pc = method;
+            } else if let Some(touch_event) = (rendered_frame_count >= 1 && !waiting_for_orientation_frame)
                 .then(|| {
                     interactive
                         .as_deref_mut()
@@ -5740,7 +5865,7 @@ fn execute_with_io(
                     registers[30] = MAIN_EVENT_LOOP_RETURN;
                     pc = method;
                 }
-            } else if let Some(responder) = (rendered_frame_count >= 1).then_some(first_responder).flatten()
+            } else if let Some(responder) = (rendered_frame_count >= 1 && !waiting_for_orientation_frame).then_some(first_responder).flatten()
                 && let Some(&(resp_class, _)) = objects.live.get(&responder)
                 && let Some(text_event) = interactive
                     .as_deref_mut()
@@ -8795,7 +8920,7 @@ fn execute_with_io(
                                 }
                                 (SyntheticObjectKind::Window, b"isKeyWindow") => 1,
                                 (SyntheticObjectKind::WindowScene, b"activationState") => 0,
-                                (SyntheticObjectKind::WindowScene, b"interfaceOrientation") => 1,
+                                (SyntheticObjectKind::WindowScene, b"interfaceOrientation") => orientation.interface_orientation(),
                                 (SyntheticObjectKind::WindowScene, b"windows") => {
                                     let win = foundation.singleton(
                                         |s| &mut s.key_window,
@@ -9426,13 +9551,10 @@ fn execute_with_io(
                                 }
                                 (SyntheticObjectKind::Screen, b"bounds" | b"nativeBounds") => {
                                     let rect = if selector == b"nativeBounds" {
-                                        [
-                                            0.0,
-                                            0.0,
-                                            screen_width * display_scale,
-                                            screen_height * display_scale,
-                                        ]
-                                        .map(f64::to_bits)
+                                        // The physical panel always reports its portrait bounds.
+                                        let [width, height] = device_profile.logical_size();
+                                        [0.0, 0.0, width * display_scale, height * display_scale]
+                                            .map(f64::to_bits)
                                     } else {
                                         screen_rect
                                     };
@@ -9727,8 +9849,12 @@ fn execute_with_io(
                                 }
                                 (
                                     SyntheticObjectKind::Device,
-                                    b"userInterfaceIdiom" | b"orientation",
+                                    b"userInterfaceIdiom",
                                 ) => 0,
+                                (SyntheticObjectKind::Device, b"orientation") => match orientation {
+                                    DeviceOrientation::Portrait => 1,
+                                    DeviceOrientation::Landscape => 4,
+                                },
                                 (
                                     SyntheticObjectKind::View { .. },
                                     b"addGestureRecognizer:" | b"removeGestureRecognizer:",
@@ -20552,6 +20678,7 @@ mod tests {
             on_frame: Box::new(|_, _| false),
             pending_taps: VecDeque::new(),
             pending_text: VecDeque::new(),
+            pending_orientation: None,
         };
         assert_eq!(
             execute_with_io(
@@ -20591,6 +20718,7 @@ mod tests {
             on_frame: Box::new(|_, _| false),
             pending_taps: VecDeque::new(),
             pending_text: VecDeque::new(),
+            pending_orientation: None,
         };
         let error = execute_with_io(&image, [0, 0], |_, _| Ok(0), None, 100_000, Some(&mut io))
             .unwrap_err();

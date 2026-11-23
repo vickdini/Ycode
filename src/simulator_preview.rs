@@ -1,6 +1,6 @@
 use crate::{
     simulator::{
-        DeviceProfile, SimulatorCommand, TextInputEvent, TouchEvent, run_app_with_channels,
+        DeviceOrientation, DeviceProfile, SimulatorCommand, TextInputEvent, TouchEvent, run_app_with_channels,
         run_preview_event,
     },
     simulator_canvas::RenderedFrame,
@@ -78,6 +78,7 @@ struct AppSimulatorWindow {
     /// The last URL the app opened, shown in the toolbar.
     opened_url: Option<String>,
     cancelled: Arc<AtomicBool>,
+    requested_orientation: Option<DeviceOrientation>,
     restart_profile: Option<DeviceProfile>,
     finished: bool,
 }
@@ -119,6 +120,7 @@ impl AppSimulatorWindow {
             screenshot_status: None,
             opened_url: None,
             cancelled,
+            requested_orientation: None,
             restart_profile: None,
             finished: false,
         }
@@ -130,6 +132,9 @@ impl AppSimulatorWindow {
             latest = Some(frame);
         }
         if let Some(frame) = latest {
+            if self.requested_orientation == Some(DeviceOrientation::from_frame(&frame)) {
+                self.requested_orientation = None;
+            }
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [frame.width as usize, frame.height as usize],
                 &frame.pixels,
@@ -176,6 +181,25 @@ impl AppSimulatorWindow {
         self.cancelled.store(true, Ordering::Relaxed);
     }
 
+    fn orientation(&self) -> DeviceOrientation {
+        self.latest_frame
+            .as_ref()
+            .map(DeviceOrientation::from_frame)
+            .unwrap_or_default()
+    }
+
+    fn rotate(&mut self) {
+        if let Some((x, y)) = self.last_logical_pos.take() {
+            let _ = self
+                .commands
+                .send(SimulatorCommand::Touch(TouchEvent::Cancelled { x, y }));
+        }
+        let requested = self.orientation().rotated();
+        if self.commands.send(SimulatorCommand::Rotate(requested)).is_ok() {
+            self.requested_orientation = Some(requested);
+        }
+    }
+
     fn save_screenshot(&mut self) {
         let Some(frame) = &self.latest_frame else {
             return;
@@ -204,9 +228,9 @@ impl Drop for AppSimulatorWindow {
 fn screen_point_to_logical(
     rect: egui::Rect,
     pos: egui::Pos2,
-    profile: DeviceProfile,
+    logical_size: [f64; 2],
 ) -> (f64, f64) {
-    let [width, height] = profile.logical_size();
+    let [width, height] = logical_size;
     let w = f64::from(rect.width()).max(1.0);
     let h = f64::from(rect.height()).max(1.0);
     let x = ((f64::from(pos.x - rect.left()) / w) * width).clamp(0.0, width);
@@ -281,6 +305,28 @@ impl eframe::App for AppSimulatorWindow {
                     }
                 });
             });
+            ui.horizontal(|ui| {
+                let label = match self.orientation() {
+                    DeviceOrientation::Portrait => "Rotate to landscape",
+                    DeviceOrientation::Landscape => "Rotate to portrait",
+                };
+                if ui
+                    .add_enabled(
+                        self.latest_frame.is_some()
+                            && !self.finished
+                            && self.restart_profile.is_none()
+                            && self.requested_orientation.is_none(),
+                        egui::Button::new(label),
+                    )
+                    .clicked()
+                {
+                    self.rotate();
+                }
+                if self.requested_orientation.is_some() {
+                    ui.spinner();
+                    ui.small("Rotating…");
+                }
+            });
             if let Some(url) = &self.opened_url {
                 ui.add(egui::Label::new(RichText::new(format!("Opened URL: {url}")).small()).truncate())
                     .on_hover_text("Ycode has no browser, so the app stays in front.");
@@ -301,7 +347,8 @@ impl eframe::App for AppSimulatorWindow {
                 ui.label(RichText::new(error).color(Color32::LIGHT_RED));
             }
             ui.add_space(6.0);
-            let [width, height] = self.device_profile.logical_size();
+            let logical_size = self.orientation().logical_size(self.device_profile);
+            let [width, height] = logical_size;
             let aspect = (width / height) as f32;
             let avail = ui.available_size();
             let frame_pad = 24.0_f32;
@@ -343,10 +390,13 @@ impl eframe::App for AppSimulatorWindow {
                             );
                         }
 
-                        if !self.finished && self.restart_profile.is_none() {
+                        if !self.finished
+                            && self.restart_profile.is_none()
+                            && self.requested_orientation.is_none()
+                        {
                             let pos = response
                                 .interact_pointer_pos()
-                                .map(|pos| screen_point_to_logical(rect, pos, self.device_profile));
+                                .map(|pos| screen_point_to_logical(rect, pos, logical_size));
                             let (focused, primary_down) = ctx.input(|input| {
                                 (input.focused, input.pointer.primary_down())
                             });
@@ -534,7 +584,7 @@ mod tests {
     #[test]
     fn maps_screen_rect_coordinates_to_ios_logical_points() {
         let rect = Rect::from_min_size(pos2(20.0, 40.0), vec2(195.0, 422.0));
-        let profile = DeviceProfile::StandardPhone;
+        let profile = DeviceProfile::StandardPhone.logical_size();
         assert_eq!(
             screen_point_to_logical(rect, pos2(20.0, 40.0), profile),
             (0.0, 0.0)
@@ -554,12 +604,25 @@ mod tests {
         );
         let se_rect = Rect::from_min_size(pos2(20.0, 40.0), vec2(187.5, 333.5));
         assert_eq!(
-            screen_point_to_logical(se_rect, pos2(113.75, 206.75), DeviceProfile::IphoneSe),
+            screen_point_to_logical(
+                se_rect,
+                pos2(113.75, 206.75),
+                DeviceProfile::IphoneSe.logical_size(),
+            ),
             (187.5, 333.5)
         );
         assert_eq!(
-            screen_point_to_logical(se_rect, pos2(220.0, 400.0), DeviceProfile::IphoneSe),
+            screen_point_to_logical(
+                se_rect,
+                pos2(220.0, 400.0),
+                DeviceProfile::IphoneSe.logical_size(),
+            ),
             (375.0, 667.0)
         );
+        let landscape_rect = Rect::from_min_size(pos2(20.0, 40.0), vec2(422.0, 195.0));
+        let landscape = DeviceOrientation::Landscape.logical_size(DeviceProfile::StandardPhone);
+        let (x, y) = screen_point_to_logical(landscape_rect, pos2(412.0, 71.0), landscape);
+        assert!((x - 784.0).abs() < 0.001);
+        assert!((y - 62.0).abs() < 0.001);
     }
 }

@@ -19,7 +19,8 @@ Update the matching entry alongside each feature change and link the fixture, te
 ## Devices and application lifecycle
 
 - [ ] Add more iPhone and iPad profiles. Verify each profile's safe areas, status bars, and device traits.
-- [ ] Rotate the guest through supported portrait and landscape orientations. Deliver the change to UIKit, Flutter, and the app's layout and keep touch coordinates aligned.
+- [x] Rotate a running Flutter preview between portrait and one landscape direction. An arm64 macOS fixture verifies guest relayout, a 2532×1170 landscape frame, and a tap on a landscape-only control. [Rotation fixture](../tests/fixtures/flutter_rotation.dart) · [Regression test](../tests/flutter_rotation.py)
+- [ ] Add the other landscape direction, upside-down portrait, animated transitions, and app orientation-policy enforcement. Verify both directions interactively on Windows and Linux.
 - [ ] Simulate face-up and face-down orientation independently of screen rotation. Add iPad resizing, multitasking, and external displays.
 - [ ] Create, duplicate, boot, shut down, restart, reset, and delete persistent simulated devices. Support multiple devices and windows, and select a runtime version per device.
 - [ ] Install, update, list, launch, terminate, and uninstall apps by bundle identifier. Preserve per-app data across restarts and erase it when the app or device is reset.

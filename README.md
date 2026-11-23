@@ -124,6 +124,8 @@ For touch scrolling, use [flutter_scroll.dart](tests/fixtures/flutter_scroll.dar
 
 For keyboard text input, use [flutter_text.dart](tests/fixtures/flutter_text.dart) and run `python tests/flutter_text.py /path/to/ycode /path/to/Runner.app frames`. The test taps the `TextField`, types `Ycode` via `YCODE_TEXT="Ycode"`, and verifies that the widget state updates. The CI fixture asset is `flutter-text.zip`.
 
+For live rotation, use [flutter_rotation.dart](tests/fixtures/flutter_rotation.dart) as the main file in a Flutter 3.32.8 template. Run `python tests/flutter_rotation.py /path/to/ycode /path/to/Runner.app frames` to verify a portrait frame, landscape layout, and a tap on a control visible only in landscape. The CI fixture asset is `flutter-rotation.zip`.
+
 For the `path_provider` plugin, build a template copy with [flutter_path_provider.dart](tests/fixtures/flutter_path_provider.dart) as its `lib/main.dart` and pinned plugin versions:
 
 ```sh

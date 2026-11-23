@@ -24,6 +24,8 @@ Select **Restart app** to stop the current session and launch the same app bundl
 
 Use **Device** to switch between the default 390 × 844-point iPhone display and the iPhone SE (3rd generation) display at 375 × 667 points. Changing the display restarts the app. The selector controls the portrait screen size and display scale. [Apple's iPhone SE display specifications](https://support.apple.com/en-us/111866)
 
+Use **Rotate to landscape** or **Rotate to portrait** to relayout a running Flutter preview. Wait for the resized frame before interacting again. This preview supports one landscape direction and applies the new size immediately.
+
 You can also launch the simulator from a terminal:
 
 ```powershell
