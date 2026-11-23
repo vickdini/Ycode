@@ -2609,6 +2609,7 @@ mod tests {
         guest.faked = [
             ARRAY_ACCESSOR,
             STRING_FROM_NSSTRING,
+            INT_FROM_NSNUMBER,
             ARRAY_FROM_NSARRAY,
             STRING_TO_NSSTRING,
             INT_TO_NSNUMBER,

@@ -1501,6 +1501,16 @@ impl SwiftHost for SwiftGuest<'_, '_> {
             .alloc(SyntheticObjectKind::NumberInt(value), false)
     }
 
+    fn nsnumber_int(&self, object: u64) -> Result<i64, String> {
+        match *self.foundation_kind(object)? {
+            SyntheticObjectKind::NumberInt(value) => Ok(value),
+            SyntheticObjectKind::NumberBool(value) => Ok(value.into()),
+            // -integerValue truncates toward zero.
+            SyntheticObjectKind::NumberFloat(value) => Ok(value as i64),
+            _ => Err(format!("Foundation object {object:#x} is not an NSNumber.")),
+        }
+    }
+
     fn nsurl_string(&self, object: u64) -> Result<Vec<u8>, String> {
         match self.foundation_kind(object)? {
             SyntheticObjectKind::Url { path } => Ok(path.clone()),

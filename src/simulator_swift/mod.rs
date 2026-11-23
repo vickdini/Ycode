@@ -87,6 +87,11 @@ pub trait SwiftHost {
         Err(format!("Swift cannot create NSNumber {value} here."))
     }
 
+    /// The value of an `NSNumber` as `-integerValue` reports it.
+    fn nsnumber_int(&self, object: u64) -> Result<i64, String> {
+        Err(format!("Swift cannot read NSNumber {object:#x} here."))
+    }
+
     /// The string an `NSURL` was created from: a plain path for file URLs made with
     /// `fileURLWithPath:`, or the full URL text.
     fn nsurl_string(&self, object: u64) -> Result<Vec<u8>, String> {
@@ -512,6 +517,13 @@ pub mod test_support {
 
         fn make_nsnumber_int(&mut self, value: i64) -> Result<u64, String> {
             Ok(self.object(FakeObject::Number(value)))
+        }
+
+        fn nsnumber_int(&self, object: u64) -> Result<i64, String> {
+            match self.objc.get(&object) {
+                Some((FakeObject::Number(value), _)) => Ok(*value),
+                _ => Err(format!("No fake NSNumber at {object:#x}.")),
+            }
         }
 
         fn nsurl_string(&self, object: u64) -> Result<Vec<u8>, String> {

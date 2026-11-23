@@ -141,6 +141,10 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             nsarray_to_array(state, call)
         }
         "_$sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF" => int_to_nsnumber(call),
+        // Not imported by plugins directly; casts reach it when unwrapping NSNumber.
+        "_$sSi10FoundationE36_unconditionallyBridgeFromObjectiveCySiSo8NSNumberCSgFZ" => {
+            nsnumber_to_int(call)
+        }
         "_$s10Foundation3URLV36_unconditionallyBridgeFromObjectiveCyACSo5NSURLCSgFZ" => {
             nsurl_to_url(call)
         }
@@ -280,6 +284,15 @@ fn relative_target(host: &dyn SwiftHost, field: u64) -> Result<u64, String> {
     } else {
         host.read_u64(target)
     }
+}
+
+fn nsnumber_to_int(call: &mut SwiftCall<'_>) -> Result<(), String> {
+    let object = call.x[0];
+    if object == 0 {
+        return Err("Swift cannot bridge a nil NSNumber to Int.".into());
+    }
+    call.x[0] = call.host.nsnumber_int(object)? as u64;
+    Ok(())
 }
 
 fn int_to_nsnumber(call: &mut SwiftCall<'_>) -> Result<(), String> {
@@ -552,6 +565,14 @@ mod tests {
         let (result, x, _, host) = run(INT_TO_NSNUMBER, &[(-5_i64) as u64], |_, _| {});
         assert_eq!(result.unwrap(), 0x1234);
         assert_eq!(host.objc[&x[0]].0, FakeObject::Number(-5));
+
+        const NSNUMBER_TO_INT: &str =
+            "_$sSi10FoundationE36_unconditionallyBridgeFromObjectiveCySiSo8NSNumberCSgFZ";
+        let (result, x, _, _) = run(NSNUMBER_TO_INT, &[x[0]], |_, h| *h = host);
+        assert_eq!(result.unwrap(), 0x1234);
+        assert_eq!(x[0] as i64, -5);
+        let (result, _, _, _) = run(NSNUMBER_TO_INT, &[0], |_, _| {});
+        assert!(result.unwrap_err().contains("nil NSNumber"));
     }
 
     /// Lays out struct metadata named `module.name` in scratch memory.
