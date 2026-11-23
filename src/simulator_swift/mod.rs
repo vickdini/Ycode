@@ -87,6 +87,18 @@ pub trait SwiftHost {
         Err(format!("Swift cannot create NSNumber {value} here."))
     }
 
+    /// A new `__SwiftValue` object boxing the value at `storage`, returned +1.
+    fn make_swift_value(&mut self, metadata: u64, storage: u64) -> Result<u64, String> {
+        let _ = (metadata, storage);
+        Err("Swift cannot box values as objects here.".into())
+    }
+
+    /// The type metadata and storage of a `__SwiftValue` box.
+    fn swift_value(&self, object: u64) -> Option<(u64, u64)> {
+        let _ = object;
+        None
+    }
+
     /// The value of an `NSNumber` as `-integerValue` reports it.
     fn nsnumber_int(&self, object: u64) -> Result<i64, String> {
         Err(format!("Swift cannot read NSNumber {object:#x} here."))

@@ -64,6 +64,8 @@ pub enum SyntheticClass {
     UiPasteboard = 47,
     NsTimer = 48,
     NsMutableString = 49,
+    /// Swift's box for value types passed to Objective-C as objects.
+    SwiftValue = 50,
 }
 
 impl SyntheticClass {
@@ -222,6 +224,7 @@ impl SyntheticClass {
             47 => Some(Self::UiPasteboard),
             48 => Some(Self::NsTimer),
             49 => Some(Self::NsMutableString),
+            50 => Some(Self::SwiftValue),
             _ => None,
         }
     }
@@ -363,6 +366,8 @@ pub enum SyntheticObjectKind {
         timestamp_s: f64,
     },
     PlainObject,
+    /// A Swift value boxed as an object: its type metadata and a heap copy.
+    SwiftValue { metadata: u64, storage: u64 },
 }
 
 impl SyntheticObjectKind {
@@ -416,6 +421,7 @@ impl SyntheticObjectKind {
             Self::Touch { .. } => SyntheticClass::UiTouch,
             Self::Event { .. } => SyntheticClass::UiEvent,
             Self::PlainObject => SyntheticClass::NsObject,
+            Self::SwiftValue { .. } => SyntheticClass::SwiftValue,
             Self::Pasteboard { .. } => SyntheticClass::UiPasteboard,
         }
     }

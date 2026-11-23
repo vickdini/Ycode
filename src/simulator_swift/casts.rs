@@ -1718,6 +1718,13 @@ fn cast(
     let source_kind = kind(host, source)?;
     let target_kind = kind(host, target)?;
 
+    // A __SwiftValue box casts as the value it holds.
+    if source_kind.is_class()
+        && let Some((metadata, storage)) = host.swift_value(host.read_u64(src)?)
+    {
+        return cast(casts, host, dest, storage, metadata, target, false, steps);
+    }
+
     if source_kind == Kind::Existential {
         let opened = open_existential(casts, host, src, source)?;
         if !opened.boxed {
@@ -1826,7 +1833,11 @@ fn cast(
 
     if target_kind.is_class() {
         if !source_kind.is_class() {
-            if bridgeable_value(casts, host, source)? {
+            // A bridged value can only match its Foundation class or an ancestor.
+            let target_name = host.class_name(metadata_class(host, target)?)?;
+            if bridged_class_names(casts, host, source)?
+                .is_some_and(|names| names.contains(&target_name.as_slice()))
+            {
                 return Err(format!(
                     "Bridging a value of type '{}' to the class '{}' is unsupported.",
                     describe(casts, host, source),
@@ -1870,6 +1881,23 @@ fn move_reference(
 }
 
 /// Whether a value type bridges to an Objective-C class through Foundation.
+/// The Foundation class a bridgeable value becomes, followed by its ancestors.
+fn bridged_class_names(
+    casts: &State,
+    host: &dyn SwiftHost,
+    metadata: u64,
+) -> Result<Option<&'static [&'static [u8]]>, String> {
+    Ok(if Some(metadata) == casts.standard_type("_$sSSN") {
+        Some(&[b"NSString", b"NSObject"])
+    } else if Some(metadata) == casts.standard_type("_$sSiN") {
+        Some(&[b"NSNumber", b"NSValue", b"NSObject"])
+    } else if is_array(casts, host, metadata)? {
+        Some(&[b"NSArray", b"NSObject"])
+    } else {
+        None
+    })
+}
+
 fn bridgeable_value(casts: &State, host: &dyn SwiftHost, metadata: u64) -> Result<bool, String> {
     Ok(Some(metadata) == casts.standard_type("_$sSSN")
         || Some(metadata) == casts.standard_type("_$sSiN")
@@ -2158,10 +2186,19 @@ fn bridge_anything(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcom
                 vec![host.read_u64(value)?, host.read_u64(metadata + 16)?],
             )
         } else {
-            return Err(format!(
-                "Bridging a value of type '{}' to Objective-C is unsupported.",
-                describe(casts, host, metadata)
-            ));
+            // Values without a Foundation counterpart travel in a __SwiftValue box.
+            let witnesses = Witnesses::of(host, metadata)?;
+            let size = usize::try_from(witnesses.size.max(1))
+                .map_err(|_| "Swift value is too large to box.")?;
+            let storage = host.alloc(size)?;
+            let object = host.make_swift_value(metadata, storage)?;
+            let copy = witnesses.function(host, VWT_INIT_COPY)?;
+            return run(
+                casts,
+                call,
+                vec![Step::call(copy, vec![storage, value, metadata])],
+                Finish::Value(object),
+            );
         };
         let target = casts.stub(function)?;
         return run(casts, call, vec![Step::call(target, args)], Finish::Result);

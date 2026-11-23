@@ -1501,6 +1501,18 @@ impl SwiftHost for SwiftGuest<'_, '_> {
             .alloc(SyntheticObjectKind::NumberInt(value), false)
     }
 
+    fn make_swift_value(&mut self, metadata: u64, storage: u64) -> Result<u64, String> {
+        self.foundation
+            .alloc(SyntheticObjectKind::SwiftValue { metadata, storage }, false)
+    }
+
+    fn swift_value(&self, object: u64) -> Option<(u64, u64)> {
+        match self.foundation.objects.get(&object)?.kind {
+            SyntheticObjectKind::SwiftValue { metadata, storage } => Some((metadata, storage)),
+            _ => None,
+        }
+    }
+
     fn nsnumber_int(&self, object: u64) -> Result<i64, String> {
         match *self.foundation_kind(object)? {
             SyntheticObjectKind::NumberInt(value) => Ok(value),
@@ -1652,6 +1664,7 @@ fn synthetic_class_name(class: SyntheticClass) -> &'static str {
         SyntheticClass::UiPasteboard => "UIPasteboard",
         SyntheticClass::NsTimer => "NSTimer",
         SyntheticClass::NsMutableString => "NSMutableString",
+        SyntheticClass::SwiftValue => "__SwiftValue",
     }
 }
 
@@ -10693,7 +10706,12 @@ fn execute_with_io(
                 }
                 "_objc_opt_self" => {
                     let value = registers[0];
-                    if value != 0 && !classes.contains_key(&value) {
+                    if value != 0
+                        && !classes.contains_key(&value)
+                        && SyntheticClass::from_address(value, GUEST_SYNTHETIC_CLASS_BASE).is_none()
+                        && !foundation.objects.contains_key(&value)
+                        && !objects.live.contains_key(&value)
+                    {
                         return Err(format!(
                             "Unknown Objective-C class or object at {value:#x}."
                         ));

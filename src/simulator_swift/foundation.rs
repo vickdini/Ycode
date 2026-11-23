@@ -25,6 +25,9 @@ const KIND_STRUCT: u64 = 0x200;
 const KIND_HEAP_LOCAL_VARIABLE: u64 = 0x400;
 const KIND_EXISTENTIAL: u64 = 0x303;
 const KIND_OBJC_CLASS_WRAPPER: u64 = 0x305;
+const KIND_OPTIONAL: u64 = 0x202;
+/// Offset of `stride` in a value witness table.
+const VWT_STRIDE: u64 = 72;
 /// Largest value of the metadata kind word; anything above is a class isa pointer.
 const LAST_ENUMERATED_KIND: u64 = 0x7ff;
 
@@ -182,7 +185,7 @@ fn nsstring_to_string(call: &mut SwiftCall<'_>) -> Result<(), String> {
 /// `Array<Element>._unconditionallyBridgeFromObjectiveC(_:)` with the `NSArray?` in
 /// x0 and the `Element` metadata in x1. `String` elements are bridged from
 /// `NSString`; class and `AnyObject` elements are retained object pointers.
-fn nsarray_to_array(state: &SwiftState, call: &mut SwiftCall<'_>) -> Result<(), String> {
+fn nsarray_to_array(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<(), String> {
     let [array, element] = [call.x[0], call.x[1]];
     let items = match array {
         0 => Vec::new(),
@@ -211,6 +214,29 @@ fn nsarray_to_array(state: &SwiftState, call: &mut SwiftCall<'_>) -> Result<(), 
             8,
             items.iter().flat_map(|item| item.to_le_bytes()).collect(),
         )
+    } else if holds_any(state, call.host, element)? {
+        // `[Any]` and `[Any?]` hold each object in an Any existential, as
+        // `_bridgeAnyObjectToAny` does; casts later bridge or unbox it.
+        let table = call.host.read_u64(element - 8)?;
+        let stride = call.host.read_u64(table + VWT_STRIDE)?;
+        let mut bytes = Vec::with_capacity(items.len() * stride as usize);
+        for &item in &items {
+            call.host.foundation_retain(item)?;
+            let class = call.host.object_class(item)?;
+            let metadata = if call.host.class_is_swift(class)? {
+                class
+            } else {
+                state.casts.objc_wrapper(call.host, class)?
+            };
+            let start = bytes.len();
+            for word in [item, 0, 0, metadata] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            // Optional<Any> uses the metadata word's extra inhabitants, so any
+            // trailing bytes stay zero.
+            bytes.resize(start + stride as usize, 0);
+        }
+        (stride, bytes)
     } else {
         return Err(format!(
             "Bridging NSArray to a Swift array of element type {element:#x} is not supported."
@@ -224,6 +250,16 @@ fn nsarray_to_array(state: &SwiftState, call: &mut SwiftCall<'_>) -> Result<(), 
         &bytes,
     )?;
     Ok(())
+}
+
+/// Whether `metadata` is `Any` or `Optional<Any>`.
+fn holds_any(state: &SwiftState, host: &dyn SwiftHost, metadata: u64) -> Result<bool, String> {
+    // `$sypN` is full metadata: the value witness table pointer precedes it.
+    let Some(any) = state.data_symbol("_$sypN").map(|full| full + 8) else {
+        return Ok(false);
+    };
+    Ok(metadata == any
+        || (host.read_u64(metadata)? == KIND_OPTIONAL && host.read_u64(metadata + 16)? == any))
 }
 
 /// Whether `metadata` is `Swift.String`: the strings group's `$sSSN`, or any struct
