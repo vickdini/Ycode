@@ -87,6 +87,11 @@ pub trait SwiftHost {
         Err(format!("Swift cannot create NSNumber {value} here."))
     }
 
+    /// The shared `NSNumber` for a Boolean (`@YES` or `@NO`), returned +1.
+    fn make_nsnumber_bool(&mut self, value: bool) -> Result<u64, String> {
+        Err(format!("Swift cannot create NSNumber {value} here."))
+    }
+
     /// A new `__SwiftValue` object boxing the value at `storage`, returned +1.
     fn make_swift_value(&mut self, metadata: u64, storage: u64) -> Result<u64, String> {
         let _ = (metadata, storage);
@@ -110,6 +115,13 @@ pub trait SwiftHost {
         Err("Swift cannot create NSArray objects here.".into())
     }
 
+    /// A new `NSDictionary` mapping each key to its value, returned +1. It takes
+    /// over the caller's references to the keys and values.
+    fn make_nsdictionary(&mut self, pairs: &[(u64, u64)]) -> Result<u64, String> {
+        let _ = pairs;
+        Err("Swift cannot create NSDictionary objects here.".into())
+    }
+
     /// The value of an `NSNumber` as `-integerValue` reports it.
     fn nsnumber_int(&self, object: u64) -> Result<i64, String> {
         Err(format!("Swift cannot read NSNumber {object:#x} here."))
@@ -119,6 +131,12 @@ pub trait SwiftHost {
     /// `fileURLWithPath:`, or the full URL text.
     fn nsurl_string(&self, object: u64) -> Result<Vec<u8>, String> {
         Err(format!("Swift cannot read NSURL {object:#x} here."))
+    }
+
+    /// A new `NSURL` with the given absolute URL text, returned +1.
+    fn make_nsurl(&mut self, text: &[u8]) -> Result<u64, String> {
+        let _ = text;
+        Err("Swift cannot create NSURL objects here.".into())
     }
 
     /// The objects in an `NSArray`, unretained.
@@ -460,6 +478,7 @@ pub mod test_support {
         Number(i64),
         Url(Vec<u8>),
         Array(Vec<u64>),
+        Dictionary(Vec<(u64, u64)>),
         Data(Vec<u8>),
         SwiftValue { metadata: u64, storage: u64 },
         Null,
@@ -548,6 +567,10 @@ pub mod test_support {
             Ok(self.object(FakeObject::Number(value)))
         }
 
+        fn make_nsnumber_bool(&mut self, value: bool) -> Result<u64, String> {
+            Ok(self.object(FakeObject::Number(value.into())))
+        }
+
         fn make_swift_value(&mut self, metadata: u64, storage: u64) -> Result<u64, String> {
             Ok(self.object(FakeObject::SwiftValue { metadata, storage }))
         }
@@ -579,6 +602,14 @@ pub mod test_support {
                 FakeObject::Url(bytes) => Ok(bytes.clone()),
                 other => Err(format!("{other:?} is not an NSURL.")),
             }
+        }
+
+        fn make_nsdictionary(&mut self, pairs: &[(u64, u64)]) -> Result<u64, String> {
+            Ok(self.object(FakeObject::Dictionary(pairs.to_vec())))
+        }
+
+        fn make_nsurl(&mut self, text: &[u8]) -> Result<u64, String> {
+            Ok(self.object(FakeObject::Url(text.to_vec())))
         }
 
         fn nsarray_elements(&self, object: u64) -> Result<Vec<u64>, String> {

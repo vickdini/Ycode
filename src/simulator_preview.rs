@@ -5,6 +5,7 @@ use crate::{
     },
     simulator_canvas::RenderedFrame,
     simulator_fixture::counter_fixture,
+    simulator_urls,
 };
 use eframe::egui::{self, Color32, RichText, Sense, Vec2};
 use std::{
@@ -74,6 +75,8 @@ struct AppSimulatorWindow {
     last_logical_pos: Option<(f64, f64)>,
     error: Option<String>,
     screenshot_status: Option<Result<String, String>>,
+    /// The last URL the app opened, shown in the toolbar.
+    opened_url: Option<String>,
     cancelled: Arc<AtomicBool>,
     restart_profile: Option<DeviceProfile>,
     finished: bool,
@@ -114,6 +117,7 @@ impl AppSimulatorWindow {
             last_logical_pos: None,
             error: None,
             screenshot_status: None,
+            opened_url: None,
             cancelled,
             restart_profile: None,
             finished: false,
@@ -141,6 +145,10 @@ impl AppSimulatorWindow {
                 }
             }
             self.latest_frame = Some(frame);
+            ctx.request_repaint();
+        }
+        if let Some(url) = simulator_urls::take_opened().pop() {
+            self.opened_url = Some(url);
             ctx.request_repaint();
         }
         if !self.finished {
@@ -273,6 +281,10 @@ impl eframe::App for AppSimulatorWindow {
                     }
                 });
             });
+            if let Some(url) = &self.opened_url {
+                ui.add(egui::Label::new(RichText::new(format!("Opened URL: {url}")).small()).truncate())
+                    .on_hover_text("Ycode has no browser, so the app stays in front.");
+            }
             if let Some(status) = &self.screenshot_status {
                 match status {
                     Ok(message) => ui.small(message),

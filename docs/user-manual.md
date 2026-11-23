@@ -42,6 +42,8 @@ Set `YCODE_TIMINGS` to any value before running `simulate` to print timing lines
 
 Guest time in `simulate` advances with the instructions the app runs and skips ahead while every app thread waits on a timer. If the app goes 10 minutes of guest time without rendering the next frame, `simulate` stops with an error instead of running until its instruction budget is spent. An app that has finished drawing and waits for input reaches this limit when you ask for more frames than it renders.
 
+Ycode has no browser or other apps, so opening a link keeps your app on screen. The simulator acts as if Safari, Mail, Messages, and Phone are installed: apps can open `http`, `https`, `mailto`, `tel`, and `sms` URLs and the URL schemes in their own `CFBundleURLTypes`. Ycode doesn't yet deliver an app's own URLs back to the app. Each opened URL appears in the preview toolbar and in the terminal as `Guest opened URL: …`. As on a device, checking whether a URL can be opened requires listing its scheme under `LSApplicationQueriesSchemes` in the app's Info.plist. To also open `http` and `https` links in your computer's browser, set `YCODE_OPEN_URLS` to `host` before running `preview` or `simulate`.
+
 Use `--screenshot` to save a full-resolution PNG from the terminal.
 
 ```powershell

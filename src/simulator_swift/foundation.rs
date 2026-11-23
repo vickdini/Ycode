@@ -152,6 +152,8 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             nsurl_to_url(call)
         }
         "_$s10Foundation3URLV4pathSSvg" => url_path(call),
+        "_$s10Foundation3URLV6stringACSgSSh_tcfC" => url_from_string(call),
+        "_$s10Foundation3URLV19_bridgeToObjectiveCSo5NSURLCyF" => url_to_nsurl(call),
         URL_METADATA_ACCESSOR => {
             [call.x[0], call.x[1]] = [state.foundation.url_metadata, 0];
             Ok(())
@@ -353,6 +355,48 @@ fn url_path(call: &mut SwiftCall<'_>) -> Result<(), String> {
     let text = call.host.nsurl_string(url)?;
     let path = file_path(&text);
     [call.x[0], call.x[1]] = abi::make_string(call.host, &path)?;
+    Ok(())
+}
+
+/// `URL(string:)` with the borrowed `String` in x0 and x1, writing the
+/// `Optional<URL>` to x8.
+fn url_from_string(call: &mut SwiftCall<'_>) -> Result<(), String> {
+    let text = abi::read_string(call.host, [call.x[0], call.x[1]])?;
+    let url = match parse_url_string(&text) {
+        Some(text) => call.host.make_nsurl(&text)?,
+        None => 0,
+    };
+    call.host.write_u64(call.x[8], url)
+}
+
+/// The text `URL(string:)` keeps for `text`, or `None` when it returns nil. Like
+/// Foundation since iOS 17, it percent-encodes characters that may not appear in
+/// a URL instead of rejecting them. An empty string, a malformed percent escape,
+/// or text starting with a colon is not a URL.
+fn parse_url_string(text: &[u8]) -> Option<Vec<u8>> {
+    if text.is_empty() || text[0] == b':' {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len());
+    for (index, &byte) in text.iter().enumerate() {
+        if byte == b'%' && !text.get(index + 1..index + 3)?.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        if byte.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&byte) {
+            out.push(byte);
+        } else {
+            out.extend_from_slice(format!("%{byte:02X}").as_bytes());
+        }
+    }
+    Some(out)
+}
+
+/// `URL._bridgeToObjectiveC()` with the `URL` passed indirectly in x20. Returns
+/// the `NSURL` at +1.
+fn url_to_nsurl(call: &mut SwiftCall<'_>) -> Result<(), String> {
+    let url = call.host.read_u64(call.x[20])?;
+    call.host.foundation_retain(url)?;
+    call.x[0] = url;
     Ok(())
 }
 
@@ -740,6 +784,50 @@ mod tests {
 
         let (result, ..) = run(NSURL_TO_URL, &[0], |_, _| {});
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn urls_from_strings_and_back_to_nsurl() {
+        const URL_FROM_STRING: &str = "_$s10Foundation3URLV6stringACSgSSh_tcfC";
+        const URL_TO_NSURL: &str = "_$s10Foundation3URLV19_bridgeToObjectiveCSo5NSURLCyF";
+        for (text, expected) in [
+            (&b"https://example.com/ycode"[..], Some(&b"https://example.com/ycode"[..])),
+            (b"tel:+15555550123", Some(b"tel:+15555550123")),
+            (b"https://example.com/a b?q=\xc3\xa9", Some(b"https://example.com/a%20b?q=%C3%A9")),
+            (b"https://example.com/%41", Some(b"https://example.com/%41")),
+            (b"", None),
+            (b":no-scheme", None),
+            (b"https://example.com/%4", None),
+        ] {
+            let value = string_value(&mut TestHost::new(Vec::new()), text);
+            let (result, _, _, host) = run(
+                URL_FROM_STRING,
+                &[value[0], value[1], 0, 0, 0, 0, 0, 0, SCRATCH],
+                |_, host| {
+                    assert_eq!(string_value(host, text), value);
+                    host.map(SCRATCH, &[0xff; 8]);
+                },
+            );
+            assert_eq!(result.unwrap(), 0x1234);
+            let url = host.read_u64(SCRATCH).unwrap();
+            match expected {
+                Some(expected) => {
+                    assert_eq!(host.objc[&url].0, FakeObject::Url(expected.to_vec()));
+                }
+                None => assert_eq!(url, 0, "{}", text.escape_ascii()),
+            }
+        }
+
+        // `_bridgeToObjectiveC` returns the NSURL at +1.
+        let mut x = [0_u64; 21];
+        x[20] = SCRATCH;
+        let url = TEST_OBJC_BASE + 16;
+        let (result, x, _, host) = run(URL_TO_NSURL, &x, |_, host| {
+            host.object(FakeObject::Url(b"https://example.com".to_vec()));
+            host.map(SCRATCH, &url.to_le_bytes());
+        });
+        assert_eq!(result.unwrap(), 0x1234);
+        assert_eq!((x[0], host.objc[&url].1), (url, 2));
     }
 
     #[test]

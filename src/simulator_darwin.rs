@@ -74,6 +74,7 @@ pub enum SyntheticClass {
     NsMutableString = 49,
     /// Swift's box for value types passed to Objective-C as objects.
     SwiftValue = 50,
+    SfSafariViewController = 51,
 }
 
 impl SyntheticClass {
@@ -128,6 +129,7 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_UIEvent" => Some(Self::UiEvent),
             "_OBJC_CLASS_$_NSNetService" => Some(Self::NsNetService),
             "_OBJC_CLASS_$_UIPasteboard" => Some(Self::UiPasteboard),
+            "_OBJC_CLASS_$_SFSafariViewController" => Some(Self::SfSafariViewController),
             "_OBJC_CLASS_$_NSTimer" => Some(Self::NsTimer),
             "_OBJC_CLASS_$_UIFont" => Some(Self::CtFont),
             "_OBJC_CLASS_$_NSSet" => Some(Self::NsMutableSet),
@@ -233,6 +235,7 @@ impl SyntheticClass {
             48 => Some(Self::NsTimer),
             49 => Some(Self::NsMutableString),
             50 => Some(Self::SwiftValue),
+            51 => Some(Self::SfSafariViewController),
             _ => None,
         }
     }
@@ -243,6 +246,7 @@ impl SyntheticClass {
             Self::NsMutableString => Some(Self::NsString),
             Self::UiScrollView | Self::UiWindow => Some(Self::UiView),
             Self::CaMetalLayer => Some(Self::CaLayer),
+            Self::SfSafariViewController => Some(Self::UiViewController),
             Self::UiView | Self::UiViewController | Self::UiApplication | Self::UiWindowScene => {
                 Some(Self::UiResponder)
             }
@@ -305,6 +309,11 @@ pub enum SyntheticObjectKind {
     Color,
     ViewController {
         view: u64,
+    },
+    /// An in-app browser. Ycode reports its URL when it is presented.
+    SafariViewController {
+        url: Vec<u8>,
+        delegate: u64,
     },
     Storyboard {
         root_class: String,
@@ -406,6 +415,7 @@ impl SyntheticObjectKind {
             Self::View { .. } => SyntheticClass::UiView,
             Self::Color => SyntheticClass::UiColor,
             Self::ViewController { .. } => SyntheticClass::UiViewController,
+            Self::SafariViewController { .. } => SyntheticClass::SfSafariViewController,
             Self::Storyboard { .. } => SyntheticClass::UiStoryboard,
             Self::DisplayLink { .. } => SyntheticClass::CaDisplayLink,
             Self::RunLoop => SyntheticClass::CfRunLoop,
@@ -728,6 +738,10 @@ pub const SYNTHETIC_STRING_GLOBALS: &[(&str, &[u8])] = &[
     (
         "_UIApplicationWillTerminateNotification",
         b"UIApplicationWillTerminateNotification",
+    ),
+    (
+        "_UIApplicationOpenURLOptionUniversalLinksOnly",
+        b"UIApplicationOpenURLOptionUniversalLinksOnly",
     ),
     (
         "_UIContentSizeCategoryExtraSmall",
