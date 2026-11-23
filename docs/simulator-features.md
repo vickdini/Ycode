@@ -46,7 +46,7 @@ Update the matching entry alongside each feature change and link the fixture, te
 ## System services and native plugins
 
 - [ ] Resolve bundled Objective-C and Swift plugin dependencies and exercise registration, method channels, event channels, and callbacks end to end.
-- [ ] Run `path_provider` against a writable, per-app guest filesystem. The Flutter 3.32.8 fixture with `path_provider` 2.1.5 and `path_provider_foundation` 2.4.1 reaches `swift_getObjectType` with a live registrar. Swift wrapper metadata for plain Objective-C classes is the next runtime gap. [Fixture source](../tests/fixtures/flutter_path_provider.dart)
+- [ ] Run `path_provider` against a writable, per-app guest filesystem. The Flutter 3.32.8 fixture with `path_provider` 2.1.5 and `path_provider_foundation` 2.4.1 gets past `swift_getObjectType` now that plain Objective-C classes receive Swift wrapper metadata. It next stops at `String(_builtinStringLiteral:utf8CodeUnitCount:isASCII:)`: the ARM64 plugin links the OS Swift runtime in `/usr/lib/swift`, which the guest doesn't provide yet, and the bundled `libswiftCore.dylib` is x86-64 only. [Fixture source](../tests/fixtures/flutter_path_provider.dart)
 - [ ] Run `shared_preferences` and `url_launcher`. Add stable app storage, preferences, keychain, app group containers, and URL and universal link handling.
 - [ ] Add privacy prompts and controls for grant, deny, revoke, and reset. Model app-visible permission states for camera, microphone, photos, contacts, location, calendars, and notifications.
 - [ ] Simulate Core Location with fixed coordinates, waypoints, routes, and GPX inputs. Cover motion and sensor events exposed by the reference simulator.

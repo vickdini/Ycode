@@ -1474,6 +1474,15 @@ const OBJC_CLASS_DATA_OFFSET: u64 = 32;
 const OBJC_CLASS_SWIFT_LEGACY: u64 = 1;
 const OBJC_CLASS_SWIFT_STABLE: u64 = 2;
 const SWIFT_CLASS_PRE_STABLE_ABI: u32 = 1;
+/// Swift's MetadataKind::ObjCClassWrapper (0x305) wraps a plain Objective-C class.
+const SWIFT_METADATA_KIND_OBJC_CLASS_WRAPPER: u64 = 0x305;
+
+/// Swift class objects double as their own type metadata; ObjC marks them in the data bits.
+fn objc_class_is_swift(class_bytes: &[u8]) -> Result<bool, String> {
+    Ok(u64_at(class_bytes, OBJC_CLASS_DATA_OFFSET as usize)?
+        & (OBJC_CLASS_SWIFT_LEGACY | OBJC_CLASS_SWIFT_STABLE)
+        != 0)
+}
 
 #[allow(clippy::too_many_arguments)]
 fn register_image_classes(
@@ -3040,6 +3049,8 @@ fn execute_with_io(
     let mut bitmaps = BTreeMap::<u64, Bitmap>::new();
     let mut bitmap_bytes = 0usize;
     let mut objects = GuestObjects::default();
+    // Swift caches one ObjCClassWrapper metadata record per plain Objective-C class.
+    let mut objc_class_wrappers = BTreeMap::<u64, u64>::new();
     let mut block_references = BTreeMap::<u64, usize>::new();
     let mut block_helpers = BTreeMap::<usize, Vec<(u64, BlockHelperResult)>>::new();
     let mut dispatch_queue = Vec::<(u64, u64)>::new();
@@ -10302,38 +10313,78 @@ fn execute_with_io(
                     // Known class objects have identity semantics for this lookup.
                     value
                 }
-                "_swift_getObjCClassMetadata" => {
+                "_swift_getObjCClassMetadata" | "_swift_getObjectType" => {
                     let value = registers[0];
-                    if value == 0 {
+                    let class = if name == "_swift_getObjectType" {
+                        if value == 0 {
+                            return Err("swift_getObjectType received a null object.".into());
+                        }
+                        if let Some(object) = foundation.objects.get(&value) {
+                            object.kind.class().address(GUEST_SYNTHETIC_CLASS_BASE)
+                        } else {
+                            guest_bytes_at(value, readable_regions(&text, &threads, &heap, &data))
+                                .and_then(|bytes| u64_at(bytes, 0).ok())
+                                .ok_or_else(|| format!("Unmapped Swift object at {value:#x}."))?
+                        }
+                    } else {
+                        value
+                    };
+                    if class == 0 {
                         0
                     } else {
-                        let class = classes.get(&value).ok_or_else(|| {
-                            format!("Unknown Objective-C class at {value:#x} for Swift metadata lookup.")
-                        })?;
-                        let bytes = guest_bytes_at(
-                            value,
-                            readable_regions(&text, &threads, &heap, &data),
+                        let swift = if SyntheticClass::from_address(
+                            class,
+                            GUEST_SYNTHETIC_CLASS_BASE,
                         )
-                        .ok_or("Unmapped Objective-C class for Swift metadata lookup.")?;
-                        if u64_at(bytes, OBJC_CLASS_DATA_OFFSET as usize)? & OBJC_CLASS_SWIFT_STABLE
-                            == 0
+                        .is_some()
                         {
-                            return Err(format!(
-                                "Swift metadata wrappers are unsupported for Objective-C class {}.",
-                                String::from_utf8_lossy(&class.name)
-                            ));
+                            false
+                        } else {
+                            if !classes.contains_key(&class) {
+                                return Err(format!(
+                                    "Unknown Objective-C class at {class:#x} for Swift metadata lookup."
+                                ));
+                            }
+                            let bytes = guest_bytes_at(
+                                class,
+                                readable_regions(&text, &threads, &heap, &data),
+                            )
+                            .ok_or("Unmapped Objective-C class for Swift metadata lookup.")?;
+                            objc_class_is_swift(bytes)?
+                        };
+                        if swift {
+                            class
+                        } else if let Some(&wrapper) = objc_class_wrappers.get(&class) {
+                            wrapper
+                        } else {
+                            let wrapper = heap.alloc(16, 16, true)?;
+                            let offset = (wrapper - heap.base()) as usize;
+                            let record = &mut heap.bytes_mut()[offset..offset + 16];
+                            record[..8].copy_from_slice(
+                                &SWIFT_METADATA_KIND_OBJC_CLASS_WRAPPER.to_le_bytes(),
+                            );
+                            record[8..].copy_from_slice(&class.to_le_bytes());
+                            objc_class_wrappers.insert(class, wrapper);
+                            wrapper
                         }
-                        value
                     }
                 }
                 "_swift_getObjCClassFromMetadata" => {
                     let value = registers[0];
-                    if !classes.contains_key(&value) {
+                    if let Some((&class, _)) = objc_class_wrappers
+                        .iter()
+                        .find(|(_, wrapper)| **wrapper == value)
+                    {
+                        class
+                    } else if classes.contains_key(&value)
+                        || SyntheticClass::from_address(value, GUEST_SYNTHETIC_CLASS_BASE).is_some()
+                    {
+                        value
+                    } else {
                         return Err(format!(
                             "Swift metadata at {value:#x} has no registered Objective-C class."
                         ));
                     }
-                    value
                 }
                 "_objc_lookUpClass" | "_objc_getClass" => {
                     let name = guest_string(registers[0])?;
@@ -19693,20 +19744,25 @@ mod tests {
     }
 
     #[test]
-    fn swift_metadata_lookup_handles_stable_and_back_deployed_guest_classes() {
+    fn swift_metadata_lookup_wraps_plain_objective_c_classes() {
+        // x19 keeps the return address across two import calls:
+        // metadata = first(x0); x0 = second(metadata).
         let file = fixture(
             PLATFORM_IOS_SIMULATOR,
             &[
-                0x1400_0001, // b to the metadata import, keeping the return address
-                0xd65f_03c0, // import stub
+                0xaa1e_03f3, // mov x19, x30
+                0x9400_0004, // bl first import
+                0x9400_0004, // bl second import
+                0xaa13_03fe, // mov x30, x19
+                0xd65f_03c0, // ret
+                0xd65f_03c0, // first import stub
+                0xd65f_03c0, // second import stub
             ],
         );
-        let mut image = load_executable(&file).unwrap();
-        image
-            .imports
-            .insert(image.entry + 4, "_swift_getObjCClassMetadata");
+        let image = load_executable(&file).unwrap();
         let section_start = image.text_base + 0x1000;
         let class = section_start + 16;
+        let object = section_start + 136;
         let read_only = section_start + 64;
         let mut command = [0; 152];
         command[64..68].copy_from_slice(&1_u32.to_le_bytes());
@@ -19714,45 +19770,64 @@ mod tests {
         section[..16].copy_from_slice(b"__objc_classlist");
         section[32..40].copy_from_slice(&section_start.to_le_bytes());
         section[40..48].copy_from_slice(&8_u64.to_le_bytes());
-        let mut bytes = [0; 136];
+        let mut bytes = [0; 144];
         bytes[..8].copy_from_slice(&class.to_le_bytes());
         bytes[88..96].copy_from_slice(&(section_start + 128).to_le_bytes());
         bytes[128..136].copy_from_slice(b"Fixture\0");
+        bytes[136..144].copy_from_slice(&class.to_le_bytes());
+        bytes[48..56].copy_from_slice(&read_only.to_le_bytes());
 
-        assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 0);
-        assert!(
-            execute_entry(&image, [class, 0], call_import)
-                .unwrap_err()
-                .contains("Unknown Objective-C class")
-        );
-        for (objc_flag, swift_flags, supported) in [
-            (OBJC_CLASS_SWIFT_STABLE, 0, true),
-            (OBJC_CLASS_SWIFT_LEGACY, 0, true),
-            (OBJC_CLASS_SWIFT_LEGACY, SWIFT_CLASS_PRE_STABLE_ABI, false),
-            (0, 0, false),
-        ] {
-            bytes[48..56].copy_from_slice(&(read_only | objc_flag).to_le_bytes());
-            bytes[56..60].copy_from_slice(&swift_flags.to_le_bytes());
+        // Without a second import, its stub simply returns the first result.
+        let run = |bytes: &[u8], first: &'static str, second: Option<&'static str>, argument| {
             let mut guest = load_executable(&file).unwrap();
-            guest.imports = image.imports.clone();
+            guest.imports.insert(guest.entry + 20, first);
+            if let Some(second) = second {
+                guest.imports.insert(guest.entry + 24, second);
+            }
             guest.data.push(DataSegment {
                 address: section_start,
-                bytes: &bytes,
+                bytes,
                 size: bytes.len(),
                 writable: false,
                 command: &command,
             });
-            let result = execute_entry(&guest, [class, 0], call_import);
-            if supported {
-                assert_eq!(result.unwrap(), class);
-            } else {
-                assert!(
-                    result
-                        .unwrap_err()
-                        .contains("Swift metadata wrappers are unsupported")
-                );
+            execute_entry(&guest, [argument, 0], call_import)
+        };
+        let metadata = "_swift_getObjCClassMetadata";
+        let unwrap = "_swift_getObjCClassFromMetadata";
+        let object_type = "_swift_getObjectType";
+
+        assert_eq!(run(&bytes, metadata, None, 0).unwrap(), 0);
+        assert!(
+            run(&bytes, metadata, None, section_start + 8)
+                .unwrap_err()
+                .contains("Unknown Objective-C class")
+        );
+        for (objc_flag, swift_flags, swift) in [
+            (OBJC_CLASS_SWIFT_STABLE, 0, true),
+            (OBJC_CLASS_SWIFT_LEGACY, 0, true),
+            (OBJC_CLASS_SWIFT_LEGACY, SWIFT_CLASS_PRE_STABLE_ABI, true),
+            (0, 0, false),
+        ] {
+            bytes[48..56].copy_from_slice(&(read_only | objc_flag).to_le_bytes());
+            bytes[56..60].copy_from_slice(&swift_flags.to_le_bytes());
+            // Swift classes are their own metadata. Plain classes get a heap wrapper,
+            // and unwrapping either form restores the class.
+            for first in [metadata, object_type] {
+                let argument = if first == object_type { object } else { class };
+                let wrapped = run(&bytes, first, None, argument).unwrap();
+                assert_eq!(wrapped == class, swift, "{first} {objc_flag} {swift_flags}");
+                if !swift {
+                    assert!(wrapped >= GUEST_HEAP_BASE);
+                }
+                assert_eq!(run(&bytes, first, Some(unwrap), argument).unwrap(), class);
             }
         }
+        assert!(
+            run(&bytes, unwrap, None, section_start + 8)
+                .unwrap_err()
+                .contains("has no registered Objective-C class")
+        );
     }
 
     #[test]
