@@ -38,6 +38,8 @@ Set `YCODE_DEVICE_PROFILE` to `iphone-se` before running `preview` or `simulate`
 
 Each app gets its own writable container at `/home/ycode` with `Documents`, `Library`, `Library/Caches`, `Library/Application Support`, and `tmp`. The app bundle is read-only. By default, the container is kept in memory and resets on every launch or restart. To keep the app's files between runs, set `YCODE_APP_CONTAINER` to a folder on your computer before running `preview` or `simulate`. Ycode loads that folder at launch and copies the app's changes into it. A file's contents are saved when the app closes the file or flushes it to disk.
 
+Ycode has no browser or other apps, so opening a link keeps your app on screen. The simulator acts as if Safari, Mail, Messages, and Phone are installed: apps can open `http`, `https`, `mailto`, `tel`, and `sms` URLs and the URL schemes in their own `CFBundleURLTypes`. Ycode doesn't yet deliver an app's own URLs back to the app. Each opened URL appears in the preview toolbar and in the terminal as `Guest opened URL: …`. As on a device, checking whether a URL can be opened requires listing its scheme under `LSApplicationQueriesSchemes` in the app's Info.plist. To also open `http` and `https` links in your computer's browser, set `YCODE_OPEN_URLS` to `host` before running `preview` or `simulate`.
+
 Use `--screenshot` to save a full-resolution PNG from the terminal.
 
 ```powershell
