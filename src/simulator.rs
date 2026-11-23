@@ -2118,30 +2118,57 @@ enum ControllerCallback {
     None,
     /// Invoke a completion block that takes no arguments.
     Block(u64),
-    /// Tell an `SFSafariViewController`'s delegate that the page loaded.
-    LoadCompleted { delegate: u64, controller: u64 },
+    /// Send an `SFSafariViewControllerDelegate` message: `selector` with the
+    /// controller and, when given, a second argument.
+    Delegate {
+        delegate: u64,
+        selector: &'static [u8],
+        controller: u64,
+        argument: Option<u64>,
+    },
 }
 
 /// Presents `controller` or dismisses the presented controller. Ycode shows no
 /// other screens, so presentation finishes at once. Presenting an
-/// `SFSafariViewController` reports its URL; its delegate then hears that the
-/// initial load succeeded, in place of the presentation completion block.
+/// `SFSafariViewController` reports its URL; in place of the presentation
+/// completion block, its delegate then hears that the initial load succeeded, or,
+/// when `user_closes` (see [`simulator_urls::user_closes_in_app_browser`]), that
+/// the user finished with it. The delegate is weak: `is_live` tells whether it
+/// still exists.
 fn present_or_dismiss(
     foundation: &FoundationState,
     controller: u64,
     presented: bool,
     completion: u64,
+    user_closes: bool,
+    is_live: impl Fn(u64) -> bool,
 ) -> ControllerCallback {
-    if presented
-        && let Some(SyntheticObjectKind::SafariViewController { url, delegate }) =
-            foundation.objects.get(&controller).map(|object| &object.kind)
+    if let Some(SyntheticObjectKind::SafariViewController { url, delegate }) =
+        foundation.objects.get(&controller).map(|object| &object.kind)
     {
-        simulator_urls::show_in_app(url);
-        if *delegate != 0 {
-            return ControllerCallback::LoadCompleted {
-                delegate: *delegate,
-                controller,
-            };
+        if !presented {
+            simulator_urls::close_in_app(url);
+        } else {
+            simulator_urls::show_in_app(url);
+            let delegate = *delegate;
+            if delegate != 0 && is_live(delegate) {
+                return if user_closes {
+                    simulator_urls::user_closed_in_app(url);
+                    ControllerCallback::Delegate {
+                        delegate,
+                        selector: b"safariViewControllerDidFinish:",
+                        controller,
+                        argument: None,
+                    }
+                } else {
+                    ControllerCallback::Delegate {
+                        delegate,
+                        selector: b"safariViewController:didCompleteInitialLoad:",
+                        controller,
+                        argument: Some(1),
+                    }
+                };
+            }
         }
     }
     if completion == 0 {
@@ -2149,6 +2176,61 @@ fn present_or_dismiss(
     } else {
         ControllerCallback::Block(completion)
     }
+}
+
+/// Handles `presentViewController:animated:completion:` or
+/// `dismissViewControllerAnimated:completion:` sent to `receiver`: sets up the
+/// guest registers for what follows and evaluates to the pc to continue at, or
+/// `None` when the call simply returns.
+macro_rules! present_or_dismiss_controller {
+    ($selector:expr, $receiver:expr, $registers:ident, $text:ident, $threads:ident, $heap:ident, $data:ident, $object_strings:ident, $imports:ident, $objects:ident, $foundation:ident) => {{
+        let presented = $selector.starts_with(b"present");
+        let (target, argument) = if presented {
+            ($registers[2], $registers[4])
+        } else {
+            ($receiver, $registers[3])
+        };
+        let callback = present_or_dismiss(
+            &$foundation,
+            target,
+            presented,
+            argument,
+            simulator_urls::user_closes_in_app_browser(),
+            |object| $objects.live.contains_key(&object) || $foundation.objects.contains_key(&object),
+        );
+        match callback {
+            ControllerCallback::None => None,
+            ControllerCallback::Block(block) => {
+                let invoke =
+                    guest_bytes_at(block, readable_regions(&$text, &$threads, &$heap, &$data))
+                        .ok_or_else(|| "Unmapped presentation completion block.".to_owned())
+                        .and_then(|bytes| u64_at(bytes, 16))?;
+                $registers[0] = block;
+                Some(invoke)
+            }
+            ControllerCallback::Delegate {
+                delegate,
+                selector,
+                controller,
+                argument,
+            } => {
+                let selector = intern_nsstring(selector, &mut $object_strings, &mut $data)?
+                    + simulator_strings::UTF8_BIAS;
+                $registers[0] = delegate;
+                $registers[1] = selector;
+                $registers[2] = controller;
+                if let Some(argument) = argument {
+                    $registers[3] = argument;
+                }
+                Some(
+                    $imports
+                        .iter()
+                        .find_map(|(&address, name)| (name == "_objc_msgSend").then_some(address))
+                        .ok_or("SFSafariViewController needs objc_msgSend.")?,
+                )
+            }
+        }
+    }};
 }
 
 /// The text of a synthetic `NSURL`, or `None` for anything else.
@@ -2274,6 +2356,8 @@ fn synthetic_class_name(class: SyntheticClass) -> &'static str {
         SyntheticClass::SwiftValue => "__SwiftValue",
         SyntheticClass::SfSafariViewController => "SFSafariViewController",
         SyntheticClass::NsUserDefaults => "NSUserDefaults",
+        SyntheticClass::UiNavigationController => "UINavigationController",
+        SyntheticClass::UiTabBarController => "UITabBarController",
     }
 }
 
@@ -8810,48 +8894,31 @@ fn execute_with_io(
                                 (
                                     SyntheticObjectKind::SafariViewController { delegate, .. },
                                     b"delegate",
-                                ) => delegate,
+                                ) => {
+                                    // The delegate is weak: it reads nil once released.
+                                    if objects.live.contains_key(&delegate)
+                                        || foundation.objects.contains_key(&delegate)
+                                    {
+                                        delegate
+                                    } else {
+                                        0
+                                    }
+                                }
                                 (
                                     SyntheticObjectKind::SafariViewController { .. }
                                     | SyntheticObjectKind::ViewController { .. },
                                     b"presentViewController:animated:completion:"
                                     | b"dismissViewControllerAnimated:completion:",
                                 ) => {
-                                    let presented = selector.starts_with(b"present");
-                                    let (target, argument) = if presented {
-                                        (registers[2], registers[4])
-                                    } else {
-                                        (receiver, registers[3])
-                                    };
-                                    match present_or_dismiss(&foundation, target, presented, argument) {
-                                        ControllerCallback::None => 0,
-                                        ControllerCallback::Block(block) => {
-                                            let invoke = guest_bytes_at(
-                                                block,
-                                                readable_regions(&text, &threads, &heap, &data),
-                                            )
-                                            .ok_or_else(|| "Unmapped presentation completion block.".to_owned())
-                                            .and_then(|bytes| u64_at(bytes, 16))?;
-                                            registers[0] = block;
-                                            pc = invoke;
+                                    match present_or_dismiss_controller!(
+                                        selector, receiver, registers, text, threads, heap, data, object_strings,
+                                        imports, objects, foundation
+                                    ) {
+                                        Some(next) => {
+                                            pc = next;
                                             continue;
                                         }
-                                        ControllerCallback::LoadCompleted { delegate, controller } => {
-                                            let selector = intern_nsstring(
-                                                b"safariViewController:didCompleteInitialLoad:",
-                                                &mut object_strings,
-                                                &mut data,
-                                            )? + simulator_strings::UTF8_BIAS;
-                                            registers[0] = delegate;
-                                            registers[1] = selector;
-                                            registers[2] = controller;
-                                            registers[3] = 1;
-                                            pc = imports
-                                                .iter()
-                                                .find_map(|(&address, name)| (name == "_objc_msgSend").then_some(address))
-                                                .ok_or("SFSafariViewController needs objc_msgSend.")?;
-                                            continue;
-                                        }
+                                        None => 0,
                                     }
                                 }
                                 (SyntheticObjectKind::Application, b"canOpenURL:") => {
@@ -11415,41 +11482,15 @@ fn execute_with_io(
                                 b"isFirstResponder" => u64::from(first_responder == Some(receiver)),
                                 b"presentViewController:animated:completion:"
                                 | b"dismissViewControllerAnimated:completion:" => {
-                                    let presented = selector.starts_with(b"present");
-                                    let (target, argument) = if presented {
-                                        (registers[2], registers[4])
-                                    } else {
-                                        (receiver, registers[3])
-                                    };
-                                    match present_or_dismiss(&foundation, target, presented, argument) {
-                                        ControllerCallback::None => 0,
-                                        ControllerCallback::Block(block) => {
-                                            let invoke = guest_bytes_at(
-                                                block,
-                                                readable_regions(&text, &threads, &heap, &data),
-                                            )
-                                            .ok_or_else(|| "Unmapped presentation completion block.".to_owned())
-                                            .and_then(|bytes| u64_at(bytes, 16))?;
-                                            registers[0] = block;
-                                            pc = invoke;
+                                    match present_or_dismiss_controller!(
+                                        selector, receiver, registers, text, threads, heap, data, object_strings,
+                                        imports, objects, foundation
+                                    ) {
+                                        Some(next) => {
+                                            pc = next;
                                             continue;
                                         }
-                                        ControllerCallback::LoadCompleted { delegate, controller } => {
-                                            let selector = intern_nsstring(
-                                                b"safariViewController:didCompleteInitialLoad:",
-                                                &mut object_strings,
-                                                &mut data,
-                                            )? + simulator_strings::UTF8_BIAS;
-                                            registers[0] = delegate;
-                                            registers[1] = selector;
-                                            registers[2] = controller;
-                                            registers[3] = 1;
-                                            pc = imports
-                                                .iter()
-                                                .find_map(|(&address, name)| (name == "_objc_msgSend").then_some(address))
-                                                .ok_or("SFSafariViewController needs objc_msgSend.")?;
-                                            continue;
-                                        }
+                                        None => 0,
                                     }
                                 }
                                 b"copy"
@@ -11606,6 +11647,21 @@ fn execute_with_io(
                         if selector == b"canBecomeFirstResponder" {
                             registers[0] = 1;
                             pc = registers[30];
+                            continue;
+                        }
+                        if selector == b"presentViewController:animated:completion:"
+                            || selector == b"dismissViewControllerAnimated:completion:"
+                        {
+                            // A guest UIViewController subclass (such as
+                            // FlutterViewController) forwarding to UIKit.
+                            let next = present_or_dismiss_controller!(
+                                selector, receiver, registers, text, threads, heap, data, object_strings,
+                                imports, objects, foundation
+                            );
+                            pc = next.unwrap_or_else(|| {
+                                registers[0] = 0;
+                                registers[30]
+                            });
                             continue;
                         }
                         registers[0] = 0;
@@ -22465,21 +22521,24 @@ mod tests {
         let plain = foundation
             .alloc(SyntheticObjectKind::ViewController { view: 0 }, false)
             .unwrap();
+        let live = |object: u64| object == 0x1234;
         assert_eq!(
-            present_or_dismiss(&foundation, safari, true, 0x99),
-            ControllerCallback::LoadCompleted {
+            present_or_dismiss(&foundation, safari, true, 0x99, false, live),
+            ControllerCallback::Delegate {
                 delegate: 0x1234,
-                controller: safari
+                selector: b"safariViewController:didCompleteInitialLoad:",
+                controller: safari,
+                argument: Some(1),
             }
         );
         assert_eq!(simulator_urls::take_opened(), ["https://example.com/in-app"]);
         // Dismissing, or presenting anything else, only runs the completion block.
         assert_eq!(
-            present_or_dismiss(&foundation, safari, false, 0x99),
+            present_or_dismiss(&foundation, safari, false, 0x99, false, live),
             ControllerCallback::Block(0x99)
         );
         assert_eq!(
-            present_or_dismiss(&foundation, plain, true, 0),
+            present_or_dismiss(&foundation, plain, true, 0, false, live),
             ControllerCallback::None
         );
         assert_eq!(
@@ -22487,6 +22546,66 @@ mod tests {
                 .and_then(SyntheticClass::superclass),
             Some(SyntheticClass::UiViewController)
         );
+    }
+
+    #[test]
+    fn a_simulated_user_closes_the_in_app_browser_before_it_loads() {
+        let mut foundation = FoundationState::new(GUEST_SYNTHETIC_OBJECT_BASE);
+        let safari = foundation
+            .alloc(
+                SyntheticObjectKind::SafariViewController {
+                    url: b"https://example.com/closed".to_vec(),
+                    delegate: 0x1234,
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            present_or_dismiss(&foundation, safari, true, 0x99, true, |_| true),
+            ControllerCallback::Delegate {
+                delegate: 0x1234,
+                selector: b"safariViewControllerDidFinish:",
+                controller: safari,
+                argument: None,
+            }
+        );
+        assert_eq!(simulator_urls::take_opened(), ["https://example.com/closed"]);
+        // A released delegate is a nil weak reference: only the completion block runs.
+        assert_eq!(
+            present_or_dismiss(&foundation, safari, true, 0x99, false, |_| false),
+            ControllerCallback::Block(0x99)
+        );
+        assert_eq!(
+            present_or_dismiss(&foundation, safari, true, 0, true, |_| false),
+            ControllerCallback::None
+        );
+    }
+
+    #[test]
+    fn container_view_controllers_are_distinct_uikit_classes() {
+        for (symbol, class, name) in [
+            (
+                "_OBJC_CLASS_$_UINavigationController",
+                SyntheticClass::UiNavigationController,
+                "UINavigationController",
+            ),
+            (
+                "_OBJC_CLASS_$_UITabBarController",
+                SyntheticClass::UiTabBarController,
+                "UITabBarController",
+            ),
+        ] {
+            assert_eq!(SyntheticClass::from_symbol(symbol), Some(class));
+            assert_eq!(
+                SyntheticClass::from_address(
+                    class.address(GUEST_SYNTHETIC_CLASS_BASE),
+                    GUEST_SYNTHETIC_CLASS_BASE
+                ),
+                Some(class)
+            );
+            assert_eq!(class.superclass(), Some(SyntheticClass::UiViewController));
+            assert_eq!(synthetic_class_name(class), name);
+        }
     }
 
     /// Encodes `adr`, `ldr` (literal), and `bl` relative to `at`.

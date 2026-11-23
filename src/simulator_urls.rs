@@ -9,6 +9,12 @@
 //! Opening a URL doesn't leave the app. Ycode prints `Guest opened URL: …` to stderr,
 //! keeps the URL for the preview window, and reports success to the app. Set
 //! `YCODE_OPEN_URLS=host` to also open `http` and `https` URLs in the host's browser.
+//!
+//! An in-app browser (`SFSafariViewController`) prints `Guest opened URL in app: …`
+//! and reports a successful initial load to its delegate. It stays open until the
+//! app dismisses it (`Guest closed in-app browser: …`). With
+//! `YCODE_IN_APP_BROWSER=close`, the simulated user taps Done before the page
+//! loads: the delegate hears `safariViewControllerDidFinish:` instead.
 
 use std::sync::Mutex;
 
@@ -119,6 +125,36 @@ pub fn show_in_app(url: &[u8]) {
     let text = String::from_utf8_lossy(url).into_owned();
     eprintln!("Guest opened URL in app: {text}");
     record(text);
+}
+
+/// Whether the simulated user closes each in-app browser as soon as it appears,
+/// before its page finishes loading (`YCODE_IN_APP_BROWSER=close`). By default the
+/// page loads and the browser stays open until the app dismisses it.
+pub fn user_closes_in_app_browser() -> bool {
+    closes_in_app_browser(std::env::var("YCODE_IN_APP_BROWSER").ok().as_deref())
+}
+
+fn closes_in_app_browser(setting: Option<&str>) -> bool {
+    match setting {
+        None | Some("" | "load") => false,
+        Some("close") => true,
+        Some(other) => {
+            eprintln!(
+                "Ignoring YCODE_IN_APP_BROWSER={other}: use \"load\" (the default) or \"close\"."
+            );
+            false
+        }
+    }
+}
+
+/// Reports that the simulated user tapped Done in an in-app browser.
+pub fn user_closed_in_app(url: &[u8]) {
+    eprintln!("User closed in-app browser: {}", String::from_utf8_lossy(url));
+}
+
+/// Reports that the app dismissed an in-app browser.
+pub fn close_in_app(url: &[u8]) {
+    eprintln!("Guest closed in-app browser: {}", String::from_utf8_lossy(url));
 }
 
 /// URLs opened since the last call, oldest first.
@@ -238,5 +274,14 @@ mod tests {
             ]
         );
         assert!(take_opened().is_empty());
+    }
+
+    #[test]
+    fn the_simulated_user_closes_in_app_browsers_only_when_asked() {
+        assert!(!closes_in_app_browser(None));
+        assert!(!closes_in_app_browser(Some("load")));
+        assert!(!closes_in_app_browser(Some("")));
+        assert!(closes_in_app_browser(Some("close")));
+        assert!(!closes_in_app_browser(Some("Close")));
     }
 }
