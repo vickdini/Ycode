@@ -69,7 +69,8 @@ pub enum SyntheticClass {
 impl SyntheticClass {
     pub fn from_symbol(symbol: &str) -> Option<Self> {
         match symbol {
-            "_OBJC_CLASS_$_NSObject" => Some(Self::NsObject),
+            // Swift's root class for Swift classes that do not inherit from NSObject.
+            "_OBJC_CLASS_$_NSObject" | "_OBJC_CLASS_$__TtCs12_SwiftObject" => Some(Self::NsObject),
             "_OBJC_CLASS_$_UIResponder" => Some(Self::UiResponder),
             "_OBJC_CLASS_$_NSString" => Some(Self::NsString),
             "_OBJC_CLASS_$_NSMutableString" => Some(Self::NsMutableString),
