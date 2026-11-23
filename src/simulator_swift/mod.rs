@@ -113,22 +113,38 @@ struct Frame {
 pub struct SwiftData {
     bytes: Vec<u8>,
     symbols: BTreeMap<&'static str, u64>,
+    sizes: BTreeMap<&'static str, usize>,
     stubs: BTreeMap<u64, &'static str>,
     stub_addresses: BTreeMap<&'static str, u64>,
 }
 
 impl SwiftData {
     /// Returns the address of a data symbol, reserving `size` zeroed bytes the first
-    /// time. Any group may reference another group's symbol this way.
+    /// time. The owning group must reserve its symbols at full size in `install`;
+    /// other groups may then reference them with any size up to that.
+    ///
+    /// # Panics
+    ///
+    /// When a symbol was first reserved smaller than `size`, which means a group
+    /// referenced it before its owner installed it.
     pub fn symbol(&mut self, name: &'static str, size: usize) -> u64 {
         if let Some(&address) = self.symbols.get(name) {
+            let reserved = self.sizes[name];
+            assert!(
+                size <= reserved,
+                "Swift data symbol {name} was reserved with {reserved} bytes before its owner asked for {size}."
+            );
             return address;
         }
-        let offset = self.bytes.len().next_multiple_of(16);
-        self.bytes.resize(offset + size.max(8), 0);
-        let address = SWIFT_DATA_BASE + offset as u64;
+        let address = self.anonymous(size);
         self.symbols.insert(name, address);
+        self.sizes.insert(name, size.max(8));
         address
+    }
+
+    /// Address of a symbol another group already installed.
+    pub fn existing(&self, name: &str) -> Option<u64> {
+        self.symbols.get(name).copied()
     }
 
     /// Reserves anonymous data, such as a value witness table no symbol names.
@@ -396,7 +412,7 @@ mod tests {
     fn data_symbols_are_stable_and_stubs_are_distinct() {
         let mut data = SwiftData::default();
         let first = data.symbol("_$sSSN", 32);
-        assert_eq!(data.symbol("_$sSSN", 64), first);
+        assert_eq!(data.symbol("_$sSSN", 16), first);
         assert_eq!(first, SWIFT_DATA_BASE);
         let a = data.stub("_a");
         assert_ne!(a, data.stub("_b"));
