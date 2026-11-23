@@ -126,6 +126,21 @@ For keyboard text input, use [flutter_text.dart](tests/fixtures/flutter_text.dar
 
 For live rotation, use [flutter_rotation.dart](tests/fixtures/flutter_rotation.dart) as the main file in a Flutter 3.32.8 template. Run `python tests/flutter_rotation.py /path/to/ycode /path/to/Runner.app frames` to verify a portrait frame, landscape layout, and a tap on a control visible only in landscape. The CI fixture asset is `flutter-rotation.zip`.
 
+For device profiles, build a template copy with [flutter_device_profile.dart](tests/fixtures/flutter_device_profile.dart) as its `lib/main.dart` and the native probe [flutter_device_profile.m](tests/fixtures/flutter_device_profile.m) as its plugin registrant. Build with `xcodebuild` so that Flutter keeps the custom registrant:
+
+```sh
+flutter create --platforms=ios ycode_device_profile_fixture
+cd ycode_device_profile_fixture
+cp /path/to/Ycode/tests/fixtures/flutter_device_profile.dart lib/main.dart
+flutter build ios --simulator --debug --config-only
+cp /path/to/Ycode/tests/fixtures/flutter_device_profile.m ios/Runner/GeneratedPluginRegistrant.m
+xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
+  -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+  -derivedDataPath build/DerivedData ARCHS=arm64 CODE_SIGNING_ALLOWED=NO
+```
+
+Copy `build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app`, prepare it as for the counter, and zip it with `Runner.app` at the top level as `flutter-device-profile.zip`. Run `python tests/flutter_device_profile.py /path/to/ycode /path/to/Runner.app frames --device-profile iphone-16-pro --landscape` for each profile. The app paints the safe area from `MediaQuery.padding` as a green box and encodes its size, pixel ratio, padding, view padding, and the native traits as rows of grey cells. The test checks the frame size, the box's edges, and every row in portrait and, with `--landscape`, after rotating. The native rows are the trait collection's and `UIDevice`'s idiom, the size classes, `UIDevice.model` and `name`, the `uname` and `hw.machine` values, `SIMULATOR_MODEL_IDENTIFIER`, `SIMULATOR_DEVICE_NAME`, and the status bar height.
+
 For the `path_provider` plugin, build a template copy with [flutter_path_provider.dart](tests/fixtures/flutter_path_provider.dart) as its `lib/main.dart` and pinned plugin versions:
 
 ```sh

@@ -47,6 +47,10 @@ on:
         description: Also test Flutter relayout and touch after rotating to landscape
         default: false
         type: boolean
+      device_profile:
+        description: Also check every device profile's safe area, status bar, and traits
+        default: false
+        type: boolean
       benchmark_baseline:
         description: Optional timing-enabled Git ref to benchmark against on both hosts
         type: string
@@ -211,6 +215,23 @@ jobs:
       - name: Rotate and tap the Flutter app in landscape
         if: inputs.rotation
         run: python tests/flutter_rotation.py target/${{ matrix.target }}/release/${{ matrix.executable }} rotation-fixture/Runner.app frames
+      - name: Download the device profile fixture
+        if: inputs.device_profile
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_TAG: ${{ inputs.fixture_tag }}
+        shell: bash
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern flutter-device-profile.zip -- "$FIXTURE_TAG"
+          python -m zipfile -e flutter-device-profile.zip device-profile-fixture
+      - name: Check each device profile in portrait and landscape
+        if: inputs.device_profile
+        shell: bash
+        run: |
+          set -e
+          for profile in iphone iphone-se iphone-16-pro iphone-16-pro-max ipad-pro-11 ipad-9th-gen; do
+            python tests/flutter_device_profile.py target/${{ matrix.target }}/release/${{ matrix.executable }} device-profile-fixture/Runner.app frames/device-profile --device-profile "$profile" --landscape
+          done
       - name: Check out the timing baseline
         if: inputs.benchmark_baseline != ''
         uses: actions/checkout@v5
