@@ -446,6 +446,8 @@ pub mod test_support {
     pub struct TestHost {
         pub regions: Vec<(u64, Vec<u8>)>,
         pub heap_used: usize,
+        /// Addresses passed to `free`, in order.
+        pub freed: Vec<u64>,
         /// Fake Foundation objects by address, with their reference counts.
         pub objc: BTreeMap<u64, (FakeObject, i64)>,
     }
@@ -469,6 +471,7 @@ pub mod test_support {
             Self {
                 regions: vec![(SWIFT_DATA_BASE, data), (TEST_HEAP_BASE, vec![0; 1 << 20])],
                 heap_used: 0,
+                freed: Vec::new(),
                 objc: BTreeMap::new(),
             }
         }
@@ -525,7 +528,8 @@ pub mod test_support {
             Ok(address)
         }
 
-        fn free(&mut self, _address: u64) -> Result<(), String> {
+        fn free(&mut self, address: u64) -> Result<(), String> {
+            self.freed.push(address);
             Ok(())
         }
 

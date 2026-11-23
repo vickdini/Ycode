@@ -255,7 +255,11 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         ARRAY_COLLECTION_WITNESS => {
             Err("Array's Collection witnesses are only available through host functions.".into())
         }
-        STORAGE_DEINIT | VWT_DESTROY => Ok(Outcome::Return),
+        // The heap destroyer frees the buffer. Storage metadata is shared by every
+        // element type, so the elements are not destroyed: they leak.
+        STORAGE_DEINIT => super::runtime::dealloc_host_object(state, call.host, call.x[20])
+            .map(|()| Outcome::Return),
+        VWT_DESTROY => Ok(Outcome::Return),
         VWT_INIT_BUFFER | VWT_INIT_COPY | VWT_ASSIGN_COPY => copy_array_reference(call, true),
         VWT_INIT_TAKE | VWT_ASSIGN_TAKE => copy_array_reference(call, false),
         VWT_GET_TAG => array_enum_tag(call),

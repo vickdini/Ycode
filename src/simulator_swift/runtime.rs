@@ -1,4 +1,5 @@
-//! Object allocation, reference counting, boxes, swift_once, and the value witness tables for builtin reference types.
+//! Object allocation, reference counting, weak and unowned references, boxes,
+//! swift_once, and the value witness tables for builtin reference types.
 //!
 //! Reference counts use the arm64 Swift 5 inline `RefCountBits` layout:
 //!
@@ -10,12 +11,42 @@
 //! | 33–62 | StrongExtraRefCount (strong count minus one) |
 //! | 63    | UseSlowRC (side table or immortal)           |
 //!
-//! An object whose low 32 bits are all set is immortal and never changes.
+//! An object whose low 32 bits are all set is immortal: it never changes and is
+//! never freed.
 //!
-//! When the last strong reference goes away the host marks the object deiniting but
-//! does not run its heap destroyer: the object is leaked. Guest destructors may
-//! release other objects or touch Objective-C state the simulator tracks separately,
-//! and leaking keeps every outstanding pointer valid.
+//! # Object lifetime
+//!
+//! As in `HeapObject.cpp`, the last strong release sets IsDeiniting and calls the
+//! heap destroyer stored 16 bytes before the object's metadata, with the object in
+//! x20 (and in x0, for host destroyers that read it there). For a class that is the
+//! deallocating deinit, which runs `deinit`, destroys the stored properties, and
+//! calls `swift_deallocClassInstance`; box and host-allocated objects have host
+//! destroyers that do the same. The guest call runs as an [`Outcome::Call`], so
+//! releases inside `deinit` nest naturally. The registers a `preserve_most` caller
+//! may rely on (x0–x18 and x20) are restored when the destroyer returns.
+//!
+//! `swift_deallocClassInstance` frees memory that `swift_allocObject` returned once
+//! only the implicit unowned reference of the strong references is left. Otherwise
+//! it drops that implicit reference and the last `swift_unownedRelease` frees the
+//! memory. Objects the group did not allocate (static objects, Objective-C
+//! instances) are never freed here. Swift classes that inherit from `NSObject` use
+//! Objective-C reference counting, so they reach the simulator's Objective-C
+//! `retain`/`release` and never this group's release or dealloc path.
+//!
+//! # Weak references
+//!
+//! Weak references use a side table the host keeps instead of moving the object's
+//! reference count out of line, so the inline bits above stay the only strong and
+//! unowned counts and compiled code that reads them sees the usual values. The
+//! first weak reference to an object allocates a 16-byte guest side-table entry
+//! holding the object pointer. A weak slot stores the entry address with bit 0 set,
+//! like the native marker of `WeakReferenceBits` on Objective-C platforms. Once the
+//! object starts deiniting the entry no longer points at it, so weak loads return
+//! nil; the entry is freed when the last weak reference to it is destroyed.
+//! Objective-C objects stored through the `swift_unknownObjectWeak*` and
+//! `swift_unknownObjectUnowned*` entry points are kept as plain pointers and
+//! retained through the simulator's Objective-C reference counting; they follow
+//! its rules and are not zeroed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,13 +64,20 @@ const OS_VERSION: [u64; 3] = [18, 5, 0];
 
 const PURE_SWIFT_DEALLOC: u64 = 1;
 const UNOWNED_SHIFT: u64 = 1;
-const UNOWNED_MASK: u64 = 0x7fff_ffff << UNOWNED_SHIFT;
+const UNOWNED_MAX: u64 = 0x7fff_ffff;
+const UNOWNED_MASK: u64 = UNOWNED_MAX << UNOWNED_SHIFT;
 const IS_DEINITING: u64 = 1 << 32;
 const STRONG_SHIFT: u64 = 33;
 const STRONG_ONE: u64 = 1 << STRONG_SHIFT;
 const STRONG_MAX: u64 = 0x3fff_ffff;
 const USE_SLOW_RC: u64 = 1 << 63;
 const IMMORTAL_MASK: u64 = 0xffff_ffff;
+
+/// The heap destroyer sits two words before a heap metadata's address point.
+const METADATA_DESTROY_OFFSET: u64 = 16;
+/// Bit 0 of a weak slot marks a native side-table entry.
+const NATIVE_WEAK_MARKER: u64 = 1;
+const SIDE_TABLE_BYTES: usize = 16;
 
 /// `MetadataKind::HeapLocalVariable` and `HeapGenericLocalVariable`.
 const KIND_HEAP_LOCAL: u64 = 0x400;
@@ -92,10 +130,55 @@ const BOX_DESTROY: &str = "_swift_allocBox.destroy";
 const UNKNOWN_RETAIN: &str = "_swift_unknownObjectRetain";
 const UNKNOWN_RELEASE: &str = "_swift_unknownObjectRelease";
 
+/// `swift_weak*` and `swift_unknownObjectWeak*` entry points, after the prefix.
+const WEAK_OPERATIONS: [&str; 9] = [
+    "Init",
+    "Assign",
+    "LoadStrong",
+    "TakeStrong",
+    "Destroy",
+    "CopyInit",
+    "TakeInit",
+    "CopyAssign",
+    "TakeAssign",
+];
+/// `swift_unknownObjectUnowned*` entry points, after the prefix.
+const UNOWNED_OPERATIONS: [&str; 10] = [
+    "Init",
+    "Assign",
+    "LoadStrong",
+    "TakeStrong",
+    "Destroy",
+    "CopyInit",
+    "TakeInit",
+    "CopyAssign",
+    "TakeAssign",
+    "IsEqual",
+];
+
+/// The message `swift_abortRetainUnowned` reports.
+fn unowned_after_dealloc(object: u64) -> String {
+    format!(
+        "Fatal error: Attempted to read an unowned reference but object {object:#x} was already deallocated"
+    )
+}
+
+/// A host-side weak reference side-table entry.
+struct SideTable {
+    /// The referenced object, or 0 once it started deiniting.
+    object: u64,
+    /// Weak references to this entry.
+    weak: u64,
+}
+
 #[derive(Default)]
 pub struct State {
     /// Objects this group allocated, mapped to the heap block that holds them.
     allocations: BTreeMap<u64, u64>,
+    /// Weak side-table entries by guest address.
+    side_tables: BTreeMap<u64, SideTable>,
+    /// The side-table entry of each live object that has had a weak reference.
+    side_table_of: BTreeMap<u64, u64>,
     /// Generic box metadata by boxed type.
     boxes: BTreeMap<u64, u64>,
     /// `swift_once` predicates whose initializer is running.
@@ -138,56 +221,125 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
     if let Some(index) = UNKNOWN_WITNESSES.iter().position(|w| *w == name) {
         return Some(witness(state, call, index, true));
     }
+    if let Some(operation) = name
+        .strip_prefix("_swift_unknownObjectWeak")
+        .or_else(|| name.strip_prefix("_swift_weak"))
+        .filter(|operation| WEAK_OPERATIONS.contains(operation))
+    {
+        return Some(weak(state, call, operation));
+    }
+    if let Some(operation) = name
+        .strip_prefix("_swift_unknownObjectUnowned")
+        .filter(|operation| UNOWNED_OPERATIONS.contains(operation))
+    {
+        return Some(unknown_unowned(state, call, operation));
+    }
+    let [a, b] = [call.x[0], call.x[1]];
     Some(match name {
         "_swift_allocObject" => alloc_object(state, call),
-        "_swift_retain" => retain(call.host, call.x[0]).map(|()| Outcome::Return),
-        "_swift_release" => release(call.host, call.x[0]).map(|()| Outcome::Return),
-        "_swift_deallocObject" | "_swift_deallocClassInstance" => {
-            dealloc_object(state, call.host, call.x[0]).map(|()| Outcome::Return)
+        "_swift_retain" | "_swift_nonatomic_retain" => {
+            retain(call.host, a).map(|()| Outcome::Return)
+        }
+        "_swift_retain_n" | "_swift_nonatomic_retain_n" => {
+            retain_n(call.host, a, b).map(|()| Outcome::Return)
+        }
+        "_swift_release" | "_swift_nonatomic_release" => {
+            refcount_ops(state, call, false, None, &[(RELEASE, a)])
+        }
+        "_swift_release_n" | "_swift_nonatomic_release_n" => {
+            if b > STRONG_MAX + 1 {
+                return Some(Err(format!("swift_release_n of {b} references.")));
+            }
+            refcount_ops(state, call, false, None, &[(release_n_op(b), a)])
+        }
+        "_swift_deallocObject"
+        | "_swift_deallocClassInstance"
+        | "_swift_deallocUninitializedObject" => {
+            dealloc_object(state, call.host, a).map(|()| Outcome::Return)
+        }
+        "_swift_unownedRetain" => unowned_retain(call.host, a, 1).map(|()| Outcome::Return),
+        "_swift_unownedRetain_n" => unowned_retain(call.host, a, b).map(|()| Outcome::Return),
+        "_swift_unownedRelease" => {
+            unowned_release(state, call.host, a, 1).map(|()| Outcome::Return)
+        }
+        "_swift_unownedRelease_n" => {
+            unowned_release(state, call.host, a, b).map(|()| Outcome::Return)
+        }
+        "_swift_unownedRetainStrong" => {
+            unowned_retain_strong(call.host, a).map(|()| Outcome::Return)
+        }
+        "_swift_unownedRetainStrongAndRelease" => unowned_retain_strong(call.host, a)
+            .and_then(|()| unowned_release(state, call.host, a, 1))
+            .map(|()| Outcome::Return),
+        "_swift_unownedCheck" => unowned_check(call.host, a).map(|()| Outcome::Return),
+        "_swift_retainCount" => refcount_query(call, |bits| {
+            if bits & IS_DEINITING != 0 {
+                0
+            } else {
+                ((bits >> STRONG_SHIFT) & STRONG_MAX) + 1
+            }
+        }),
+        "_swift_unownedRetainCount" => refcount_query(call, |bits| {
+            ((bits & UNOWNED_MASK) >> UNOWNED_SHIFT).saturating_sub(1)
+        }),
+        "_swift_isDeallocating" => refcount_query(call, |bits| u64::from(bits & IS_DEINITING != 0)),
+        "_swift_weakRetainCount" => {
+            call.x[0] = state
+                .runtime
+                .side_table_of
+                .get(&a)
+                .map_or(0, |entry| state.runtime.side_tables[entry].weak);
+            Ok(Outcome::Return)
+        }
+        "_swift_isUniquelyReferenced_native" | "_swift_isUniquelyReferenced_nonNull_native" => {
+            unique(call, a, uniquely_referenced(call.host, a))
+        }
+        "_swift_isUniquelyReferenced"
+        | "_swift_isUniquelyReferenced_nonNull"
+        | "_swift_isUniquelyReferencedNonObjC"
+        | "_swift_isUniquelyReferencedNonObjC_nonNull" => {
+            let unique_native = is_native_object(call.host, a) && uniquely_referenced(call.host, a);
+            unique(call, a, unique_native)
+        }
+        "_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject" => {
+            let unique_native = (a as i64) > 0
+                && a & BRIDGE_OBJC_BIT == 0
+                && uniquely_referenced(call.host, a & !BRIDGE_SPARE_BITS);
+            unique(call, a, unique_native)
         }
         "_swift_allocBox" => alloc_box(state, call),
         BOX_DESTROY => destroy_box(call),
         // On Darwin a Swift error is an Objective-C object (NSError or a native
         // Swift error box), so these behave like swift_unknownObjectRetain.
-        "_swift_errorRetain" => {
-            let object = call.x[0];
-            refcount_ops(state, call, true, Some(object), &[(RETAIN, object)])
-        }
-        "_swift_errorRelease" => {
-            let object = call.x[0];
-            refcount_ops(state, call, true, None, &[(RELEASE, object)])
-        }
+        "_swift_errorRetain" => refcount_ops(state, call, true, Some(a), &[(RETAIN, a)]),
+        "_swift_errorRelease" => refcount_ops(state, call, true, None, &[(RELEASE, a)]),
         // Native Swift objects passed as AnyObject. Objective-C objects fall through
         // to the simulator's Objective-C reference counting.
         UNKNOWN_RETAIN | UNKNOWN_RELEASE => {
-            let object = call.x[0];
-            if !is_native_object(call.host, object) {
+            if !is_native_object(call.host, a) {
                 return None;
             }
             if name == UNKNOWN_RETAIN {
-                retain(call.host, object)
+                retain(call.host, a).map(|()| Outcome::Return)
             } else {
-                release(call.host, object)
+                refcount_ops(state, call, false, None, &[(RELEASE, a)])
             }
-            .map(|()| Outcome::Return)
         }
         "_swift_bridgeObjectRetain" | "_swift_bridgeObjectRelease" => {
-            let value = call.x[0];
-            if value as i64 >= 0 && value & BRIDGE_OBJC_BIT != 0 {
+            if a as i64 >= 0 && a & BRIDGE_OBJC_BIT != 0 {
                 return None;
             }
             // Negative values are tagged pointers or immortal strings: no-ops.
-            let object = if value as i64 > 0 {
-                value & !BRIDGE_SPARE_BITS
+            let object = if a as i64 > 0 {
+                a & !BRIDGE_SPARE_BITS
             } else {
                 0
             };
             if name == "_swift_bridgeObjectRetain" {
-                retain(call.host, object)
+                retain(call.host, object).map(|()| Outcome::Return)
             } else {
-                release(call.host, object)
+                refcount_ops(state, call, false, None, &[(RELEASE, object)])
             }
-            .map(|()| Outcome::Return)
         }
         "_swift_once" => once(state, call),
         "__swift_stdlib_operatingSystemVersion" => operating_system_version(call),
@@ -202,52 +354,84 @@ fn read_u32(host: &dyn SwiftHost, address: u64) -> Result<u32, String> {
         .ok_or_else(|| format!("Swift read outside mapped memory at {address:#x}."))
 }
 
-/// `swift_retain`: adds one strong reference to a native object.
-pub fn retain(host: &mut dyn SwiftHost, object: u64) -> Result<(), String> {
+/// Reads the inline reference count of an object the runtime may change, or
+/// `None` for null, tagged, and immortal objects, which reference counting ignores.
+fn mutable_bits(host: &dyn SwiftHost, object: u64) -> Result<Option<u64>, String> {
     // The runtime ignores null and negative (tagged) pointers.
     if object as i64 <= 0 {
-        return Ok(());
+        return Ok(None);
     }
     let bits = host.read_u64(object + 8)?;
     if bits & IMMORTAL_MASK == IMMORTAL_MASK {
-        return Ok(());
+        return Ok(None);
     }
     if bits & USE_SLOW_RC != 0 {
         return Err(format!(
             "Swift object {object:#x} uses a reference count side table, which the simulator does not support."
         ));
     }
-    if (bits >> STRONG_SHIFT) & STRONG_MAX == STRONG_MAX {
+    Ok(Some(bits))
+}
+
+/// `swift_retain`: adds one strong reference to a native object.
+pub fn retain(host: &mut dyn SwiftHost, object: u64) -> Result<(), String> {
+    retain_n(host, object, 1)
+}
+
+/// `swift_retain_n`. Deiniting objects may still be retained, as in the real
+/// runtime; that does not resurrect them.
+fn retain_n(host: &mut dyn SwiftHost, object: u64, count: u64) -> Result<(), String> {
+    let Some(bits) = mutable_bits(host, object)? else {
+        return Ok(());
+    };
+    if ((bits >> STRONG_SHIFT) & STRONG_MAX).saturating_add(count) > STRONG_MAX {
         return Err(format!(
             "Swift object {object:#x} was retained too many times."
         ));
     }
-    host.write_u64(object + 8, bits + STRONG_ONE)
+    host.write_u64(object + 8, bits + count * STRONG_ONE)
 }
 
-/// `swift_release`: drops one strong reference. The last release marks the object
-/// deiniting and leaks it instead of running its destroyer.
-pub fn release(host: &mut dyn SwiftHost, object: u64) -> Result<(), String> {
-    if object as i64 <= 0 {
-        return Ok(());
+/// Drops `count` strong references. When the last one goes the object is marked
+/// deiniting, weak references to it start reading nil, and the heap destroyer the
+/// caller must run is returned.
+fn release(
+    state: &mut SwiftState,
+    host: &mut dyn SwiftHost,
+    object: u64,
+    count: u64,
+) -> Result<Option<u64>, String> {
+    let Some(bits) = mutable_bits(host, object)? else {
+        return Ok(None);
+    };
+    if count == 0 {
+        return Ok(None);
     }
-    let bits = host.read_u64(object + 8)?;
-    if bits & IMMORTAL_MASK == IMMORTAL_MASK {
-        return Ok(());
+    let extra = (bits >> STRONG_SHIFT) & STRONG_MAX;
+    if extra >= count {
+        host.write_u64(object + 8, bits - count * STRONG_ONE)?;
+        return Ok(None);
     }
-    if bits & USE_SLOW_RC != 0 {
+    if bits & IS_DEINITING != 0 || extra + 1 != count {
+        return Err(format!("Swift object {object:#x} was over-released."));
+    }
+    host.write_u64(
+        object + 8,
+        (bits & !(STRONG_MAX << STRONG_SHIFT)) | IS_DEINITING,
+    )?;
+    detach_side_table(state, host, object)?;
+    let metadata = host.read_u64(object)? & ISA_MASK;
+    let destroy = host
+        .read_u64(metadata.wrapping_sub(METADATA_DESTROY_OFFSET))
+        .map_err(|_| {
+            format!("Swift object {object:#x} has no heap destroyer before metadata {metadata:#x}.")
+        })?;
+    if destroy == 0 {
         return Err(format!(
-            "Swift object {object:#x} uses a reference count side table, which the simulator does not support."
+            "Swift object {object:#x} has a null heap destroyer in metadata {metadata:#x}."
         ));
     }
-    let bits = if (bits >> STRONG_SHIFT) & STRONG_MAX != 0 {
-        bits - STRONG_ONE
-    } else if bits & IS_DEINITING != 0 {
-        return Err(format!("Swift object {object:#x} was over-released."));
-    } else {
-        bits | IS_DEINITING
-    };
-    host.write_u64(object + 8, bits)
+    Ok(Some(destroy))
 }
 
 /// Whether `object` is a heap object that uses Swift native reference counting,
@@ -269,6 +453,31 @@ pub fn is_native_object(host: &dyn SwiftHost, object: u64) -> bool {
         }
         _ => false,
     }
+}
+
+/// `RefCounts::isUniquelyReferenced`: one strong reference, not immortal.
+fn uniquely_referenced(host: &dyn SwiftHost, object: u64) -> bool {
+    object as i64 > 0
+        && host
+            .read_u64(object + 8)
+            .is_ok_and(|bits| bits & USE_SLOW_RC == 0 && (bits >> STRONG_SHIFT) & STRONG_MAX == 0)
+}
+
+fn unique(call: &mut SwiftCall<'_>, object: u64, unique: bool) -> Result<Outcome, String> {
+    call.x[0] = u64::from(object != 0 && unique);
+    Ok(Outcome::Return)
+}
+
+/// Returns a value computed from the reference count of the object in x0, or 0
+/// for null and tagged pointers.
+fn refcount_query(call: &mut SwiftCall<'_>, value: impl Fn(u64) -> u64) -> Result<Outcome, String> {
+    let object = call.x[0];
+    call.x[0] = if object as i64 > 0 {
+        value(call.host.read_u64(object + 8)?)
+    } else {
+        0
+    };
+    Ok(Outcome::Return)
 }
 
 fn alloc_object(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
@@ -303,23 +512,392 @@ fn allocate(
     Ok(object)
 }
 
-/// Frees an object this group allocated once no unowned references remain.
-/// Objects from elsewhere (static objects, Objective-C allocations) are left alone.
+/// `swift_deallocObject`: frees an object this group allocated once no unowned
+/// references remain. Outstanding unowned references keep the memory, and the last
+/// `swift_unownedRelease` frees it. Objects from elsewhere (static objects,
+/// Objective-C allocations) are left alone.
 fn dealloc_object(
     state: &mut SwiftState,
     host: &mut dyn SwiftHost,
     object: u64,
 ) -> Result<(), String> {
-    let Some(&base) = state.runtime.allocations.get(&object) else {
-        return Ok(());
-    };
-    let bits = host.read_u64(object + 8)?;
-    if bits & USE_SLOW_RC != 0 || (bits & UNOWNED_MASK) >> UNOWNED_SHIFT > 1 {
-        // Outstanding unowned references keep the memory alive; leak it.
+    if !state.runtime.allocations.contains_key(&object) {
         return Ok(());
     }
-    state.runtime.allocations.remove(&object);
-    host.free(base)
+    release_implicit_unowned(state, host, object, None)
+}
+
+/// Deallocation for heap objects whose metadata is private to the host, such as
+/// array storage: like [`dealloc_object`], but an object `swift_allocObject` did
+/// not return is a block from `SwiftHost::alloc` and is freed directly.
+pub(super) fn dealloc_host_object(
+    state: &mut SwiftState,
+    host: &mut dyn SwiftHost,
+    object: u64,
+) -> Result<(), String> {
+    let block = (!state.runtime.allocations.contains_key(&object)).then_some(object);
+    release_implicit_unowned(state, host, object, block)
+}
+
+/// Drops the unowned reference the strong references held collectively and frees
+/// the object if it was the last. `block` is the heap block of an object outside
+/// `allocations`.
+fn release_implicit_unowned(
+    state: &mut SwiftState,
+    host: &mut dyn SwiftHost,
+    object: u64,
+    block: Option<u64>,
+) -> Result<(), String> {
+    let bits = host.read_u64(object + 8)?;
+    if bits & IMMORTAL_MASK == IMMORTAL_MASK {
+        return Ok(());
+    }
+    if bits & USE_SLOW_RC == 0 && (bits & UNOWNED_MASK) >> UNOWNED_SHIFT > 1 {
+        return host.write_u64(object + 8, bits - (1 << UNOWNED_SHIFT));
+    }
+    free_object(state, host, object, block)
+}
+
+fn free_object(
+    state: &mut SwiftState,
+    host: &mut dyn SwiftHost,
+    object: u64,
+    block: Option<u64>,
+) -> Result<(), String> {
+    detach_side_table(state, host, object)?;
+    match state.runtime.allocations.remove(&object).or(block) {
+        Some(base) => host.free(base),
+        None => Ok(()),
+    }
+}
+
+/// `swift_unownedRetain_n`.
+fn unowned_retain(host: &mut dyn SwiftHost, object: u64, count: u64) -> Result<(), String> {
+    let Some(bits) = mutable_bits(host, object)? else {
+        return Ok(());
+    };
+    if ((bits & UNOWNED_MASK) >> UNOWNED_SHIFT).saturating_add(count) > UNOWNED_MAX {
+        return Err(format!(
+            "Swift object {object:#x} has too many unowned references."
+        ));
+    }
+    host.write_u64(object + 8, bits + (count << UNOWNED_SHIFT))
+}
+
+/// `swift_unownedRelease_n`. The strong references hold one unowned reference
+/// between them, so the count reaches zero only after `swift_deallocObject`; then
+/// the memory is freed.
+fn unowned_release(
+    state: &mut SwiftState,
+    host: &mut dyn SwiftHost,
+    object: u64,
+    count: u64,
+) -> Result<(), String> {
+    let Some(bits) = mutable_bits(host, object)? else {
+        return Ok(());
+    };
+    let unowned = (bits & UNOWNED_MASK) >> UNOWNED_SHIFT;
+    if unowned > count {
+        return host.write_u64(object + 8, bits - (count << UNOWNED_SHIFT));
+    }
+    if unowned < count || bits & IS_DEINITING == 0 {
+        return Err(format!(
+            "Swift object {object:#x} had its unowned references over-released."
+        ));
+    }
+    host.write_u64(object + 8, bits & !UNOWNED_MASK)?;
+    free_object(state, host, object, None)
+}
+
+/// `swift_unownedRetainStrong`: a strong retain that fails once the object is
+/// deiniting.
+fn unowned_retain_strong(host: &mut dyn SwiftHost, object: u64) -> Result<(), String> {
+    unowned_check(host, object)?;
+    retain(host, object)
+}
+
+/// `swift_unownedCheck`.
+fn unowned_check(host: &dyn SwiftHost, object: u64) -> Result<(), String> {
+    if object as i64 > 0 && host.read_u64(object + 8)? & IS_DEINITING != 0 {
+        return Err(unowned_after_dealloc(object));
+    }
+    Ok(())
+}
+
+/// Stops weak references reading `object`: it is deiniting or freed.
+fn detach_side_table(
+    state: &mut SwiftState,
+    host: &mut dyn SwiftHost,
+    object: u64,
+) -> Result<(), String> {
+    let Some(entry) = state.runtime.side_table_of.remove(&object) else {
+        return Ok(());
+    };
+    host.write_u64(entry, 0)?;
+    let table = state
+        .runtime
+        .side_tables
+        .get_mut(&entry)
+        .ok_or("Swift weak side table is missing.")?;
+    table.object = 0;
+    if table.weak == 0 {
+        state.runtime.side_tables.remove(&entry);
+        host.free(entry)?;
+    }
+    Ok(())
+}
+
+/// The value to store in a weak slot that refers to `object`, adding a weak
+/// reference. Deiniting objects give nil, as `formWeakReference` does; objects
+/// that do not use native reference counting are stored as they are.
+fn weak_form(state: &mut SwiftState, host: &mut dyn SwiftHost, object: u64) -> Result<u64, String> {
+    if object as i64 <= 0 {
+        return Ok(0);
+    }
+    if !is_native_object(host, object) {
+        return Ok(object);
+    }
+    if host.read_u64(object + 8)? & IS_DEINITING != 0 {
+        return Ok(0);
+    }
+    let entry = match state.runtime.side_table_of.get(&object) {
+        Some(&entry) => entry,
+        None => {
+            let entry = host.alloc(SIDE_TABLE_BYTES)?;
+            host.write_u64(entry, object)?;
+            state.runtime.side_table_of.insert(object, entry);
+            state
+                .runtime
+                .side_tables
+                .insert(entry, SideTable { object, weak: 0 });
+            entry
+        }
+    };
+    let table = state.runtime.side_tables.get_mut(&entry).unwrap();
+    table.weak += 1;
+    Ok(entry | NATIVE_WEAK_MARKER)
+}
+
+/// The side-table entry a weak slot value refers to.
+fn weak_entry(state: &SwiftState, value: u64) -> Option<u64> {
+    let entry = value & !NATIVE_WEAK_MARKER;
+    (value & NATIVE_WEAK_MARKER != 0 && state.runtime.side_tables.contains_key(&entry))
+        .then_some(entry)
+}
+
+/// Copies a weak slot value, adding a weak reference to its entry. A reference to
+/// an object that already deinited copies as nil.
+fn weak_copy(state: &mut SwiftState, value: u64) -> u64 {
+    match weak_entry(state, value) {
+        Some(entry) => {
+            let table = state.runtime.side_tables.get_mut(&entry).unwrap();
+            if table.object == 0 {
+                0
+            } else {
+                table.weak += 1;
+                value
+            }
+        }
+        None => value,
+    }
+}
+
+/// Drops the weak reference a slot value holds.
+fn weak_drop(state: &mut SwiftState, host: &mut dyn SwiftHost, value: u64) -> Result<(), String> {
+    let Some(entry) = weak_entry(state, value) else {
+        return Ok(());
+    };
+    let table = state.runtime.side_tables.get_mut(&entry).unwrap();
+    table.weak = table
+        .weak
+        .checked_sub(1)
+        .ok_or("Swift weak reference over-released.")?;
+    if table.weak == 0 && table.object == 0 {
+        state.runtime.side_tables.remove(&entry);
+        host.free(entry)?;
+    }
+    Ok(())
+}
+
+/// The object a weak slot value refers to, or 0, and whether it is native.
+fn weak_target(state: &SwiftState, value: u64) -> (u64, bool) {
+    match weak_entry(state, value) {
+        Some(entry) => (state.runtime.side_tables[&entry].object, true),
+        None => (value, false),
+    }
+}
+
+/// `swift_weak*` and `swift_unknownObjectWeak*`, named by the part after the
+/// prefix. Arguments follow `WeakReference.h`: the slot, then a value or a source.
+fn weak(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+    operation: &str,
+) -> Result<Outcome, String> {
+    let [a, b] = [call.x[0], call.x[1]];
+    match operation {
+        // (ref, value) -> ref
+        "Init" | "Assign" => {
+            let old = if operation == "Assign" {
+                Some(call.host.read_u64(a)?)
+            } else {
+                None
+            };
+            let new = weak_form(state, call.host, b)?;
+            call.host.write_u64(a, new)?;
+            if let Some(old) = old {
+                weak_drop(state, call.host, old)?;
+            }
+        }
+        // (ref) -> +1 object or null
+        "LoadStrong" | "TakeStrong" => {
+            let value = call.host.read_u64(a)?;
+            let (object, native) = weak_target(state, value);
+            if operation == "TakeStrong" {
+                call.host.write_u64(a, 0)?;
+            }
+            if native && object != 0 {
+                retain(call.host, object)?;
+            }
+            if operation == "TakeStrong" {
+                weak_drop(state, call.host, value)?;
+            }
+            if !native && object != 0 {
+                return refcount_ops(state, call, true, Some(object), &[(RETAIN, object)]);
+            }
+            call.x[0] = object;
+            return Ok(Outcome::Return);
+        }
+        "Destroy" => {
+            let value = call.host.read_u64(a)?;
+            call.host.write_u64(a, 0)?;
+            weak_drop(state, call.host, value)?;
+        }
+        // (dest, src) -> dest
+        "CopyInit" | "TakeInit" | "CopyAssign" | "TakeAssign" => {
+            let old = if operation.ends_with("Assign") {
+                Some(call.host.read_u64(a)?)
+            } else {
+                None
+            };
+            let source = call.host.read_u64(b)?;
+            let take = operation.starts_with("Take");
+            if a == b || (old == Some(source) && !take) {
+                return Ok(Outcome::Return);
+            }
+            let value = if take {
+                source
+            } else {
+                weak_copy(state, source)
+            };
+            call.host.write_u64(a, value)?;
+            if take && a != b {
+                call.host.write_u64(b, 0)?;
+            }
+            if let Some(old) = old {
+                weak_drop(state, call.host, old)?;
+            }
+        }
+        _ => {
+            return Err(format!(
+                "Unsupported Swift weak reference operation {operation}."
+            ));
+        }
+    }
+    Ok(Outcome::Return)
+}
+
+/// `swift_unknownObjectUnowned*`. A slot holds the object; native objects carry an
+/// unowned reference, Objective-C objects are plain pointers.
+fn unknown_unowned(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+    operation: &str,
+) -> Result<Outcome, String> {
+    let [a, b] = [call.x[0], call.x[1]];
+    let retain_unowned = |host: &mut dyn SwiftHost, object: u64| -> Result<(), String> {
+        if is_native_object(host, object) {
+            unowned_retain(host, object, 1)?;
+        }
+        Ok(())
+    };
+    let release_unowned =
+        |state: &mut SwiftState, host: &mut dyn SwiftHost, object: u64| -> Result<(), String> {
+            if is_native_object(host, object) {
+                unowned_release(state, host, object, 1)?;
+            }
+            Ok(())
+        };
+    match operation {
+        // (ref, value) -> ref
+        "Init" => {
+            call.host.write_u64(a, b)?;
+            retain_unowned(call.host, b)?;
+        }
+        "Assign" => {
+            let old = call.host.read_u64(a)?;
+            if old != b {
+                retain_unowned(call.host, b)?;
+                call.host.write_u64(a, b)?;
+                release_unowned(state, call.host, old)?;
+            }
+        }
+        // (ref) -> +1 object
+        "LoadStrong" | "TakeStrong" => {
+            let object = call.host.read_u64(a)?;
+            if !is_native_object(call.host, object) {
+                if object as i64 <= 0 {
+                    call.x[0] = object;
+                    return Ok(Outcome::Return);
+                }
+                return refcount_ops(state, call, true, Some(object), &[(RETAIN, object)]);
+            }
+            unowned_retain_strong(call.host, object)?;
+            if operation == "TakeStrong" {
+                unowned_release(state, call.host, object, 1)?;
+            }
+            call.x[0] = object;
+            return Ok(Outcome::Return);
+        }
+        "Destroy" => {
+            let object = call.host.read_u64(a)?;
+            release_unowned(state, call.host, object)?;
+        }
+        // (dest, src) -> dest
+        "CopyInit" | "TakeInit" | "CopyAssign" | "TakeAssign" => {
+            let old = if operation.ends_with("Assign") {
+                Some(call.host.read_u64(a)?)
+            } else {
+                None
+            };
+            let source = call.host.read_u64(b)?;
+            if old == Some(source) {
+                if operation == "TakeAssign" && a != b {
+                    // The destination keeps its reference; drop the source's.
+                    release_unowned(state, call.host, source)?;
+                }
+                return Ok(Outcome::Return);
+            }
+            if operation.starts_with("Copy") {
+                retain_unowned(call.host, source)?;
+            }
+            call.host.write_u64(a, source)?;
+            if let Some(old) = old {
+                release_unowned(state, call.host, old)?;
+            }
+        }
+        // (ref, value) -> bool
+        "IsEqual" => {
+            call.x[0] = u64::from(call.host.read_u64(a)? == b);
+            return Ok(Outcome::Return);
+        }
+        _ => {
+            return Err(format!(
+                "Unsupported Swift unowned reference operation {operation}."
+            ));
+        }
+    }
+    Ok(Outcome::Return)
 }
 
 /// `swift_allocBox(type)`: returns the box in x0 and the address of its value in x1.
@@ -376,12 +954,34 @@ fn destroy_box(call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
     })
 }
 
-const RETAIN: u64 = 0;
-const RELEASE: u64 = 1;
+/// Reference count operations: the low bit is the kind, the rest the count.
+const RETAIN: u64 = 2;
+const RELEASE: u64 = 3;
+
+fn release_n_op(count: u64) -> u64 {
+    (count << 1) | 1
+}
+
+/// Registers saved around guest destroyers: x0–x18, then x20. A caller of
+/// `swift_release` may use the `preserve_most` convention, and the destroyer
+/// receives the object in x20.
+const SAVED_REGISTERS: usize = 20;
+
+fn save_registers(x: &[u64; 32]) -> Vec<u64> {
+    let mut saved = x[..19].to_vec();
+    saved.push(x[20]);
+    saved
+}
+
+fn restore_registers(x: &mut [u64; 32], saved: &[u64]) {
+    x[..19].copy_from_slice(&saved[..19]);
+    x[20] = saved[19];
+}
 
 /// Applies reference count operations in order, then returns `result` in x0.
 /// With `unknown` set, objects that are not native Swift objects go through the
-/// simulator's Objective-C reference counting via a guest call to its stub.
+/// simulator's Objective-C reference counting via a guest call to its stub. A
+/// release that frees a native object calls its heap destroyer first.
 fn refcount_ops(
     state: &mut SwiftState,
     call: &mut SwiftCall<'_>,
@@ -389,45 +989,78 @@ fn refcount_ops(
     result: Option<u64>,
     ops: &[(u64, u64)],
 ) -> Result<Outcome, String> {
+    let saved = save_registers(call.x);
+    run_refcount_ops(state, call, &saved, unknown, result, ops)
+}
+
+fn run_refcount_ops(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+    saved: &[u64],
+    unknown: bool,
+    result: Option<u64>,
+    ops: &[(u64, u64)],
+) -> Result<Outcome, String> {
     for (index, &(op, object)) in ops.iter().enumerate() {
-        if unknown && object as i64 > 0 && !is_native_object(call.host, object) {
-            let mut data = vec![u64::from(result.is_some()), result.unwrap_or(0)];
+        let count = op >> 1;
+        let is_retain = op & 1 == 0;
+        let guest_call = if unknown && object as i64 > 0 && !is_native_object(call.host, object) {
+            let stub = if is_retain {
+                state.runtime.unknown_retain
+            } else {
+                state.runtime.unknown_release
+            };
+            Some((stub, None))
+        } else if is_retain {
+            retain_n(call.host, object, count)?;
+            None
+        } else {
+            release(state, call.host, object, count)?.map(|destroy| (destroy, Some(object)))
+        };
+        if let Some((target, context)) = guest_call {
+            let mut data = saved.to_vec();
+            data.extend([
+                u64::from(unknown),
+                u64::from(result.is_some()),
+                result.unwrap_or(0),
+            ]);
             data.extend(
                 ops[index + 1..]
                     .iter()
                     .flat_map(|&(op, object)| [op, object]),
             );
             return Ok(Outcome::Call {
-                target: if op == RETAIN {
-                    state.runtime.unknown_retain
-                } else {
-                    state.runtime.unknown_release
-                },
+                target,
                 args: vec![object],
-                context: None,
-                resume: |state, call, data| {
-                    let result = (data[0] != 0).then_some(data[1]);
-                    let ops: Vec<(u64, u64)> = data[2..]
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|&[op, object]| (op, object))
-                        .collect();
-                    refcount_ops(state, call, true, result, &ops)
-                },
+                context,
+                resume: resume_refcount_ops,
                 data,
             });
         }
-        if op == RETAIN {
-            retain(call.host, object)?;
-        } else {
-            release(call.host, object)?;
-        }
     }
+    restore_registers(call.x, saved);
     if let Some(result) = result {
         call.x[0] = result;
     }
     Ok(Outcome::Return)
+}
+
+fn resume_refcount_ops(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+    data: &[u64],
+) -> Result<Outcome, String> {
+    let (saved, rest) = data.split_at(SAVED_REGISTERS);
+    restore_registers(call.x, saved);
+    let unknown = rest[0] != 0;
+    let result = (rest[1] != 0).then_some(rest[2]);
+    let ops: Vec<(u64, u64)> = rest[3..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[op, object]| (op, object))
+        .collect();
+    run_refcount_ops(state, call, saved, unknown, result, &ops)
 }
 
 /// Value witnesses of `Builtin.NativeObject` (`unknown` false) and
@@ -602,13 +1235,23 @@ mod tests {
         })
     }
 
+    /// Guest address of the fake heap destroyer of [`METADATA`].
+    const DESTROYER: u64 = 0x9e00_0000;
+
+    /// Maps native Swift class metadata, preceded by [`DESTROYER`] and the value
+    /// witness table slot.
+    fn class_metadata(host: &mut TestHost) {
+        let mut class = vec![0_u8; 96];
+        class[0..8].copy_from_slice(&DESTROYER.to_le_bytes());
+        class[16..24].copy_from_slice(&0x9200_0000_u64.to_le_bytes()); // isa
+        class[48..56].copy_from_slice(&2_u64.to_le_bytes()); // stable Swift ABI bit
+        class[56..60].copy_from_slice(&CLASS_USES_SWIFT_REFCOUNTING.to_le_bytes());
+        host.map(METADATA - 16, &class);
+    }
+
     /// Maps a native Swift class metadata and an instance with the given refcount.
     fn native_object(host: &mut TestHost, bits: u64) {
-        let mut class = vec![0_u8; 80];
-        class[0..8].copy_from_slice(&0x9200_0000_u64.to_le_bytes()); // isa
-        class[32..40].copy_from_slice(&2_u64.to_le_bytes()); // stable Swift ABI bit
-        class[40..44].copy_from_slice(&CLASS_USES_SWIFT_REFCOUNTING.to_le_bytes());
-        host.map(METADATA, &class);
+        class_metadata(host);
         let mut object = vec![0_u8; 32];
         object[0..8].copy_from_slice(&METADATA.to_le_bytes());
         object[8..16].copy_from_slice(&bits.to_le_bytes());
@@ -650,11 +1293,11 @@ mod tests {
         });
         assert_eq!(bits(&host), 3);
 
-        // The last release marks the object deiniting and leaks it.
+        // The last release marks the object deiniting and calls its destroyer.
         let (result, _, _, host) = run("_swift_release", &[OBJECT], |_, host| {
             native_object(host, 3);
         });
-        result.unwrap();
+        assert_eq!(result.unwrap(), DESTROYER);
         assert_eq!(bits(&host), 3 | IS_DEINITING);
 
         let (result, _, _, _) = run("_swift_release", &[OBJECT], |_, host| {
@@ -697,9 +1340,12 @@ mod tests {
         host.write_u64(object + 8, 5 | IS_DEINITING).unwrap();
         dealloc_object(&mut state, &mut host, object).unwrap();
         assert!(state.runtime.allocations.contains_key(&object));
-        host.write_u64(object + 8, 3 | IS_DEINITING).unwrap();
+        assert!(host.freed.is_empty());
+        // Dealloc drops the strong references' implicit unowned reference.
+        assert_eq!(host.read_u64(object + 8).unwrap(), 3 | IS_DEINITING);
         dealloc_object(&mut state, &mut host, object).unwrap();
         assert!(!state.runtime.allocations.contains_key(&object));
+        assert_eq!(host.freed, [object]);
         // Unknown objects are left alone.
         dealloc_object(&mut state, &mut host, OBJECT).unwrap();
     }
@@ -1084,5 +1730,813 @@ mod tests {
         // Objective-C bridge objects fall through to the simulator.
         let (result, _, _, _) = run("_swift_bridgeObjectRetain", &[OBJC | BRIDGE_OBJC_BIT], objc);
         assert!(result.unwrap_err().starts_with("No Swift handler"));
+    }
+
+    /// Runs another import on the same state and host, as guest code would.
+    fn invoke(
+        state: &mut SwiftState,
+        host: &mut TestHost,
+        name: &str,
+        x: &mut [u64; 32],
+    ) -> Result<u64, String> {
+        let mut v = [[0; 16]; 32];
+        state
+            .call(&mut SwiftCall {
+                name,
+                x,
+                v: &mut v,
+                sp: 0,
+                tid: 0,
+                host,
+            })
+            .unwrap_or_else(|| Err(format!("No Swift handler for {name}.")))
+    }
+
+    /// Calls `name` with `args`, returning to 0x5000.
+    fn invoke_with(
+        state: &mut SwiftState,
+        host: &mut TestHost,
+        name: &str,
+        x: &mut [u64; 32],
+        args: &[u64],
+    ) -> Result<u64, String> {
+        x[..args.len()].copy_from_slice(args);
+        x[30] = 0x5000;
+        invoke(state, host, name, x)
+    }
+
+    const SLOTS: u64 = 0x9a00_0000;
+
+    /// A runtime with [`METADATA`] mapped and `count` objects of that class.
+    fn heap(count: usize) -> (SwiftState, TestHost, Vec<u64>) {
+        let (mut state, data) = SwiftState::install().unwrap();
+        let mut host = TestHost::new(data);
+        class_metadata(&mut host);
+        host.map(SLOTS, &[0; 64]);
+        let objects = (0..count)
+            .map(|_| allocate(&mut state, &mut host, METADATA, 32, 7).unwrap())
+            .collect();
+        (state, host, objects)
+    }
+
+    fn refcount(host: &TestHost, object: u64) -> u64 {
+        host.read_u64(object + 8).unwrap()
+    }
+
+    /// Releases the last strong reference of `object` and runs its fake destroyer
+    /// through `swift_deallocClassInstance` back to the release's caller.
+    fn release_to_zero(state: &mut SwiftState, host: &mut TestHost, object: u64) {
+        let mut x = [0; 32];
+        assert_eq!(
+            invoke_with(state, host, "_swift_release", &mut x, &[object]).unwrap(),
+            DESTROYER
+        );
+        let destroyer_return = x[30];
+        invoke_with(
+            state,
+            host,
+            "_swift_deallocClassInstance",
+            &mut x,
+            &[object, 32, 7],
+        )
+        .unwrap();
+        x[30] = destroyer_return;
+        assert_eq!(resume(state, host, &mut x).unwrap(), 0x5000);
+    }
+
+    #[test]
+    fn last_release_runs_the_destroyer_which_deallocates_and_frees() {
+        let (mut state, mut host, objects) = heap(1);
+        let object = objects[0];
+        let mut x = [0; 32];
+        x[0] = object;
+        x[9] = 0x99;
+        x[20] = 0x2020;
+        x[30] = 0x1234;
+        let pc = invoke(&mut state, &mut host, "_swift_release", &mut x).unwrap();
+        assert_eq!(pc, DESTROYER);
+        assert_eq!(
+            [x[0], x[20], x[30]],
+            [object, object, SWIFT_CONTINUATION_RETURN],
+            "the destroyer gets self in x20"
+        );
+        assert_eq!(refcount(&host, object), 3 | IS_DEINITING);
+        assert!(host.freed.is_empty());
+
+        // The destroyer runs deinit, clobbering scratch registers, then deallocates.
+        x[9] = 0;
+        let ret = DESTROYER + 0x40;
+        [x[0], x[1], x[2], x[30]] = [object, 32, 7, ret];
+        let pc = invoke(&mut state, &mut host, "_swift_deallocClassInstance", &mut x).unwrap();
+        assert_eq!(pc, ret);
+        assert_eq!(host.freed, [object]);
+        assert!(state.runtime.allocations.is_empty());
+
+        // Returning to the release restores the caller's registers.
+        x[30] = SWIFT_CONTINUATION_RETURN;
+        assert_eq!(resume(&mut state, &mut host, &mut x).unwrap(), 0x1234);
+        assert_eq!([x[0], x[9], x[20], x[30]], [object, 0x99, 0x2020, 0x1234]);
+    }
+
+    #[test]
+    fn releases_inside_deinit_nest_and_free_each_object() {
+        let (mut state, mut host, objects) = heap(2);
+        let [a, b] = [objects[0], objects[1]];
+        let mut x = [0; 32];
+        x[20] = 0x2020;
+        assert_eq!(
+            invoke_with(&mut state, &mut host, "_swift_release", &mut x, &[a]).unwrap(),
+            DESTROYER
+        );
+
+        // deinit may retain and release self without deallocating it twice.
+        invoke_with(&mut state, &mut host, "_swift_retain", &mut x, &[a]).unwrap();
+        assert_eq!(refcount(&host, a), 3 | IS_DEINITING | STRONG_ONE);
+        assert_eq!(
+            invoke_with(&mut state, &mut host, "_swift_release", &mut x, &[a]).unwrap(),
+            0x5000
+        );
+        assert_eq!(refcount(&host, a), 3 | IS_DEINITING);
+
+        // Destroying a stored property drops the last reference to `b`.
+        assert_eq!(x[20], a);
+        assert_eq!(
+            invoke_with(&mut state, &mut host, "_swift_release", &mut x, &[b]).unwrap(),
+            DESTROYER
+        );
+        assert_eq!(x[20], b);
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_deallocClassInstance",
+            &mut x,
+            &[b, 32, 7],
+        )
+        .unwrap();
+        x[30] = SWIFT_CONTINUATION_RETURN;
+        assert_eq!(resume(&mut state, &mut host, &mut x).unwrap(), 0x5000);
+        assert_eq!(
+            x[20], a,
+            "the inner release restores the outer destroyer's self"
+        );
+        assert_eq!(host.freed, [b]);
+
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_deallocClassInstance",
+            &mut x,
+            &[a, 32, 7],
+        )
+        .unwrap();
+        x[30] = SWIFT_CONTINUATION_RETURN;
+        assert_eq!(resume(&mut state, &mut host, &mut x).unwrap(), 0x5000);
+        assert_eq!(x[20], 0x2020);
+        assert_eq!(host.freed, [b, a]);
+        assert!(state.runtime.allocations.is_empty());
+    }
+
+    #[test]
+    fn native_value_witness_destroy_runs_the_destroyer_and_continues() {
+        let (mut state, mut host, objects) = heap(1);
+        let object = objects[0];
+        host.write_u64(SLOTS, object).unwrap();
+        let mut x = [0; 32];
+        assert_eq!(
+            invoke_with(
+                &mut state,
+                &mut host,
+                "_$sBoWV.destroy",
+                &mut x,
+                &[SLOTS, 0]
+            )
+            .unwrap(),
+            DESTROYER
+        );
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_deallocClassInstance",
+            &mut x,
+            &[object, 32, 7],
+        )
+        .unwrap();
+        x[30] = SWIFT_CONTINUATION_RETURN;
+        assert_eq!(resume(&mut state, &mut host, &mut x).unwrap(), 0x5000);
+        assert_eq!(host.freed, [object]);
+    }
+
+    #[test]
+    fn weak_references_read_nil_once_the_object_deinits() {
+        let (mut state, mut host, objects) = heap(1);
+        let object = objects[0];
+        let mut x = [0; 32];
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_weakInit",
+            &mut x,
+            &[SLOTS, object],
+        )
+        .unwrap();
+        assert_eq!(x[0], SLOTS, "swift_weakInit returns the reference");
+        let value = host.read_u64(SLOTS).unwrap();
+        assert_eq!(value & NATIVE_WEAK_MARKER, NATIVE_WEAK_MARKER);
+        let entry = value & !NATIVE_WEAK_MARKER;
+        assert_eq!(host.read_u64(entry).unwrap(), object);
+        assert_eq!(
+            refcount(&host, object),
+            3,
+            "weak references leave the inline bits"
+        );
+
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_weakCopyInit",
+            &mut x,
+            &[SLOTS + 8, SLOTS],
+        )
+        .unwrap();
+        assert_eq!(x[0], SLOTS + 8);
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_weakRetainCount",
+            &mut x,
+            &[object],
+        )
+        .unwrap();
+        assert_eq!(x[0], 2);
+
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_weakLoadStrong",
+            &mut x,
+            &[SLOTS],
+        )
+        .unwrap();
+        assert_eq!(x[0], object);
+        assert_eq!(refcount(&host, object), 3 | STRONG_ONE);
+        invoke_with(&mut state, &mut host, "_swift_release", &mut x, &[object]).unwrap();
+
+        // Weak loads read nil as soon as deinit starts.
+        assert_eq!(
+            invoke_with(&mut state, &mut host, "_swift_release", &mut x, &[object]).unwrap(),
+            DESTROYER
+        );
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_weakLoadStrong",
+            &mut x,
+            &[SLOTS],
+        )
+        .unwrap();
+        assert_eq!(x[0], 0);
+        // Forming a weak reference to a deiniting object stores nil.
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_weakInit",
+            &mut x,
+            &[SLOTS + 16, object],
+        )
+        .unwrap();
+        assert_eq!(host.read_u64(SLOTS + 16).unwrap(), 0);
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_deallocClassInstance",
+            &mut x,
+            &[object, 32, 7],
+        )
+        .unwrap();
+        x[30] = SWIFT_CONTINUATION_RETURN;
+        resume(&mut state, &mut host, &mut x).unwrap();
+        assert_eq!(host.freed, [object], "the side table outlives the object");
+
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_weakTakeStrong",
+            &mut x,
+            &[SLOTS + 8],
+        )
+        .unwrap();
+        assert_eq!(x[0], 0);
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_weakDestroy",
+            &mut x,
+            &[SLOTS],
+        )
+        .unwrap();
+        assert_eq!(host.freed, [object, entry]);
+        assert!(state.runtime.side_tables.is_empty());
+        assert!(state.runtime.side_table_of.is_empty());
+    }
+
+    #[test]
+    fn weak_assignments_move_references_between_objects() {
+        let (mut state, mut host, objects) = heap(2);
+        let [a, b] = [objects[0], objects[1]];
+        let weak_count = |state: &SwiftState, object: u64| {
+            state.runtime.side_tables[&state.runtime.side_table_of[&object]].weak
+        };
+        let mut x = [0; 32];
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_weakInit",
+            &mut x,
+            &[SLOTS, a],
+        )
+        .unwrap();
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_weakAssign",
+            &mut x,
+            &[SLOTS, b],
+        )
+        .unwrap();
+        assert_eq!(x[0], SLOTS);
+        assert_eq!([weak_count(&state, a), weak_count(&state, b)], [0, 1]);
+
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_weakInit",
+            &mut x,
+            &[SLOTS + 8, 0],
+        )
+        .unwrap();
+        assert_eq!(host.read_u64(SLOTS + 8).unwrap(), 0);
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_weakCopyAssign",
+            &mut x,
+            &[SLOTS + 8, SLOTS],
+        )
+        .unwrap();
+        assert_eq!(weak_count(&state, b), 2);
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_weakTakeAssign",
+            &mut x,
+            &[SLOTS, SLOTS + 8],
+        )
+        .unwrap();
+        assert_eq!(weak_count(&state, b), 1);
+        assert_eq!(host.read_u64(SLOTS + 8).unwrap(), 0);
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_weakTakeInit",
+            &mut x,
+            &[SLOTS + 16, SLOTS],
+        )
+        .unwrap();
+        assert_eq!(weak_count(&state, b), 1);
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_weakLoadStrong",
+            &mut x,
+            &[SLOTS + 16],
+        )
+        .unwrap();
+        assert_eq!(x[0], b);
+
+        // A dead weak reference copies as nil.
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_weakInit",
+            &mut x,
+            &[SLOTS + 24, a],
+        )
+        .unwrap();
+        release_to_zero(&mut state, &mut host, a);
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_weakCopyInit",
+            &mut x,
+            &[SLOTS + 32, SLOTS + 24],
+        )
+        .unwrap();
+        assert_eq!(host.read_u64(SLOTS + 32).unwrap(), 0);
+    }
+
+    #[test]
+    fn unknown_object_weak_references_retain_objective_c_objects_through_the_simulator() {
+        const OBJC: u64 = 0x9c00_0000;
+        let (mut state, mut host, objects) = heap(1);
+        host.map(OBJC, &0x9d00_0000_u64.to_le_bytes());
+        host.map(0x9d00_0000, &[0; 64]);
+        let mut x = [0; 32];
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_unknownObjectWeakInit",
+            &mut x,
+            &[SLOTS, OBJC],
+        )
+        .unwrap();
+        assert_eq!(host.read_u64(SLOTS).unwrap(), OBJC);
+        let pc = invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_unknownObjectWeakLoadStrong",
+            &mut x,
+            &[SLOTS],
+        )
+        .unwrap();
+        assert_eq!(pc, state.runtime.unknown_retain);
+        x[30] = SWIFT_CONTINUATION_RETURN;
+        assert_eq!(resume(&mut state, &mut host, &mut x).unwrap(), 0x5000);
+        assert_eq!(x[0], OBJC);
+
+        // Native objects use the side table.
+        let object = objects[0];
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_unknownObjectWeakAssign",
+            &mut x,
+            &[SLOTS, object],
+        )
+        .unwrap();
+        assert_ne!(host.read_u64(SLOTS).unwrap() & NATIVE_WEAK_MARKER, 0);
+        release_to_zero(&mut state, &mut host, object);
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_unknownObjectWeakLoadStrong",
+            &mut x,
+            &[SLOTS],
+        )
+        .unwrap();
+        assert_eq!(x[0], 0);
+    }
+
+    #[test]
+    fn unowned_references_keep_memory_and_fail_after_deinit() {
+        let (mut state, mut host, objects) = heap(1);
+        let object = objects[0];
+        let mut x = [0; 32];
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_unownedRetain",
+            &mut x,
+            &[object],
+        )
+        .unwrap();
+        assert_eq!(x[0], object);
+        assert_eq!(refcount(&host, object), 5);
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_unownedCheck",
+            &mut x,
+            &[object],
+        )
+        .unwrap();
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_unownedRetainStrong",
+            &mut x,
+            &[object],
+        )
+        .unwrap();
+        assert_eq!(refcount(&host, object), 5 | STRONG_ONE);
+        invoke_with(&mut state, &mut host, "_swift_release", &mut x, &[object]).unwrap();
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_unownedRetainCount",
+            &mut x,
+            &[object],
+        )
+        .unwrap();
+        assert_eq!(x[0], 1);
+
+        release_to_zero(&mut state, &mut host, object);
+        assert!(
+            host.freed.is_empty(),
+            "the unowned reference keeps the memory"
+        );
+        assert_eq!(refcount(&host, object), 3 | IS_DEINITING);
+        for name in ["_swift_unownedCheck", "_swift_unownedRetainStrong"] {
+            let error = invoke_with(&mut state, &mut host, name, &mut x, &[object]).unwrap_err();
+            assert!(
+                error.contains("Attempted to read an unowned reference but object"),
+                "{error}"
+            );
+        }
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_unownedRelease",
+            &mut x,
+            &[object],
+        )
+        .unwrap();
+        assert_eq!(host.freed, [object]);
+        assert!(state.runtime.allocations.is_empty());
+
+        // The strong references' implicit unowned reference cannot be released.
+        let (mut state, mut host, objects) = heap(1);
+        let object = objects[0];
+        let error = invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_unownedRelease",
+            &mut x,
+            &[object],
+        )
+        .unwrap_err();
+        assert!(error.contains("over-released"), "{error}");
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_unownedRetain_n",
+            &mut x,
+            &[object, 3],
+        )
+        .unwrap();
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_unownedRelease_n",
+            &mut x,
+            &[object, 2],
+        )
+        .unwrap();
+        assert_eq!(refcount(&host, object), 5);
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_unownedRetainStrongAndRelease",
+            &mut x,
+            &[object],
+        )
+        .unwrap();
+        assert_eq!(refcount(&host, object), 3 | STRONG_ONE);
+    }
+
+    #[test]
+    fn unknown_object_unowned_references() {
+        const OBJC: u64 = 0x9c00_0000;
+        let (mut state, mut host, objects) = heap(1);
+        let object = objects[0];
+        host.map(OBJC, &0x9d00_0000_u64.to_le_bytes());
+        host.map(0x9d00_0000, &[0; 64]);
+        let mut x = [0; 32];
+        let mut op = |state: &mut SwiftState, host: &mut TestHost, name: &str, args: &[u64]| {
+            let name = format!("_swift_unknownObjectUnowned{name}");
+            invoke_with(state, host, &name, &mut x, args).map(|pc| (pc, x[0]))
+        };
+        assert_eq!(
+            op(&mut state, &mut host, "Init", &[SLOTS, object])
+                .unwrap()
+                .1,
+            SLOTS
+        );
+        assert_eq!(refcount(&host, object), 5);
+        assert_eq!(
+            op(&mut state, &mut host, "LoadStrong", &[SLOTS]).unwrap().1,
+            object
+        );
+        assert_eq!(refcount(&host, object), 5 | STRONG_ONE);
+        op(&mut state, &mut host, "CopyInit", &[SLOTS + 8, SLOTS]).unwrap();
+        assert_eq!(refcount(&host, object), 7 | STRONG_ONE);
+        op(&mut state, &mut host, "Destroy", &[SLOTS + 8]).unwrap();
+        assert_eq!(
+            op(&mut state, &mut host, "IsEqual", &[SLOTS, object])
+                .unwrap()
+                .1,
+            1
+        );
+        assert_eq!(
+            op(&mut state, &mut host, "TakeStrong", &[SLOTS]).unwrap().1,
+            object
+        );
+        assert_eq!(refcount(&host, object), 3 | (2 * STRONG_ONE));
+
+        // Objective-C objects are plain pointers retained by the simulator.
+        op(&mut state, &mut host, "Init", &[SLOTS, OBJC]).unwrap();
+        op(&mut state, &mut host, "Init", &[SLOTS + 8, 0]).unwrap();
+        op(&mut state, &mut host, "Assign", &[SLOTS + 8, OBJC]).unwrap();
+        let (pc, _) = op(&mut state, &mut host, "LoadStrong", &[SLOTS]).unwrap();
+        assert_eq!(pc, state.runtime.unknown_retain);
+        let mut x = [0; 32];
+        x[30] = SWIFT_CONTINUATION_RETURN;
+        assert_eq!(resume(&mut state, &mut host, &mut x).unwrap(), 0x5000);
+        assert_eq!(x[0], OBJC);
+
+        // Loading an unowned reference to a deinited object fails.
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_unknownObjectUnownedInit",
+            &mut x,
+            &[SLOTS, object],
+        )
+        .unwrap();
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_release_n",
+            &mut x,
+            &[object, 2],
+        )
+        .unwrap();
+        release_to_zero(&mut state, &mut host, object);
+        let error = invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_unknownObjectUnownedLoadStrong",
+            &mut x,
+            &[SLOTS],
+        )
+        .unwrap_err();
+        assert!(error.contains("already deallocated"), "{error}");
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_unknownObjectUnownedDestroy",
+            &mut x,
+            &[SLOTS],
+        )
+        .unwrap();
+        assert_eq!(host.freed, [object]);
+    }
+
+    #[test]
+    fn immortal_objects_are_never_destroyed_or_freed() {
+        let immortal = IMMORTAL_MASK | USE_SLOW_RC;
+        let (mut state, mut host, _) = heap(0);
+        native_object(&mut host, immortal);
+        state.runtime.allocations.insert(OBJECT, OBJECT);
+        let mut x = [0; 32];
+        for name in [
+            "_swift_release",
+            "_swift_unownedRetain",
+            "_swift_unownedRelease",
+            "_swift_deallocClassInstance",
+        ] {
+            assert_eq!(
+                invoke_with(&mut state, &mut host, name, &mut x, &[OBJECT]).unwrap(),
+                0x5000
+            );
+        }
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_release_n",
+            &mut x,
+            &[OBJECT, 5],
+        )
+        .unwrap();
+        assert_eq!(bits(&host), immortal);
+        assert!(host.freed.is_empty());
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_weakInit",
+            &mut x,
+            &[SLOTS, OBJECT],
+        )
+        .unwrap();
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_weakLoadStrong",
+            &mut x,
+            &[SLOTS],
+        )
+        .unwrap();
+        assert_eq!(x[0], OBJECT);
+        invoke_with(
+            &mut state,
+            &mut host,
+            "_swift_isUniquelyReferenced_nonNull_native",
+            &mut x,
+            &[OBJECT],
+        )
+        .unwrap();
+        assert_eq!(x[0], 0, "immortal objects are never unique");
+    }
+
+    #[test]
+    fn uniqueness_and_reference_count_queries() {
+        const OBJC: u64 = 0x9c00_0000;
+        let query = |name: &str, object: u64, refcount: u64| {
+            run(name, &[object], |_, host| {
+                native_object(host, refcount);
+                host.map(OBJC, &0x9d00_0000_u64.to_le_bytes());
+                host.map(0x9d00_0000, &[0; 64]);
+            })
+            .1[0]
+        };
+        for name in [
+            "_swift_isUniquelyReferenced_nonNull_native",
+            "_swift_isUniquelyReferenced_native",
+            "_swift_isUniquelyReferenced_nonNull",
+            "_swift_isUniquelyReferenced",
+            "_swift_isUniquelyReferencedNonObjC",
+            "_swift_isUniquelyReferencedNonObjC_nonNull",
+        ] {
+            assert_eq!(query(name, OBJECT, 3), 1, "{name}");
+            assert_eq!(query(name, OBJECT, 3 | STRONG_ONE), 0, "{name}");
+        }
+        assert_eq!(query("_swift_isUniquelyReferenced_native", 0, 3), 0);
+        assert_eq!(query("_swift_isUniquelyReferenced_nonNull", OBJC, 3), 0);
+        let bridge = "_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject";
+        assert_eq!(query(bridge, OBJECT | 0x1000_0000_0000_0000, 3), 1);
+        assert_eq!(query(bridge, OBJC | BRIDGE_OBJC_BIT, 3), 0);
+        assert_eq!(query("_swift_retainCount", OBJECT, 3 | STRONG_ONE), 2);
+        assert_eq!(query("_swift_unownedRetainCount", OBJECT, 5), 1);
+        assert_eq!(query("_swift_isDeallocating", OBJECT, 3 | IS_DEINITING), 1);
+        assert_eq!(query("_swift_isDeallocating", OBJECT, 3), 0);
+
+        let (_, x, _, host) = run("_swift_retain_n", &[OBJECT, 3], |_, host| {
+            native_object(host, 3);
+        });
+        assert_eq!([x[0], bits(&host)], [OBJECT, 3 | (3 * STRONG_ONE)]);
+        let (result, _, _, host) = run("_swift_release_n", &[OBJECT, 2], |_, host| {
+            native_object(host, 3 | (3 * STRONG_ONE));
+        });
+        assert_eq!(result.unwrap(), 0x1234);
+        assert_eq!(bits(&host), 3 | STRONG_ONE);
+        let (result, _, _, _) = run("_swift_release_n", &[OBJECT, 2], |_, host| {
+            native_object(host, 3 | STRONG_ONE);
+        });
+        assert_eq!(result.unwrap(), DESTROYER);
+        let (result, _, _, _) = run("_swift_release_n", &[OBJECT, 3], |_, host| {
+            native_object(host, 3 | STRONG_ONE);
+        });
+        assert!(result.unwrap_err().contains("over-released"));
+    }
+
+    #[test]
+    fn host_destroyers_free_boxes_and_array_storage() {
+        const TYPE: u64 = 0x9300_0010;
+        const VWT: u64 = 0x9400_0000;
+        const DESTROY: u64 = 0x9500_0000;
+        let (result, x, mut state, mut host) = run("_swift_allocBox", &[TYPE], |_, host| {
+            let mut vwt = vec![0_u8; VWT_BYTES];
+            vwt[8..16].copy_from_slice(&DESTROY.to_le_bytes());
+            vwt[64..72].copy_from_slice(&8_u64.to_le_bytes());
+            vwt[80..84].copy_from_slice(&7_u32.to_le_bytes());
+            host.map(VWT, &vwt);
+            host.map(TYPE - 8, &VWT.to_le_bytes());
+        });
+        result.unwrap();
+        let object = x[0];
+        let mut x = [0; 32];
+        let pc = invoke_with(&mut state, &mut host, "_swift_release", &mut x, &[object]).unwrap();
+        assert_eq!(pc, state.runtime.box_destroy);
+        assert_eq!(x[20], object);
+        // The box destroyer destroys the value, then deallocates the box.
+        assert_eq!(
+            invoke(&mut state, &mut host, BOX_DESTROY, &mut x).unwrap(),
+            DESTROY
+        );
+        assert_eq!(x[0], object + 16);
+        assert_eq!(
+            resume(&mut state, &mut host, &mut x).unwrap(),
+            SWIFT_CONTINUATION_RETURN
+        );
+        assert_eq!(host.freed, [object]);
+        assert_eq!(resume(&mut state, &mut host, &mut x).unwrap(), 0x5000);
+
+        // Host-allocated array storage is freed by its destroyer.
+        let empty = state.data_symbol("__swiftEmptyArrayStorage").unwrap();
+        let metadata = host.read_u64(empty).unwrap();
+        let buffer = abi::alloc_object(&mut host, metadata, 48).unwrap();
+        let pc = invoke_with(&mut state, &mut host, "_swift_release", &mut x, &[buffer]).unwrap();
+        let destroyer = state.stubs[&pc];
+        assert_eq!(destroyer, "_$ss23_ContiguousArrayStorageCfD");
+        assert_eq!(
+            invoke(&mut state, &mut host, destroyer, &mut x).unwrap(),
+            SWIFT_CONTINUATION_RETURN
+        );
+        assert_eq!(host.freed, [object, buffer]);
+        assert_eq!(resume(&mut state, &mut host, &mut x).unwrap(), 0x5000);
+        // The empty array is immortal.
+        assert_eq!(
+            invoke_with(&mut state, &mut host, "_swift_release", &mut x, &[empty]).unwrap(),
+            0x5000
+        );
     }
 }
