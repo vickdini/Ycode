@@ -15273,11 +15273,10 @@ fn execute_with_io(
                                     .address(GUEST_SYNTHETIC_CLASS_BASE)
                             }
                             name if synthetic_globals.contains_key(name) => synthetic_globals[name],
-                            _ => {
-                                return Err(format!(
-                                    "Unresolved iOS pointer import {name} at {address:#x}."
-                                ));
-                            }
+                            _ => bound_export(address, name, &binding_libraries, &libraries)?
+                                .ok_or_else(|| {
+                                    format!("Unresolved iOS pointer import {name} at {address:#x}.")
+                                })?,
                         }
                     } else if address == STACK_GUARD_ADDRESS {
                         STACK_GUARD_VALUE
@@ -18861,6 +18860,53 @@ mod tests {
         assert_eq!(
             execute_entry(&image, [0, 0], call_import).unwrap_err(),
             "Unresolved iOS pointer import _unavailable at 0x1008."
+        );
+    }
+
+    #[test]
+    fn loads_a_data_export_from_the_bound_bundle_library() {
+        let directory = tempfile::tempdir().unwrap();
+        let library_path = directory.path().join("Helper.dylib");
+        let mut library = fixture(PLATFORM_IOS_SIMULATOR, &[42, 0]);
+        // Export _v at image offset 152, the start of the fixture payload.
+        let exports = [0, 1, b'_', b'v', 0, 6, 3, 0, 0x98, 1, 0];
+        let exports_offset = library.len() as u32;
+        library[12..16].copy_from_slice(&MH_DYLIB.to_le_bytes());
+        library[128..132].copy_from_slice(&LC_DYLD_EXPORTS_TRIE.to_le_bytes());
+        library[136..140].copy_from_slice(&exports_offset.to_le_bytes());
+        library[140..144].copy_from_slice(&(exports.len() as u32).to_le_bytes());
+        library.extend(exports);
+        fs::write(&library_path, library).unwrap();
+
+        let code: Vec<_> = [
+            0xb000_0008_u32, // adrp x8, 0x1000
+            0xf940_0108, // ldr x8, [x8]
+            0xf940_0100, // ldr x0, [x8]
+            0xd65f_03c0, // ret
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let image = Executable {
+            text: &code,
+            text_base: 0,
+            entry: 0,
+            imports: BTreeMap::new(),
+            data: Vec::new(),
+            exports: &[],
+            rebases: Vec::new(),
+            rpaths: vec!["@executable_path"],
+            dependencies: vec!["@rpath/Helper.dylib"],
+            binding_ordinals: BTreeMap::from([(0x1000, 0)]),
+            flutter_hooks: FlutterHooks::default(),
+            pointer_imports: BTreeMap::from([(0x1000, "_v")]),
+        };
+        let runner = directory.path().join("Runner");
+        fs::write(&runner, []).unwrap();
+        assert_eq!(
+            execute_with_limit(&image, [0, 0], call_import, Some(&runner), TEST_MAX_STEPS)
+                .unwrap(),
+            42
         );
     }
 
