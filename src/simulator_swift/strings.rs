@@ -1,4 +1,4 @@
-//! String literals, counting, appending, interpolation, and String and Int metadata and conformances.
+//! String literals, counting, appending, interpolation, and String, Int, and Bool metadata and conformances.
 //!
 //! Strings the host produces are small or immortal (see [`abi::make_string`]), so
 //! copying one never needs a retain and the String value witnesses copy bits.
@@ -12,6 +12,8 @@ use unicode_segmentation::UnicodeSegmentation;
 pub const STRING_METADATA: &str = "_$sSSN";
 /// `Int` type metadata.
 pub const INT_METADATA: &str = "_$sSiN";
+/// `Bool` type metadata.
+pub const BOOL_METADATA: &str = "_$sSbN";
 /// The `Swift` module context descriptor, the parent of standard library types.
 pub const SWIFT_MODULE: &str = "_$ssMXM";
 
@@ -31,6 +33,7 @@ const TYPE_NAME: &str = "_$ss9_typeName_9qualifiedSSypXp_SbtF";
 // Host functions reachable only through pointers in the data below.
 const STRING_ACCESSOR: &str = "_$sSSMa";
 const INT_ACCESSOR: &str = "_$sSiMa";
+const BOOL_ACCESSOR: &str = "_$sSbMa";
 const STRING_DESCRIPTION: &str = "_$sSSs23CustomStringConvertiblesSsADP11descriptionSSvgTW";
 const STRING_WRITE: &str = "_$sSSs20TextOutputStreamablesSsADP5write2toyqd__z_ts0aB6StreamRd__lFTW";
 const INT_HASH_VALUE: &str = "_$sSiSHsSH9hashValueSivgTW";
@@ -61,6 +64,17 @@ const INT_WITNESSES: [&str; 8] = [
     "_$sSiWV.storeEnumTagSinglePayload",
 ];
 
+const BOOL_WITNESSES: [&str; 8] = [
+    "_$sSbWV.initializeBufferWithCopyOfBuffer",
+    "_$sSbWV.destroy",
+    "_$sSbWV.initializeWithCopy",
+    "_$sSbWV.assignWithCopy",
+    "_$sSbWV.initializeWithTake",
+    "_$sSbWV.assignWithTake",
+    "_$sSbWV.getEnumTagSinglePayload",
+    "_$sSbWV.storeEnumTagSinglePayload",
+];
+
 /// `MetadataKind` values (include/swift/ABI/MetadataKind.def).
 const KIND_STRUCT: u64 = 0x200;
 const KIND_ENUM: u64 = 0x201;
@@ -78,6 +92,10 @@ const VWT_FLAGS_OFFSET: u64 = 80;
 /// `ValueWitnessFlags`: alignment mask 7; String is additionally not POD.
 const STRING_VWT_FLAGS: u32 = 0x0001_0007;
 const INT_VWT_FLAGS: u32 = 0x0000_0007;
+/// Bool: alignment mask 0, POD, inline, bitwise takable.
+const BOOL_VWT_FLAGS: u32 = 0;
+/// Bool's extra inhabitants are the byte values 2 through 255.
+const BOOL_EXTRA_INHABITANTS: u32 = 254;
 const VWT_NON_INLINE: u32 = 0x0002_0000;
 /// String's extra inhabitants are the `_object` words below 2^31 with a zero count.
 const STRING_EXTRA_INHABITANTS: u32 = 0x7fff_ffff;
@@ -109,6 +127,7 @@ const EMPTY_STRING: [u64; 2] = [0, 0xe000_0000_0000_0000];
 pub struct State {
     string_metadata: u64,
     int_metadata: u64,
+    bool_metadata: u64,
     string_description: u64,
     msg_send: u64,
     sel_description: u64,
@@ -119,6 +138,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     // Reserve the symbols other groups reference first, at full size.
     let string_metadata = metadata_slot(data, STRING_METADATA);
     let int_metadata = metadata_slot(data, INT_METADATA);
+    let bool_metadata = metadata_slot(data, BOOL_METADATA);
     let module = data.symbol(SWIFT_MODULE, 12);
     let swift = data.c_string(b"Swift");
     data.set_u32(module, CONTEXT_MODULE);
@@ -137,6 +157,16 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     let int_vwt = value_witnesses(data, "_$sSiWV", &INT_WITNESSES, 8, INT_VWT_FLAGS, 0);
     let int_descriptor = struct_descriptor(data, "_$sSiMn", module, b"Int", INT_ACCESSOR);
     struct_metadata(data, int_metadata, int_vwt, int_descriptor);
+    let bool_vwt = value_witnesses(
+        data,
+        "_$sSbWV",
+        &BOOL_WITNESSES,
+        1,
+        BOOL_VWT_FLAGS,
+        BOOL_EXTRA_INHABITANTS,
+    );
+    let bool_descriptor = struct_descriptor(data, "_$sSbMn", module, b"Bool", BOOL_ACCESSOR);
+    struct_metadata(data, bool_metadata, bool_vwt, bool_descriptor);
 
     let describable = protocol_descriptor(
         data,
@@ -199,6 +229,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     state.strings = State {
         string_metadata,
         int_metadata,
+        bool_metadata,
         string_description,
         msg_send: data.stub(OBJC_MSG_SEND),
         sel_description: data.c_string(b"description"),
@@ -334,11 +365,11 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         // The value and its metadata in x0/x1, then the CustomStringConvertible table.
         APPEND_DESCRIBABLE | APPEND_STREAMABLE => append_describable(strings, call),
         TYPE_NAME => type_name_call(call),
-        STRING_ACCESSOR | INT_ACCESSOR => {
-            call.x[0] = if call.name == STRING_ACCESSOR {
-                strings.string_metadata
-            } else {
-                strings.int_metadata
+        STRING_ACCESSOR | INT_ACCESSOR | BOOL_ACCESSOR => {
+            call.x[0] = match call.name {
+                STRING_ACCESSOR => strings.string_metadata,
+                INT_ACCESSOR => strings.int_metadata,
+                _ => strings.bool_metadata,
             };
             call.x[1] = 0;
             Ok(Outcome::Return)
@@ -366,6 +397,8 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         name => {
             if let Some(index) = STRING_WITNESSES.iter().position(|w| *w == name) {
                 value_witness(call, index, 16)
+            } else if let Some(index) = BOOL_WITNESSES.iter().position(|w| *w == name) {
+                value_witness(call, index, 1)
             } else {
                 let index = INT_WITNESSES.iter().position(|w| *w == name)?;
                 value_witness(call, index, 8)
@@ -567,6 +600,16 @@ fn value_witness(call: &mut SwiftCall<'_>, index: usize, size: usize) -> Result<
                 } else {
                     0
                 }
+            } else if size == 1 {
+                if empty_cases > BOOL_EXTRA_INHABITANTS {
+                    return Err("Swift enum has more empty cases than Bool can encode.".into());
+                }
+                let byte = u64::from(read(call.host, value, 1)?[0]);
+                if byte >= 2 && byte - 2 < u64::from(empty_cases) {
+                    byte - 1
+                } else {
+                    0
+                }
             } else if read(call.host, value + 8, 1)?[0] == 0 {
                 0
             } else {
@@ -585,6 +628,13 @@ fn value_witness(call: &mut SwiftCall<'_>, index: usize, size: usize) -> Result<
                 if case != 0 {
                     call.host.write_u64(value, 0)?;
                     call.host.write_u64(value + 8, u64::from(case - 1))?;
+                }
+            } else if size == 1 {
+                if empty_cases > BOOL_EXTRA_INHABITANTS {
+                    return Err("Swift enum has more empty cases than Bool can encode.".into());
+                }
+                if case != 0 {
+                    call.host.write(value, &[(case + 1) as u8])?;
                 }
             } else if empty_cases != 0 {
                 // Int has no extra inhabitants: one tag byte follows the payload, and
@@ -1183,6 +1233,7 @@ mod tests {
         let host = TestHost::new(data);
         let string = symbol(&state, STRING_METADATA);
         let int = symbol(&state, INT_METADATA);
+        let boolean = symbol(&state, BOOL_METADATA);
         for (metadata, name, size, flags, extra) in [
             (
                 string,
@@ -1192,6 +1243,7 @@ mod tests {
                 STRING_EXTRA_INHABITANTS,
             ),
             (int, b"Int", 8, INT_VWT_FLAGS, 0),
+            (boolean, b"Bool", 1, BOOL_VWT_FLAGS, BOOL_EXTRA_INHABITANTS),
         ] {
             assert_eq!(host.read_u64(metadata).unwrap(), KIND_STRUCT);
             let vwt = host.read_u64(metadata - 8).unwrap();
@@ -1283,6 +1335,8 @@ mod tests {
         assert_eq!([x[0], x[1]], [symbol(&state, STRING_METADATA), 0]);
         let (_, x, state, _) = run(INT_ACCESSOR, &[0], |_, _| {});
         assert_eq!(x[0], symbol(&state, INT_METADATA));
+        let (_, x, state, _) = run(BOOL_ACCESSOR, &[0], |_, _| {});
+        assert_eq!([x[0], x[1]], [symbol(&state, BOOL_METADATA), 0]);
     }
 
     #[test]
@@ -1404,7 +1458,26 @@ mod tests {
         );
         assert_eq!(bytes, [5, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(witness(INT_WITNESSES[6], &[GUEST, 1], &bytes).0, 0);
+
+        // Bool copies one byte; its extra inhabitants are the bytes 2 through 255.
+        let (_, bytes) = witness(BOOL_WITNESSES[2], &[GUEST, GUEST + 1], &[0xaa, 1, 0xbb]);
+        assert_eq!(bytes, [1, 1, 0xbb]);
+        // Bool?? .none of the outer Optional is inhabitant 1, the byte 3.
+        let (_, bytes) = witness(BOOL_WITNESSES[7], &[GUEST, 2, 2], &[0]);
+        assert_eq!(bytes, [3]);
+        assert_eq!(witness(BOOL_WITNESSES[6], &[GUEST, 2], &[3]).0, 2);
+        assert_eq!(witness(BOOL_WITNESSES[6], &[GUEST, 2], &[2]).0, 1);
+        assert_eq!(witness(BOOL_WITNESSES[6], &[GUEST, 2], &[1]).0, 0);
+        assert_eq!(witness(BOOL_WITNESSES[6], &[GUEST, 0], &[2]).0, 0);
+        // Storing the payload case leaves the value alone.
+        let (_, bytes) = witness(BOOL_WITNESSES[7], &[GUEST, 0, 1], &[1]);
+        assert_eq!(bytes, [1]);
+        let (result, ..) = run(BOOL_WITNESSES[6], &[GUEST, 255], |_, host| {
+            host.map(GUEST, &[0]);
+        });
+        assert!(result.is_err());
     }
+
 
     /// Builds a context descriptor chain `Module.Outer.Inner` in mapped memory.
     fn map_nominal(host: &mut TestHost, base: u64, kind_flags: u32) -> u64 {
