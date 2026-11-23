@@ -1435,12 +1435,26 @@ fn readable_regions<'a>(
         )
 }
 
-/// Gives Swift runtime handlers access to guest memory and the guest heap.
+/// Gives Swift runtime handlers access to guest memory, the guest heap, and the
+/// synthetic Foundation objects.
 struct SwiftGuest<'a, 'b> {
     text: &'a [(u64, Cow<'b, [u8]>)],
     threads: &'a mut [GuestThread],
     heap: &'a mut GuestHeap,
-    data: &'a mut [MappedData],
+    data: &'a mut Vec<MappedData>,
+    object_strings: &'a mut BTreeMap<u64, Vec<u8>>,
+    pointer_imports: &'a BTreeMap<u64, String>,
+    foundation: &'a mut FoundationState,
+}
+
+impl SwiftGuest<'_, '_> {
+    fn foundation_kind(&self, object: u64) -> Result<&SyntheticObjectKind, String> {
+        self.foundation
+            .objects
+            .get(&object)
+            .map(|object| &object.kind)
+            .ok_or_else(|| format!("Unknown Foundation object at {object:#x}."))
+    }
 }
 
 impl SwiftHost for SwiftGuest<'_, '_> {
@@ -1466,6 +1480,63 @@ impl SwiftHost for SwiftGuest<'_, '_> {
 
     fn free(&mut self, address: u64) -> Result<(), String> {
         self.heap.free(address)
+    }
+
+    fn nsstring_bytes(&self, object: u64) -> Result<Vec<u8>, String> {
+        read_nsstring(object, self.object_strings, self.pointer_imports, |address| {
+            guest_bytes_at(
+                address,
+                readable_regions(self.text, self.threads, self.heap, self.data),
+            )
+        })
+    }
+
+    fn make_nsstring(&mut self, bytes: &[u8]) -> Result<u64, String> {
+        intern_nsstring(bytes, self.object_strings, self.data)
+    }
+
+    fn make_nsnumber_int(&mut self, value: i64) -> Result<u64, String> {
+        self.foundation
+            .alloc(SyntheticObjectKind::NumberInt(value), false)
+    }
+
+    fn nsurl_string(&self, object: u64) -> Result<Vec<u8>, String> {
+        match self.foundation_kind(object)? {
+            SyntheticObjectKind::Url { path } => Ok(path.clone()),
+            _ => Err(format!("Foundation object {object:#x} is not an NSURL.")),
+        }
+    }
+
+    fn nsarray_elements(&self, object: u64) -> Result<Vec<u64>, String> {
+        match self.foundation_kind(object)? {
+            SyntheticObjectKind::Array { items } => Ok(items.clone()),
+            _ => Err(format!("Foundation object {object:#x} is not an NSArray.")),
+        }
+    }
+
+    fn nsdata_bytes(&self, object: u64) -> Result<Vec<u8>, String> {
+        match *self.foundation_kind(object)? {
+            SyntheticObjectKind::Data { address, length } => self
+                .read(address, length)
+                .ok_or_else(|| format!("NSData bytes outside guest memory at {address:#x}.")),
+            _ => Err(format!("Foundation object {object:#x} is not an NSData.")),
+        }
+    }
+
+    fn make_nsdata(&mut self, bytes: &[u8]) -> Result<u64, String> {
+        allocate_foundation_data(bytes, self.foundation, self.heap)
+    }
+
+    fn foundation_retain(&mut self, object: u64) -> Result<(), String> {
+        self.foundation.retain(object);
+        Ok(())
+    }
+
+    fn foundation_release(&mut self, object: u64) -> Result<(), String> {
+        if self.foundation.objects.contains_key(&object) {
+            release_foundation_object(object, self.foundation, self.heap)?;
+        }
+        Ok(())
     }
 }
 
@@ -2710,6 +2781,52 @@ fn cf_equal(
         }
         _ => false,
     }
+}
+
+/// The guest's per-app home: the simulator models one app container rooted at
+/// `$HOME`, with the standard iOS subdirectories inside it.
+fn guest_home() -> &'static [u8] {
+    GUEST_HOME_PATH.strip_suffix(b"\0").unwrap_or(GUEST_HOME_PATH)
+}
+
+/// Path of an `NSSearchPathDirectory` in the user domain of the app container, as
+/// `NSSearchPathForDirectoriesInDomains` and `-[NSFileManager URLsForDirectory:inDomains:]`
+/// report it. Other domains and directories iOS apps do not have yield nothing.
+fn search_path_directory(directory: u64, domain_mask: u64, expand_tilde: bool) -> Option<Vec<u8>> {
+    const NS_USER_DOMAIN_MASK: u64 = 1;
+    if domain_mask & NS_USER_DOMAIN_MASK == 0 {
+        return None;
+    }
+    let relative: &[u8] = match directory {
+        5 => b"Library",
+        9 => b"Documents",
+        11 => b"Library/Autosave Information",
+        12 => b"Desktop",
+        13 => b"Library/Caches",
+        14 => b"Library/Application Support",
+        15 => b"Downloads",
+        17 => b"Movies",
+        18 => b"Music",
+        19 => b"Pictures",
+        _ => return None,
+    };
+    let mut path = if expand_tilde {
+        guest_home().to_vec()
+    } else {
+        b"~".to_vec()
+    };
+    path.push(b'/');
+    path.extend_from_slice(relative);
+    Some(path)
+}
+
+/// Shared container of an app group. The simulator grants every group a directory
+/// under the home rather than checking entitlements.
+fn app_group_container(group: &[u8]) -> Vec<u8> {
+    let mut path = guest_home().to_vec();
+    path.extend_from_slice(b"/Shared/AppGroup/");
+    path.extend(group.iter().map(|&byte| if byte == b'/' { b'_' } else { byte }));
+    path
 }
 
 fn allocate_foundation_data(
@@ -4417,6 +4534,9 @@ fn execute_with_io(
                     threads: &mut threads,
                     heap: &mut heap,
                     data: &mut data,
+                    object_strings: &mut object_strings,
+                    pointer_imports: &pointer_imports,
+                    foundation: &mut foundation,
                 },
             })?;
             if pc == HOST_RETURN {
@@ -4991,6 +5111,9 @@ fn execute_with_io(
                     threads: &mut threads,
                     heap: &mut heap,
                     data: &mut data,
+                    object_strings: &mut object_strings,
+                    pointer_imports: &pointer_imports,
+                    foundation: &mut foundation,
                 },
             };
             if let Some(next) = swift.call(&mut swift_call) {
@@ -5396,6 +5519,15 @@ fn execute_with_io(
                 }
                 "_$ss11CommandLineO10unsafeArgvSpySpys4Int8VGSgGvgZ" => GUEST_ARGV,
                 "_$ss11CommandLineO4argcs5Int32VvgZ" => 1,
+                "_NSSearchPathForDirectoriesInDomains" => {
+                    let mut items = Vec::new();
+                    if let Some(path) =
+                        search_path_directory(registers[0], registers[1], registers[2] & 1 != 0)
+                    {
+                        items.push(intern_nsstring(&path, &mut object_strings, &mut data)?);
+                    }
+                    foundation.alloc(SyntheticObjectKind::Array { items }, false)?
+                }
                 "_NSStringFromClass" => {
                     if registers[0] == 0 {
                         0
@@ -7213,6 +7345,44 @@ fn execute_with_io(
                                     )?;
                                     foundation.virtual_files.insert(path);
                                     1
+                                }
+                                (SyntheticObjectKind::FileManager, b"URLsForDirectory:inDomains:") => {
+                                    let mut items = Vec::new();
+                                    if let Some(path) =
+                                        search_path_directory(registers[2], registers[3], true)
+                                    {
+                                        items.push(foundation.alloc(
+                                            SyntheticObjectKind::Url { path },
+                                            false,
+                                        )?);
+                                    }
+                                    foundation.alloc(SyntheticObjectKind::Array { items }, false)?
+                                }
+                                (
+                                    SyntheticObjectKind::FileManager,
+                                    b"containerURLForSecurityApplicationGroupIdentifier:",
+                                ) => {
+                                    if registers[2] == 0 {
+                                        0
+                                    } else {
+                                        let group = read_nsstring(
+                                            registers[2],
+                                            &object_strings,
+                                            &pointer_imports,
+                                            |addr| {
+                                                guest_bytes_at(
+                                                    addr,
+                                                    readable_regions(&text, &threads, &heap, &data),
+                                                )
+                                            },
+                                        )?;
+                                        foundation.alloc(
+                                            SyntheticObjectKind::Url {
+                                                path: app_group_container(&group),
+                                            },
+                                            false,
+                                        )?
+                                    }
                                 }
                                 (
                                     SyntheticObjectKind::Url { .. },
@@ -20569,5 +20739,123 @@ mod tests {
             &memory[0].bytes[simulator_strings::UTF8_BIAS as usize..],
             b"n\xc3\xa9w\0",
         );
+    }
+
+    #[test]
+    fn maps_search_path_directories_into_the_app_container() {
+        let path = |directory, mask, expand| {
+            search_path_directory(directory, mask, expand).map(|p| String::from_utf8(p).unwrap())
+        };
+        assert_eq!(path(9, 1, true).unwrap(), "/home/ycode/Documents");
+        assert_eq!(path(13, 1, true).unwrap(), "/home/ycode/Library/Caches");
+        assert_eq!(
+            path(14, 0xffff, true).unwrap(),
+            "/home/ycode/Library/Application Support"
+        );
+        assert_eq!(path(5, 1, false).unwrap(), "~/Library");
+        assert_eq!(path(9, 8, true), None);
+        assert_eq!(path(99, 1, true), None);
+        assert_eq!(
+            app_group_container(b"group.dev.ycode"),
+            b"/home/ycode/Shared/AppGroup/group.dev.ycode"
+        );
+    }
+
+    #[test]
+    fn search_paths_return_an_array_of_expanded_strings() {
+        let mut code: Vec<_> = [
+            0xa9bf_7be0_u32, // 0x00: stp x0, x30, [sp, #-16]!
+            0xd280_0120,     // 0x04: mov x0, #9 (NSDocumentDirectory)
+            0xd280_0021,     // 0x08: mov x1, #1 (NSUserDomainMask)
+            0xd280_0022,     // 0x0c: mov x2, #1 (expandTilde)
+            0x9400_000b,     // 0x10: bl _NSSearchPathForDirectoriesInDomains (0x3c)
+            0x1000_01a1,     // 0x14: adr x1, "firstObject" (0x48)
+            0x9400_000a,     // 0x18: bl _objc_msgSend (0x40)
+            0x1000_01e1,     // 0x1c: adr x1, "UTF8String" (0x58)
+            0x9400_0008,     // 0x20: bl _objc_msgSend (0x40)
+            0x9400_0008,     // 0x24: bl _strlen (0x44)
+            0xa8c1_7be1,     // 0x28: ldp x1, x30, [sp], #16
+            0xd65f_03c0,     // 0x2c: ret
+            0xd503_201f,     // 0x30: nop
+            0xd503_201f,     // 0x34: nop
+            0xd503_201f,     // 0x38: nop
+            0xd503_201f,     // 0x3c: stub (_NSSearchPathForDirectoriesInDomains)
+            0xd503_201f,     // 0x40: stub (_objc_msgSend)
+            0xd503_201f,     // 0x44: stub (_strlen)
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        code.extend_from_slice(b"firstObject\0\0\0\0\0");
+        assert_eq!(code.len(), 0x58);
+        code.extend_from_slice(b"UTF8String\0");
+        let image = Executable {
+            text: &code,
+            text_base: 0,
+            entry: 0,
+            imports: BTreeMap::from([
+                (0x3c, "_NSSearchPathForDirectoriesInDomains"),
+                (0x40, "_objc_msgSend"),
+                (0x44, "_strlen"),
+            ]),
+            data: Vec::new(),
+            exports: &[],
+            rebases: Vec::new(),
+            rpaths: Vec::new(),
+            dependencies: Vec::new(),
+            binding_ordinals: BTreeMap::new(),
+            flutter_hooks: FlutterHooks::default(),
+            pointer_imports: BTreeMap::new(),
+        };
+        let expected = "/home/ycode/Documents".len() as u64;
+        assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), expected);
+    }
+
+    #[test]
+    fn swift_guest_bridges_synthetic_foundation_objects() {
+        let mut threads = Vec::new();
+        let mut heap = GuestHeap::new(GUEST_HEAP_BASE, 1 << 20);
+        let mut data = Vec::new();
+        let mut object_strings = BTreeMap::new();
+        let pointer_imports = BTreeMap::new();
+        let mut foundation = FoundationState::new(GUEST_SYNTHETIC_OBJECT_BASE);
+        let mut guest = SwiftGuest {
+            text: &[],
+            threads: &mut threads,
+            heap: &mut heap,
+            data: &mut data,
+            object_strings: &mut object_strings,
+            pointer_imports: &pointer_imports,
+            foundation: &mut foundation,
+        };
+        let string = guest.make_nsstring(b"Documents").unwrap();
+        assert_eq!(guest.nsstring_bytes(string).unwrap(), b"Documents");
+        let number = guest.make_nsnumber_int(7).unwrap();
+        assert!(matches!(
+            guest.foundation_kind(number).unwrap(),
+            SyntheticObjectKind::NumberInt(7)
+        ));
+        let bytes = guest.make_nsdata(b"\x01\x02\x03").unwrap();
+        assert_eq!(guest.nsdata_bytes(bytes).unwrap(), b"\x01\x02\x03");
+        assert!(guest.nsurl_string(bytes).is_err());
+
+        let url = guest
+            .foundation
+            .alloc(SyntheticObjectKind::Url { path: b"/tmp".to_vec() }, false)
+            .unwrap();
+        assert_eq!(guest.nsurl_string(url).unwrap(), b"/tmp");
+        let array = guest
+            .foundation
+            .alloc(SyntheticObjectKind::Array { items: vec![string] }, false)
+            .unwrap();
+        assert_eq!(guest.nsarray_elements(array).unwrap(), [string]);
+
+        guest.foundation_retain(url).unwrap();
+        assert_eq!(guest.foundation.objects[&url].refcount, 2);
+        guest.foundation_release(url).unwrap();
+        guest.foundation_release(url).unwrap();
+        assert!(!guest.foundation.objects.contains_key(&url));
+        // Interned strings are not Foundation objects and are left alone.
+        guest.foundation_release(string).unwrap();
     }
 }
