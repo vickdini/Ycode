@@ -3546,6 +3546,12 @@ fn execute_with_io(
     }
     let mut opcode_cache = OpcodeCache::new();
     let cancelled = interactive.as_ref().and_then(|io| io.cancelled);
+    // The hooks are fixed once libraries load; compare plain addresses per step.
+    let image_decode_pc = flutter_hooks.image_decode.unwrap_or(u64::MAX);
+    let frame_submit_pc = flutter_hooks
+        .surface_frame_submit
+        .filter(|_| flutter_hooks.is_ready())
+        .unwrap_or(u64::MAX);
     for step in 0..step_limit {
         if step.is_multiple_of(4096)
             && cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
@@ -3577,7 +3583,8 @@ fn execute_with_io(
                 eprintln!("[ycode-trace] {label} tid={}", threads[current_tid].name);
             }
         }
-        if flutter_hooks.image_decode == Some(pc)
+        if pc == image_decode_pc
+            && flutter_hooks.image_decode == Some(pc)
             && let Some(callback) = flutter_hooks.single_frame_callback
         {
             let read = |addr| guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data));
@@ -3635,8 +3642,8 @@ fn execute_with_io(
                 continue;
             }
         }
-        if flutter_hooks.is_ready()
-            && Some(pc) == flutter_hooks.surface_frame_submit
+        if pc == frame_submit_pc
+            && flutter_hooks.is_ready()
             && !flutter_captures.contains_key(&current_tid)
         {
             let frame_ptr = registers[0];
