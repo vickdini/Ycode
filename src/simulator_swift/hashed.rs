@@ -59,6 +59,7 @@ const LITERAL: &str = "_$sSD17dictionaryLiteralSDyxq_Gx_q_td_tcfC";
 const MAKE_ITERATOR: &str = "_$sSD12makeIteratorSD0B0Vyxq__GyF";
 const ITERATOR_NEXT: &str = "_$sSD8IteratorV4nextx3key_q_5valuetSgyF";
 const SUBSCRIPT_SET: &str = "_$sSDyq_Sgxcis";
+const SUBSCRIPT_GET: &str = "_$sSDyq_Sgxcig";
 const FILTER: &str = "_$sSD6filterySDyxq_GSbx3key_q_5valuet_tKXEKF";
 const STORAGE_DESTROY: &str = "_ycode$ss18_DictionaryStorageCfD";
 const SWIFT_RETAIN: &str = "_swift_retain";
@@ -328,10 +329,12 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
                 super::strings::INT_METADATA,
             ]
             .iter()
-            .any(|name| state.data_symbol(name) == Some(call.x[1])) =>
+            .any(|name| state.data_symbol(name) == Some(call.x[1]))
+                || is_object_type(call.host, call.x[1]) =>
         {
             literal(state, call)
         }
+        SUBSCRIPT_GET => lookup(state, call),
         KEYS_ACCESSOR | KEYS_ITERATOR_ACCESSOR => {
             let view = if call.name == KEYS_ACCESSOR {
                 DictionaryKind::Keys
@@ -537,26 +540,46 @@ impl Element {
 enum KeyKind {
     String,
     Int,
+    /// A Core Foundation or Objective-C object, such as the `CFString` keys of a
+    /// Security framework query (`[CFString: Any]`).
+    Object,
 }
 
-fn key_kind(state: &SwiftState, key: &Element) -> Result<KeyKind, String> {
+/// Metadata kinds of object keys: foreign (Core Foundation) classes, Objective-C
+/// class wrappers, and class metadata (any kind word above the enumerated kinds).
+const KIND_FOREIGN_CLASS: u64 = 0x203;
+const KIND_OBJC_WRAPPER: u64 = 0x305;
+const LAST_ENUMERATED_KIND: u64 = 0x7ff;
+
+fn key_kind(state: &SwiftState, host: &dyn SwiftHost, key: &Element) -> Result<KeyKind, String> {
     if state.data_symbol(super::strings::STRING_METADATA) == Some(key.metadata) {
         Ok(KeyKind::String)
     } else if state.data_symbol(super::strings::INT_METADATA) == Some(key.metadata) {
         Ok(KeyKind::Int)
+    } else if is_object_type(host, key.metadata) {
+        Ok(KeyKind::Object)
     } else {
         Err(format!(
-            "Dictionary keys of the type with metadata {:#x} are unsupported; use String or Int.",
+            "Dictionary keys of the type with metadata {:#x} are unsupported; use String, Int, or an object.",
             key.metadata
         ))
     }
 }
 
-/// A key's identity: its UTF-8 bytes or its integer value.
+pub(super) fn is_object_type(host: &dyn SwiftHost, metadata: u64) -> bool {
+    host.read_u64(metadata).is_ok_and(|kind| {
+        matches!(kind, KIND_FOREIGN_CLASS | KIND_OBJC_WRAPPER) || kind > LAST_ENUMERATED_KIND
+    })
+}
+
+/// A key's identity: its UTF-8 bytes, its integer value, or, for object keys, the
+/// text of a string object (which `CFEqual` compares) or else the object's address.
 #[derive(PartialEq, Eq, Debug)]
 enum KeyValue {
     String(Vec<u8>),
     Int(u64),
+    ObjectText(Vec<u8>),
+    Object(u64),
 }
 
 fn read_key(host: &dyn SwiftHost, kind: KeyKind, address: u64) -> Result<KeyValue, String> {
@@ -566,14 +589,22 @@ fn read_key(host: &dyn SwiftHost, kind: KeyKind, address: u64) -> Result<KeyValu
             [host.read_u64(address)?, host.read_u64(address + 8)?],
         )?),
         KeyKind::Int => KeyValue::Int(host.read_u64(address)?),
+        KeyKind::Object => {
+            let object = host.read_u64(address)?;
+            match host.nsstring_bytes(object) {
+                Ok(text) => KeyValue::ObjectText(text),
+                Err(_) => KeyValue::Object(object),
+            }
+        }
     })
 }
 
-/// `key._rawHashValue(seed:)`.
+/// `key._rawHashValue(seed:)`. Object keys hash their text or address; their tables
+/// are only probed through host entry points, so the hash need not match `CFHash`.
 fn hash(key: &KeyValue, seed: i64) -> u64 {
     (match key {
-        KeyValue::String(bytes) => string_hash(seed, bytes),
-        KeyValue::Int(value) => abi::Hasher::hash_u64(seed, *value),
+        KeyValue::String(bytes) | KeyValue::ObjectText(bytes) => string_hash(seed, bytes),
+        KeyValue::Int(value) | KeyValue::Object(value) => abi::Hasher::hash_u64(seed, *value),
     }) as u64
 }
 
@@ -789,7 +820,7 @@ pub fn build(
     }
     let key = Element::read(host, key_metadata)?;
     let value = Element::read(host, value_metadata)?;
-    let kind = key_kind(state, &key)?;
+    let kind = key_kind(state, &*host, &key)?;
     let table = alloc_table(state, host, &key, &value, entries.len() as u64)?;
     for (key_bytes, value_bytes) in entries {
         if key_bytes.len() as u64 != key.size || value_bytes.len() as u64 != value.size {
@@ -839,7 +870,7 @@ fn rebuild(
     unique: bool,
     steps: &mut Vec<Step>,
 ) -> Result<Table, String> {
-    let kind = key_kind(state, key)?;
+    let kind = key_kind(state, &*host, key)?;
     let table = alloc_table(state, host, key, value, buckets.len() as u64 + extra)?;
     for &bucket in buckets {
         let key_address = source.key(key, bucket);
@@ -881,7 +912,7 @@ fn set_from_array(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Ou
         state.hashed.layout.empty_set
     } else {
         let element = Element::read(host, metadata)?;
-        let kind = key_kind(state, &element)?;
+        let kind = key_kind(state, &*host, &element)?;
         let table = alloc_hash_storage(state, host, &element, None, count)?;
         let start =
             (buffer + abi::ARRAY_ELEMENTS_OFFSET).next_multiple_of(element.align_mask() + 1);
@@ -912,7 +943,7 @@ fn set_from_array(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Ou
 fn set_contains(state: &SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
     let [value, storage, metadata] = [call.x[0], call.x[1], call.x[2]];
     let element = Element::read(call.host, metadata)?;
-    let kind = key_kind(state, &element)?;
+    let kind = key_kind(state, &*call.host, &element)?;
     let table = Table::read_with_bitmap(call.host, storage, SET_BITMAP)?;
     let wanted = read_key(call.host, kind, value)?;
     call.x[0] = u64::from(table.find(call.host, kind, &element, &wanted)?.is_some());
@@ -941,7 +972,7 @@ fn literal(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, 
             read_bytes(host, pair + value_offset, value.size)?,
         ));
     }
-    let kind = key_kind(state, &key)?;
+    let kind = key_kind(state, &*host, &key)?;
     let mut seen = Vec::new();
     for (bytes, _) in &entries {
         let scratch = host.alloc(bytes.len().max(1))?;
@@ -1121,6 +1152,42 @@ fn array_from_keys(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<O
 
 /// `subscript(key:).set`: x0 the new `Value?` and x1 the key (both consumed), x2 the
 /// `Dictionary<Key, Value>` metadata, x20 the inout dictionary. nil removes the key.
+/// `subscript(_:) -> Value?` getter: x0 the key's address, x1 the dictionary, x2 Key,
+/// x3 Value, x4 `Key: Hashable`, and x8 the `Optional<Value>` result. A found value
+/// is copied with its witness, then the optional's tag is stored.
+fn lookup(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [key_address, storage, key_metadata, value_metadata] =
+        [call.x[0], call.x[1], call.x[2], call.x[3]];
+    let result = call.x[8];
+    let host = &*call.host;
+    let key = Element::read(host, key_metadata)?;
+    let value = Element::read(host, value_metadata)?;
+    let kind = key_kind(state, host, &key)?;
+    let table = Table::read(host, storage)?;
+    let wanted = read_key(host, kind, key_address)?;
+    let found = table.find(host, kind, &key, &wanted)?;
+    let mut steps = Vec::new();
+    if let Some(bucket) = found {
+        steps.push(Step::call(
+            value.witness(host, VW_INIT_COPY)?,
+            vec![result, table.value(&value, bucket), value_metadata],
+        ));
+    }
+    let case = u64::from(found.is_none());
+    if value.extra_inhabitants == 0 {
+        steps.push(Step::Write {
+            address: result + value.size,
+            byte: case as u8,
+        });
+    } else {
+        steps.push(Step::call(
+            value.witness(host, VW_STORE_TAG)?,
+            vec![result, case, 1, value_metadata],
+        ));
+    }
+    casts::run(&mut state.casts, call, steps, Finish::Value(0))
+}
+
 fn update(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
     let [new_value, key_address, metadata, target] = [call.x[0], call.x[1], call.x[2], call.x[20]];
     let host = &mut *call.host;
@@ -1189,7 +1256,7 @@ fn finish_update(
 ) -> Result<Outcome, String> {
     let host = &mut *call.host;
     let (key, value) = (&job.key_type, &job.value_type);
-    let kind = key_kind(state, key)?;
+    let kind = key_kind(state, &*host, key)?;
     let storage = host.read_u64(job.target)?;
     let table = Table::read(host, storage)?;
     let unique = storage != state.hashed.layout.empty && is_unique(host, storage)?;
@@ -1817,5 +1884,57 @@ mod tests {
                 .unwrap();
             assert_eq!(result[0], expected);
         }
+    }
+
+    #[test]
+    fn subscript_get_copies_found_values_and_reports_missing_keys() {
+        let mut f = fixture();
+        let storage = f.literal(&[("one", 1), ("two", 2)]).unwrap();
+        let (string, int) = (f.string, f.int);
+        for (text, expected) in [("two", Some(2)), ("three", None)] {
+            let words = f.string(text);
+            let key = f.words(&words);
+            // Optional<Int>: the payload, then a tag byte that is 1 for nil.
+            let result = f.words(&[0xdead, 0xff]);
+            f.run(
+                SUBSCRIPT_GET,
+                &[key, storage, string, int, 0, 0, 0, 0, result],
+                &mut no_guest,
+            )
+            .unwrap();
+            let tag = f.host.read(result + 8, 1).unwrap()[0];
+            assert_eq!(tag, u8::from(expected.is_none()), "{text}");
+            if let Some(value) = expected {
+                assert_eq!(f.host.read_u64(result).unwrap(), value);
+            }
+        }
+    }
+
+    #[test]
+    fn object_keys_match_string_objects_by_text() {
+        let mut f = fixture();
+        // A Core Foundation class key, such as `CFString`, laid out with Int's witnesses.
+        let witnesses = f.state.data_symbol("_$sSiWV").unwrap();
+        let key_type = f.words(&[witnesses, KIND_FOREIGN_CLASS, 0]) + 8;
+        let int = f.int;
+        let stored = f.host.object(FakeObject::String(b"acct".to_vec()));
+        let other = f.host.object(FakeObject::String(b"svce".to_vec()));
+        let entries = [
+            (stored.to_le_bytes().to_vec(), 7_u64.to_le_bytes().to_vec()),
+            (other.to_le_bytes().to_vec(), 9_u64.to_le_bytes().to_vec()),
+        ];
+        let storage = build(&f.state, &mut f.host, key_type, int, &entries).unwrap();
+        // A different object with the same text finds the entry.
+        let probe = f.host.object(FakeObject::String(b"acct".to_vec()));
+        let key = f.words(&[probe]);
+        let result = f.words(&[0, 0xff]);
+        f.run(
+            SUBSCRIPT_GET,
+            &[key, storage, key_type, int, 0, 0, 0, 0, result],
+            &mut no_guest,
+        )
+        .unwrap();
+        assert_eq!(f.host.read_u64(result).unwrap(), 7);
+        assert_eq!(f.host.read(result + 8, 1).unwrap()[0], 0);
     }
 }

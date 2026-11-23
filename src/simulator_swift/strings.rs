@@ -33,8 +33,12 @@ const APPEND_DESCRIBABLE: &str =
 const APPEND_STREAMABLE: &str = "_$ss26DefaultStringInterpolationV06appendC0yyxs06CustomB11ConvertibleRzs20TextOutputStreamableRzlF";
 const TYPE_NAME: &str = "_$ss9_typeName_9qualifiedSSypXp_SbtF";
 const HAS_PREFIX: &str = "_$sSS9hasPrefixySbSSF";
-/// `static String.== (String, String) -> Bool`.
+// `static String.== (String, String) -> Bool`, `+`, `isEmpty`, and `Bool(_: String)`,
+// which flutter_secure_storage uses on its method channel arguments.
 const EQUALS: &str = "_$sSS2eeoiySbSS_SStFZ";
+const CONCATENATE: &str = "_$sSS1poiyS2S_SStFZ";
+const IS_EMPTY: &str = "_$sSS7isEmptySbvg";
+const BOOL_FROM_STRING: &str = "_$sSbySbSgSScfC";
 
 // Host functions reachable only through pointers in the data below.
 const STRING_ACCESSOR: &str = "_$sSSMa";
@@ -456,6 +460,7 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         }),
         INT_HASH_INTO => int_hash_into(call),
         HAS_PREFIX => has_prefix(call),
+        EQUALS | CONCATENATE | IS_EMPTY | BOOL_FROM_STRING => string_operator(call),
         // Witnesses take `self` by address in x20.
         STRING_HASH_VALUE | STRING_RAW_HASH => load_string(call.host, call.x[20]).map(|bytes| {
             let seed = if call.name == STRING_RAW_HASH {
@@ -467,14 +472,6 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             Outcome::Return
         }),
         STRING_HASH_INTO => string_hash_into(call),
-        // Both strings in registers: x0/x1 and x2/x3. Like the Equatable witness, this
-        // compares UTF-8 contents without Unicode normalization.
-        EQUALS => (|| {
-            let lhs = abi::read_string(call.host, [call.x[0], call.x[1]])?;
-            let rhs = abi::read_string(call.host, [call.x[2], call.x[3]])?;
-            call.x[0] = u64::from(lhs == rhs);
-            Ok(Outcome::Return)
-        })(),
         STRING_EQUALS => (|| {
             let equal = load_string(call.host, call.x[0])? == load_string(call.host, call.x[1])?;
             call.x[0] = u64::from(equal);
@@ -664,6 +661,33 @@ fn has_prefix(call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
     let prefix = abi::read_string(call.host, [call.x[0], call.x[1]])?;
     let text = abi::read_string(call.host, [call.x[2], call.x[3]])?;
     call.x[0] = u64::from(text.starts_with(&prefix));
+    Ok(Outcome::Return)
+}
+
+/// `==` and `+` take the operands in x0/x1 and x2/x3 (`==` compares UTF-8 contents
+/// without Unicode normalization, like the Equatable witness); `isEmpty` and `Bool(_:)` take
+/// one String in x0/x1. `Bool(_:)` accepts exactly "true" and "false" and returns
+/// `Bool?`, whose `nil` is Bool's first extra inhabitant (2).
+fn string_operator(call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let left = abi::read_string(call.host, [call.x[0], call.x[1]])?;
+    match call.name {
+        IS_EMPTY => call.x[0] = u64::from(left.is_empty()),
+        BOOL_FROM_STRING => {
+            call.x[0] = match &left[..] {
+                b"true" => 1,
+                b"false" => 0,
+                _ => 2,
+            }
+        }
+        _ => {
+            let right = abi::read_string(call.host, [call.x[2], call.x[3]])?;
+            if call.name == EQUALS {
+                call.x[0] = u64::from(left == right);
+            } else {
+                [call.x[0], call.x[1]] = abi::make_string(call.host, &[left, right].concat())?;
+            }
+        }
+    }
     Ok(Outcome::Return)
 }
 
@@ -1952,5 +1976,33 @@ mod tests {
             result.unwrap();
             assert_eq!(abi::read_string(&host, [x[0], x[1]]).unwrap(), text);
         }
+    }
+
+    #[test]
+    fn string_operators_compare_concatenate_and_parse_bools() {
+        let short = small_string_words(b"fss.");
+        let long = small_string_words(b"wrapped");
+        let (result, x, _, host) = run(CONCATENATE, &[short[0], short[1], long[0], long[1]], |_, _| {});
+        result.unwrap();
+        assert_eq!(abi::read_string(&host, [x[0], x[1]]).unwrap(), b"fss.wrapped");
+        for (left, right, equal) in [(&b"read"[..], &b"read"[..], 1), (b"read", b"write", 0)] {
+            let (a, b) = (small_string_words(left), small_string_words(right));
+            let (result, x, ..) = run(EQUALS, &[a[0], a[1], b[0], b[1]], |_, _| {});
+            result.unwrap();
+            assert_eq!(x[0], equal);
+        }
+        for (text, expected) in [(&b"true"[..], 1), (b"false", 0), (b"yes", 2), (b"", 2)] {
+            let words = small_string_words(text);
+            let (result, x, ..) = run(BOOL_FROM_STRING, &words, |_, _| {});
+            result.unwrap();
+            assert_eq!(x[0], expected);
+            let (result, x, ..) = run(IS_EMPTY, &words, |_, _| {});
+            result.unwrap();
+            assert_eq!(x[0], u64::from(text.is_empty()));
+        }
+    }
+
+    fn small_string_words(text: &[u8]) -> [u64; 2] {
+        abi::literal_string(text, 0)
     }
 }

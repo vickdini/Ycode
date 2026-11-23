@@ -1,6 +1,7 @@
-//! The Swift `Dispatch` overlay: `DispatchQueue.main`, `global(qos:)`, `async`,
-//! `asyncAfter`, `DispatchTime`, `DispatchTimeInterval`, `DispatchQoS`, and
-//! `DispatchWorkItemFlags`.
+//! The Swift `Dispatch` overlay: `DispatchQueue(label:)`, `main`, `global(qos:)`,
+//! `async`, `asyncAfter`, `DispatchTime`, `DispatchTimeInterval`, `DispatchQoS`,
+//! `DispatchWorkItemFlags`, `DispatchQueue.Attributes`, and
+//! `DispatchQueue.AutoreleaseFrequency`.
 //!
 //! `Dispatch` is a resilient library, so client code passes these value types by
 //! address and copies them through their value witness tables; only this module reads
@@ -8,13 +9,18 @@
 //!
 //! - `DispatchTime`: `rawValue: UInt64`, the `dispatch_time_t` the simulator's
 //!   `dispatch_time` returns (guest nanoseconds).
-//! - `DispatchWorkItemFlags`: `rawValue: UInt`.
+//! - `DispatchWorkItemFlags` and `DispatchQueue.Attributes`: `rawValue: UInt`.
 //! - `DispatchQoS`: `qosClass` (a one-byte enum) at 0, `relativePriority: Int` at 8.
 //! - `DispatchTimeInterval`: the `Int` payload at 0, then the case byte at 8
 //!   (`seconds` 0, `milliseconds` 1, `microseconds` 2, `nanoseconds` 3, `never` 4).
+//! - `DispatchQueue.AutoreleaseFrequency`: one case byte (`inherit` 0, `workItem` 1,
+//!   `never` 2).
 //!
 //! Queue operations call the simulator's C `dispatch_*` imports, so Swift and
 //! Objective-C work items share one main queue and its guest-time deadlines.
+//!
+//! The group also answers the `Darwin` overlay's `noErr`, which callers compare
+//! `OSStatus` results with.
 
 use super::{Outcome, SwiftCall, SwiftData, SwiftState, abi};
 
@@ -42,21 +48,31 @@ const QOS_ACCESSOR: &str = "_$s8Dispatch0A3QoSVMa";
 const QOS_CLASS_ACCESSOR: &str = "_$s8Dispatch0A3QoSV0B6SClassOMa";
 const FLAGS_ACCESSOR: &str = "_$s8Dispatch0A13WorkItemFlagsVMa";
 const INTERVAL_ACCESSOR: &str = "_$s8Dispatch0A12TimeIntervalOMa";
+const ATTRIBUTES_ACCESSOR: &str = "_$sSo17OS_dispatch_queueC8DispatchE10AttributesVMa";
+const AUTORELEASE_ACCESSOR: &str =
+    "_$sSo17OS_dispatch_queueC8DispatchE20AutoreleaseFrequencyOMa";
 
 const NOW: &str = "_$s8Dispatch0A4TimeV3nowACyFZ";
 const PLUS_SECONDS: &str = "_$s8Dispatch1poiyAA0A4TimeVAD_SdtF";
 const PLUS_INTERVAL: &str = "_$s8Dispatch1poiyAA0A4TimeVAD_AA0aB8IntervalOtF";
 const MAIN: &str = "_$sSo17OS_dispatch_queueC8DispatchE4mainABvgZ";
+/// `DispatchQueue(label:qos:attributes:autoreleaseFrequency:target:)`.
+const QUEUE_INIT: &str = "_$sSo17OS_dispatch_queueC8DispatchE5label3qos10attributes20autoreleaseFrequency6targetABSS_AC0D3QoSVAbCE10AttributesVAbCE011AutoreleaseI0OABSgtcfC";
 const GLOBAL: &str = "_$sSo17OS_dispatch_queueC8DispatchE6global3qosAbC0D3QoSV0G6SClassO_tFZ";
 const ASYNC: &str = "_$sSo17OS_dispatch_queueC8DispatchE5async5group3qos5flags7executeySo0a1_b1_F0CSg_AC0D3QoSVAC0D13WorkItemFlagsVyyXBtF";
 const ASYNC_AFTER: &str = "_$sSo17OS_dispatch_queueC8DispatchE10asyncAfter8deadline3qos5flags7executeyAC0D4TimeV_AC0D3QoSVAC0D13WorkItemFlagsVyyXBtF";
 /// The dispatch thunk for `SetAlgebra.init<S: Sequence>(_:)`, which `[]` and array
-/// literals of `DispatchWorkItemFlags` reach.
+/// literals of `DispatchWorkItemFlags` and `DispatchQueue.Attributes` reach.
 const SET_ALGEBRA_INIT: &str = "_$ss10SetAlgebraPyxqd__ncSTRd__7ElementQyd__ACRtzlufCTj";
 const FLAGS_SET_ALGEBRA: &str = "_$s8Dispatch0A13WorkItemFlagsVs10SetAlgebraAAMc";
-const FLAGS_UNSUPPORTED_WITNESS: &str = "$ycode_dispatch_WorkItemFlags_unsupported_witness";
+const ATTRIBUTES_SET_ALGEBRA: &str =
+    "_$sSo17OS_dispatch_queueC8DispatchE10AttributesVs10SetAlgebraACMc";
+const OPTION_SET_UNSUPPORTED_WITNESS: &str = "$ycode_dispatch_option_set_unsupported_witness";
 /// Words in the `SetAlgebra` witness table; only the init requirement is supported.
 const FLAGS_WITNESS_WORDS: usize = 32;
+
+/// `Darwin.noErr`, an `Int32` 0.
+const DARWIN_NO_ERR: &str = "_$s6Darwin5noErrs5Int32Vvg";
 
 /// C functions the overlay forwards to; the simulator handles these imports.
 const DISPATCH_TIME: &str = "_dispatch_time";
@@ -64,6 +80,7 @@ const DISPATCH_ASYNC: &str = "_dispatch_async";
 const DISPATCH_GROUP_ASYNC: &str = "_dispatch_group_async";
 const DISPATCH_AFTER: &str = "_dispatch_after";
 const DISPATCH_GLOBAL_QUEUE: &str = "_dispatch_get_global_queue";
+const DISPATCH_QUEUE_CREATE: &str = "_dispatch_queue_create";
 /// Not a libdispatch export: the simulator's name for `&_dispatch_main_q`.
 const DISPATCH_MAIN_QUEUE: &str = "_dispatch_get_main_queue";
 const SWIFT_RELEASE: &str = "_swift_release";
@@ -121,6 +138,13 @@ const INTERVAL_CASES: [(&str, i64); 5] = [
     ("_$s8Dispatch0A12TimeIntervalO5neveryA2CmFWC", 0),
 ];
 
+/// `DispatchQueue.AutoreleaseFrequency` case tags in declaration order.
+const AUTORELEASE_CASES: [&str; 3] = [
+    "_$sSo17OS_dispatch_queueC8DispatchE20AutoreleaseFrequencyO7inherityA2EmFWC",
+    "_$sSo17OS_dispatch_queueC8DispatchE20AutoreleaseFrequencyO8workItemyA2EmFWC",
+    "_$sSo17OS_dispatch_queueC8DispatchE20AutoreleaseFrequencyO5neveryA2EmFWC",
+];
+
 /// A POD value whose extra inhabitants are the invalid values of one tag byte, as
 /// for a no-payload enum or a struct that starts with one.
 #[derive(Clone, Copy)]
@@ -158,6 +182,12 @@ const INTERVAL: TaggedPod = TaggedPod {
     valid: 5,
     payload_cases: 4,
 };
+const AUTORELEASE: TaggedPod = TaggedPod {
+    size: 1,
+    tag_offset: 0,
+    valid: 3,
+    payload_cases: 0,
+};
 
 /// Value witnesses for each [`TaggedPod`] type: the eight base entries, then
 /// `getEnumTag`, `destructiveProjectEnumData`, and `destructiveInjectEnumTag`.
@@ -181,6 +211,7 @@ macro_rules! witnesses {
 const QOS_CLASS_WITNESSES: [&str; 11] = witnesses!("$ycode_dispatch_QoSClass_");
 const QOS_WITNESSES: [&str; 11] = witnesses!("$ycode_dispatch_QoS_");
 const INTERVAL_WITNESSES: [&str; 11] = witnesses!("$ycode_dispatch_TimeInterval_");
+const AUTORELEASE_WITNESSES: [&str; 11] = witnesses!("$ycode_dispatch_AutoreleaseFrequency_");
 
 /// Addresses of the data this group installs.
 #[derive(Default)]
@@ -190,8 +221,12 @@ pub struct State {
     qos_class_metadata: u64,
     flags_metadata: u64,
     interval_metadata: u64,
+    attributes_metadata: u64,
+    autorelease_metadata: u64,
     /// The `DispatchWorkItemFlags: SetAlgebra` witness table.
     flags_set_algebra: u64,
+    /// The `DispatchQueue.Attributes: SetAlgebra` witness table.
+    attributes_set_algebra: u64,
     /// Stub addresses of the imports the overlay forwards to.
     imports: std::collections::BTreeMap<&'static str, u64>,
 }
@@ -202,8 +237,8 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     let module_name = data.c_string(b"Dispatch");
     data.set_relative(module + 8, module_name);
 
-    // DispatchTime and DispatchWorkItemFlags are single 64-bit integers, so Int's
-    // value witnesses fit them.
+    // DispatchTime, DispatchWorkItemFlags, and DispatchQueue.Attributes are single
+    // 64-bit integers, so Int's value witnesses fit them.
     let int_vwt = data.symbol("_$sSiWV", 88);
     let time = descriptor(
         data,
@@ -223,6 +258,29 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         FLAGS_ACCESSOR,
     );
     state.dispatch.flags_metadata = metadata(data, int_vwt, KIND_STRUCT, flags);
+    // The queue's nested types; the simulator parents them on the module rather than
+    // on the extension of the imported `OS_dispatch_queue` class.
+    let attributes = descriptor(
+        data,
+        "_$sSo17OS_dispatch_queueC8DispatchE10AttributesVMn",
+        CONTEXT_STRUCT,
+        module,
+        b"Attributes",
+        ATTRIBUTES_ACCESSOR,
+    );
+    state.dispatch.attributes_metadata = metadata(data, int_vwt, KIND_STRUCT, attributes);
+    let autorelease = descriptor(
+        data,
+        "_$sSo17OS_dispatch_queueC8DispatchE20AutoreleaseFrequencyOMn",
+        CONTEXT_ENUM,
+        module,
+        b"AutoreleaseFrequency",
+        AUTORELEASE_ACCESSOR,
+    );
+    // No payload cases, three empty cases.
+    data.set_u32(autorelease + 24, 3);
+    let autorelease_vwt = tagged_witnesses(data, &AUTORELEASE_WITNESSES, AUTORELEASE, 0, true);
+    state.dispatch.autorelease_metadata = metadata(data, autorelease_vwt, KIND_ENUM, autorelease);
 
     let qos = descriptor(
         data,
@@ -270,20 +328,14 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         let tag = data.symbol(symbol, 4);
         data.set_u32(tag, index as u32);
     }
-
-    // DispatchWorkItemFlags: SetAlgebra, a non-generic conformance whose witness
-    // table holds the descriptor and then stubs that report the unsupported
-    // requirement. The init dispatch thunk recognizes the table instead.
-    let table = data.anonymous(8 * FLAGS_WITNESS_WORDS);
-    let conformance = data.symbol(FLAGS_SET_ALGEBRA, 16);
-    data.set_relative(conformance + 4, flags);
-    data.set_relative(conformance + 8, table);
-    data.set_u64(table, conformance);
-    let unsupported = data.stub(FLAGS_UNSUPPORTED_WITNESS);
-    for index in 1..FLAGS_WITNESS_WORDS as u64 {
-        data.set_u64(table + 8 * index, unsupported);
+    for (index, symbol) in AUTORELEASE_CASES.iter().enumerate() {
+        let tag = data.symbol(symbol, 4);
+        data.set_u32(tag, index as u32);
     }
-    state.dispatch.flags_set_algebra = table;
+
+    state.dispatch.flags_set_algebra = set_algebra_conformance(data, FLAGS_SET_ALGEBRA, flags);
+    state.dispatch.attributes_set_algebra =
+        set_algebra_conformance(data, ATTRIBUTES_SET_ALGEBRA, attributes);
 
     for name in [
         DISPATCH_TIME,
@@ -292,6 +344,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         DISPATCH_AFTER,
         DISPATCH_GLOBAL_QUEUE,
         DISPATCH_MAIN_QUEUE,
+        DISPATCH_QUEUE_CREATE,
         SWIFT_RELEASE,
     ] {
         let stub = data.stub(name);
@@ -303,20 +356,41 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         QOS_CLASS_ACCESSOR,
         FLAGS_ACCESSOR,
         INTERVAL_ACCESSOR,
+        ATTRIBUTES_ACCESSOR,
+        AUTORELEASE_ACCESSOR,
         NOW,
         PLUS_SECONDS,
         PLUS_INTERVAL,
         MAIN,
+        QUEUE_INIT,
         GLOBAL,
         ASYNC,
         ASYNC_AFTER,
         SET_ALGEBRA_INIT,
+        DARWIN_NO_ERR,
     ] {
         data.stub(name);
     }
     for (_, getter, _) in QOS_CLASSES {
         data.stub(getter);
     }
+}
+
+/// An option set's `SetAlgebra` conformance: a non-generic conformance whose witness
+/// table holds the descriptor and then stubs that report the unsupported
+/// requirement. The init dispatch thunk recognizes the table instead. Returns the
+/// table.
+fn set_algebra_conformance(data: &mut SwiftData, symbol: &'static str, descriptor: u64) -> u64 {
+    let table = data.anonymous(8 * FLAGS_WITNESS_WORDS);
+    let conformance = data.symbol(symbol, 16);
+    data.set_relative(conformance + 4, descriptor);
+    data.set_relative(conformance + 8, table);
+    data.set_u64(table, conformance);
+    let unsupported = data.stub(OPTION_SET_UNSUPPORTED_WITNESS);
+    for index in 1..FLAGS_WITNESS_WORDS as u64 {
+        data.set_u64(table + 8 * index, unsupported);
+    }
+    table
 }
 
 /// A struct or enum descriptor: flags, parent, name, access function, fields, then
@@ -385,6 +459,8 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         QOS_CLASS_ACCESSOR => Some(dispatch.qos_class_metadata),
         FLAGS_ACCESSOR => Some(dispatch.flags_metadata),
         INTERVAL_ACCESSOR => Some(dispatch.interval_metadata),
+        ATTRIBUTES_ACCESSOR => Some(dispatch.attributes_metadata),
+        AUTORELEASE_ACCESSOR => Some(dispatch.autorelease_metadata),
         _ => None,
     };
     if let Some(metadata) = accessor {
@@ -401,6 +477,7 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         (&QOS_CLASS_WITNESSES, QOS_CLASS),
         (&QOS_WITNESSES, QOS),
         (&INTERVAL_WITNESSES, INTERVAL),
+        (&AUTORELEASE_WITNESSES, AUTORELEASE),
     ] {
         if let Some(index) = names.iter().position(|name| *name == call.name) {
             return Some(tagged_witness(call, index, layout));
@@ -438,6 +515,15 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         })(),
         // Static members of the imported class take the metatype in x20.
         MAIN => Ok(forward(stub(DISPATCH_MAIN_QUEUE), Vec::new(), returned, 0)),
+        // The label in x0/x1, then qos, attributes, and autoreleaseFrequency by
+        // address, and the target queue. Every queue runs its work on the
+        // simulator's main queue, so only a new handle is needed.
+        QUEUE_INIT => Ok(forward(
+            stub(DISPATCH_QUEUE_CREATE),
+            vec![0, 0],
+            returned,
+            0,
+        )),
         GLOBAL => (|| {
             let class = qos_class(call.host, call.x[0])?;
             let qos = QOS_CLASSES[usize::from(class)].2;
@@ -474,9 +560,13 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
                 0,
             ))
         })(),
-        SET_ALGEBRA_INIT => flags_from_sequence(state, call),
-        FLAGS_UNSUPPORTED_WITNESS => {
-            Err("DispatchWorkItemFlags supports only SetAlgebra.init(_:) in the simulator.".into())
+        SET_ALGEBRA_INIT => option_set_from_sequence(state, call),
+        OPTION_SET_UNSUPPORTED_WITNESS => Err(
+            "Dispatch option sets support only SetAlgebra.init(_:) in the simulator.".into(),
+        ),
+        DARWIN_NO_ERR => {
+            call.x[0] = 0;
+            Ok(Outcome::Return)
         }
         _ => return None,
     })
@@ -550,14 +640,19 @@ fn store_qos(call: &mut SwiftCall<'_>, class: u8) -> Result<Outcome, String> {
     Ok(Outcome::Return)
 }
 
-/// `SetAlgebra.init<S: Sequence>(_:)` for `DispatchWorkItemFlags`, from the array
-/// that `[]` and flag array literals build: the union of the elements' raw values.
-fn flags_from_sequence(state: &SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+/// `SetAlgebra.init<S: Sequence>(_:)` for `DispatchWorkItemFlags` and
+/// `DispatchQueue.Attributes`, from the array that `[]` and option array literals
+/// build: the union of the elements' raw values.
+fn option_set_from_sequence(
+    state: &SwiftState,
+    call: &mut SwiftCall<'_>,
+) -> Result<Outcome, String> {
     // x0: the sequence (owned, indirect), x1: its metadata, x2: its Sequence
     // conformance, x3: Self, x4: Self's SetAlgebra witness table, x8: the result.
-    if call.x[4] != state.dispatch.flags_set_algebra {
+    let dispatch = &state.dispatch;
+    if ![dispatch.flags_set_algebra, dispatch.attributes_set_algebra].contains(&call.x[4]) {
         return Err(format!(
-            "SetAlgebra.init(_:) is supported only for DispatchWorkItemFlags, not witness table {:#x}.",
+            "SetAlgebra.init(_:) is supported only for DispatchWorkItemFlags and DispatchQueue.Attributes, not witness table {:#x}.",
             call.x[4]
         ));
     }
@@ -723,6 +818,8 @@ mod tests {
             (QOS_ACCESSOR, 16, 16, KIND_STRUCT),
             (QOS_CLASS_ACCESSOR, 1, 1, KIND_ENUM),
             (INTERVAL_ACCESSOR, 9, 16, KIND_ENUM),
+            (ATTRIBUTES_ACCESSOR, 8, 8, KIND_STRUCT),
+            (AUTORELEASE_ACCESSOR, 1, 1, KIND_ENUM),
         ] {
             let mut x = regs(&[]);
             assert_eq!(
@@ -744,6 +841,8 @@ mod tests {
             ),
             ("_$s8Dispatch0A12TimeIntervalO5neveryA2CmFWC", 4),
             ("_$s8Dispatch0A3QoSV0B6SClassO11unspecifiedyA2EmFWC", 5),
+            (AUTORELEASE_CASES[0], 0),
+            (AUTORELEASE_CASES[2], 2),
         ] {
             let address = state.data_symbol(symbol).unwrap();
             assert_eq!(host.read(address, 4).unwrap(), tag.to_le_bytes());
@@ -850,6 +949,39 @@ mod tests {
         assert_eq!(pc, imports[DISPATCH_AFTER]);
         assert_eq!(&x[..3], &[42_000, QUEUE, BLOCK]);
         finish(&mut state, &mut host, &mut x, 0);
+
+        // DispatchQueue(label:...) creates a queue handle.
+        let mut x = regs(&[0x1234, 0x5678, VALUE, VALUE, VALUE, 0]);
+        let pc = call(&mut state, &mut host, QUEUE_INIT, &mut x, 0.0).unwrap();
+        assert_eq!((pc, x[0], x[1]), (imports[DISPATCH_QUEUE_CREATE], 0, 0));
+        assert_eq!(finish(&mut state, &mut host, &mut x, QUEUE), DONE);
+        assert_eq!(x[0], QUEUE);
+
+        let mut x = regs(&[7]);
+        assert_eq!(
+            call(&mut state, &mut host, DARWIN_NO_ERR, &mut x, 0.0).unwrap(),
+            DONE
+        );
+        assert_eq!(x[0], 0);
+    }
+
+    #[test]
+    fn autorelease_frequency_stores_its_case_byte() {
+        let (mut state, mut host) = setup();
+        let metadata = state.dispatch.autorelease_metadata;
+        let mut x = regs(&[VALUE, 2, metadata]);
+        call(&mut state, &mut host, AUTORELEASE_WITNESSES[10], &mut x, 0.0).unwrap();
+        assert_eq!(host.read(VALUE, 1).unwrap(), [2]);
+        let mut x = regs(&[VALUE, metadata]);
+        call(&mut state, &mut host, AUTORELEASE_WITNESSES[8], &mut x, 0.0).unwrap();
+        assert_eq!(x[0], 2);
+        // Optional<AutoreleaseFrequency>.none is the first invalid case byte.
+        let mut x = regs(&[VALUE, 1, 1]);
+        call(&mut state, &mut host, AUTORELEASE_WITNESSES[7], &mut x, 0.0).unwrap();
+        assert_eq!(host.read(VALUE, 1).unwrap(), [3]);
+        let mut x = regs(&[VALUE, 1]);
+        call(&mut state, &mut host, AUTORELEASE_WITNESSES[6], &mut x, 0.0).unwrap();
+        assert_eq!(x[0], 1);
     }
 
     #[test]
@@ -913,6 +1045,21 @@ mod tests {
         assert_eq!(host.read_u64(RESULT).unwrap(), 0x12);
         // The owned array is released.
         assert_eq!((pc, x[0]), (state.dispatch.imports[SWIFT_RELEASE], buffer));
+
+        // DispatchQueue.Attributes builds the same way from its own table.
+        let attributes = state.dispatch.attributes_set_algebra;
+        let conformance = state.data_symbol(ATTRIBUTES_SET_ALGEBRA).unwrap();
+        assert_eq!(host.read_u64(attributes).unwrap(), conformance);
+        let elements: Vec<u8> = [0x1_u64, 0x2]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let buffer = abi::alloc_array(&mut host, 0x1000, 8, 2, &elements).unwrap();
+        host.write_u64(VALUE, buffer).unwrap();
+        let mut x = regs(&[VALUE, 0, 0, 0, attributes]);
+        x[8] = RESULT;
+        call(&mut state, &mut host, SET_ALGEBRA_INIT, &mut x, 0.0).unwrap();
+        assert_eq!(host.read_u64(RESULT).unwrap(), 0x3);
 
         let mut x = regs(&[VALUE, 0, 0, 0, 0x999]);
         x[8] = RESULT;

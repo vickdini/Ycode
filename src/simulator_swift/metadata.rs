@@ -1,5 +1,6 @@
 //! Runtime initialization of type metadata the compiler could not lay out
-//! statically: `swift_getSingletonMetadata` and `swift_updateClassMetadata2`.
+//! statically: `swift_getSingletonMetadata`, `swift_updateClassMetadata2`, and
+//! `swift_initStructMetadata`.
 //!
 //! A type whose layout depends on a resilient type from another module (for example
 //! a class with a stored `URL`) is emitted with "singleton metadata
@@ -9,7 +10,10 @@
 //! the field layouts and calls `swift_updateClassMetadata2`, which lays out the
 //! fields, writes the field offset vector and the field offset globals the
 //! Objective-C ivars point at, and records the instance size in the metadata and in
-//! the class's `class_ro_t`.
+//! the class's `class_ro_t`. A struct's completion function (for example for a
+//! struct with a `Foundation.Date?` stored property) calls
+//! `swift_initStructMetadata`, which lays out its fields as `performBasicLayout`
+//! does and completes its value witness table in place.
 //!
 //! This follows `stdlib/public/runtime/Metadata.cpp` for non-generic types without
 //! resilient superclasses on an Objective-C runtime that provides
@@ -96,6 +100,14 @@ const OBJC_ALIGN_MASK: u64 = 15;
 
 const ROOT_SWIFT_CLASS: &[u8] = b"_TtCs12_SwiftObject";
 
+/// `ValueWitnessFlags` beyond the alignment mask.
+const VW_NON_POD: u32 = 0x1_0000;
+const VW_NON_INLINE: u32 = 0x2_0000;
+const VW_NON_BITWISE_TAKABLE: u32 = 0x10_0000;
+/// The bytes of an existential's inline value buffer.
+const BUFFER_BYTES: u64 = 24;
+const MAX_FIELDS: u64 = 4096;
+
 #[derive(Default)]
 pub struct State {
     /// Descriptors whose completion function is running.
@@ -121,6 +133,7 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
     }
     Some(match call.name {
         "_swift_getSingletonMetadata" => get_singleton_metadata(state, call),
+        "_swift_initStructMetadata" => init_struct_metadata(call).map(|()| Outcome::Return),
         "_swift_updateClassMetadata2" | "_swift_updateClassMetadata" => {
             let [class, _flags, count, layouts, offsets] =
                 [call.x[0], call.x[1], call.x[2], call.x[3], call.x[4]];
@@ -321,6 +334,76 @@ fn prepare_class(
     host.write_u64(metadata.wrapping_add_signed(CLASS_VWT), table)
 }
 
+/// The layout of one field, as its `TypeLayout` (the tail of its value witnesses).
+struct FieldLayout {
+    size: u64,
+    flags: u32,
+    extra_inhabitants: u32,
+}
+
+/// Lays out fields in order, as `performBasicLayout` does. Returns the field
+/// offsets, then size, stride, flags, and extra inhabitants.
+fn basic_layout(fields: &[FieldLayout]) -> (Vec<u32>, [u64; 2], u32, u32) {
+    let mut size = 0_u64;
+    let mut align_mask = 0_u64;
+    let mut pod = true;
+    let mut bitwise_takable = true;
+    let mut extra_inhabitants = 0;
+    let mut offsets = Vec::with_capacity(fields.len());
+    for field in fields {
+        let field_mask = u64::from(field.flags & ALIGNMENT_MASK);
+        let offset = (size + field_mask) & !field_mask;
+        offsets.push(offset as u32);
+        size = offset + field.size;
+        align_mask = align_mask.max(field_mask);
+        pod &= field.flags & VW_NON_POD == 0;
+        bitwise_takable &= field.flags & VW_NON_BITWISE_TAKABLE == 0;
+        extra_inhabitants = extra_inhabitants.max(field.extra_inhabitants);
+    }
+    let stride = ((size + align_mask) & !align_mask).max(1);
+    let mut flags = align_mask as u32;
+    if !pod {
+        flags |= VW_NON_POD;
+    }
+    if !bitwise_takable {
+        flags |= VW_NON_BITWISE_TAKABLE;
+    }
+    if size > BUFFER_BYTES || align_mask > 7 || !bitwise_takable {
+        flags |= VW_NON_INLINE;
+    }
+    (offsets, [size, stride], flags, extra_inhabitants)
+}
+
+/// `swift_initStructMetadata(metadata, layoutFlags, numFields, fieldTypes,
+/// fieldOffsets)`: lays out the fields from their type layouts, stores the 32-bit
+/// offsets, and completes the value witness table in place.
+fn init_struct_metadata(call: &mut SwiftCall<'_>) -> Result<(), String> {
+    let [metadata, _, count, types, offsets] =
+        [call.x[0], call.x[1], call.x[2], call.x[3], call.x[4]];
+    if count > MAX_FIELDS {
+        return Err(format!("Swift struct with {count} fields exceeds the budget."));
+    }
+    let host = &mut *call.host;
+    let mut fields = Vec::new();
+    for index in 0..count {
+        let layout = host.read_u64(types + 8 * index)?;
+        fields.push(FieldLayout {
+            size: host.read_u64(layout)?,
+            flags: read_u32(host, layout + LAYOUT_FLAGS)?,
+            extra_inhabitants: read_u32(host, layout + LAYOUT_FLAGS + 4)?,
+        });
+    }
+    let (field_offsets, [size, stride], flags, extra_inhabitants) = basic_layout(&fields);
+    for (index, &offset) in field_offsets.iter().enumerate() {
+        write_u32(host, offsets + 4 * index as u64, offset)?;
+    }
+    let table = host.read_u64(metadata - 8)?;
+    host.write_u64(table + VWT_SIZE_OFFSET, size)?;
+    host.write_u64(table + VWT_SIZE_OFFSET + 8, stride)?;
+    write_u32(host, table + VWT_FLAGS_OFFSET, flags)?;
+    write_u32(host, table + VWT_FLAGS_OFFSET + 4, extra_inhabitants)
+}
+
 /// `swift_updateClassMetadata2` for a non-generic class: lays out `count` fields
 /// with the given type layouts, then copies the offsets to the Objective-C ivars.
 pub fn update_class_metadata(
@@ -330,7 +413,7 @@ pub fn update_class_metadata(
     layouts: u64,
     offsets: u64,
 ) -> Result<(), String> {
-    if count > 4096 {
+    if count > MAX_FIELDS {
         return Err(format!("Class metadata {class:#x} has {count} fields."));
     }
     let read_only = host.read_u64(class + CLASS_DATA)? & RO_POINTER_MASK;
@@ -586,6 +669,93 @@ mod tests {
             let error = result.unwrap_err();
             assert!(error.contains(message), "{error}");
         }
+    }
+
+    #[test]
+    fn struct_singleton_metadata_runs_the_completion_function_once() {
+        let (mut state, data) = SwiftState::install().unwrap();
+        let mut host = TestHost::new(data);
+        host.map(REGION, &[0; 0x1000]);
+        // A unique, non-generic struct with singleton metadata initialization.
+        put_u32(
+            &mut host,
+            DESCRIPTOR,
+            KIND_STRUCT | 0x40 | (SINGLETON_INITIALIZATION << INITIALIZATION_SHIFT),
+        );
+        let init = DESCRIPTOR + VALUE_DESCRIPTOR_SIZE;
+        put_relative(&mut host, init, CACHE);
+        put_relative(&mut host, init + 4, METADATA);
+        put_relative(&mut host, init + 8, COMPLETION);
+        let mut completions = 0;
+        for _ in 0..2 {
+            let mut x = [0; 32];
+            x[1] = DESCRIPTOR;
+            run_guest(
+                &mut state,
+                &mut host,
+                "_swift_getSingletonMetadata",
+                &mut x,
+                &mut |pc, x, _| {
+                    assert_eq!([pc, x[0]], [COMPLETION, METADATA]);
+                    completions += 1;
+                    x[0] = 0;
+                },
+            )
+            .unwrap();
+            assert_eq!([x[0], x[1]], [METADATA, STATE_COMPLETE]);
+        }
+        assert_eq!(completions, 1);
+        assert_eq!(host.read_u64(CACHE).unwrap(), METADATA);
+        // Struct metadata keeps the value witnesses the compiler emitted.
+        assert_eq!(host.read_u64(METADATA - 8).unwrap(), 0);
+    }
+
+    #[test]
+    fn struct_layout_aligns_fields_and_combines_flags() {
+        let field = |size, flags, extra_inhabitants| FieldLayout {
+            size,
+            flags,
+            extra_inhabitants,
+        };
+        // Bool, String, Int?, Date? (9 bytes, align 8).
+        let (offsets, [size, stride], flags, extra) = basic_layout(&[
+            field(1, 0, 254),
+            field(16, 7 | VW_NON_POD, 0x7fff_ffff),
+            field(9, 7, 0),
+            field(9, 7, 0),
+        ]);
+        assert_eq!(offsets, [0, 8, 24, 40]);
+        assert_eq!([size, stride], [49, 56]);
+        assert_eq!(flags, 7 | VW_NON_POD | VW_NON_INLINE);
+        assert_eq!(extra, 0x7fff_ffff);
+        let (_, [size, stride], flags, _) = basic_layout(&[]);
+        assert_eq!([size, stride, u64::from(flags)], [0, 1, 0]);
+    }
+
+    #[test]
+    fn init_struct_metadata_fills_offsets_and_value_witnesses() {
+        let base = TEST_HEAP_BASE + 0x8000;
+        let (table, metadata, types, offsets) = (base, base + 0x80, base + 0x100, base + 0x180);
+        let layouts = [base + 0x200, base + 0x220];
+        let (result, _, _, host) = run(
+            "_swift_initStructMetadata",
+            &[metadata, 0x100, 2, types, offsets],
+            |_, host| {
+                host.write_u64(metadata - 8, table).unwrap();
+                for (index, (&layout, (size, flags))) in
+                    layouts.iter().zip([(1_u64, 0_u32), (8, 7)]).enumerate()
+                {
+                    host.write_u64(types + 8 * index as u64, layout).unwrap();
+                    host.write_u64(layout, size).unwrap();
+                    host.write(layout + LAYOUT_FLAGS, &flags.to_le_bytes()).unwrap();
+                }
+            },
+        );
+        result.unwrap();
+        assert_eq!(host.read(offsets, 8).unwrap(), [0, 0, 0, 0, 8, 0, 0, 0]);
+        assert_eq!(host.read_u64(table + VWT_SIZE_OFFSET).unwrap(), 16);
+        assert_eq!(host.read_u64(table + VWT_SIZE_OFFSET + 8).unwrap(), 16);
+        assert_eq!(read_u32(&host, table + VWT_FLAGS_OFFSET).unwrap(), 7);
     }
 
     fn witness(state: &mut SwiftState, host: &mut TestHost, name: &str, args: &[u64]) -> u64 {
