@@ -249,6 +249,7 @@ struct Executable<'a> {
 }
 
 pub fn run(path: &Path) -> Result<ExitCode, String> {
+    let timing = std::env::var_os("YCODE_TIMINGS").map(|_| std::time::Instant::now());
     let executable = bundle_executable(path)?;
     let image = fs::read(&executable)
         .map_err(|error| format!("Could not read {}: {error}", executable.display()))?;
@@ -304,6 +305,13 @@ pub fn run(path: &Path) -> Result<ExitCode, String> {
         let mut io = InteractiveIo {
             commands: None,
             on_frame: Box::new(|frame, input_complete| {
+                if let Some(started) = timing {
+                    println!(
+                        "Ycode timing frame={} elapsed_ms={}",
+                        frame.frame_number,
+                        started.elapsed().as_millis()
+                    );
+                }
                 if frame.frame_number == 1
                     && let Some(out) = &frame1_screenshot_path
                 {
