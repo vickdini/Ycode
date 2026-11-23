@@ -12,11 +12,15 @@ Future<String> probe() async {
   await WidgetsBinding.instance.endOfFrame;
   final prefs = SharedPreferencesAsync();
   final launches = (await prefs.getInt('launches') ?? 0) + 1;
-  await prefs.setInt('launches', launches);
-  await prefs.setString('name', 'Ycode');
-  await prefs.setDouble('ratio', 2.5);
-  await prefs.setBool('enabled', true);
-  await prefs.setStringList('tags', ['a', 'b', 'c']);
+  Future<void> populate() async {
+    await prefs.setInt('launches', launches);
+    await prefs.setString('name', 'Ycode');
+    await prefs.setDouble('ratio', 2.5);
+    await prefs.setBool('enabled', true);
+    await prefs.setStringList('tags', ['a', 'b', 'c']);
+  }
+
+  await populate();
   await prefs.setString('doomed', 'gone soon');
   await prefs.remove('doomed');
   final filtered = await prefs.getAll(allowList: {'name', 'enabled', 'absent'});
@@ -30,6 +34,15 @@ Future<String> probe() async {
   if (await prefs.getString('clear-me') != null) {
     throw StateError('Allow-list clear did not remove its selected key');
   }
+  final keys = await prefs.getKeys(allowList: {'name', 'enabled', 'absent'});
+  if (keys.length != 2 || !keys.contains('name') || !keys.contains('enabled')) {
+    throw StateError('Mismatched allow-list keys: $keys');
+  }
+  await prefs.clear();
+  if ((await prefs.getAll()).isNotEmpty) {
+    throw StateError('Unfiltered clear left preferences behind');
+  }
+  await populate();
   final all = await prefs.getAll();
   if (all['name'] != 'Ycode' ||
       all['ratio'] != 2.5 ||

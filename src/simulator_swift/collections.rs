@@ -64,7 +64,7 @@ const VWT_ASSIGN_TAKE: &str = "_ycode$sSaWV.assignWithTake";
 const VWT_GET_TAG: &str = "_ycode$sSaWV.getEnumTagSinglePayload";
 const VWT_STORE_TAG: &str = "_ycode$sSaWV.storeEnumTagSinglePayload";
 
-const EMPTY_ARRAY_STORAGE: &str = "__swiftEmptyArrayStorage";
+pub(super) const EMPTY_ARRAY_STORAGE: &str = "__swiftEmptyArrayStorage";
 pub(super) const ARRAY_DESCRIPTOR: &str = "_$sSaMn";
 const COLLECTION_CONFORMANCE: &str = "_$sSayxGSlsMc";
 const SEQUENCE_CONFORMANCE: &str = "_$sSayxGSTsMc";
@@ -118,7 +118,7 @@ const GENERIC_REQ_PROTOCOL_KEY: u32 = 0x80;
 /// hands the table to host functions such as `first`, so the entries report a gap.
 const COLLECTION_WITNESS_SLOTS: u64 = 40;
 /// Slots in Array's Sequence witness table, which only host functions use.
-const SEQUENCE_WITNESS_SLOTS: u64 = 16;
+pub(super) const SEQUENCE_WITNESS_SLOTS: u64 = 16;
 
 #[derive(Default)]
 pub struct State {
@@ -363,6 +363,10 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
     })
 }
 
+pub(super) fn native_storage_metadata(state: &SwiftState) -> u64 {
+    state.collections.layout.storage_metadata
+}
+
 /// `Array<Element>` metadata, created once per element type. Other groups use this
 /// when they resolve `[Element]` by mangled name.
 pub fn array_metadata(
@@ -521,7 +525,7 @@ fn collection_struct_descriptor(
 }
 
 /// Protocol conformance descriptor with flags 0 (see the module documentation).
-fn conformance(
+pub(super) fn conformance(
     data: &mut SwiftData,
     symbol: &'static str,
     protocol: u64,

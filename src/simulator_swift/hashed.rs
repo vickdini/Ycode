@@ -39,6 +39,16 @@ pub const DICTIONARY_ACCESSOR: &str = "_$sSDMa";
 const DICTIONARY_DESCRIPTOR: &str = "_$sSDMn";
 const ITERATOR_ACCESSOR: &str = "_$sSD8IteratorVMa";
 const ITERATOR_DESCRIPTOR: &str = "_$sSD8IteratorVMn";
+const KEYS_ACCESSOR: &str = "_$sSD4KeysVMa";
+const KEYS_DESCRIPTOR: &str = "_$sSD4KeysVMn";
+const KEYS_ITERATOR_ACCESSOR: &str = "_$sSD4KeysV8IteratorVMa";
+const KEYS_ITERATOR_DESCRIPTOR: &str = "_$sSD4KeysV8IteratorVMn";
+const KEYS_SEQUENCE_CONFORMANCE: &str = "_$sSD4KeysVyxq__GSTsMc";
+const KEYS_WITNESS: &str = "_ycode$sSD4KeysVyxq__GSTsWP.unsupported";
+const DICTIONARY_KEYS: &str = "_$sSD4keysSD4KeysVyxq__Gvg";
+const KEYS_MAKE_ITERATOR: &str = "_$sSD4KeysV12makeIteratorAB0C0Vyxq___GyF";
+const KEYS_ITERATOR_NEXT: &str = "_$sSD4KeysV8IteratorV4nextxSgyF";
+const ARRAY_FROM_SEQUENCE: &str = "_$sSaySayxGqd__c7ElementQyd__RszSTRd__lufC";
 const EMPTY_SINGLETON: &str = "__swiftEmptyDictionarySingleton";
 pub const SET_ACCESSOR: &str = "_$sShMa";
 const SET_DESCRIPTOR: &str = "_$sShMn";
@@ -109,6 +119,8 @@ pub struct State {
     dictionaries: HashMap<(u64, u64), u64>,
     /// `Dictionary<Key, Value>.Iterator` metadata by (Key, Value).
     iterators: HashMap<(u64, u64), u64>,
+    keys: HashMap<(u64, u64), u64>,
+    key_iterators: HashMap<(u64, u64), u64>,
     /// `Set<Element>` metadata by Element.
     sets: HashMap<u64, u64>,
     jobs: HashMap<u64, Job>,
@@ -123,6 +135,8 @@ struct Layout {
     dictionary_descriptor: u64,
     iterator_vwt: u64,
     iterator_descriptor: u64,
+    keys_descriptor: u64,
+    keys_iterator_descriptor: u64,
     set_descriptor: u64,
     empty_set: u64,
     retain: u64,
@@ -207,6 +221,38 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         ITERATOR_ACCESSOR,
         2,
     );
+    let keys_descriptor = generic_descriptor(
+        data,
+        KEYS_DESCRIPTOR,
+        dictionary_descriptor,
+        b"Keys",
+        KEYS_ACCESSOR,
+        2,
+    );
+    let keys_iterator_descriptor = generic_descriptor(
+        data,
+        KEYS_ITERATOR_DESCRIPTOR,
+        keys_descriptor,
+        b"Iterator",
+        KEYS_ITERATOR_ACCESSOR,
+        2,
+    );
+    let sequence = data
+        .existing("_$sSTMp")
+        .expect("collections installs Sequence first");
+    let slots = super::collections::SEQUENCE_WITNESS_SLOTS;
+    let keys_table = data.anonymous(8 * (slots as usize + 1));
+    let unsupported = data.stub(KEYS_WITNESS);
+    for slot in 1..=slots {
+        data.set_u64(keys_table + 8 * slot, unsupported);
+    }
+    super::collections::conformance(
+        data,
+        KEYS_SEQUENCE_CONFORMANCE,
+        sequence,
+        keys_descriptor,
+        keys_table,
+    );
     let set_descriptor = generic_descriptor(data, SET_DESCRIPTOR, module, b"Set", SET_ACCESSOR, 1);
 
     let iterator_vwt = data.anonymous(VWT_BYTES);
@@ -226,6 +272,8 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         dictionary_descriptor,
         iterator_vwt,
         iterator_descriptor,
+        keys_descriptor,
+        keys_iterator_descriptor,
         set_descriptor,
         empty_set,
         retain: data.stub(SWIFT_RETAIN),
@@ -284,6 +332,26 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         {
             literal(state, call)
         }
+        KEYS_ACCESSOR | KEYS_ITERATOR_ACCESSOR => {
+            let view = if call.name == KEYS_ACCESSOR {
+                DictionaryKind::Keys
+            } else {
+                DictionaryKind::KeyIterator
+            };
+            dictionary_metadata(state, call.host, call.x[1], call.x[2], view).map(|metadata| {
+                [call.x[0], call.x[1]] = [metadata, 0];
+                Outcome::Return
+            })
+        }
+        DICTIONARY_KEYS => {
+            let storage = call.x[0];
+            let steps = vec![Step::call(state.hashed.layout.retain, vec![storage])];
+            casts::run(&mut state.casts, call, steps, Finish::Value(storage))
+        }
+        KEYS_MAKE_ITERATOR => make_iterator(state, call),
+        KEYS_ITERATOR_NEXT => next_key(state, call),
+        ARRAY_FROM_SEQUENCE => array_from_keys(state, call),
+        KEYS_WITNESS => Err("Dictionary.Keys requires a native sequence operation.".into()),
         SET_FROM_SEQUENCE => set_from_array(state, call),
         SET_CONTAINS => set_contains(state, call),
         MAKE_ITERATOR => make_iterator(state, call),
@@ -306,24 +374,58 @@ pub fn metadata(
     value: u64,
     iterator: bool,
 ) -> Result<u64, String> {
+    let kind = if iterator {
+        DictionaryKind::Iterator
+    } else {
+        DictionaryKind::Dictionary
+    };
+    dictionary_metadata(state, host, key, value, kind)
+}
+
+enum DictionaryKind {
+    Dictionary,
+    Iterator,
+    Keys,
+    KeyIterator,
+}
+
+fn dictionary_metadata(
+    state: &mut SwiftState,
+    host: &mut dyn SwiftHost,
+    key: u64,
+    value: u64,
+    kind: DictionaryKind,
+) -> Result<u64, String> {
     if key == 0 || value == 0 {
         return Err("Dictionary metadata requested for a null type.".into());
     }
     let hashed = &mut state.hashed;
-    let cache = if iterator {
-        &mut hashed.iterators
-    } else {
-        &mut hashed.dictionaries
+    let layout = hashed.layout;
+    let (cache, vwt, descriptor) = match kind {
+        DictionaryKind::Dictionary => (
+            &mut hashed.dictionaries,
+            layout.dictionary_vwt,
+            layout.dictionary_descriptor,
+        ),
+        DictionaryKind::Iterator => (
+            &mut hashed.iterators,
+            layout.iterator_vwt,
+            layout.iterator_descriptor,
+        ),
+        DictionaryKind::Keys => (
+            &mut hashed.keys,
+            layout.dictionary_vwt,
+            layout.keys_descriptor,
+        ),
+        DictionaryKind::KeyIterator => (
+            &mut hashed.key_iterators,
+            layout.iterator_vwt,
+            layout.keys_iterator_descriptor,
+        ),
     };
     if let Some(&metadata) = cache.get(&(key, value)) {
         return Ok(metadata);
     }
-    let layout = hashed.layout;
-    let (vwt, descriptor) = if iterator {
-        (layout.iterator_vwt, layout.iterator_descriptor)
-    } else {
-        (layout.dictionary_vwt, layout.dictionary_descriptor)
-    };
     let block = host.alloc(48)?;
     let metadata = block + 8;
     host.write_u64(block, vwt)?;
@@ -923,6 +1025,98 @@ fn next(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, Str
         }
     }
     casts::run(&mut state.casts, call, steps, Finish::Value(0))
+}
+
+/// `Dictionary.Keys.Iterator.next()` uses the same cursor layout as the
+/// dictionary iterator and returns an optional Key without the associated Value.
+fn next_key(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [iterator, metadata, dest] = [call.x[20], call.x[0], call.x[8]];
+    let host = &mut *call.host;
+    let key = Element::read(host, host.read_u64(metadata + 16)?)?;
+    let table = Table::read(host, host.read_u64(iterator)?)?;
+    let mut bucket = host.read_u64(iterator + 24)?;
+    while bucket < table.buckets && !table.occupied(host, bucket)? {
+        bucket += 1;
+    }
+    let mut steps = Vec::new();
+    if bucket < table.buckets {
+        host.write_u64(iterator + 24, bucket + 1)?;
+        let source = table.key(&key, bucket);
+        if key.is_pod() {
+            let bytes = read_bytes(host, source, key.size)?;
+            host.write(dest, &bytes)?;
+        } else {
+            steps.push(Step::call(
+                key.witness(host, VW_INIT_COPY)?,
+                vec![dest, source, key.metadata],
+            ));
+        }
+        if key.extra_inhabitants == 0 {
+            host.write(dest + key.size, &[0])?;
+        }
+    } else {
+        host.write_u64(iterator + 24, table.buckets)?;
+        if key.extra_inhabitants == 0 {
+            host.write(dest + key.size, &[1])?;
+        } else {
+            steps.push(Step::call(
+                key.witness(host, VW_STORE_TAG)?,
+                vec![dest, 1, 1, key.metadata],
+            ));
+        }
+    }
+    casts::run(&mut state.casts, call, steps, Finish::Value(0))
+}
+
+/// `Array.init<Source: Sequence>` for a native Dictionary.Keys source.
+fn array_from_keys(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [source, element, source_type] = [call.x[0], call.x[1], call.x[2]];
+    let host = &mut *call.host;
+    if host.read_u64(source_type + 8)? != state.hashed.layout.keys_descriptor
+        || host.read_u64(source_type + 16)? != element
+    {
+        return Err("This Swift Array initializer requires Dictionary.Keys.".into());
+    }
+    let storage = host.read_u64(source)?;
+    let table = Table::read(host, storage)?;
+    let key = Element::read(host, element)?;
+    let buckets = table.occupied_buckets(host)?;
+    let buffer = if buckets.is_empty() {
+        state
+            .data_symbol(super::collections::EMPTY_ARRAY_STORAGE)
+            .ok_or("Missing empty Swift Array storage.")?
+    } else {
+        let offset = abi::ARRAY_ELEMENTS_OFFSET.next_multiple_of(key.align_mask() + 1);
+        let size = offset + key.stride * buckets.len() as u64;
+        let buffer = abi::alloc_object(
+            host,
+            super::collections::native_storage_metadata(state),
+            size,
+        )?;
+        host.write_u64(buffer + abi::ARRAY_COUNT_OFFSET, buckets.len() as u64)?;
+        host.write_u64(
+            buffer + abi::ARRAY_CAPACITY_OFFSET,
+            (buckets.len() as u64) << 1,
+        )?;
+        buffer
+    };
+    let mut steps = Vec::new();
+    let start = (buffer + abi::ARRAY_ELEMENTS_OFFSET).next_multiple_of(key.align_mask() + 1);
+    for (index, bucket) in buckets.into_iter().enumerate() {
+        let src = table.key(&key, bucket);
+        let dest = start + index as u64 * key.stride;
+        if key.is_pod() {
+            let bytes = read_bytes(host, src, key.size)?;
+            host.write(dest, &bytes)?;
+        } else {
+            steps.push(Step::call(
+                key.witness(host, VW_INIT_COPY)?,
+                vec![dest, src, key.metadata],
+            ));
+        }
+    }
+    steps.push(Step::call(state.hashed.layout.release, vec![storage]));
+    casts::run(&mut state.casts, call, steps, Finish::Value(buffer))
 }
 
 /// `subscript(key:).set`: x0 the new `Value?` and x1 the key (both consumed), x2 the
