@@ -12100,8 +12100,36 @@ fn execute_with_io(
                         false,
                     )?
                 }
-                "_CFPropertyListCreateWithData"
-                | "_CFStringCreateFromExternalRepresentation" => 0,
+                "_CFPropertyListCreateWithData" => 0,
+                // CFStringCreateFromExternalRepresentation(allocator, data, encoding):
+                // Flutter's standard codec decodes every string with it.
+                "_CFStringCreateFromExternalRepresentation" => {
+                    const CF_STRING_ENCODING_UTF8: u64 = 0x0800_0100;
+                    match foundation.objects.get(&registers[1]).map(|o| &o.kind) {
+                        Some(&SyntheticObjectKind::Data { address, length })
+                            if registers[2] as u32 as u64 == CF_STRING_ENCODING_UTF8 =>
+                        {
+                            let bytes = if length == 0 {
+                                Vec::new()
+                            } else {
+                                guest_bytes_at(
+                                    address,
+                                    readable_regions(&text, &threads, &heap, &data),
+                                )
+                                .and_then(|bytes| bytes.get(..length))
+                                .ok_or("CFString external representation bytes are unmapped.")?
+                                .to_vec()
+                            };
+                            match String::from_utf8(bytes) {
+                                Ok(text) => {
+                                    intern_nsstring(text.as_bytes(), &mut object_strings, &mut data)?
+                                }
+                                Err(_) => 0,
+                            }
+                        }
+                        _ => 0,
+                    }
+                }
                 "_CFDictionaryApplyFunction" => 0,
                 "_modff" => {
                     let s0 = f32::from_le_bytes(vectors[0][..4].try_into().unwrap());
