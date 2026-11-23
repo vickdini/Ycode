@@ -6817,6 +6817,8 @@ fn execute_with_io(
                                 .ok_or("Guest block reference count overflow.")?;
                         }
                     } else if value != 0
+                        // The main queue is a static object, as in libdispatch.
+                        && value != synthetic_globals["__dispatch_main_q"]
                         && !object_strings.contains_key(&value)
                         && !is_cfstring(value, &pointer_imports)
                         && !classes.contains_key(&value)
@@ -10863,6 +10865,23 @@ fn execute_with_io(
                                         u64::MAX
                                     }
                                 }
+                                b"stringByAppendingString:" => {
+                                    let memory = |addr| {
+                                        guest_bytes_at(
+                                            addr,
+                                            readable_regions(&text, &threads, &heap, &data),
+                                        )
+                                    };
+                                    let mut joined =
+                                        read_nsstring(receiver, &object_strings, &pointer_imports, memory)?;
+                                    joined.extend(read_nsstring(
+                                        registers[2],
+                                        &object_strings,
+                                        &pointer_imports,
+                                        memory,
+                                    )?);
+                                    intern_nsstring(&joined, &mut object_strings, &mut data)?
+                                }
                                 b"stringByAppendingPathComponent:" => {
                                     let a = read_nsstring(
                                         receiver,
@@ -14894,7 +14913,11 @@ fn execute_with_io(
                         }
                     }
                 }
-                "_dispatch_get_global_queue" => synthetic_globals["__dispatch_main_q"],
+                // Every queue is the main queue. `_dispatch_get_main_queue` is not a
+                // libdispatch export; the Swift `DispatchQueue.main` getter calls it.
+                "_dispatch_get_global_queue" | "_dispatch_get_main_queue" => {
+                    synthetic_globals["__dispatch_main_q"]
+                }
                 "_dispatch_queue_create" | "_dispatch_group_create" => {
                     sync.next_semaphore += 1;
                     GUEST_SEMAPHORE_BASE + sync.next_semaphore * 8
@@ -22778,6 +22801,79 @@ mod tests {
         );
         // Selector 0 marks a block timer: invoke(block, timer).
         assert_eq!(timer_callout_arguments(0x10, 0, Some((0x50, 0))), [0x50, 0x10, 0]);
+    }
+
+    /// Retains and releases the main queue as Swift's `DispatchQueue.main` does, then
+    /// returns `[[@"objc " stringByAppendingString:@"hi"] length]`.
+    #[test]
+    fn guest_main_queue_is_static_and_strings_append() {
+        const MAIN_QUEUE: usize = 0x5c;
+        const RETAIN: usize = 0x60;
+        const RELEASE: usize = 0x64;
+        const MSG_SEND: usize = 0x68;
+        const CLASS: usize = 0x70;
+        const STRINGS: usize = 0x78;
+        let strings = ["stringWithUTF8String:", "objc ", "hi", "stringByAppendingString:", "length"];
+        let mut offsets = Vec::new();
+        let mut text = Vec::new();
+        for string in strings {
+            offsets.push(STRINGS + text.len());
+            text.extend_from_slice(string.as_bytes());
+            text.push(0);
+        }
+        let words = [
+            0xa9be_7bfd,                   // 0x00: stp x29, x30, [sp, #-32]!
+            0xa901_53f3,                   // 0x04: stp x19, x20, [sp, #16]
+            bl(0x08, MAIN_QUEUE),          // 0x08
+            bl(0x0c, RETAIN),              // 0x0c
+            bl(0x10, RELEASE),             // 0x10
+            ldr_literal(0x14, CLASS, 0),   // 0x14: NSString
+            adr(0x18, offsets[0], 1),      // 0x18: stringWithUTF8String:
+            adr(0x1c, offsets[1], 2),      // 0x1c: "objc "
+            bl(0x20, MSG_SEND),            // 0x20
+            0xaa00_03f3,                   // 0x24: mov x19, x0
+            ldr_literal(0x28, CLASS, 0),   // 0x28: NSString
+            adr(0x2c, offsets[0], 1),      // 0x2c: stringWithUTF8String:
+            adr(0x30, offsets[2], 2),      // 0x30: "hi"
+            bl(0x34, MSG_SEND),            // 0x34
+            0xaa00_03e2,                   // 0x38: mov x2, x0
+            0xaa13_03e0,                   // 0x3c: mov x0, x19
+            adr(0x40, offsets[3], 1),      // 0x40: stringByAppendingString:
+            bl(0x44, MSG_SEND),            // 0x44
+            adr(0x48, offsets[4], 1),      // 0x48: length
+            bl(0x4c, MSG_SEND),            // 0x4c
+            0xa941_53f3,                   // 0x50: ldp x19, x20, [sp, #16]
+            0xa8c2_7bfd,                   // 0x54: ldp x29, x30, [sp], #32
+            0xd65f_03c0,                   // 0x58: ret
+            0xd503_201f,                   // 0x5c: stub (_dispatch_get_main_queue)
+            0xd503_201f,                   // 0x60: stub (_objc_retain)
+            0xd503_201f,                   // 0x64: stub (_objc_release)
+            0xd503_201f,                   // 0x68: stub (_objc_msgSend)
+            0xd503_201f,                   // 0x6c: nop
+        ];
+        let mut code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        code.extend_from_slice(
+            &SyntheticClass::NsString
+                .address(GUEST_SYNTHETIC_CLASS_BASE)
+                .to_le_bytes(),
+        );
+        assert_eq!(code.len(), STRINGS);
+        code.extend_from_slice(&text);
+        let image = guest_program(
+            &code,
+            BTreeMap::from([
+                (MAIN_QUEUE as u64, "_dispatch_get_main_queue"),
+                (RETAIN as u64, "_objc_retain"),
+                (RELEASE as u64, "_objc_release"),
+                (MSG_SEND as u64, "_objc_msgSend"),
+            ]),
+        );
+        assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 7);
+        // Swift reaches the queue through its imported class.
+        assert_eq!(
+            SyntheticClass::from_symbol("_OBJC_CLASS_$_OS_dispatch_queue"),
+            Some(SyntheticClass::NsObject)
+        );
     }
 
     #[test]
