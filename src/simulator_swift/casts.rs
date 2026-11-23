@@ -3504,14 +3504,18 @@ mod tests {
         let module = guest.context(CONTEXT_MODULE, 0, "Fixture", 0);
         let descriptor = guest.context(CONTEXT_ENUM, module, "DirectoryType", 0);
         let enum_type = guest.value_type(KIND_ENUM, vwt, descriptor);
-        let error = guest
+        // Values without a Foundation class are boxed with a copy of the value.
+        let boxed = guest
             .run(
                 BRIDGE_ANYTHING_TO_OBJC,
                 regs(&[value, enum_type]),
                 &mut ignore,
             )
-            .unwrap_err();
-        assert!(error.contains("'Fixture.DirectoryType'"), "{error}");
+            .unwrap()[0];
+        let (metadata, storage) = guest.host.swift_value(boxed).unwrap();
+        assert_eq!(metadata, enum_type);
+        let copy = guest.witness(enum_type, VWT_INIT_COPY);
+        assert_eq!(guest.called_with(copy)[0][..3], [storage, value, enum_type]);
     }
 
     #[test]

@@ -448,6 +448,7 @@ pub mod test_support {
         Url(Vec<u8>),
         Array(Vec<u64>),
         Data(Vec<u8>),
+        SwiftValue { metadata: u64, storage: u64 },
     }
 
     impl TestHost {
@@ -529,6 +530,17 @@ pub mod test_support {
 
         fn make_nsnumber_int(&mut self, value: i64) -> Result<u64, String> {
             Ok(self.object(FakeObject::Number(value)))
+        }
+
+        fn make_swift_value(&mut self, metadata: u64, storage: u64) -> Result<u64, String> {
+            Ok(self.object(FakeObject::SwiftValue { metadata, storage }))
+        }
+
+        fn swift_value(&self, object: u64) -> Option<(u64, u64)> {
+            match self.objc.get(&object)? {
+                (FakeObject::SwiftValue { metadata, storage }, _) => Some((*metadata, *storage)),
+                _ => None,
+            }
         }
 
         fn nsnumber_int(&self, object: u64) -> Result<i64, String> {
