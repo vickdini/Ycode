@@ -11,6 +11,7 @@ use crate::{
         SyntheticObjectKind,
     },
     simulator_exports, simulator_json, simulator_nib, simulator_rebase, simulator_strings,
+    simulator_swift::{SWIFT_CONTINUATION_RETURN, SWIFT_DATA_BASE, SwiftCall, SwiftHost, SwiftState},
     simulator_threads::{
         Flags, GuestThread, MAX_GUEST_THREADS, QsortFrame, RunLoopRecord, SyncState,
         THREAD_STACK_SIZE, THREAD_STACK_STRIDE, TIME_SLICE_STEPS, ThreadState,
@@ -1432,6 +1433,40 @@ fn readable_regions<'a>(
             data.iter()
                 .map(|segment| (segment.address, segment.bytes.as_slice())),
         )
+}
+
+/// Gives Swift runtime handlers access to guest memory and the guest heap.
+struct SwiftGuest<'a, 'b> {
+    text: &'a [(u64, Cow<'b, [u8]>)],
+    threads: &'a mut [GuestThread],
+    heap: &'a mut GuestHeap,
+    data: &'a mut [MappedData],
+}
+
+impl SwiftHost for SwiftGuest<'_, '_> {
+    fn read(&self, address: u64, len: usize) -> Option<Vec<u8>> {
+        guest_bytes_at(
+            address,
+            readable_regions(self.text, self.threads, self.heap, self.data),
+        )
+        .and_then(|bytes| bytes.get(..len))
+        .map(<[u8]>::to_vec)
+    }
+
+    fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), String> {
+        writable_slice(address, bytes.len(), self.threads, self.heap, self.data)
+            .ok_or_else(|| format!("Swift write outside writable memory at {address:#x}."))?
+            .copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn alloc(&mut self, size: usize) -> Result<u64, String> {
+        self.heap.alloc(size, 16, true)
+    }
+
+    fn free(&mut self, address: u64) -> Result<(), String> {
+        self.heap.free(address)
+    }
 }
 
 fn writable_slice<'a>(
@@ -3060,6 +3095,16 @@ fn execute_with_io(
     let mut app_delegate = 0;
     let mut launch_callback = None;
     let mut slice_steps: u64 = 0;
+    let (mut swift, swift_data) = SwiftState::install()?;
+    data.push(MappedData {
+        address: SWIFT_DATA_BASE,
+        writable: true,
+        executable: false,
+        bytes: swift_data,
+    });
+    for (address, name) in swift.stubs() {
+        imports.insert(address, name.to_owned());
+    }
     let (mut import_bloom, mut pointer_import_bloom) =
         PageBloom::rebuild_imports(&imports, &pointer_imports);
     let mut last_fetch: (bool, usize) = (true, 0);
@@ -4360,6 +4405,25 @@ fn execute_with_io(
             }
             continue;
         }
+        if pc == SWIFT_CONTINUATION_RETURN {
+            pc = swift.resume(&mut SwiftCall {
+                name: "",
+                x: &mut registers,
+                v: &mut vectors,
+                sp,
+                tid: current_tid,
+                host: &mut SwiftGuest {
+                    text: &text,
+                    threads: &mut threads,
+                    heap: &mut heap,
+                    data: &mut data,
+                },
+            })?;
+            if pc == HOST_RETURN {
+                return Ok(registers[0]);
+            }
+            continue;
+        }
         if pc == QSORT_COMPARE_RETURN {
             let cmp = registers[0] as i32;
             let mut frame = threads[current_tid]
@@ -4916,6 +4980,26 @@ fn execute_with_io(
             None
         };
         if let Some(name) = import {
+            let mut swift_call = SwiftCall {
+                name,
+                x: &mut registers,
+                v: &mut vectors,
+                sp,
+                tid: current_tid,
+                host: &mut SwiftGuest {
+                    text: &text,
+                    threads: &mut threads,
+                    heap: &mut heap,
+                    data: &mut data,
+                },
+            };
+            if let Some(next) = swift.call(&mut swift_call) {
+                pc = next?;
+                if pc == HOST_RETURN {
+                    return Ok(registers[0]);
+                }
+                continue;
+            }
             let guest_string = |address| {
                 read_guest_string(address, readable_regions(&text, &threads, &heap, &data))
             };
@@ -15498,6 +15582,9 @@ fn execute_with_io(
                                     .address(GUEST_SYNTHETIC_CLASS_BASE)
                             }
                             name if synthetic_globals.contains_key(name) => synthetic_globals[name],
+                            name if swift.data_symbol(name).is_some() => {
+                                swift.data_symbol(name).unwrap()
+                            }
                             _ => bound_export(address, name, &binding_libraries, &libraries)?
                                 .ok_or_else(|| {
                                     format!("Unresolved iOS pointer import {name} at {address:#x}.")

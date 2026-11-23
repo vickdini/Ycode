@@ -13,6 +13,7 @@ mod simulator_nib;
 mod simulator_preview;
 mod simulator_rebase;
 mod simulator_strings;
+mod simulator_swift;
 mod simulator_threads;
 
 use std::{

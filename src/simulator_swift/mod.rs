@@ -1,0 +1,428 @@
+//! Host emulation of the iOS Swift runtime and standard library.
+//!
+//! ARM64 guest code links these symbols from `/usr/lib/swift`, which the simulator
+//! does not load. Compiled Swift inlines much of the standard library, so values the
+//! host creates or reads must follow the real Swift ABI (see [`abi`]).
+//!
+//! Each submodule owns one group of symbols. `install` lays out the data symbols the
+//! group exports (type metadata, witness tables, protocol descriptors) and `call`
+//! handles the functions. A group returns `None` from `call` for names it does not own.
+
+// Groups are filled in incrementally; drop this once each uses the scaffold.
+#![allow(dead_code)]
+
+pub mod abi;
+mod casts;
+mod collections;
+mod foundation;
+mod runtime;
+mod strings;
+
+use std::collections::BTreeMap;
+
+/// Guest address of the writable region holding Swift data symbols.
+pub const SWIFT_DATA_BASE: u64 = 0x1f00_0000_0000;
+const SWIFT_DATA_LIMIT: usize = 4 << 20;
+/// Function pointers stored in Swift data (for example witness table entries) point
+/// here. The executor treats these addresses as host imports and never fetches them.
+pub const SWIFT_STUB_BASE: u64 = SWIFT_DATA_BASE + 0x0800_0000;
+const SWIFT_STUB_STRIDE: u64 = 16;
+/// Return address that resumes a host frame after a guest callback.
+pub const SWIFT_CONTINUATION_RETURN: u64 = u64::MAX - 20;
+
+/// Guest memory and runtime services the simulator provides to Swift handlers.
+///
+/// Groups that need more simulator state (Objective-C classes, Foundation objects)
+/// add methods here with a default that reports the gap, and implement them in the
+/// adapter in `simulator.rs`.
+pub trait SwiftHost {
+    fn read(&self, address: u64, len: usize) -> Option<Vec<u8>>;
+    fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), String>;
+    /// Zeroed, 16-byte aligned guest heap memory.
+    fn alloc(&mut self, size: usize) -> Result<u64, String>;
+    fn free(&mut self, address: u64) -> Result<(), String>;
+
+    fn read_u64(&self, address: u64) -> Result<u64, String> {
+        self.read(address, 8)
+            .and_then(|bytes| bytes.first_chunk::<8>().copied())
+            .map(u64::from_le_bytes)
+            .ok_or_else(|| format!("Swift read outside mapped memory at {address:#x}."))
+    }
+
+    fn write_u64(&mut self, address: u64, value: u64) -> Result<(), String> {
+        self.write(address, &value.to_le_bytes())
+    }
+
+    fn read_c_string(&self, address: u64) -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        loop {
+            let chunk = self
+                .read(address + bytes.len() as u64, 1)
+                .ok_or_else(|| format!("Unterminated guest C string at {address:#x}."))?;
+            if chunk[0] == 0 {
+                return Ok(bytes);
+            }
+            bytes.push(chunk[0]);
+            if bytes.len() > 1 << 20 {
+                return Err("Guest C string exceeds the size budget.".into());
+            }
+        }
+    }
+}
+
+/// One Swift import invocation. Handlers read arguments from and write results to
+/// the guest registers following the Swift calling convention: arguments and direct
+/// results in x0–x7 and v0–v7, `self` or context in x20, thrown errors in x21, and
+/// the indirect result address in x8.
+pub struct SwiftCall<'a> {
+    pub name: &'a str,
+    pub x: &'a mut [u64; 32],
+    pub v: &'a mut [[u8; 16]; 32],
+    pub sp: u64,
+    pub tid: usize,
+    pub host: &'a mut dyn SwiftHost,
+}
+
+/// What the executor does after a handler finishes.
+pub enum Outcome {
+    /// Return to the caller's link register with the registers as left.
+    Return,
+    /// Call a guest function with `args` in x0.., `context` in x20, then run `resume`
+    /// with the guest's results in the registers. `data` carries host state across.
+    Call {
+        target: u64,
+        args: Vec<u64>,
+        context: Option<u64>,
+        resume: Resume,
+        data: Vec<u64>,
+    },
+}
+
+pub type Resume = fn(&mut SwiftState, &mut SwiftCall<'_>, &[u64]) -> Result<Outcome, String>;
+
+struct Frame {
+    tid: usize,
+    return_pc: u64,
+    name: String,
+    resume: Resume,
+    data: Vec<u64>,
+}
+
+/// Swift data symbols laid out at [`SWIFT_DATA_BASE`].
+#[derive(Default)]
+pub struct SwiftData {
+    bytes: Vec<u8>,
+    symbols: BTreeMap<&'static str, u64>,
+    stubs: BTreeMap<u64, &'static str>,
+    stub_addresses: BTreeMap<&'static str, u64>,
+}
+
+impl SwiftData {
+    /// Returns the address of a data symbol, reserving `size` zeroed bytes the first
+    /// time. Any group may reference another group's symbol this way.
+    pub fn symbol(&mut self, name: &'static str, size: usize) -> u64 {
+        if let Some(&address) = self.symbols.get(name) {
+            return address;
+        }
+        let offset = self.bytes.len().next_multiple_of(16);
+        self.bytes.resize(offset + size.max(8), 0);
+        let address = SWIFT_DATA_BASE + offset as u64;
+        self.symbols.insert(name, address);
+        address
+    }
+
+    /// Reserves anonymous data, such as a value witness table no symbol names.
+    pub fn anonymous(&mut self, size: usize) -> u64 {
+        let offset = self.bytes.len().next_multiple_of(16);
+        self.bytes.resize(offset + size.max(8), 0);
+        SWIFT_DATA_BASE + offset as u64
+    }
+
+    /// Returns a callable address that dispatches to the handler for `name`.
+    pub fn stub(&mut self, name: &'static str) -> u64 {
+        if let Some(&address) = self.stub_addresses.get(name) {
+            return address;
+        }
+        let address = SWIFT_STUB_BASE + self.stubs.len() as u64 * SWIFT_STUB_STRIDE;
+        self.stubs.insert(address, name);
+        self.stub_addresses.insert(name, address);
+        address
+    }
+
+    pub fn set_u64(&mut self, address: u64, value: u64) {
+        self.set_bytes(address, &value.to_le_bytes());
+    }
+
+    pub fn set_u32(&mut self, address: u64, value: u32) {
+        self.set_bytes(address, &value.to_le_bytes());
+    }
+
+    /// Writes a 32-bit relative pointer at `address` that resolves to `target`.
+    pub fn set_relative(&mut self, address: u64, target: u64) {
+        self.set_u32(address, target.wrapping_sub(address) as u32);
+    }
+
+    pub fn set_bytes(&mut self, address: u64, bytes: &[u8]) {
+        let offset = (address - SWIFT_DATA_BASE) as usize;
+        self.bytes[offset..offset + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// Stores a NUL-terminated string in the data region and returns its address.
+    pub fn c_string(&mut self, text: &[u8]) -> u64 {
+        let address = self.anonymous(text.len() + 1);
+        self.set_bytes(address, text);
+        address
+    }
+}
+
+/// Per-execution Swift runtime state. Each group keeps its own state struct.
+#[derive(Default)]
+pub struct SwiftState {
+    symbols: BTreeMap<&'static str, u64>,
+    stubs: BTreeMap<u64, &'static str>,
+    frames: Vec<Frame>,
+    pub runtime: runtime::State,
+    pub strings: strings::State,
+    pub collections: collections::State,
+    pub casts: casts::State,
+    pub foundation: foundation::State,
+}
+
+impl SwiftState {
+    /// Builds the Swift data region. The caller maps the returned bytes writable at
+    /// [`SWIFT_DATA_BASE`] and registers [`SwiftState::stubs`] as imports.
+    pub fn install() -> Result<(Self, Vec<u8>), String> {
+        let mut data = SwiftData::default();
+        let mut state = Self::default();
+        runtime::install(&mut state, &mut data);
+        strings::install(&mut state, &mut data);
+        collections::install(&mut state, &mut data);
+        casts::install(&mut state, &mut data);
+        foundation::install(&mut state, &mut data);
+        if data.bytes.len() > SWIFT_DATA_LIMIT {
+            return Err("Swift data symbols exceed the simulator budget.".into());
+        }
+        state.symbols = data.symbols;
+        state.stubs = data.stubs;
+        Ok((state, data.bytes))
+    }
+
+    /// Address of a Swift data symbol for a guest pointer import.
+    pub fn data_symbol(&self, name: &str) -> Option<u64> {
+        self.symbols.get(name).copied()
+    }
+
+    /// Host function addresses to register as imports, with their handler names.
+    pub fn stubs(&self) -> impl Iterator<Item = (u64, &'static str)> + '_ {
+        self.stubs.iter().map(|(&address, &name)| (address, name))
+    }
+
+    /// Runs the handler for `call.name`, or returns `None` when no group owns it.
+    /// On success the executor continues at the returned pc with the registers set.
+    pub fn call(&mut self, call: &mut SwiftCall<'_>) -> Option<Result<u64, String>> {
+        let outcome = runtime::call(self, call)
+            .or_else(|| strings::call(self, call))
+            .or_else(|| collections::call(self, call))
+            .or_else(|| casts::call(self, call))
+            .or_else(|| foundation::call(self, call))?;
+        let return_pc = call.x[30];
+        Some(outcome.and_then(|outcome| self.finish(call, outcome, return_pc)))
+    }
+
+    /// Continues the innermost host frame after a guest callback returns to
+    /// [`SWIFT_CONTINUATION_RETURN`].
+    pub fn resume(&mut self, call: &mut SwiftCall<'_>) -> Result<u64, String> {
+        let index = self
+            .frames
+            .iter()
+            .rposition(|frame| frame.tid == call.tid)
+            .ok_or("Unexpected Swift continuation return.")?;
+        let frame = self.frames.remove(index);
+        let name = frame.name;
+        let resumed = SwiftCall {
+            name: &name,
+            x: call.x,
+            v: call.v,
+            sp: call.sp,
+            tid: call.tid,
+            host: call.host,
+        };
+        let mut resumed = resumed;
+        let outcome = (frame.resume)(self, &mut resumed, &frame.data)?;
+        self.finish(&mut resumed, outcome, frame.return_pc)
+    }
+
+    fn finish(
+        &mut self,
+        call: &mut SwiftCall<'_>,
+        outcome: Outcome,
+        return_pc: u64,
+    ) -> Result<u64, String> {
+        match outcome {
+            Outcome::Return => {
+                call.x[30] = return_pc;
+                Ok(return_pc)
+            }
+            Outcome::Call {
+                target,
+                args,
+                context,
+                resume,
+                data,
+            } => {
+                if args.len() > 8 {
+                    return Err("Swift host callbacks take at most eight arguments.".into());
+                }
+                if self.frames.len() >= 256 {
+                    return Err("Swift host callbacks nest too deeply.".into());
+                }
+                call.x[..args.len()].copy_from_slice(&args);
+                if let Some(context) = context {
+                    call.x[20] = context;
+                }
+                call.x[30] = SWIFT_CONTINUATION_RETURN;
+                self.frames.push(Frame {
+                    tid: call.tid,
+                    return_pc,
+                    name: call.name.to_owned(),
+                    resume,
+                    data,
+                });
+                Ok(target)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub mod test_support {
+    //! A flat guest memory for unit tests of individual handlers.
+
+    use super::*;
+
+    pub const TEST_HEAP_BASE: u64 = 0x7000_0000;
+
+    pub struct TestHost {
+        pub regions: Vec<(u64, Vec<u8>)>,
+        pub heap_used: usize,
+    }
+
+    impl TestHost {
+        /// Maps the Swift data region and an empty heap.
+        pub fn new(data: Vec<u8>) -> Self {
+            Self {
+                regions: vec![(SWIFT_DATA_BASE, data), (TEST_HEAP_BASE, vec![0; 1 << 20])],
+                heap_used: 0,
+            }
+        }
+
+        /// Maps extra guest bytes, for example a string literal, and returns them.
+        pub fn map(&mut self, address: u64, bytes: &[u8]) -> u64 {
+            self.regions.push((address, bytes.to_vec()));
+            address
+        }
+    }
+
+    impl SwiftHost for TestHost {
+        fn read(&self, address: u64, len: usize) -> Option<Vec<u8>> {
+            self.regions.iter().find_map(|(base, bytes)| {
+                let offset = usize::try_from(address.checked_sub(*base)?).ok()?;
+                bytes
+                    .get(offset..offset.checked_add(len)?)
+                    .map(<[u8]>::to_vec)
+            })
+        }
+
+        fn write(&mut self, address: u64, data: &[u8]) -> Result<(), String> {
+            self.regions
+                .iter_mut()
+                .find_map(|(base, bytes)| {
+                    let offset = usize::try_from(address.checked_sub(*base)?).ok()?;
+                    bytes.get_mut(offset..offset.checked_add(data.len())?)
+                })
+                .ok_or_else(|| format!("Test write outside memory at {address:#x}."))?
+                .copy_from_slice(data);
+            Ok(())
+        }
+
+        fn alloc(&mut self, size: usize) -> Result<u64, String> {
+            let address = TEST_HEAP_BASE + self.heap_used as u64;
+            self.heap_used += size.max(1).next_multiple_of(16);
+            if self.heap_used > 1 << 20 {
+                return Err("Test heap exhausted.".into());
+            }
+            Ok(address)
+        }
+
+        fn free(&mut self, _address: u64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Installs the Swift runtime and runs one import with the given registers.
+    pub fn run(
+        name: &str,
+        args: &[u64],
+        setup: impl FnOnce(&mut SwiftState, &mut TestHost),
+    ) -> (Result<u64, String>, [u64; 32], SwiftState, TestHost) {
+        let (mut state, data) = SwiftState::install().unwrap();
+        let mut host = TestHost::new(data);
+        setup(&mut state, &mut host);
+        let mut x = [0; 32];
+        x[..args.len()].copy_from_slice(args);
+        x[30] = 0x1234;
+        let mut v = [[0; 16]; 32];
+        let mut call = SwiftCall {
+            name,
+            x: &mut x,
+            v: &mut v,
+            sp: 0,
+            tid: 0,
+            host: &mut host,
+        };
+        let result = state
+            .call(&mut call)
+            .unwrap_or_else(|| Err(format!("No Swift handler for {name}.")));
+        (result, x, state, host)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+
+    #[test]
+    fn data_symbols_are_stable_and_stubs_are_distinct() {
+        let mut data = SwiftData::default();
+        let first = data.symbol("_$sSSN", 32);
+        assert_eq!(data.symbol("_$sSSN", 64), first);
+        assert_eq!(first, SWIFT_DATA_BASE);
+        let a = data.stub("_a");
+        assert_ne!(a, data.stub("_b"));
+        assert_eq!(a, data.stub("_a"));
+        let slot = data.symbol("_slot", 8);
+        data.set_relative(slot, first);
+        let start = (slot - SWIFT_DATA_BASE) as usize;
+        let offset = i32::from_le_bytes(data.bytes[start..start + 4].try_into().unwrap());
+        assert_eq!(slot.wrapping_add_signed(offset.into()), first);
+    }
+
+    #[test]
+    fn unknown_names_are_left_to_the_simulator() {
+        let (state, data) = SwiftState::install().unwrap();
+        let mut state = state;
+        let mut host = TestHost::new(data);
+        let mut x = [0; 32];
+        let mut v = [[0; 16]; 32];
+        let mut call = SwiftCall {
+            name: "_malloc",
+            x: &mut x,
+            v: &mut v,
+            sp: 0,
+            tid: 0,
+            host: &mut host,
+        };
+        assert!(state.call(&mut call).is_none());
+    }
+}
