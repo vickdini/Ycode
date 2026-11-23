@@ -14,7 +14,9 @@ use crate::{
         Container, DIRENT_BYTES, EBADF, ENAMETOOLONG, EPERM, O_CREAT, O_DIRECTORY, STAT_BYTES,
     },
     simulator_defaults::UserDefaults,
-    simulator_exports, simulator_json, simulator_nib, simulator_rebase, simulator_strings,
+    simulator_exports, simulator_json,
+    simulator_keychain::{self, Keychain, SecurityGuest},
+    simulator_nib, simulator_rebase, simulator_strings,
     simulator_urls::{self, UrlSchemes},
     simulator_swift::{
         NumberValue, SWIFT_CONTINUATION_RETURN, SWIFT_DATA_BASE, SwiftCall, SwiftHost, SwiftState,
@@ -1841,6 +1843,27 @@ impl SwiftGuest<'_, '_> {
             }
         })
     }
+}
+
+/// Security framework queries and results are Foundation property list objects.
+impl SecurityGuest for SwiftGuest<'_, '_> {
+    fn dictionary(&self, object: u64) -> Option<plist::Dictionary> {
+        self.plist_dictionary(object).ok()
+    }
+
+    fn object(&mut self, value: &plist::Value) -> Result<u64, String> {
+        self.plist_object(value)
+    }
+
+    fn store_pointer(&mut self, address: u64, value: u64) -> Result<(), String> {
+        self.write_u64(address, value)
+    }
+}
+
+/// The entitlements a simulator build of the executable at `path` embeds.
+fn app_entitlements(path: Option<&Path>) -> Option<plist::Dictionary> {
+    let image = fs::read(path?).ok()?;
+    simulator_keychain::embedded_entitlements(arm64_slice(&image).ok()?)
 }
 
 impl SwiftHost for SwiftGuest<'_, '_> {
@@ -3742,7 +3765,10 @@ fn execute_with_io(
     let mut object_strings = BTreeMap::<u64, Vec<u8>>::new();
     let mut synthetic_globals = BTreeMap::<&'static str, u64>::new();
     let mut global_bytes = Vec::new();
-    for &(symbol, text_bytes) in SYNTHETIC_STRING_GLOBALS {
+    for &(symbol, text_bytes) in SYNTHETIC_STRING_GLOBALS
+        .iter()
+        .chain(simulator_keychain::SECURITY_STRING_GLOBALS)
+    {
         let string_address = intern_nsstring(text_bytes, &mut object_strings, &mut data)?;
         let cell_address = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
         global_bytes.extend_from_slice(&string_address.to_le_bytes());
@@ -3911,6 +3937,8 @@ fn execute_with_io(
         vfs.container.persist_to(Path::new(&dir))?;
     }
     let mut user_defaults = UserDefaults::default();
+    // Created at the first Security call, from the app's entitlements.
+    let mut keychain: Option<Keychain> = None;
     let mut next_mmap_addr = GUEST_MMAP_BASE;
     let mut total_mmap_bytes: usize = 0;
     let mut thread_errno_addrs: BTreeMap<usize, u64> = BTreeMap::new();
@@ -6747,6 +6775,9 @@ fn execute_with_io(
                                 .ok_or("Guest block reference count overflow.")?;
                         }
                     } else if value != 0
+                        // Dispatch queues and the main queue are immortal handles.
+                        && !(GUEST_SEMAPHORE_BASE..GUEST_HEAP_BASE).contains(&value)
+                        && value != synthetic_globals["__dispatch_main_q"]
                         && !object_strings.contains_key(&value)
                         && !is_cfstring(value, &pointer_imports)
                         && !classes.contains_key(&value)
@@ -12286,6 +12317,32 @@ fn execute_with_io(
                         ty => return Err(format!("Unsupported CFNumber type {ty}.")),
                     };
                     foundation.alloc(number, false)?
+                }
+                name if simulator_keychain::SECURITY_FUNCTIONS.contains(&name) => {
+                    let keychain = keychain.get_or_insert_with(|| {
+                        let entitlements = app_entitlements(executable);
+                        Keychain::new(simulator_keychain::access_groups(
+                            &bundle_identifier,
+                            entitlements.as_ref(),
+                        ))
+                    });
+                    let mut guest = SwiftGuest {
+                        text: &text,
+                        threads: &mut threads,
+                        heap: &mut heap,
+                        data: &mut data,
+                        object_strings: &mut object_strings,
+                        pointer_imports: &pointer_imports,
+                        classes: &classes,
+                        foundation: &mut foundation,
+                    };
+                    simulator_keychain::call(
+                        name,
+                        [registers[0], registers[1]],
+                        &mut guest,
+                        keychain,
+                        &mut vfs.container,
+                    )?
                 }
                 "_CFDictionaryCreateMutable" => {
                     let key_callbacks = registers[2];
