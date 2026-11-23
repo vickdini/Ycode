@@ -66,6 +66,8 @@ The Rust launcher can be tested independently of the iOS toolchain. Real IPA bui
 
 ## Experimental iOS compatibility runtime
 
+The [simulator feature checklist](docs/simulator-features.md) tracks compatibility gaps and verified features.
+
 The primary host targets are x86-64 Windows and Linux. Build Ycode for the host and the test executable for the ARM64 iOS simulator target. Ycode decodes the guest instructions in software, so an x86-64 host does not need an ARM CPU. The CI workflow builds and runs the ARM64 guest fixture tests on both x86-64 host targets. The CLI test generates an ARM64 Mach-O fixture in Rust, then runs it with the Ycode executable. The test requires neither Apple’s Simulator nor an iOS SDK.
 
 Open **Open simulator demo** from the Ycode desktop app, or run `ycode preview`. The phone-sized window runs an embedded ARM64 Mach-O built for Ycode’s experimental UI import. Each click passes an event to the guest, which updates the counter and presents the result through the import. The host draws the widget. The demo needs neither Flutter nor Apple frameworks.

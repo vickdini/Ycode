@@ -22,7 +22,10 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
     process::ExitCode,
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
 };
 
 const CPU_TYPE_ARM64: u32 = 0x0100_000c;
@@ -144,7 +147,6 @@ pub enum TextInputEvent {
 pub enum SimulatorCommand {
     Touch(TouchEvent),
     Text(TextInputEvent),
-    Stop,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -206,6 +208,7 @@ struct FlutterFrameCapture {
 
 struct InteractiveIo<'a> {
     commands: Option<&'a mpsc::Receiver<SimulatorCommand>>,
+    cancelled: Option<&'a AtomicBool>,
     on_frame: Box<dyn FnMut(RenderedFrame, bool) -> bool + 'a>,
     pending_taps: VecDeque<TouchEvent>,
     pending_text: VecDeque<TextInputEvent>,
@@ -305,6 +308,7 @@ pub fn run(path: &Path) -> Result<ExitCode, String> {
     let value = if is_app_bundle {
         let mut io = InteractiveIo {
             commands: None,
+            cancelled: None,
             on_frame: Box::new(|frame, input_complete| {
                 if let Some(started) = timing {
                     println!(
@@ -364,11 +368,12 @@ pub fn run(path: &Path) -> Result<ExitCode, String> {
 }
 
 /// Runs an iOS `.app` bundle interactively, streaming rendered RGBA frames over
-/// `frames` and consuming touch/stop commands from `commands`.
+/// `frames` and consuming input from `commands`.
 pub fn run_app_with_channels(
     path: &Path,
     commands: mpsc::Receiver<SimulatorCommand>,
     frames: mpsc::Sender<RenderedFrame>,
+    cancelled: &AtomicBool,
 ) -> Result<(), String> {
     let executable = bundle_executable(path)?;
     let image = fs::read(&executable)
@@ -376,6 +381,7 @@ pub fn run_app_with_channels(
     let loaded = load_executable(&image)?;
     let mut io = InteractiveIo {
         commands: Some(&commands),
+        cancelled: Some(cancelled),
         on_frame: Box::new(move |frame, _| frames.send(frame).is_err()),
         pending_taps: VecDeque::new(),
         pending_text: VecDeque::new(),
@@ -413,6 +419,7 @@ pub fn run_app_capture_frames(
     {
         let mut io = InteractiveIo {
             commands: None,
+            cancelled: None,
             on_frame: Box::new(|frame, _| {
                 let done = frame.frame_number >= target_frames;
                 captured.push(frame);
@@ -2935,8 +2942,7 @@ fn execute_with_io(
                         match rx.try_recv() {
                             Ok(SimulatorCommand::Touch(touch)) => io.pending_taps.push_back(touch),
                             Ok(SimulatorCommand::Text(text)) => io.pending_text.push_back(text),
-                            Ok(SimulatorCommand::Stop)
-                            | Err(mpsc::TryRecvError::Disconnected) => return Ok(0),
+                            Err(mpsc::TryRecvError::Disconnected) => return Ok(0),
                             Err(mpsc::TryRecvError::Empty) => break,
                         }
                     }
@@ -2965,8 +2971,7 @@ fn execute_with_io(
                         match rx.try_recv() {
                             Ok(SimulatorCommand::Touch(touch)) => io.pending_taps.push_back(touch),
                             Ok(SimulatorCommand::Text(text)) => io.pending_text.push_back(text),
-                            Ok(SimulatorCommand::Stop)
-                            | Err(mpsc::TryRecvError::Disconnected) => return Ok(0),
+                            Err(mpsc::TryRecvError::Disconnected) => return Ok(0),
                             Err(mpsc::TryRecvError::Empty) => break,
                         }
                     }
@@ -3028,7 +3033,13 @@ fn execute_with_io(
         }};
     }
     let mut opcode_cache = OpcodeCache::new();
-    for _ in 0..step_limit {
+    let cancelled = interactive.as_ref().and_then(|io| io.cancelled);
+    for step in 0..step_limit {
+        if step.is_multiple_of(4096)
+            && cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return Ok(0);
+        }
         if threads.len() > 1 && slice_steps >= TIME_SLICE_STEPS {
             yield_to_next_thread!();
         }
@@ -18748,6 +18759,44 @@ mod tests {
     fn loads_and_runs_simulator_entry_point() {
         let image = fixture(PLATFORM_IOS_SIMULATOR, &[0x5280_0540, 0xd65f_03c0]);
         assert_eq!(execute(load_executable(&image).unwrap()).unwrap(), 42);
+    }
+
+    #[test]
+    fn cancels_preview_when_a_single_guest_thread_keeps_running() {
+        let fixture = fixture(
+            PLATFORM_IOS_SIMULATOR,
+            &[
+                0x9400_0002, // bl to host import
+                0x1400_0000, // b to self
+                0xd65f_03c0, // import stub
+            ],
+        );
+        let mut image = load_executable(&fixture).unwrap();
+        image.imports.insert(image.entry + 8, "_cancel_preview");
+        let cancelled = AtomicBool::new(false);
+        let mut io = InteractiveIo {
+            commands: None,
+            cancelled: Some(&cancelled),
+            on_frame: Box::new(|_, _| false),
+            pending_taps: VecDeque::new(),
+            pending_text: VecDeque::new(),
+        };
+        assert_eq!(
+            execute_with_io(
+                &image,
+                [0, 0],
+                |name, _| {
+                    assert_eq!(name, "_cancel_preview");
+                    cancelled.store(true, Ordering::Relaxed);
+                    Ok(0)
+                },
+                None,
+                8192,
+                Some(&mut io),
+            )
+            .unwrap(),
+            0
+        );
     }
 
     #[test]

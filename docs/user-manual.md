@@ -18,6 +18,10 @@ The [Build Ycode runs](https://github.com/vickdini/Ycode/actions/workflows/build
 2. Select the complete simulator bundle, such as `Runner.app`. Keep its frameworks and assets inside the bundle.
 3. Wait for the first frame, then click inside the simulator to send a touch. With the stock Flutter counter, click **+** to change the counter from `0` to `1`.
 
+Select **Save screenshot…** or press **Ctrl+S** on Windows or Linux to save the current app screen as a full-resolution PNG.
+
+Select **Restart app** to stop the current session and launch the same app bundle again in the simulator window.
+
 You can also launch the simulator from a terminal:
 
 ```powershell

@@ -6,7 +6,8 @@
 //! with zero OS graphics dependencies.
 
 use crate::simulator_bitmap::Bitmap;
-use std::collections::BTreeMap;
+use image::ImageEncoder;
+use std::{collections::BTreeMap, path::Path};
 
 use crate::simulator_fonts::FontDescriptor;
 
@@ -22,6 +23,25 @@ pub struct RenderedFrame {
 }
 
 impl RenderedFrame {
+    pub fn save_png(&self, path: &Path) -> Result<(), String> {
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let save = || -> Result<(), Box<dyn std::error::Error>> {
+            let file = tempfile::NamedTempFile::new_in(directory)?;
+            image::codecs::png::PngEncoder::new(file.as_file()).write_image(
+                &self.pixels,
+                self.width,
+                self.height,
+                image::ExtendedColorType::Rgba8,
+            )?;
+            file.persist(path)?;
+            Ok(())
+        };
+        save().map_err(|error| format!("Could not save {}: {error}", path.display()))
+    }
+
     /// Returns the `[r, g, b, a]` pixel at `(x, y)` if inside bounds.
     #[cfg(test)]
     pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
@@ -1649,6 +1669,24 @@ impl ttf_parser::OutlineBuilder for GlyphPathBuilder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_keeps_framebuffer_dimensions_and_rgba_pixels() {
+        let frame = RenderedFrame {
+            width: 2,
+            height: 1,
+            pixels: vec![12, 34, 56, 255, 90, 123, 167, 150],
+            frame_number: 2,
+            draw_ops: 0,
+            text_glyphs: 0,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("frame.png");
+        frame.save_png(&path).unwrap();
+        let png = image::open(&path).unwrap().into_rgba8();
+        assert_eq!(png.dimensions(), (2, 1));
+        assert_eq!(png.into_raw(), frame.pixels);
+    }
 
     #[test]
     fn gradient_paint_combines_canvas_and_shader_transforms_and_survives_nested_lists() {

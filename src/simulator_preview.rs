@@ -9,7 +9,11 @@ use eframe::egui::{self, Color32, RichText, Sense, Vec2};
 use std::{
     path::PathBuf,
     process::ExitCode,
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
@@ -61,16 +65,18 @@ pub fn launch_app(app_path: PathBuf) -> Result<ExitCode, String> {
 }
 
 struct AppSimulatorWindow {
+    app_path: PathBuf,
     app_name: String,
     commands: mpsc::Sender<SimulatorCommand>,
     frames: mpsc::Receiver<RenderedFrame>,
     done: mpsc::Receiver<Result<(), String>>,
     texture: Option<egui::TextureHandle>,
-    frame_number: u64,
-    draw_ops: u64,
-    text_glyphs: u64,
+    latest_frame: Option<RenderedFrame>,
     last_logical_pos: Option<(f64, f64)>,
     error: Option<String>,
+    screenshot_status: Option<Result<String, String>>,
+    cancelled: Arc<AtomicBool>,
+    restarting: bool,
     finished: bool,
 }
 
@@ -84,21 +90,26 @@ impl AppSimulatorWindow {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (frame_tx, frame_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker_path = app_path.clone();
         thread::spawn(move || {
-            let result = run_app_with_channels(&app_path, cmd_rx, frame_tx);
+            let result = run_app_with_channels(&worker_path, cmd_rx, frame_tx, &worker_cancelled);
             let _ = done_tx.send(result);
         });
         Self {
+            app_path,
             app_name,
             commands: cmd_tx,
             frames: frame_rx,
             done: done_rx,
             texture: None,
-            frame_number: 0,
-            draw_ops: 0,
-            text_glyphs: 0,
+            latest_frame: None,
             last_logical_pos: None,
             error: None,
+            screenshot_status: None,
+            cancelled,
+            restarting: false,
             finished: false,
         }
     }
@@ -109,9 +120,6 @@ impl AppSimulatorWindow {
             latest = Some(frame);
         }
         if let Some(frame) = latest {
-            self.frame_number = frame.frame_number;
-            self.draw_ops = frame.draw_ops;
-            self.text_glyphs = frame.text_glyphs;
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [frame.width as usize, frame.height as usize],
                 &frame.pixels,
@@ -126,20 +134,49 @@ impl AppSimulatorWindow {
                     ));
                 }
             }
+            self.latest_frame = Some(frame);
             ctx.request_repaint();
         }
-        if let Ok(result) = self.done.try_recv() {
-            self.finished = true;
-            if let Err(error) = result {
-                self.error = Some(error);
+        if !self.finished {
+            match self.done.try_recv() {
+                Ok(result) => {
+                    self.finished = true;
+                    self.error = result.err();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.finished = true;
+                    self.error = Some("Simulator worker exited unexpectedly.".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        if self.restarting && self.finished {
+            *self = Self::spawn(self.app_path.clone());
+        }
+    }
+
+    fn save_screenshot(&mut self) {
+        let Some(frame) = &self.latest_frame else {
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("ycode-frame-{}.png", frame.frame_number))
+            .add_filter("PNG image", &["png"])
+            .save_file()
+        else {
+            return;
+        };
+        self.screenshot_status = Some(
+            frame
+                .save_png(&path)
+                .map(|()| format!("Screenshot saved to {}", path.display())),
+        );
     }
 }
 
 impl Drop for AppSimulatorWindow {
     fn drop(&mut self) {
-        let _ = self.commands.send(SimulatorCommand::Stop);
+        self.cancelled.store(true, Ordering::Relaxed);
     }
 }
 
@@ -159,18 +196,38 @@ impl eframe::App for AppSimulatorWindow {
         if !self.finished {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let screenshot_shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
+        let mut save = ctx.input_mut(|input| input.consume_shortcut(&screenshot_shortcut));
+        egui::TopBottomPanel::top("simulator-toolbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&self.app_name).strong());
-                if self.frame_number > 0 {
+                save |= ui
+                    .add_enabled(
+                        self.latest_frame.is_some(),
+                        egui::Button::new("Save screenshot…"),
+                    )
+                    .on_hover_text(ctx.format_shortcut(&screenshot_shortcut))
+                    .clicked();
+                if ui
+                    .add_enabled(!self.restarting, egui::Button::new("Restart app"))
+                    .clicked()
+                {
+                    self.restarting = true;
+                    self.cancelled.store(true, Ordering::Relaxed);
+                    ctx.request_repaint();
+                }
+                if self.restarting {
+                    ui.spinner();
+                    ui.small("Restarting…");
+                } else if let Some(frame) = &self.latest_frame {
                     ui.label(
-                        RichText::new(format!(
-                            "Frame {} ({} ops, {} glyphs)",
-                            self.frame_number, self.draw_ops, self.text_glyphs
-                        ))
-                        .small()
-                        .color(Color32::from_rgb(155, 175, 190)),
-                    );
+                        RichText::new(format!("Frame {}", frame.frame_number))
+                            .small()
+                            .color(Color32::from_rgb(155, 175, 190)),
+                    )
+                    .on_hover_text(format!(
+                        "{} draw ops, {} glyphs",
+                        frame.draw_ops, frame.text_glyphs
+                    ));
                 } else if !self.finished {
                     ui.spinner();
                     ui.label(
@@ -179,7 +236,19 @@ impl eframe::App for AppSimulatorWindow {
                             .color(Color32::from_rgb(155, 175, 190)),
                     );
                 }
+                ui.add(egui::Label::new(RichText::new(&self.app_name).strong()).truncate());
             });
+            if let Some(status) = &self.screenshot_status {
+                match status {
+                    Ok(message) => ui.small(message),
+                    Err(message) => ui.colored_label(Color32::LIGHT_RED, message),
+                };
+            }
+        });
+        if save {
+            self.save_screenshot();
+        }
+        egui::CentralPanel::default().show(ctx, |ui| {
             if let Some(error) = &self.error {
                 ui.add_space(4.0);
                 ui.label(RichText::new(error).color(Color32::LIGHT_RED));
@@ -226,7 +295,7 @@ impl eframe::App for AppSimulatorWindow {
                             );
                         }
 
-                        if !self.finished {
+                        if !self.finished && !self.restarting {
                             let pos = response
                                 .interact_pointer_pos()
                                 .map(|pos| screen_point_to_logical(rect, pos));
