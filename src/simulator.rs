@@ -3348,6 +3348,7 @@ fn execute_with_io(
         pc = first;
     }
     let trace_flutter = std::env::var_os("YCODE_TRACE_FLUTTER").is_some();
+    let report_steps = std::env::var_os("YCODE_TIMINGS").is_some();
     if trace_flutter {
         eprintln!("[ycode-trace] flutter_hooks={flutter_hooks:?}");
     }
@@ -3840,6 +3841,16 @@ fn execute_with_io(
             if let Some(canvas) = cap.canvas {
                 rendered_frame_count += 1;
                 let frame = canvas.into_frame(rendered_frame_count);
+                if report_steps {
+                    let per_thread: Vec<_> = threads
+                        .iter()
+                        .map(|thread| format!("{}={}", thread.name, thread.executed_steps))
+                        .collect();
+                    println!(
+                        "Ycode timing frame={rendered_frame_count} steps={step} threads={}",
+                        per_thread.join(",")
+                    );
+                }
                 if let Some(io) = interactive.as_deref_mut()
                     && (io.on_frame)(frame, io.pending_taps.is_empty() && io.pending_text.is_empty())
                 {

@@ -38,6 +38,8 @@ Set `YCODE_DEVICE_PROFILE` to `iphone-se` before running `preview` or `simulate`
 
 Each app gets its own writable container at `/home/ycode` with `Documents`, `Library`, `Library/Caches`, `Library/Application Support`, and `tmp`. The app bundle is read-only. By default, the container is kept in memory and resets on every launch or restart. To keep the app's files between runs, set `YCODE_APP_CONTAINER` to a folder on your computer before running `preview` or `simulate`. Ycode loads that folder at launch and copies the app's changes into it. A file's contents are saved when the app closes the file or flushes it to disk.
 
+Set `YCODE_TIMINGS` to any value before running `simulate` to print timing lines for each rendered frame: the elapsed wall-clock milliseconds, the total number of guest instructions executed, and the instructions executed by each guest thread.
+
 Use `--screenshot` to save a full-resolution PNG from the terminal.
 
 ```powershell
