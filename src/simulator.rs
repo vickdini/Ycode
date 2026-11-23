@@ -8553,7 +8553,12 @@ fn execute_with_io(
                                 (SyntheticObjectKind::ViewController { view }, b"view") => view,
                                 (SyntheticObjectKind::Data { address, .. }, b"bytes" | b"mutableBytes") => address,
                                 (SyntheticObjectKind::Data { length, .. }, b"length") => length as u64,
-                                (SyntheticObjectKind::Data { .. }, b"init" | b"initWithCapacity:" | b"copy" | b"copyWithZone:") => receiver,
+                                (SyntheticObjectKind::Data { .. }, b"init" | b"initWithCapacity:") => receiver,
+                                // Copying immutable data shares it, but the copy is still a new reference.
+                                (SyntheticObjectKind::Data { .. }, b"copy" | b"copyWithZone:") => {
+                                    foundation.retain(receiver);
+                                    receiver
+                                }
                                 (SyntheticObjectKind::Data { address, length }, b"mutableCopy") => {
                                     let off = (address - heap.base()) as usize;
                                     let bytes = heap.bytes()[off..off + length].to_vec();
@@ -9284,11 +9289,13 @@ fn execute_with_io(
                                     | b"copyWithZone:"
                                     | b"mutableCopy"
                                     | b"mutableCopyWithZone:"
-                                    | b"self"
-                                    | b"retain"
-                                    | b"autorelease"
-                                    | b"hash",
-                                ) => receiver,
+                                    | b"retain",
+                                ) => {
+                                    // These return a new reference the caller must release.
+                                    foundation.retain(receiver);
+                                    receiver
+                                }
+                                (_, b"self" | b"autorelease" | b"hash") => receiver,
                                 (_, b"description" | b"debugDescription") => {
                                     intern_nsstring(b"<object>", &mut object_strings, &mut data)?
                                 }
@@ -10521,12 +10528,21 @@ fn execute_with_io(
                         continue;
                     }
                     let mut method = None;
+                    let mut synthetic_root = false;
                     for _ in 0..256 {
                         let slot = class
                             .checked_add(8)
                             .ok_or("Objective-C superclass address overflow.")?;
                         let Some(parent) = parent_class(class)? else {
                             if let Some(symbol) = pointer_imports.get(&slot) {
+                                // A guest superclass without its own initializer
+                                // inherits the synthetic root's no-op one.
+                                if SyntheticClass::from_symbol(symbol).is_some()
+                                    && (selector == b"init" || selector.starts_with(b"initWith"))
+                                {
+                                    synthetic_root = true;
+                                    break;
+                                }
                                 return Err(format!(
                                     "Unresolved Objective-C superclass {symbol} for selector {}.",
                                     String::from_utf8_lossy(selector)
@@ -10546,6 +10562,11 @@ fn execute_with_io(
                             method = Some(entry);
                             break;
                         }
+                    }
+                    if synthetic_root && method.is_none() {
+                        registers[0] = receiver;
+                        pc = registers[30];
+                        continue;
                     }
                     let entry = method.ok_or_else(|| {
                         format!(
