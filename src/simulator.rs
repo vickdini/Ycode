@@ -3358,6 +3358,17 @@ fn next_run_loop_timer(
         .min()
 }
 
+/// The first three arguments of a run loop timer's callout: `objc_msgSend(target,
+/// selector, timer)` for an `NSTimer` target, `invoke(block, timer)` for a block
+/// timer (selector 0), and `callout(timer, info)` for a `CFRunLoopTimer`.
+fn timer_callout_arguments(timer: u64, info: u64, target_selector: Option<(u64, u64)>) -> [u64; 3] {
+    match target_selector {
+        Some((block, 0)) => [block, timer, 0],
+        Some((target, selector)) => [target, selector, timer],
+        None => [timer, info, 0],
+    }
+}
+
 fn next_display_link_tick(foundation: &FoundationState, run_loop: u64) -> Option<(u64, u64)> {
     foundation
         .objects
@@ -3456,6 +3467,70 @@ enum BlockHelperResult {
         block: u64,
         deadline: u64,
     },
+    /// Returns `value` once a block's copy helper finishes, for a method that copies
+    /// a block argument but returns something else.
+    Value(u64),
+}
+
+/// A guest block copied for a callee that keeps it: global and heap blocks are
+/// shared, stack blocks move to the heap with a reference count of one.
+struct CopiedBlock {
+    address: u64,
+    /// The copy helper to run with the new and original block, if the block has one.
+    helper: Option<u64>,
+}
+
+/// `_Block_copy` without running the copy helper, which the caller runs from guest
+/// code when [`CopiedBlock::helper`] is set.
+fn copy_guest_block(
+    block: u64,
+    bytes: &[u8],
+    descriptor: Option<&[u8]>,
+    globals: &BTreeMap<&'static str, u64>,
+    heap: &mut GuestHeap,
+    block_references: &mut BTreeMap<u64, usize>,
+) -> Result<CopiedBlock, String> {
+    if let Some(count) = block_references.get_mut(&block) {
+        *count = count
+            .checked_add(1)
+            .ok_or("Guest block reference count overflow.")?;
+        return Ok(CopiedBlock {
+            address: block,
+            helper: None,
+        });
+    }
+    let isa = u64_at(bytes, 0)?;
+    if isa == globals["__NSConcreteGlobalBlock"] {
+        return Ok(CopiedBlock {
+            address: block,
+            helper: None,
+        });
+    }
+    if isa != globals["__NSConcreteStackBlock"] {
+        return Err(format!(
+            "Unsupported guest block class {isa:#x} at {block:#x}."
+        ));
+    }
+    let flags = u32_at(bytes, 8)?;
+    let descriptor = descriptor.ok_or("Unmapped guest block descriptor.")?;
+    let helper = if flags & BLOCK_HAS_COPY_DISPOSE != 0 {
+        Some(u64_at(descriptor, 16)?)
+    } else {
+        None
+    };
+    let size = usize::try_from(u64_at(descriptor, 8)?).map_err(|_| "Guest block size overflow.")?;
+    let mut copy = bytes
+        .get(..size)
+        .filter(|bytes| bytes.len() >= 32)
+        .ok_or("Invalid guest block size.")?
+        .to_vec();
+    copy[..8].copy_from_slice(&globals["__NSConcreteMallocBlock"].to_le_bytes());
+    copy[8..12].copy_from_slice(&(flags | BLOCK_NEEDS_FREE).to_le_bytes());
+    let address = heap.alloc(size, 16, false)?;
+    let offset = (address - heap.base()) as usize;
+    heap.bytes_mut()[offset..offset + size].copy_from_slice(&copy);
+    block_references.insert(address, 1);
+    Ok(CopiedBlock { address, helper })
 }
 
 struct GuestJumpBuffer {
@@ -5290,6 +5365,7 @@ fn execute_with_io(
                     heap.free(block)?;
                     0
                 }
+                BlockHelperResult::Value(value) => value,
                 BlockHelperResult::DispatchAsync { block, deadline } => {
                     dispatch_queue.push((deadline, block));
                     if deadline <= guest_time_ns
@@ -5704,14 +5780,8 @@ fn execute_with_io(
                     *valid = false;
                     *deadline = None;
                 }
-                if let Some((target, selector)) = *target_selector {
-                    registers[0] = target;
-                    registers[1] = selector;
-                    registers[2] = timer;
-                } else {
-                    registers[0] = timer;
-                    registers[1] = *info;
-                }
+                [registers[0], registers[1], registers[2]] =
+                    timer_callout_arguments(timer, *info, *target_selector);
                 registers[30] = MAIN_EVENT_LOOP_RETURN;
                 pc = *callout;
             } else if rendered_frame_count >= 1
@@ -6747,6 +6817,8 @@ fn execute_with_io(
                                 .ok_or("Guest block reference count overflow.")?;
                         }
                     } else if value != 0
+                        // The main queue is a static object, as in libdispatch.
+                        && value != synthetic_globals["__dispatch_main_q"]
                         && !object_strings.contains_key(&value)
                         && !is_cfstring(value, &pointer_imports)
                         && !classes.contains_key(&value)
@@ -7969,6 +8041,64 @@ fn execute_with_io(
                                         },
                                         false,
                                     )?
+                                }
+                                (SyntheticClass::NsTimer, b"scheduledTimerWithTimeInterval:repeats:block:") => {
+                                    // The timer keeps a copy of the block and calls it with
+                                    // the block and the timer; selector 0 marks a block timer.
+                                    let seconds = f64::from_bits(read_rect(&vectors)[0]);
+                                    let delay = duration_ns(seconds).unwrap_or(0).max(1);
+                                    let block = registers[3];
+                                    let memory = |address| {
+                                        guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                                    };
+                                    let bytes = memory(block)
+                                        .map(|bytes| bytes[..bytes.len().min(4096)].to_vec())
+                                        .ok_or("Unmapped NSTimer block.")?;
+                                    let invoke = u64_at(&bytes, 16)?;
+                                    let descriptor = memory(u64_at(&bytes, 24)?)
+                                        .and_then(|bytes| bytes.get(..32))
+                                        .map(<[u8]>::to_vec);
+                                    let copied = copy_guest_block(
+                                        block,
+                                        &bytes,
+                                        descriptor.as_deref(),
+                                        &synthetic_globals,
+                                        &mut heap,
+                                        &mut block_references,
+                                    )?;
+                                    let run_loop = if let Some(rl) = threads[current_tid].run_loop {
+                                        rl
+                                    } else {
+                                        let rl = foundation.alloc(SyntheticObjectKind::RunLoop, true)?;
+                                        threads[current_tid].run_loop = Some(rl);
+                                        rl
+                                    };
+                                    let timer = foundation.alloc(
+                                        SyntheticObjectKind::RunLoopTimer {
+                                            callout: invoke,
+                                            info: 0,
+                                            target_selector: Some((copied.address, 0)),
+                                            deadline: guest_time_ns.checked_add(delay),
+                                            interval: (registers[2] != 0).then_some(delay),
+                                            valid: true,
+                                        },
+                                        false,
+                                    )?;
+                                    sync.timer_run_loop.insert(timer, run_loop);
+                                    sync.run_loops.entry(run_loop).or_insert_with(RunLoopRecord::new)
+                                        .timers.push(timer);
+                                    if let Some(helper) = copied.helper {
+                                        block_helpers
+                                            .entry(current_tid)
+                                            .or_default()
+                                            .push((registers[30], BlockHelperResult::Value(timer)));
+                                        registers[0] = copied.address;
+                                        registers[1] = block;
+                                        registers[30] = BLOCK_HELPER_RETURN;
+                                        pc = helper;
+                                        continue;
+                                    }
+                                    timer
                                 }
                                 (SyntheticClass::NsTimer, b"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:") => {
                                     let seconds = f64::from_bits(read_rect(&vectors)[0]);
@@ -10747,6 +10877,23 @@ fn execute_with_io(
                                         u64::MAX
                                     }
                                 }
+                                b"stringByAppendingString:" => {
+                                    let memory = |addr| {
+                                        guest_bytes_at(
+                                            addr,
+                                            readable_regions(&text, &threads, &heap, &data),
+                                        )
+                                    };
+                                    let mut joined =
+                                        read_nsstring(receiver, &object_strings, &pointer_imports, memory)?;
+                                    joined.extend(read_nsstring(
+                                        registers[2],
+                                        &object_strings,
+                                        &pointer_imports,
+                                        memory,
+                                    )?);
+                                    intern_nsstring(&joined, &mut object_strings, &mut data)?
+                                }
                                 b"stringByAppendingPathComponent:" => {
                                     let a = read_nsstring(
                                         receiver,
@@ -12034,14 +12181,8 @@ fn execute_with_io(
                             *deadline = None;
                         }
                         cxx_frames.push((4, Vec::new(), registers[30]));
-                        if let Some((target, selector)) = *target_selector {
-                            registers[0] = target;
-                            registers[1] = selector;
-                            registers[2] = timer;
-                        } else {
-                            registers[0] = timer;
-                            registers[1] = *info;
-                        }
+                        [registers[0], registers[1], registers[2]] =
+                            timer_callout_arguments(timer, *info, *target_selector);
                         registers[30] = HOST_CONTINUATION_RETURN;
                         pc = *callout;
                         continue;
@@ -14781,7 +14922,11 @@ fn execute_with_io(
                         }
                     }
                 }
-                "_dispatch_get_global_queue" => synthetic_globals["__dispatch_main_q"],
+                // Every queue is the main queue. `_dispatch_get_main_queue` is not a
+                // libdispatch export; the Swift `DispatchQueue.main` getter calls it.
+                "_dispatch_get_global_queue" | "_dispatch_get_main_queue" => {
+                    synthetic_globals["__dispatch_main_q"]
+                }
                 "_dispatch_queue_create" | "_dispatch_group_create" => {
                     sync.next_semaphore += 1;
                     GUEST_SEMAPHORE_BASE + sync.next_semaphore * 8
@@ -22682,6 +22827,162 @@ mod tests {
         code.extend_from_slice(&text);
         let image = guest_program(&code, BTreeMap::from([(MSG_SEND as u64, "_objc_msgSend")]));
         execute_entry(&image, [0, 0], call_import).unwrap()
+    }
+
+    /// Schedules a repeating block timer with
+    /// `[NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {...}]`
+    /// from a stack block that captures 42, then runs the run loop. The block stores
+    /// its capture in x19 and its timer argument in x20, so the program returns 42
+    /// only when the run loop called the heap copy with the scheduled timer.
+    #[test]
+    fn guest_block_timers_fire_with_their_block_and_timer() {
+        const MSG_SEND: usize = 0x68;
+        const RUN_LOOP: usize = 0x6c;
+        const CLASS: usize = 0x70;
+        const DESCRIPTOR: usize = 0x78;
+        const INVOKE: usize = 0x88;
+        const SELECTOR: usize = 0x94;
+        let words = [
+            0xa9bb_7bfd,                       // 0x00: stp x29, x30, [sp, #-80]!
+            0xb000_0008,                       // 0x04: adrp x8, 0x1000
+            0xf940_0109,                       // 0x08: ldr x9, [x8] (stack block class)
+            0xf900_0be9,                       // 0x0c: str x9, [sp, #16]
+            0xf900_0fff,                       // 0x10: str xzr, [sp, #24]
+            adr(0x14, INVOKE, 10),             // 0x14
+            0xf900_13ea,                       // 0x18: str x10, [sp, #32]
+            adr(0x1c, DESCRIPTOR, 10),         // 0x1c
+            0xf900_17ea,                       // 0x20: str x10, [sp, #40]
+            0xd280_054a,                       // 0x24: mov x10, #42
+            0xf900_1bea,                       // 0x28: str x10, [sp, #48]
+            ldr_literal(0x2c, CLASS, 0),       // 0x2c: NSTimer
+            adr(0x30, SELECTOR, 1),            // 0x30
+            0x1e6c_1000,                       // 0x34: fmov d0, #0.5
+            0xd280_0022,                       // 0x38: mov x2, #1 (repeats)
+            0x9100_43e3,                       // 0x3c: add x3, sp, #16 (the block)
+            bl(0x40, MSG_SEND),                // 0x40
+            0xaa00_03f5,                       // 0x44: mov x21, x0 (the timer)
+            0xd280_0000,                       // 0x48: mov x0, #0 (mode)
+            0x1e6e_1000,                       // 0x4c: fmov d0, #1.0
+            0xd280_0021,                       // 0x50: mov x1, #1
+            bl(0x54, RUN_LOOP),                // 0x54
+            0xcb15_0280,                       // 0x58: sub x0, x20, x21
+            0x8b13_0000,                       // 0x5c: add x0, x0, x19
+            0xa8c5_7bfd,                       // 0x60: ldp x29, x30, [sp], #80
+            0xd65f_03c0,                       // 0x64: ret
+            0xd503_201f,                       // 0x68: stub (_objc_msgSend)
+            0xd503_201f,                       // 0x6c: stub (_CFRunLoopRunInMode)
+        ];
+        let mut code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        code.extend_from_slice(
+            &SyntheticClass::NsTimer
+                .address(GUEST_SYNTHETIC_CLASS_BASE)
+                .to_le_bytes(),
+        );
+        // Block descriptor: reserved, then the 40-byte literal size (no helpers).
+        code.extend_from_slice(&0_u64.to_le_bytes());
+        code.extend_from_slice(&40_u64.to_le_bytes());
+        for word in [
+            0xf940_1013_u32, // 0x88: ldr x19, [x0, #32] (the capture)
+            0xaa01_03f4,     // 0x8c: mov x20, x1 (the timer)
+            0xd65f_03c0,     // 0x90: ret
+        ] {
+            code.extend_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(code.len(), SELECTOR);
+        code.extend_from_slice(b"scheduledTimerWithTimeInterval:repeats:block:\0");
+        let mut image = guest_program(
+            &code,
+            BTreeMap::from([
+                (MSG_SEND as u64, "_objc_msgSend"),
+                (RUN_LOOP as u64, "_CFRunLoopRunInMode"),
+            ]),
+        );
+        image.pointer_imports = BTreeMap::from([(0x1000, "__NSConcreteStackBlock")]);
+        assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 42);
+    }
+
+    #[test]
+    fn timer_callouts_take_the_documented_arguments() {
+        assert_eq!(timer_callout_arguments(0x10, 0x20, None), [0x10, 0x20, 0]);
+        assert_eq!(
+            timer_callout_arguments(0x10, 0, Some((0x30, 0x40))),
+            [0x30, 0x40, 0x10]
+        );
+        // Selector 0 marks a block timer: invoke(block, timer).
+        assert_eq!(timer_callout_arguments(0x10, 0, Some((0x50, 0))), [0x50, 0x10, 0]);
+    }
+
+    /// Retains and releases the main queue as Swift's `DispatchQueue.main` does, then
+    /// returns `[[@"objc " stringByAppendingString:@"hi"] length]`.
+    #[test]
+    fn guest_main_queue_is_static_and_strings_append() {
+        const MAIN_QUEUE: usize = 0x5c;
+        const RETAIN: usize = 0x60;
+        const RELEASE: usize = 0x64;
+        const MSG_SEND: usize = 0x68;
+        const CLASS: usize = 0x70;
+        const STRINGS: usize = 0x78;
+        let strings = ["stringWithUTF8String:", "objc ", "hi", "stringByAppendingString:", "length"];
+        let mut offsets = Vec::new();
+        let mut text = Vec::new();
+        for string in strings {
+            offsets.push(STRINGS + text.len());
+            text.extend_from_slice(string.as_bytes());
+            text.push(0);
+        }
+        let words = [
+            0xa9be_7bfd,                   // 0x00: stp x29, x30, [sp, #-32]!
+            0xa901_53f3,                   // 0x04: stp x19, x20, [sp, #16]
+            bl(0x08, MAIN_QUEUE),          // 0x08
+            bl(0x0c, RETAIN),              // 0x0c
+            bl(0x10, RELEASE),             // 0x10
+            ldr_literal(0x14, CLASS, 0),   // 0x14: NSString
+            adr(0x18, offsets[0], 1),      // 0x18: stringWithUTF8String:
+            adr(0x1c, offsets[1], 2),      // 0x1c: "objc "
+            bl(0x20, MSG_SEND),            // 0x20
+            0xaa00_03f3,                   // 0x24: mov x19, x0
+            ldr_literal(0x28, CLASS, 0),   // 0x28: NSString
+            adr(0x2c, offsets[0], 1),      // 0x2c: stringWithUTF8String:
+            adr(0x30, offsets[2], 2),      // 0x30: "hi"
+            bl(0x34, MSG_SEND),            // 0x34
+            0xaa00_03e2,                   // 0x38: mov x2, x0
+            0xaa13_03e0,                   // 0x3c: mov x0, x19
+            adr(0x40, offsets[3], 1),      // 0x40: stringByAppendingString:
+            bl(0x44, MSG_SEND),            // 0x44
+            adr(0x48, offsets[4], 1),      // 0x48: length
+            bl(0x4c, MSG_SEND),            // 0x4c
+            0xa941_53f3,                   // 0x50: ldp x19, x20, [sp, #16]
+            0xa8c2_7bfd,                   // 0x54: ldp x29, x30, [sp], #32
+            0xd65f_03c0,                   // 0x58: ret
+            0xd503_201f,                   // 0x5c: stub (_dispatch_get_main_queue)
+            0xd503_201f,                   // 0x60: stub (_objc_retain)
+            0xd503_201f,                   // 0x64: stub (_objc_release)
+            0xd503_201f,                   // 0x68: stub (_objc_msgSend)
+            0xd503_201f,                   // 0x6c: nop
+        ];
+        let mut code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        code.extend_from_slice(
+            &SyntheticClass::NsString
+                .address(GUEST_SYNTHETIC_CLASS_BASE)
+                .to_le_bytes(),
+        );
+        assert_eq!(code.len(), STRINGS);
+        code.extend_from_slice(&text);
+        let image = guest_program(
+            &code,
+            BTreeMap::from([
+                (MAIN_QUEUE as u64, "_dispatch_get_main_queue"),
+                (RETAIN as u64, "_objc_retain"),
+                (RELEASE as u64, "_objc_release"),
+                (MSG_SEND as u64, "_objc_msgSend"),
+            ]),
+        );
+        assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 7);
+        // Swift reaches the queue through its imported class.
+        assert_eq!(
+            SyntheticClass::from_symbol("_OBJC_CLASS_$_OS_dispatch_queue"),
+            Some(SyntheticClass::NsObject)
+        );
     }
 
     #[test]

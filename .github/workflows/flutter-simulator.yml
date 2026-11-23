@@ -47,6 +47,10 @@ on:
         description: Also test the SharedPreferencesAsync plugin fixture
         default: false
         type: boolean
+      channels:
+        description: Also test event channels, native calls into Dart, and Objective-C and Swift plugins
+        default: false
+        type: boolean
       rotation:
         description: Also test Flutter relayout and touch after rotating to landscape
         default: false
@@ -197,6 +201,18 @@ jobs:
         run: |
           python tests/flutter_url_launcher_inapp.py target/${{ matrix.target }}/release/${{ matrix.executable }} url-launcher-inapp-fixture/Runner.app frames
           python tests/flutter_url_launcher_inapp.py target/${{ matrix.target }}/release/${{ matrix.executable }} url-launcher-inapp-fixture/Runner.app frames --user-closes
+      - name: Download the channels fixture
+        if: inputs.channels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_TAG: ${{ inputs.fixture_tag }}
+        shell: bash
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern flutter-channels.zip -- "$FIXTURE_TAG"
+          python -m zipfile -e flutter-channels.zip channels-fixture
+      - name: Stream events and call into Dart over platform channels
+        if: inputs.channels
+        run: python tests/flutter_channels.py target/${{ matrix.target }}/release/${{ matrix.executable }} channels-fixture/Runner.app frames
       - name: Download the shared_preferences fixture
         if: inputs.shared_preferences
         env:
