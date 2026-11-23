@@ -32,6 +32,16 @@ You can also launch the simulator from a terminal:
 ./ycode preview /path/to/Runner.app
 ```
 
+Use `--screenshot` to save a full-resolution PNG from the terminal.
+
+```powershell
+.\ycode.exe simulate "C:\path\to\Runner.app" --screenshot frame.png
+```
+
+```sh
+./ycode simulate /path/to/Runner.app --screenshot frame.png
+```
+
 The preview is experimental. Results vary by app, Flutter version, and plugin. For a sample, download `flutter-counter.zip` from the [Flutter counter fixture release](https://github.com/vickdini/Ycode/releases/tag/flutter-counter-fixture-3.32.8) and extract it. Preparing a new simulator bundle currently requires a compatible Flutter and Xcode toolchain on a local Mac. The preview itself runs locally on Windows or Linux with the prepared bundle.
 
 ## Open a Flutter Project

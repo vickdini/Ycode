@@ -80,11 +80,11 @@ cargo run --release --locked -- preview /path/to/Runner.app
 
 The simulator window streams rendered RGBA frames from Ycode's portable 2D software rasterizer and forwards mouse/pointer clicks and drags into the guest as `UITouch` and `UIEvent` sequences (`touchesBegan:withEvent:`, `touchesMoved:withEvent:`, `touchesEnded:withEvent:`, `touchesCancelled:withEvent:`), plus keyboard text, backspace, and return events into the active first responder (`insertText:` and `deleteBackward`).
 
-`ycode simulate <app-bundle | mach-o>` runs the entry point of an ARM64 Mach-O built for the iOS simulator platform headlessly. Give it a simulator `.app` bundle, the executable inside one, or a standalone fixture. Set `YCODE_SCREENSHOT_PPM=/path/to/frame.ppm` to save the rendered frame as a PPM image, and `YCODE_TAP="x,y"` (in 390×844 logical points, e.g. `YCODE_TAP="346,780"`) to inject touch taps after the first frame and capture the updated frame. Ycode selects the ARM64 slice from universal executables. Guest addresses are separate from host pointers. It does not launch the Mach-O as a host process or load Apple frameworks.
+`ycode simulate <app-bundle | mach-o>` runs the entry point of an ARM64 Mach-O built for the iOS simulator platform headlessly. Give it a simulator `.app` bundle, the executable inside one, or a standalone fixture. Add `--screenshot <png-path>` to save the final rendered frame as a PNG, or set `YCODE_SCREENSHOT_PPM=/path/to/frame.ppm` for PPM output. Set `YCODE_TAP="x,y"` to inject a tap after the first frame and capture the updated frame. Coordinates use the default device's 390×844 logical points. Ycode selects the ARM64 slice from universal executables. Guest addresses are separate from host pointers. It does not launch the Mach-O as a host process or load Apple frameworks.
 
 ```sh
 cargo run --release --locked -- simulate /path/to/Runner.app
-YCODE_SCREENSHOT_PPM=frame1.ppm YCODE_TAP="346,780" cargo run --release --locked -- simulate /path/to/Runner.app
+YCODE_TAP="346,800" cargo run --release --locked -- simulate /path/to/Runner.app --screenshot frame.png
 cargo test --locked
 ```
 
@@ -104,7 +104,7 @@ Copy `build/ios/iphonesimulator/Runner.app` and remove any copied `libswift*.dyl
 python tests/flutter_counter.py /path/to/ycode /path/to/Runner.app frames
 ```
 
-On Windows, pass the path to `ycode.exe`. The test saves two 1170×2532 screenshots in `frames` and checks for the AppBar title and the counter digit before and after a tap. The GitHub Actions workflow **Flutter simulator compatibility** runs the same test on x86-64 Linux and Windows. It takes a repository release tag whose `flutter-counter.zip` asset contains a top-level `Runner.app` directory prepared as above.
+On Windows, pass the path to `ycode.exe`. The test checks 1170×2532 screenshots in `frames` for the AppBar title and counter digit before and after a tap. It captures both PPM frames and saves the final frame as a PNG. The GitHub Actions workflow **Flutter simulator compatibility** runs the same test on x86-64 Linux and Windows. It takes a repository release tag whose `flutter-counter.zip` asset contains a top-level `Runner.app` directory prepared as above.
 
 Use the same fixture to measure launch-to-first-frame time and the time from the first frame to the frame after a scripted tap. Build both executables in release mode with timing support, then run the comparison on the same host.
 

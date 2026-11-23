@@ -27,6 +27,32 @@ fn runs_arm64_guest_with_an_import_without_apple_tools() {
 }
 
 #[test]
+fn screenshot_requires_an_output_path_and_a_rendered_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("guest");
+    let png = dir.path().join("screenshot.png");
+    fs::write(&binary, support::import_fixture("_abs")).unwrap();
+
+    for (output_path, message) in [
+        (None, "--screenshot requires an output path"),
+        (Some(&png), "did not render a frame to capture"),
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_ycode"))
+            .arg("simulate")
+            .arg(&binary)
+            .arg("--screenshot")
+            .args(output_path)
+            .output()
+            .unwrap();
+
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(message), "{stderr}");
+        assert!(!png.exists());
+    }
+}
+
+#[test]
 fn reports_unsupported_imports_and_truncated_binaries() {
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("unsupported");

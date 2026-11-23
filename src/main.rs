@@ -23,7 +23,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o>\n    ycode preview [app-bundle]\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
+const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o> [--screenshot <png-path>]\n    ycode preview [app-bundle]\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
     .NET MAUI: pass the app's .csproj to check support.\n\n    Set YCODE_XCROSS to the path of an xcross executable to override PATH.";
 
 fn main() -> ExitCode {
@@ -55,14 +55,28 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         };
     }
     let path = PathBuf::from(args.next().ok_or(USAGE)?);
+    if action == "simulate" {
+        let screenshot = match args.next() {
+            None => None,
+            Some(flag) if flag == "--screenshot" => {
+                let output = args
+                    .next()
+                    .filter(|output| !output.is_empty())
+                    .ok_or("--screenshot requires an output path.")?;
+                Some(PathBuf::from(output))
+            }
+            Some(_) => return Err(USAGE.into()),
+        };
+        if args.next().is_some() {
+            return Err(USAGE.into());
+        }
+        return simulator::run(&path, screenshot.as_deref());
+    }
     if args.next().is_some() {
         return Err(USAGE.into());
     }
     if action == "open" {
         return desktop::launch(Some(path));
-    }
-    if action == "simulate" {
-        return simulator::run(&path);
     }
     let flutter_action = match action.to_str() {
         Some("doctor") => FlutterAction::Check,

@@ -252,7 +252,7 @@ struct Executable<'a> {
     flutter_hooks: FlutterHooks,
 }
 
-pub fn run(path: &Path) -> Result<ExitCode, String> {
+pub fn run(path: &Path, screenshot_png: Option<&Path>) -> Result<ExitCode, String> {
     let timing = std::env::var_os("YCODE_TIMINGS").map(|_| std::time::Instant::now());
     let executable = bundle_executable(path)?;
     let image = fs::read(&executable)
@@ -352,6 +352,9 @@ pub fn run(path: &Path) -> Result<ExitCode, String> {
             fs::write(&out, frame.to_ppm())
                 .map_err(|error| format!("Could not write screenshot {out}: {error}"))?;
         }
+        if let Some(out) = screenshot_png {
+            frame.save_png(out)?;
+        }
         println!(
             "Simulator rendered frame {} ({}x{}, {} draw ops, {} glyphs, {} colors)",
             frame.frame_number,
@@ -362,6 +365,9 @@ pub fn run(path: &Path) -> Result<ExitCode, String> {
             frame.distinct_rgb_count(16),
         );
     } else {
+        if screenshot_png.is_some() {
+            return Err("The simulator did not render a frame to capture.".into());
+        }
         println!("Simulator entry point returned {value}");
     }
     Ok(ExitCode::SUCCESS)

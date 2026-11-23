@@ -3,6 +3,7 @@
 import argparse
 import os
 from pathlib import Path
+import struct
 import subprocess
 
 
@@ -54,6 +55,17 @@ def read_frame(path):
     return pixels
 
 
+def verify_png(path):
+    with path.open("rb") as file:
+        header = file.read(24)
+    if (
+        header[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+        or len(header) != 24
+        or struct.unpack(">II", header[16:]) != (WIDTH, HEIGHT)
+    ):
+        raise ValueError(f"{path}: unexpected PNG screenshot format or dimensions")
+
+
 def verify_counter(path, digit):
     pixels = read_frame(path)
     # The title spans the center of the AppBar, left of the DEBUG ribbon.
@@ -92,7 +104,8 @@ def main():
     args.frames.mkdir(parents=True, exist_ok=True)
     first = args.frames / "frame-1.ppm"
     second = args.frames / "frame-2.ppm"
-    for screenshot in (first, second):
+    png = args.frames / "frame-2.png"
+    for screenshot in (first, second, png):
         screenshot.unlink(missing_ok=True)
     env = os.environ.copy()
     env.pop("YCODE_MAX_STEPS", None)
@@ -104,13 +117,20 @@ def main():
         YCODE_SCREENSHOT_PPM=str(second.resolve()),
     )
     subprocess.run(
-        [args.ycode.resolve(), "simulate", args.bundle.resolve()],
+        [
+            args.ycode.resolve(),
+            "simulate",
+            args.bundle.resolve(),
+            "--screenshot",
+            png.resolve(),
+        ],
         env=env,
         check=True,
         timeout=600,
     )
     verify_counter(first, 0)
     verify_counter(second, 1)
+    verify_png(png)
     print("Flutter rendered the AppBar title and the counter changed from 0 to 1.")
 
 

@@ -10,6 +10,7 @@ Update the matching entry alongside each feature change and link the fixture, te
 - [x] Dispatch a single pointer gesture and basic text input. Real Flutter fixtures cover list scrolling and native TextField editing. [Cross-platform Flutter regression run](https://github.com/vickdini/Ycode/actions/runs/45079393188)
 - [x] Provide a Windows installer, Linux packages, and a VS Code extension with commands for the demo, a Flutter workspace, and a simulator bundle. [Preview release](https://github.com/vickdini/Ycode/releases/tag/v0.2.0-preview.1) · [User manual](user-manual.md)
 - [x] Save a full-resolution PNG from the preview and restart an app from the preview window. Rust regression tests cover PNG pixel fidelity and stopping a busy guest. Desktop verification is tracked below. [User manual](user-manual.md#run-an-ios-simulator-app)
+- [x] Save the final framebuffer as PNG from a headless run, including after a scripted tap. The Flutter counter fixture verified a 1170×2532 PNG and both legacy PPM outputs on arm64 macOS. [Flutter regression test](../tests/flutter_counter.py)
 - [x] Resolve data imports such as native plugin classes from the declared framework inside the app bundle. A guest regression fixture reads a data symbol through this path.
 
 ## Devices and application lifecycle
@@ -33,7 +34,7 @@ Update the matching entry alongside each feature change and link the fixture, te
 - [ ] Support keyboard layouts, modifier keys, shortcuts, selection and cursor movement, clipboard copy and paste, IME composition, autocorrect, dictation, and on-screen keyboard behavior.
 - [ ] Apply appearance, Dynamic Type, contrast, bold text, reduced motion, preferred language, locale, region, and time zone to the guest. Send trait changes to live apps.
 - [ ] Expose the guest accessibility tree to host inspection and test tools. Simulate screen-reader focus, navigation, actions, and announcements.
-- [ ] Verify the PNG save dialog on both target desktops. Add clipboard capture, simulated photo-library capture, command-line PNG capture, and screen recording.
+- [ ] Verify the PNG save dialog on both target desktops. Add capture from an already-running session, clipboard capture, simulated photo-library capture, and screen recording.
 - [ ] Complete UIKit and Core Animation compositing and the rendering APIs used by SwiftUI, Flutter, MAUI, and Tauri. Expand text, image, color, animation, and GPU coverage with real app fixtures.
 - [ ] Add WebKit and WKWebView compatibility for Tauri and MAUI Blazor apps, including JavaScript bridges, navigation, input, storage, and media.
 
