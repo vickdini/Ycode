@@ -27,6 +27,10 @@ on:
         description: Also test typing into a Flutter TextField
         default: false
         type: boolean
+      path_provider:
+        description: Also test the path_provider plugin fixture
+        default: false
+        type: boolean
       benchmark_baseline:
         description: Optional timing-enabled Git ref to benchmark against on both hosts
         type: string
@@ -131,6 +135,18 @@ jobs:
       - name: Type into a Flutter TextField
         if: inputs.text
         run: python tests/flutter_text.py target/${{ matrix.target }}/release/${{ matrix.executable }} text-fixture/Runner.app frames
+      - name: Download the path_provider fixture
+        if: inputs.path_provider
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_TAG: ${{ inputs.fixture_tag }}
+        shell: bash
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern flutter-path-provider.zip -- "$FIXTURE_TAG"
+          python -m zipfile -e flutter-path-provider.zip path-provider-fixture
+      - name: Write and read app files with path_provider
+        if: inputs.path_provider
+        run: python tests/flutter_path_provider.py target/${{ matrix.target }}/release/${{ matrix.executable }} path-provider-fixture/Runner.app frames
       - name: Check out the timing baseline
         if: inputs.benchmark_baseline != ''
         uses: actions/checkout@v5
