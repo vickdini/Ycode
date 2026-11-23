@@ -24,26 +24,41 @@ def locate_counter(width, height, pixels):
         offset = (y * width + x) * 3
         return pixels[offset : offset + 3]
 
-    def background(x, y):
+    def matches_color(x, y, reference):
         return all(
             abs(actual - expected) <= 6
-            for actual, expected in zip(rgb(x, y), (254, 247, 255))
+            for actual, expected in zip(rgb(x, y), reference)
         )
 
-    # The Flutter counter has an uninterrupted background row near mid-screen.
-    xs = [x for x in range(width) if background(x, height // 2)]
+    # The body has an uninterrupted background row near mid-screen. Its
+    # edge pixels can blend into the bezel when the app texture is scaled.
+    mid_y = height // 2
+    background = (254, 247, 255)
+    xs = [x for x in range(width) if matches_color(x, mid_y, background)]
     if len(xs) < 180:
         return None
     left, right = xs[0], xs[-1]
+    if left > 0 and min(rgb(left - 1, mid_y)) > 150:
+        left -= 1
+    if right + 1 < width and min(rgb(right + 1, mid_y)) > 150:
+        right += 1
     screen_width = right - left + 1
-    screen_height = round(screen_width * HEIGHT / WIDTH)
-    bottom = next(
-        (y for y in range(height - 1, height // 2, -1) if background(left + 4, y)),
+    top = next(
+        (y for y in range(mid_y) if matches_color(left + 4, y, (211, 188, 253))),
         None,
     )
-    if bottom is None or screen_height > bottom + 1:
+    bottom = next(
+        (
+            y for y in range(height - 1, mid_y, -1)
+            if matches_color(left + 4, y, background)
+        ),
+        None,
+    )
+    if top is None or bottom is None:
         return None
-    top = bottom + 1 - screen_height
+    screen_height = bottom + 1 - top
+    if abs(screen_height - screen_width * HEIGHT / WIDTH) > 5:
+        return None
 
     def is_ink(x, y):
         pixel = rgb(
