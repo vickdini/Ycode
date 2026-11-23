@@ -6,14 +6,15 @@ Update the matching entry alongside each feature change and link the fixture, te
 
 ## Current coverage
 
-- [x] Run prepared ARM64 iOS Simulator bundles on x86-64 Windows and Linux. The Flutter 3.32.8 counter renders the AppBar and changes from 0 to 1 after a tap. [Cross-platform Flutter regression run](https://github.com/vickdini/Ycode/actions/runs/45079393188)
-- [x] Dispatch a single pointer gesture and basic text input. Real Flutter fixtures cover list scrolling and native TextField editing. [Cross-platform Flutter regression run](https://github.com/vickdini/Ycode/actions/runs/45079393188)
+- [x] Run prepared ARM64 iOS Simulator bundles on x86-64 Windows and Linux. Flutter 3.32.8 fixtures cover the counter, AppBar, gradients, bitmaps, nine-patches, and texture atlases. [Cross-platform Flutter regression run](https://github.com/vickdini/Ycode/actions/runs/45122628001)
+- [x] Dispatch a single pointer gesture and basic text input. Real Flutter fixtures cover list scrolling and native TextField editing. [Cross-platform Flutter regression run](https://github.com/vickdini/Ycode/actions/runs/45122628001)
 - [x] Provide a Windows installer, Linux packages, and a VS Code extension with commands for the demo, a Flutter workspace, and a simulator bundle. [Preview release](https://github.com/vickdini/Ycode/releases/tag/v0.2.0-preview.1) · [User manual](user-manual.md)
 - [x] Save a full-resolution PNG from the preview and restart an app from the preview window. Rust regression tests cover PNG pixel fidelity and stopping a busy guest. Desktop verification is tracked below. [User manual](user-manual.md#run-an-ios-simulator-app)
 - [x] Save the final framebuffer as PNG from a headless run, including after a scripted tap. The Flutter counter fixture verified a 1170×2532 PNG and both legacy PPM outputs on arm64 macOS. [Flutter regression test](../tests/flutter_counter.py)
 - [x] Select between 390×844 at 3× and iPhone SE (3rd generation) 375×667 at 2× in the preview or terminal. The real Flutter counter renders and responds to a tap in both configurations on arm64 macOS. [Flutter regression test](../tests/flutter_counter.py)
 - [x] Resolve data imports such as native plugin classes from the declared framework inside the app bundle. A guest regression fixture reads a data symbol through this path.
 - [x] Resolve existing metadata for registered Swift Objective-C classes, including stable Swift classes built for older iOS deployment targets. The guest regression fixture verifies the class lookup. [Swift runtime metadata](https://github.com/swiftlang/swift/blob/main/stdlib/public/runtime/Metadata.cpp)
+- [x] Prepare the main storyboard and set the app delegate's window before the launch callback. The native plugin fixture receives a live Flutter registrar during app launch.
 
 ## Devices and application lifecycle
 
@@ -45,7 +46,7 @@ Update the matching entry alongside each feature change and link the fixture, te
 ## System services and native plugins
 
 - [ ] Resolve bundled Objective-C and Swift plugin dependencies and exercise registration, method channels, event channels, and callbacks end to end.
-- [ ] Run `path_provider` against a writable, per-app guest filesystem. The Flutter 3.32.8 fixture with `path_provider` 2.1.5 and `path_provider_foundation` 2.4.1 resolves its bundled plugin class and class metadata. It now reaches the unsupported `swift_getObjectType` call. [Fixture source](../tests/fixtures/flutter_path_provider.dart)
+- [ ] Run `path_provider` against a writable, per-app guest filesystem. The Flutter 3.32.8 fixture with `path_provider` 2.1.5 and `path_provider_foundation` 2.4.1 reaches `swift_getObjectType` with a live registrar. Swift wrapper metadata for plain Objective-C classes is the next runtime gap. [Fixture source](../tests/fixtures/flutter_path_provider.dart)
 - [ ] Run `shared_preferences` and `url_launcher`. Add stable app storage, preferences, keychain, app group containers, and URL and universal link handling.
 - [ ] Add privacy prompts and controls for grant, deny, revoke, and reset. Model app-visible permission states for camera, microphone, photos, contacts, location, calendars, and notifications.
 - [ ] Simulate Core Location with fixed coordinates, waypoints, routes, and GPX inputs. Cover motion and sensor events exposed by the reference simulator.

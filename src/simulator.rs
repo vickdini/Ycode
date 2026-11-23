@@ -80,7 +80,7 @@ const DELEGATE_INIT_RETURN: u64 = u64::MAX - 1;
 const DELEGATE_DID_FINISH_LAUNCHING_RETURN: u64 = u64::MAX - 2;
 const HOST_CONTINUATION_RETURN: u64 = u64::MAX - 3;
 const STORYBOARD_INIT_CODER_RETURN: u64 = u64::MAX - 4;
-const STORYBOARD_AWAKE_RETURN: u64 = u64::MAX - 5;
+const STORYBOARD_VIEW_INIT_RETURN: u64 = u64::MAX - 5;
 const THREAD_EXIT_RETURN: u64 = u64::MAX - 6;
 const QSORT_COMPARE_RETURN: u64 = u64::MAX - 7;
 const CF_ARRAY_CALLBACK_RETURN: u64 = u64::MAX - 8;
@@ -93,6 +93,8 @@ const FLUTTER_DISPATCH_DL_RETURN: u64 = u64::MAX - 14;
 const FLUTTER_NESTED_DL_RETURN: u64 = u64::MAX - 15;
 const FLUTTER_DISPATCH_PATH_RETURN: u64 = u64::MAX - 16;
 const FLUTTER_IMAGE_DECODE_RETURN: u64 = u64::MAX - 17;
+const STORYBOARD_AWAKE_RETURN: u64 = u64::MAX - 18;
+const DELEGATE_WINDOW_RETURN: u64 = u64::MAX - 19;
 const DL_OP_TRAP_COUNT: u64 = 54;
 const DL_OP_TRAP_BASE: u64 = u64::MAX - 512;
 const DL_PATH_TRAP_COUNT: u64 = 12;
@@ -106,7 +108,6 @@ const DEFAULT_LOCALE: &[u8] = b"en_US";
 const DEFAULT_LANGUAGE: &[u8] = b"en-US";
 const SCREEN_FPS: u64 = 60;
 const ROOT_VIEW_LIFECYCLE: &[&[u8]] = &[
-    b"awakeFromNib",
     b"loadView",
     b"viewDidLoad",
     b"viewWillAppear:",
@@ -1660,6 +1661,46 @@ fn guest_class_method<'a>(
     guest_method_in_ro(class.read_only, selector, memory)
 }
 
+fn inherited_guest_method<'a>(
+    mut class: u64,
+    selector: &[u8],
+    classes: &BTreeMap<u64, GuestClass>,
+    memory: impl Fn(u64) -> Option<&'a [u8]>,
+    parent: impl Fn(u64) -> Result<Option<u64>, String>,
+) -> Result<Option<(u64, u64)>, String> {
+    for _ in 0..256 {
+        let Some(record) = classes.get(&class) else {
+            break;
+        };
+        if let Some(method) = guest_class_method(record, selector, &memory)? {
+            return Ok(Some(method));
+        }
+        let Some(superclass) = parent(class)? else {
+            break;
+        };
+        class = superclass;
+    }
+    Ok(None)
+}
+
+fn guest_superclass<'a>(
+    class: u64,
+    memory: impl Fn(u64) -> Option<&'a [u8]>,
+    pointer_imports: &BTreeMap<u64, String>,
+    bindings: &BTreeMap<u64, PathBuf>,
+    libraries: &[Library],
+) -> Result<Option<u64>, String> {
+    let slot = class
+        .checked_add(8)
+        .ok_or("Objective-C superclass address overflow.")?;
+    if let Some(symbol) = pointer_imports.get(&slot) {
+        return bound_export(slot, symbol, bindings, libraries);
+    }
+    let bytes = memory(slot).ok_or("Unmapped Objective-C superclass field.")?;
+    let value = u64_at(bytes, 0)?;
+    Ok((value != 0).then_some(value))
+}
+
 fn guest_method_in_ro<'a>(
     read_only: u64,
     selector: &[u8],
@@ -3005,6 +3046,8 @@ fn execute_with_io(
     let mut dispatch_active = Vec::<u64>::new();
     let mut jump_buffers = BTreeMap::<(usize, u64), GuestJumpBuffer>::new();
     let mut delegate_started = false;
+    let mut app_delegate = 0;
+    let mut launch_callback = None;
     let mut slice_steps: u64 = 0;
     let (mut import_bloom, mut pointer_import_bloom) =
         PageBloom::rebuild_imports(&imports, &pointer_imports);
@@ -4362,72 +4405,30 @@ fn execute_with_io(
             continue;
         }
         if pc == DELEGATE_INIT_RETURN {
-            let delegate = registers[0];
-            if delegate == 0 {
-                return Err("The guest application delegate initializer returned nil.".into());
-            }
+            app_delegate = registers[0];
             let (class, _) = *objects
                 .live
-                .get(&delegate)
-                .ok_or("The guest application delegate is not a live guest object.")?;
+                .get(&app_delegate)
+                .ok_or("The guest application delegate did not initialize a live guest object.")?;
             let memory =
                 |address| guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data));
-            let parent_lookup = |target: u64| -> Result<Option<u64>, String> {
-                let slot = target
-                    .checked_add(8)
-                    .ok_or("Objective-C superclass address overflow.")?;
-                if let Some(symbol) = pointer_imports.get(&slot) {
-                    return bound_export(slot, symbol, &binding_libraries, &libraries);
-                }
-                let bytes = memory(slot).ok_or("Unmapped Objective-C superclass field.")?;
-                let value = u64_at(bytes, 0)?;
-                Ok((value != 0).then_some(value))
+            let parent_lookup = |class| {
+                guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
             };
-            let mut current = class;
-            let mut found = None;
-            for _ in 0..256 {
-                let Some(record) = classes.get(&current) else {
-                    break;
-                };
-                if let Some(hit) = guest_class_method(
-                    record,
-                    b"application:didFinishLaunchingWithOptions:",
-                    memory,
-                )? {
-                    found = Some(hit);
-                    break;
-                }
-                let Some(next) = parent_lookup(current)? else {
-                    break;
-                };
-                current = next;
-            }
-            let Some((selector, method)) = found else {
-                return Err(
-                    "The guest application delegate initialized, but implements no application:didFinishLaunchingWithOptions: callback."
-                        .into(),
-                );
-            };
-            let app = foundation.singleton(
-                |s| &mut s.shared_application,
-                SyntheticObjectKind::Application,
+            launch_callback = inherited_guest_method(
+                class,
+                b"application:didFinishLaunchingWithOptions:",
+                &classes,
+                memory,
+                parent_lookup,
             )?;
-            registers[0] = delegate;
-            registers[1] = selector;
-            registers[2] = app;
-            registers[3] = 0;
-            registers[30] = DELEGATE_DID_FINISH_LAUNCHING_RETURN;
-            pc = method;
-            continue;
-        }
-        if pc == DELEGATE_DID_FINISH_LAUNCHING_RETURN {
-            let launched = (registers[0] & 0xff) != 0;
-            if !launched {
+            if launch_callback.is_none() {
                 return Err(
-                    "The guest application delegate returned NO from application:didFinishLaunchingWithOptions:."
+                    "The guest application delegate implements no application:didFinishLaunchingWithOptions: callback."
                         .into(),
                 );
             }
+            // UIKit prepares the storyboard before calling the delegate's launch callback.
             let storyboard_class = executable
                 .and_then(Path::parent)
                 .zip(info_plist.as_ref())
@@ -4435,10 +4436,8 @@ fn execute_with_io(
                 .transpose()?
                 .flatten();
             let Some(vc_class_name) = storyboard_class else {
-                return Err(
-                    "The guest application delegate finished launching (returned YES). No main storyboard was found."
-                        .into(),
-                );
+                pc = DELEGATE_WINDOW_RETURN;
+                continue;
             };
             let (&vc_class, vc_record) = classes
                 .iter()
@@ -4450,19 +4449,6 @@ fn execute_with_io(
                 .ok_or_else(|| {
                     format!("Main storyboard root class {vc_class_name} is not registered.")
                 })?;
-            let memory =
-                |address| guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data));
-            let parent_lookup = |target: u64| -> Result<Option<u64>, String> {
-                let slot = target
-                    .checked_add(8)
-                    .ok_or("Objective-C superclass address overflow.")?;
-                if let Some(symbol) = pointer_imports.get(&slot) {
-                    return bound_export(slot, symbol, &binding_libraries, &libraries);
-                }
-                let bytes = memory(slot).ok_or("Unmapped Objective-C superclass field.")?;
-                let value = u64_at(bytes, 0)?;
-                Ok((value != 0).then_some(value))
-            };
             let mut ctors = Vec::new();
             let mut cur = vc_class;
             for _ in 0..256 {
@@ -4494,7 +4480,7 @@ fn execute_with_io(
                 registers[0] = vc_address;
                 registers[1] = init_sel;
                 registers[2] = 0;
-                registers[30] = STORYBOARD_AWAKE_RETURN;
+                registers[30] = STORYBOARD_VIEW_INIT_RETURN;
                 pc = init_method;
             }
             continue;
@@ -4510,16 +4496,94 @@ fn execute_with_io(
             registers[0] = vc_address;
             registers[1] = init_sel;
             registers[2] = 0;
-            registers[30] = STORYBOARD_AWAKE_RETURN;
+            registers[30] = STORYBOARD_VIEW_INIT_RETURN;
             pc = init_method;
             continue;
         }
-        if pc == STORYBOARD_AWAKE_RETURN {
+        if pc == STORYBOARD_VIEW_INIT_RETURN {
             let vc_address = registers[0];
-            if vc_address == 0 {
-                return Err("Storyboard view controller initWithCoder: returned nil.".into());
-            }
+            let &(vc_class, _) = objects
+                .live
+                .get(&vc_address)
+                .ok_or("Storyboard view controller initWithCoder: did not return a live object.")?;
             root_view_controller = Some(vc_address);
+            let memory =
+                |address| guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data));
+            let parent_lookup = |class| {
+                guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+            };
+            if let Some((selector, method)) = inherited_guest_method(
+                vc_class,
+                b"awakeFromNib",
+                &classes,
+                memory,
+                parent_lookup,
+            )? {
+                registers[0] = vc_address;
+                registers[1] = selector;
+                registers[30] = STORYBOARD_AWAKE_RETURN;
+                pc = method;
+                continue;
+            }
+            pc = STORYBOARD_AWAKE_RETURN;
+        }
+        if pc == STORYBOARD_AWAKE_RETURN {
+            let &(class, _) = objects
+                .live
+                .get(&app_delegate)
+                .ok_or("The guest application delegate was deallocated during launch.")?;
+            let memory =
+                |address| guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data));
+            let parent_lookup = |class| {
+                guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+            };
+            let setter = inherited_guest_method(
+                class,
+                b"setWindow:",
+                &classes,
+                memory,
+                parent_lookup,
+            )?;
+            let window = foundation.singleton(|s| &mut s.key_window, SyntheticObjectKind::Window)?;
+            if let Some((selector, method)) = setter {
+                registers[0] = app_delegate;
+                registers[1] = selector;
+                registers[2] = window;
+                registers[30] = DELEGATE_WINDOW_RETURN;
+                pc = method;
+                continue;
+            }
+            pc = DELEGATE_WINDOW_RETURN;
+        }
+        if pc == DELEGATE_WINDOW_RETURN {
+            let (selector, method) = launch_callback
+                .take()
+                .ok_or("Missing guest application launch callback.")?;
+            let app = foundation.singleton(
+                |s| &mut s.shared_application,
+                SyntheticObjectKind::Application,
+            )?;
+            registers[0] = app_delegate;
+            registers[1] = selector;
+            registers[2] = app;
+            registers[3] = 0;
+            registers[30] = DELEGATE_DID_FINISH_LAUNCHING_RETURN;
+            pc = method;
+            continue;
+        }
+        if pc == DELEGATE_DID_FINISH_LAUNCHING_RETURN {
+            if (registers[0] & 0xff) == 0 {
+                return Err(
+                    "The guest application delegate returned NO from application:didFinishLaunchingWithOptions:."
+                        .into(),
+                );
+            }
+            if root_view_controller.is_none() {
+                return Err(
+                    "The guest application delegate finished launching (returned YES). No main storyboard was found."
+                        .into(),
+                );
+            }
             pc = ROOT_VIEW_LIFECYCLE_RETURN;
         }
         if pc == ROOT_VIEW_LIFECYCLE_RETURN {
@@ -4530,37 +4594,23 @@ fn execute_with_io(
                 .ok_or("Storyboard view controller was deallocated during launch.")?;
             let memory =
                 |address| guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data));
-            'lifecycle: for callback in root_view_lifecycle.by_ref() {
-                let mut class = vc_class;
-                for _ in 0..256 {
-                    let Some(record) = classes.get(&class) else {
-                        break;
-                    };
-                    if let Some((selector, method)) = guest_class_method(record, callback, memory)?
-                    {
-                        registers[0] = vc_address;
-                        registers[1] = selector;
-                        registers[2] = 0; // Initial appearance is not animated by the simulator.
-                        registers[30] = ROOT_VIEW_LIFECYCLE_RETURN;
-                        pc = method;
-                        break 'lifecycle;
-                    }
-                    let slot = class
-                        .checked_add(8)
-                        .ok_or("Objective-C superclass address overflow.")?;
-                    class = if let Some(symbol) = pointer_imports.get(&slot) {
-                        let Some(parent) =
-                            bound_export(slot, symbol, &binding_libraries, &libraries)?
-                        else {
-                            break;
-                        };
-                        parent
-                    } else {
-                        u64_at(
-                            memory(slot).ok_or("Unmapped Objective-C superclass field.")?,
-                            0,
-                        )?
-                    };
+            let parent_lookup = |class| {
+                guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+            };
+            for callback in root_view_lifecycle.by_ref() {
+                if let Some((selector, method)) = inherited_guest_method(
+                    vc_class,
+                    callback,
+                    &classes,
+                    memory,
+                    parent_lookup,
+                )? {
+                    registers[0] = vc_address;
+                    registers[1] = selector;
+                    registers[2] = 0; // Initial appearance is not animated by the simulator.
+                    registers[30] = ROOT_VIEW_LIFECYCLE_RETURN;
+                    pc = method;
+                    break;
                 }
             }
             if pc == ROOT_VIEW_LIFECYCLE_RETURN {
@@ -7552,7 +7602,7 @@ fn execute_with_io(
                                         |s| &mut s.key_window,
                                         SyntheticObjectKind::Window,
                                     )?,
-                                (SyntheticObjectKind::Application, b"delegate") => 0,
+                                (SyntheticObjectKind::Application, b"delegate") => app_delegate,
                                 (
                                     SyntheticObjectKind::Application,
                                     b"setStatusBarStyle:"
