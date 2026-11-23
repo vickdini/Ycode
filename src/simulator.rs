@@ -1506,6 +1506,23 @@ impl SwiftHost for SwiftGuest<'_, '_> {
             .alloc(SyntheticObjectKind::SwiftValue { metadata, storage }, false)
     }
 
+    fn nsnull(&mut self) -> Result<u64, String> {
+        self.foundation
+            .singleton(|s| &mut s.null, SyntheticObjectKind::Null)
+    }
+
+    fn make_nsarray(&mut self, items: &[u64]) -> Result<u64, String> {
+        for &item in items {
+            self.foundation.retain(item);
+        }
+        self.foundation.alloc(
+            SyntheticObjectKind::Array {
+                items: items.to_vec(),
+            },
+            false,
+        )
+    }
+
     fn swift_value(&self, object: u64) -> Option<(u64, u64)> {
         match self.foundation.objects.get(&object)?.kind {
             SyntheticObjectKind::SwiftValue { metadata, storage } => Some((metadata, storage)),

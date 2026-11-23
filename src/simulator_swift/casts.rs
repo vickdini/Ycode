@@ -386,7 +386,7 @@ const STANDARD_TYPES: [&str; 6] = ["_$sSSN", "_$sSiN", "_$sSuN", "_$sSbN", "_$sS
 pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<Outcome, String>> {
     if matches!(
         call.name,
-        GET_TYPE | GET_TYPE_IN_STATE | DYNAMIC_CAST | BRIDGE_ANYTHING_TO_OBJC
+        GET_TYPE | GET_TYPE_IN_STATE | DYNAMIC_CAST | BRIDGE_ANYTHING_TO_OBJC | ARRAY_TO_NSARRAY
     ) {
         for symbol in STANDARD_TYPES {
             if let Some(address) = state.data_symbol(symbol) {
@@ -412,6 +412,7 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         ASSERTION_FAILURE => Err(assertion_failure(call)),
         BRIDGE_ANY_OBJECT_TO_ANY => bridge_any_object_to_any(casts, call),
         BRIDGE_ANYTHING_TO_OBJC => bridge_anything(casts, call),
+        ARRAY_TO_NSARRAY => bridge_array(casts, call),
         OPTIONAL_ACCESSOR => optional_metadata(casts, call.host, call.x[1]).map(|metadata| {
             call.x[0] = metadata;
             call.x[1] = 0;
@@ -930,6 +931,8 @@ enum Finish {
     U32Result,
     /// Caches and returns an instantiated witness table.
     WitnessTable { key: (u64, u64), table: u64 },
+    /// Returns a new NSArray of the `count` objects stored at `slots`.
+    NsArray { slots: u64, count: u64 },
 }
 
 pub struct Seq {
@@ -990,6 +993,13 @@ fn continue_seq(
         Finish::WitnessTable { key, table } => {
             casts.witness_tables.insert(key, table);
             call.x[0] = table;
+        }
+        Finish::NsArray { slots, count } => {
+            let items = (0..count)
+                .map(|index| call.host.read_u64(slots + index * 8))
+                .collect::<Result<Vec<_>, _>>()?;
+            call.x[0] = call.host.make_nsarray(&items)?;
+            call.host.free(slots)?;
         }
     }
     Ok(Outcome::Return)
@@ -2140,19 +2150,32 @@ fn bridge_any_object_to_any(
 }
 
 fn bridge_anything(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
-    let [mut value, mut metadata] = [call.x[0], call.x[1]];
-    let host = &mut *call.host;
+    let [value, metadata] = [call.x[0], call.x[1]];
+    let mut steps = Vec::new();
+    match bridge_value(casts, call.host, value, metadata, 0, &mut steps)? {
+        Some(object) => run(casts, call, steps, Finish::Value(object)),
+        None => run(casts, call, steps, Finish::Result),
+    }
+}
+
+/// Plans bridging one Swift value to an Objective-C object, as
+/// `_bridgeAnythingToObjectiveC` does. Returns the object when it is known now;
+/// otherwise the last step is a Foundation call whose result is stored at `into`
+/// (or left in x0 when `into` is 0).
+fn bridge_value(
+    casts: &mut State,
+    host: &mut dyn SwiftHost,
+    mut value: u64,
+    mut metadata: u64,
+    into: u64,
+    steps: &mut Vec<Step>,
+) -> Result<Option<u64>, String> {
     for _ in 0..64 {
         let value_kind = kind(host, metadata)?;
         if value_kind.is_class() {
             let object = host.read_u64(value)?;
-            let retain = casts.stub(UNKNOWN_RETAIN)?;
-            return run(
-                casts,
-                call,
-                vec![Step::call(retain, vec![object])],
-                Finish::Value(object),
-            );
+            steps.push(Step::call(casts.stub(UNKNOWN_RETAIN)?, vec![object]));
+            return Ok(Some(object));
         }
         match value_kind {
             Kind::Existential => {
@@ -2163,10 +2186,8 @@ fn bridge_anything(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcom
             Kind::Optional => {
                 let payload = host.read_u64(metadata + 16)?;
                 if optional_is_nil(host, value, payload)? {
-                    return Err(format!(
-                        "Bridging nil of type '{}' to NSNull is unsupported.",
-                        describe(casts, host, metadata)
-                    ));
+                    // nil crosses into Objective-C as NSNull.
+                    return host.nsnull().map(Some);
                 }
                 metadata = payload;
                 continue;
@@ -2193,17 +2214,39 @@ fn bridge_anything(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcom
             let storage = host.alloc(size)?;
             let object = host.make_swift_value(metadata, storage)?;
             let copy = witnesses.function(host, VWT_INIT_COPY)?;
-            return run(
-                casts,
-                call,
-                vec![Step::call(copy, vec![storage, value, metadata])],
-                Finish::Value(object),
-            );
+            steps.push(Step::call(copy, vec![storage, value, metadata]));
+            return Ok(Some(object));
         };
-        let target = casts.stub(function)?;
-        return run(casts, call, vec![Step::call(target, args)], Finish::Result);
+        steps.push(Step::Call {
+            target: casts.stub(function)?,
+            args,
+            into,
+            store: usize::from(into != 0),
+        });
+        return Ok(None);
     }
     Err("Swift value nests too many existentials to bridge.".into())
+}
+
+/// `Array._bridgeToObjectiveC()`: bridges each element, then builds an NSArray.
+fn bridge_array(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [buffer, element] = [call.x[0], call.x[1]];
+    let host = &mut *call.host;
+    let count = host.read_u64(buffer + 16)?;
+    if count > 1 << 20 {
+        return Err("Swift array is too large to bridge.".into());
+    }
+    let stride = host.read_u64(Witnesses::of(host, element)?.table + 72)?;
+    let slots = host.alloc((count as usize * 8).max(8))?;
+    let mut steps = Vec::new();
+    for index in 0..count {
+        let value = buffer + 32 + index * stride;
+        let slot = slots + index * 8;
+        if let Some(object) = bridge_value(casts, host, value, element, slot, &mut steps)? {
+            host.write_u64(slot, object)?;
+        }
+    }
+    run(casts, call, steps, Finish::NsArray { slots, count })
 }
 
 // Value witnesses for Any (a 32-byte opaque existential).

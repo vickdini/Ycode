@@ -99,6 +99,17 @@ pub trait SwiftHost {
         None
     }
 
+    /// The shared `NSNull` instance.
+    fn nsnull(&mut self) -> Result<u64, String> {
+        Err("Swift cannot create NSNull here.".into())
+    }
+
+    /// A new `NSArray` holding `items`, which it retains, returned +1.
+    fn make_nsarray(&mut self, items: &[u64]) -> Result<u64, String> {
+        let _ = items;
+        Err("Swift cannot create NSArray objects here.".into())
+    }
+
     /// The value of an `NSNumber` as `-integerValue` reports it.
     fn nsnumber_int(&self, object: u64) -> Result<i64, String> {
         Err(format!("Swift cannot read NSNumber {object:#x} here."))
@@ -449,6 +460,7 @@ pub mod test_support {
         Array(Vec<u64>),
         Data(Vec<u8>),
         SwiftValue { metadata: u64, storage: u64 },
+        Null,
     }
 
     impl TestHost {
@@ -534,6 +546,14 @@ pub mod test_support {
 
         fn make_swift_value(&mut self, metadata: u64, storage: u64) -> Result<u64, String> {
             Ok(self.object(FakeObject::SwiftValue { metadata, storage }))
+        }
+
+        fn nsnull(&mut self) -> Result<u64, String> {
+            Ok(self.object(FakeObject::Null))
+        }
+
+        fn make_nsarray(&mut self, items: &[u64]) -> Result<u64, String> {
+            Ok(self.object(FakeObject::Array(items.to_vec())))
         }
 
         fn swift_value(&self, object: u64) -> Option<(u64, u64)> {
