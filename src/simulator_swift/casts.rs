@@ -11,11 +11,12 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use super::{Outcome, SwiftCall, SwiftData, SwiftHost, SwiftState, abi};
+use super::{NumberValue, Outcome, SwiftCall, SwiftData, SwiftHost, SwiftState, abi};
 
 // MetadataKind values. Kinds above `LAST_ENUMERATED_KIND` are class isa pointers.
 const KIND_STRUCT: u64 = 0x200;
 const KIND_ENUM: u64 = 0x201;
+const KIND_TUPLE: u64 = 0x301;
 const KIND_OPTIONAL: u64 = 0x202;
 const KIND_FOREIGN_CLASS: u64 = 0x203;
 const KIND_EXISTENTIAL: u64 = 0x303;
@@ -27,7 +28,9 @@ const LAST_ENUMERATED_KIND: u64 = 0x7ff;
 // Value witness table layout.
 const VWT_DESTROY: u64 = 8;
 const VWT_INIT_COPY: u64 = 16;
+const VWT_ASSIGN_COPY: u64 = 24;
 const VWT_INIT_TAKE: u64 = 32;
+const VWT_ASSIGN_TAKE: u64 = 40;
 const VWT_GET_TAG: u64 = 48;
 const VWT_STORE_TAG: u64 = 56;
 const VWT_SIZE: u64 = 64;
@@ -138,6 +141,12 @@ const ASSERTION_FAILURE: &str =
 const BRIDGE_ANY_OBJECT_TO_ANY: &str = "_$ss018_bridgeAnyObjectToB0yypyXlSgF";
 const BRIDGE_ANYTHING_TO_OBJC: &str = "_$ss27_bridgeAnythingToObjectiveCyyXlxlF";
 const OPTIONAL_ACCESSOR: &str = "_$sSqMa";
+const WILL_THROW: &str = "_swift_willThrow";
+const UNEXPECTED_ERROR: &str = "_swift_unexpectedError";
+const NEVER_METADATA: &str = "_$ss5NeverON";
+const NEVER_ERROR_TABLE: &str = "_$ss5NeverOs5ErrorsWP";
+const NEVER_ERROR_CONFORMANCE: &str = "_$ss5NeverOs5ErrorsMc";
+const NEVER_WITNESS: &str = "__ycode_swift_never_witness";
 
 // Functions owned by other groups or the simulator, called through stubs.
 const SWIFT_RETAIN: &str = "_swift_retain";
@@ -154,6 +163,14 @@ const ARRAY_FROM_NSARRAY: &str =
 const STRING_TO_NSSTRING: &str = "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF";
 const INT_TO_NSNUMBER: &str = "_$sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF";
 const ARRAY_TO_NSARRAY: &str = "_$sSa10FoundationE19_bridgeToObjectiveCSo7NSArrayCyF";
+const BOOL_TO_NSNUMBER: &str = "_$sSb10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF";
+const DOUBLE_TO_NSNUMBER: &str = "_$sSd10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF";
+const DICTIONARY_ACCESSOR: &str = "_$sSDMa";
+const SET_ACCESSOR: &str = "_$sShMa";
+const DICTIONARY_FROM_NSDICTIONARY: &str =
+    "_$sSD10FoundationE36_unconditionallyBridgeFromObjectiveCySDyxq_GSo12NSDictionaryCSgFZ";
+/// Builds an NSDictionary from bridged keys and values: x0 keys, x1 values, x2 count.
+pub const MAKE_NSDICTIONARY: &str = "$ycode_foundation_make_nsdictionary";
 
 // Value witnesses of the existential and Optional metadata this group creates.
 const ANY_WITNESSES: [&str; 8] = [
@@ -175,6 +192,16 @@ const OBJECT_WITNESSES: [&str; 8] = [
     "__ycode_swift_object_assignWithTake",
     "__ycode_swift_object_getEnumTagSinglePayload",
     "__ycode_swift_object_storeEnumTagSinglePayload",
+];
+const TUPLE_WITNESSES: [&str; 8] = [
+    "__ycode_swift_tuple_initializeBufferWithCopyOfBuffer",
+    "__ycode_swift_tuple_destroy",
+    "__ycode_swift_tuple_initializeWithCopy",
+    "__ycode_swift_tuple_assignWithCopy",
+    "__ycode_swift_tuple_initializeWithTake",
+    "__ycode_swift_tuple_assignWithTake",
+    "__ycode_swift_tuple_getEnumTagSinglePayload",
+    "__ycode_swift_tuple_storeEnumTagSinglePayload",
 ];
 const OPTIONAL_WITNESSES: [&str; 11] = [
     "__ycode_swift_optional_initializeBufferWithCopyOfBuffer",
@@ -199,6 +226,8 @@ pub struct State {
     types: BTreeMap<u64, u64>,
     /// Payload metadata → `Optional<Payload>` metadata.
     optionals: BTreeMap<u64, u64>,
+    /// (element metadata, labels) → tuple metadata.
+    tuples: BTreeMap<(Vec<u64>, Option<Vec<u8>>), u64>,
     /// Array metadata produced by `_$sSaMa` for mangled names → element metadata.
     arrays: BTreeMap<u64, u64>,
     /// (conformance descriptor, type) → instantiated witness table.
@@ -280,8 +309,18 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         STRING_TO_NSSTRING,
         INT_TO_NSNUMBER,
         ARRAY_TO_NSARRAY,
+        BOOL_TO_NSNUMBER,
+        DOUBLE_TO_NSNUMBER,
+        DICTIONARY_ACCESSOR,
+        SET_ACCESSOR,
+        DICTIONARY_FROM_NSDICTIONARY,
+        MAKE_NSDICTIONARY,
+        WILL_THROW,
+        UNEXPECTED_ERROR,
+        NEVER_WITNESS,
     ]
     .into_iter()
+    .chain(TUPLE_WITNESSES)
     .chain(ANY_WITNESSES)
     .chain(OBJECT_WITNESSES)
     .chain(OPTIONAL_WITNESSES)
@@ -355,6 +394,8 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     alias(data, "_$ss5ErrorTL", error + PROTOCOL_HEADER - 8);
 
     casts.swift_error_class = data.anonymous(16);
+
+    install_never(casts, data, module, error);
 }
 
 /// Names a data symbol inside another symbol, such as a protocol requirement.
@@ -427,6 +468,9 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             call.x[0] = 0;
             Ok(Outcome::Return)
         }
+        WILL_THROW | NEVER_WITNESS => Ok(Outcome::Return),
+        UNEXPECTED_ERROR => Err(unexpected_error(casts, call)),
+        name if TUPLE_WITNESSES.contains(&name) => tuple_witness(casts, call),
         name if ANY_WITNESSES.contains(&name) => any_witness(casts, call),
         name if OBJECT_WITNESSES.contains(&name) => object_witness(casts, call),
         name if OPTIONAL_WITNESSES.contains(&name) => optional_witness(casts, call),
@@ -892,7 +936,7 @@ fn describe(casts: &State, host: &dyn SwiftHost, metadata: u64) -> String {
 
 // Sequences of guest calls.
 
-enum Step {
+pub(super) enum Step {
     /// Calls a guest function, then stores `store` result registers at `into`.
     Call {
         target: u64,
@@ -912,7 +956,7 @@ enum Step {
 }
 
 impl Step {
-    fn call(target: u64, args: Vec<u64>) -> Self {
+    pub(super) fn call(target: u64, args: Vec<u64>) -> Self {
         Step::Call {
             target,
             args,
@@ -922,7 +966,7 @@ impl Step {
     }
 }
 
-enum Finish {
+pub(super) enum Finish {
     /// Returns `x0 = value`.
     Value(u64),
     /// Leaves the last call's result registers in place.
@@ -941,7 +985,7 @@ pub struct Seq {
     pending: (u64, usize),
 }
 
-fn run(
+pub(super) fn run(
     casts: &mut State,
     call: &mut SwiftCall<'_>,
     steps: Vec<Step>,
@@ -1035,14 +1079,31 @@ enum Node {
         arguments: Vec<Node>,
     },
     Optional(Box<Node>),
+    /// A tuple with optional element labels.
+    Tuple {
+        elements: Vec<Node>,
+        labels: Option<Vec<u8>>,
+    },
     /// The start of a bound generic argument list (`y`).
     Arguments,
+    /// The `_` after the first element of a list: a tuple's elements, or the end of
+    /// one nesting level's generic arguments.
+    List,
+    /// A tuple element label, before the element's type.
+    Label(Vec<u8>),
 }
 
 enum Op {
     Push(u64),
-    Access { accessor: u64, arguments: usize },
+    Access {
+        accessor: u64,
+        arguments: usize,
+    },
     Optional,
+    Tuple {
+        count: usize,
+        labels: Option<Vec<u8>>,
+    },
 }
 
 pub struct TypeJob {
@@ -1115,8 +1176,18 @@ fn compile(node: Node, ops: &mut Vec<Op>) -> Result<(), String> {
                 arguments: params,
             });
         }
+        Node::Tuple { elements, labels } => {
+            let count = elements.len();
+            for element in elements {
+                compile(element, ops)?;
+            }
+            ops.push(Op::Tuple { count, labels });
+        }
         Node::Arguments => {
             return Err("Unterminated generic arguments in Swift mangled name.".into());
+        }
+        Node::List | Node::Label(_) => {
+            return Err("Unterminated list in Swift mangled name.".into());
         }
     }
     Ok(())
@@ -1135,6 +1206,17 @@ fn run_type_job(
                 let payload = job.stack.pop().ok_or("Swift type stack underflow.")?;
                 job.stack
                     .push(optional_metadata(casts, call.host, payload)?);
+            }
+            Op::Tuple { count, ref labels } => {
+                let start = job
+                    .stack
+                    .len()
+                    .checked_sub(count)
+                    .ok_or("Swift type stack underflow.")?;
+                let elements: Vec<u64> = job.stack.drain(start..).collect();
+                let labels = labels.clone();
+                let tuple = tuple_metadata(casts, call.host, &elements, labels.as_deref())?;
+                job.stack.push(tuple);
             }
             Op::Access {
                 accessor,
@@ -1331,6 +1413,17 @@ fn parse_type(
                     params: 1,
                     arguments: Vec::new(),
                 },
+                // Dictionary's accessor takes Key and Value and finds Key: Hashable.
+                b'D' => Node::Nominal {
+                    accessor: casts.stub(DICTIONARY_ACCESSOR)?,
+                    params: 2,
+                    arguments: Vec::new(),
+                },
+                b'h' => Node::Nominal {
+                    accessor: casts.stub(SET_ACCESSOR)?,
+                    params: 1,
+                    arguments: Vec::new(),
+                },
                 b'g' => {
                     let payload = stack
                         .pop()
@@ -1370,13 +1463,33 @@ fn parse_type(
                 parser.position += 2;
                 Node::Metadata(casts.any_object)
             }
+            b'y' if parser.peek() == Some(b't') => {
+                parser.position += 1;
+                Node::Tuple {
+                    elements: Vec::new(),
+                    labels: None,
+                }
+            }
             b'y' => Node::Arguments,
+            b'_' => Node::List,
+            b'0'..=b'9' => {
+                parser.position -= 1;
+                Node::Label(parser.identifier()?)
+            }
+            b't' => tuple(&parser, &mut stack)?,
             b'G' => {
                 let marker = stack
                     .iter()
                     .rposition(|node| matches!(node, Node::Arguments))
                     .ok_or_else(|| parser.error("closes generic arguments it never opened"))?;
-                let bound: Vec<Node> = stack.drain(marker + 1..).collect();
+                // `_` separates the argument lists of nested generic contexts.
+                let bound: Vec<Node> = stack
+                    .drain(marker + 1..)
+                    .filter(|node| !matches!(node, Node::List))
+                    .collect();
+                if bound.iter().any(|node| matches!(node, Node::Label(_))) {
+                    return Err(parser.error("labels a generic argument"));
+                }
                 stack.pop();
                 match stack.pop() {
                     Some(Node::Nominal {
@@ -1420,9 +1533,64 @@ fn parse_type(
         stack.push(node);
     }
     match (stack.pop(), stack.is_empty()) {
-        (Some(node), true) if !matches!(node, Node::Arguments) => Ok(node),
+        (Some(node), true) if !matches!(node, Node::Arguments | Node::List | Node::Label(_)) => {
+            Ok(node)
+        }
         _ => Err(parser.error("does not describe exactly one type")),
     }
+}
+
+/// Closes a tuple at `t`: the element before the innermost `_` (since the last open
+/// generic argument list) and every element after it, each optionally labeled.
+fn tuple(parser: &Parser, stack: &mut Vec<Node>) -> Result<Node, String> {
+    let start = stack
+        .iter()
+        .rposition(|node| matches!(node, Node::Arguments))
+        .map_or(0, |marker| marker + 1);
+    let list = stack[start..]
+        .iter()
+        .rposition(|node| matches!(node, Node::List))
+        .map(|offset| start + offset)
+        .ok_or_else(|| parser.error("closes a tuple without an element list"))?;
+    // The first element, and its label if it has one.
+    let mut first = list
+        .checked_sub(1)
+        .filter(|&index| index >= start)
+        .ok_or_else(|| parser.error("has a tuple without a first element"))?;
+    if first > start && matches!(stack[first - 1], Node::Label(_)) {
+        first -= 1;
+    }
+    let items: Vec<Node> = stack
+        .drain(first..)
+        .filter(|node| !matches!(node, Node::List))
+        .collect();
+    let mut elements = Vec::new();
+    let mut labels = Vec::new();
+    let mut labeled = false;
+    let mut pending = None;
+    for item in items {
+        match item {
+            Node::Label(label) if pending.is_none() => pending = Some(label),
+            Node::Label(_) | Node::Arguments | Node::List => {
+                return Err(parser.error("has a malformed tuple element"));
+            }
+            node => {
+                if let Some(label) = pending.take() {
+                    labeled = true;
+                    labels.extend_from_slice(&label);
+                }
+                labels.push(b' ');
+                elements.push(node);
+            }
+        }
+    }
+    if pending.is_some() {
+        return Err(parser.error("has a tuple label without a type"));
+    }
+    Ok(Node::Tuple {
+        elements,
+        labels: labeled.then_some(labels),
+    })
 }
 
 fn standard(casts: &State, parser: &Parser, symbol: &'static str) -> Result<Node, String> {
@@ -1899,19 +2067,52 @@ fn bridged_class_names(
 ) -> Result<Option<&'static [&'static [u8]]>, String> {
     Ok(if Some(metadata) == casts.standard_type("_$sSSN") {
         Some(&[b"NSString", b"NSObject"])
-    } else if Some(metadata) == casts.standard_type("_$sSiN") {
+    } else if is_number(casts, metadata) {
         Some(&[b"NSNumber", b"NSValue", b"NSObject"])
     } else if is_array(casts, host, metadata)? {
         Some(&[b"NSArray", b"NSObject"])
+    } else if is_swift_type(host, metadata, "Dictionary")? {
+        Some(&[b"NSDictionary", b"NSObject"])
     } else {
         None
     })
 }
 
 fn bridgeable_value(casts: &State, host: &dyn SwiftHost, metadata: u64) -> Result<bool, String> {
-    Ok(Some(metadata) == casts.standard_type("_$sSSN")
-        || Some(metadata) == casts.standard_type("_$sSiN")
-        || is_array(casts, host, metadata)?)
+    Ok(bridged_class_names(casts, host, metadata)?.is_some())
+}
+
+/// Int, Bool, and Double, which bridge to NSNumber.
+fn is_number(casts: &State, metadata: u64) -> bool {
+    ["_$sSiN", "_$sSbN", "_$sSdN"]
+        .into_iter()
+        .any(|symbol| casts.standard_type(symbol) == Some(metadata))
+}
+
+/// Converts an NSNumber's value to Bool or Double when it is exactly representable, as
+/// `Bool(exactly:)` and `Double(exactly:)` do for conditional casts.
+fn exact_number(value: NumberValue, to_bool: bool) -> Option<Vec<u8>> {
+    let double = match value {
+        NumberValue::Bool(value) => f64::from(u8::from(value)),
+        NumberValue::Int(value) => {
+            let double = value as f64;
+            // The round trip fails for integers a Double cannot hold exactly.
+            if double as i64 != value || double == 9_223_372_036_854_775_808.0 {
+                return None;
+            }
+            double
+        }
+        NumberValue::Double(value) => value,
+    };
+    if to_bool {
+        match double {
+            0.0 => Some(vec![0]),
+            1.0 => Some(vec![1]),
+            _ => None,
+        }
+    } else {
+        Some(double.to_le_bytes().to_vec())
+    }
 }
 
 fn is_array(casts: &State, host: &dyn SwiftHost, metadata: u64) -> Result<bool, String> {
@@ -1935,6 +2136,19 @@ fn bridge_from_object(
         return Ok(false);
     }
     let class = host.object_class(object)?;
+    let to_bool = Some(target) == casts.standard_type("_$sSbN");
+    if (to_bool || Some(target) == casts.standard_type("_$sSdN"))
+        && inherits_named(host, class, b"NSNumber")?
+    {
+        let Some(bytes) = exact_number(host.nsnumber_value(object)?, to_bool) else {
+            return Ok(false);
+        };
+        host.write(dest, &bytes)?;
+        if take {
+            steps.push(Step::call(casts.stub(UNKNOWN_RELEASE)?, vec![object]));
+        }
+        return Ok(true);
+    }
     let (class_name, function, args, words) = if Some(target) == casts.standard_type("_$sSSN") {
         ("NSString", STRING_FROM_NSSTRING, vec![object], 2)
     } else if Some(target) == casts.standard_type("_$sSiN") {
@@ -1942,8 +2156,17 @@ fn bridge_from_object(
     } else if is_array(casts, host, target)? {
         let element = host.read_u64(target + 16)?;
         ("NSArray", ARRAY_FROM_NSARRAY, vec![object, element], 1)
+    } else if is_swift_type(host, target, "Dictionary")? {
+        let key = host.read_u64(target + 16)?;
+        let value = host.read_u64(target + 24)?;
+        (
+            "NSDictionary",
+            DICTIONARY_FROM_NSDICTIONARY,
+            vec![object, key, value, 0],
+            1,
+        )
     } else {
-        for symbol in ["_$sSbN", "_$sSdN", "_$sSfN", "_$sSuN"] {
+        for symbol in ["_$sSfN", "_$sSuN"] {
             if Some(target) == casts.standard_type(symbol)
                 && inherits_named(host, class, b"NSNumber")?
             {
@@ -2201,6 +2424,14 @@ fn bridge_value(
             )
         } else if Some(metadata) == casts.standard_type("_$sSiN") {
             (INT_TO_NSNUMBER, vec![host.read_u64(value)?])
+        } else if Some(metadata) == casts.standard_type("_$sSbN") {
+            let flag = read_u8(host, value)? & 1 != 0;
+            return host.make_nsnumber(NumberValue::Bool(flag)).map(Some);
+        } else if Some(metadata) == casts.standard_type("_$sSdN") {
+            let number = f64::from_bits(host.read_u64(value)?);
+            return host.make_nsnumber(NumberValue::Double(number)).map(Some);
+        } else if is_swift_type(host, metadata, "Dictionary")? {
+            return bridge_dictionary(casts, host, value, metadata, into, steps);
         } else if is_array(casts, host, metadata)? {
             (
                 ARRAY_TO_NSARRAY,
@@ -2226,6 +2457,39 @@ fn bridge_value(
         return Ok(None);
     }
     Err("Swift value nests too many existentials to bridge.".into())
+}
+
+/// Plans bridging a `Dictionary` to an NSDictionary: each key and value is bridged into
+/// a slot, then the Foundation group builds the dictionary from the slots.
+fn bridge_dictionary(
+    casts: &mut State,
+    host: &mut dyn SwiftHost,
+    value: u64,
+    metadata: u64,
+    into: u64,
+    steps: &mut Vec<Step>,
+) -> Result<Option<u64>, String> {
+    let key_type = host.read_u64(metadata + 16)?;
+    let value_type = host.read_u64(metadata + 24)?;
+    let entries = super::hashed::entries(host, host.read_u64(value)?, key_type, value_type)?;
+    let count = entries.len() as u64;
+    let keys = host.alloc((8 * entries.len()).max(8))?;
+    let values = host.alloc((8 * entries.len()).max(8))?;
+    for (index, (key, item)) in entries.into_iter().enumerate() {
+        for (slots, address, element) in [(keys, key, key_type), (values, item, value_type)] {
+            let slot = slots + 8 * index as u64;
+            if let Some(object) = bridge_value(casts, host, address, element, slot, steps)? {
+                host.write_u64(slot, object)?;
+            }
+        }
+    }
+    steps.push(Step::Call {
+        target: casts.stub(MAKE_NSDICTIONARY)?,
+        args: vec![keys, values, count],
+        into,
+        store: usize::from(into != 0),
+    });
+    Ok(None)
 }
 
 /// `Array._bridgeToObjectiveC()`: bridges each element, then builds an NSArray.
@@ -2646,6 +2910,240 @@ fn optional_continue(
             )
         }
     }
+}
+
+// Tuples.
+
+/// Tuple metadata (TargetTupleTypeMetadata): kind, element count, labels, then each
+/// element's metadata and offset. Created once per element list and labels.
+pub fn tuple_metadata(
+    casts: &mut State,
+    host: &mut dyn SwiftHost,
+    elements: &[u64],
+    labels: Option<&[u8]>,
+) -> Result<u64, String> {
+    let key = (elements.to_vec(), labels.map(<[u8]>::to_vec));
+    if let Some(&metadata) = casts.tuples.get(&key) {
+        return Ok(metadata);
+    }
+    if elements.len() > 64 {
+        return Err("Swift tuples with more than 64 elements are unsupported.".into());
+    }
+    let mut offset = 0;
+    let mut align_mask = 0;
+    let mut flags = 0;
+    let mut extra_inhabitants = 0;
+    let mut offsets = Vec::with_capacity(elements.len());
+    for &element in elements {
+        let witnesses = Witnesses::of(host, element)?;
+        let mask = witnesses.align_mask();
+        offset = (offset + mask) & !mask;
+        offsets.push(offset);
+        offset += witnesses.size;
+        align_mask = align_mask.max(mask);
+        flags |= witnesses.flags & (VW_NON_POD | VW_NON_BITWISE_TAKABLE);
+        // The element with the most extra inhabitants provides the tuple's.
+        extra_inhabitants = extra_inhabitants.max(witnesses.extra_inhabitants);
+    }
+    let size = offset;
+    let stride = ((size + align_mask) & !align_mask).max(1);
+    flags |= align_mask as u32;
+    if size > BUFFER_BYTES || align_mask > 7 || flags & VW_NON_BITWISE_TAKABLE != 0 {
+        flags |= VW_NON_INLINE;
+    }
+    let table = host.alloc(VWT_BYTES)?;
+    for (index, name) in TUPLE_WITNESSES.iter().enumerate() {
+        host.write_u64(table + 8 * index as u64, casts.stub(name)?)?;
+    }
+    host.write_u64(table + VWT_SIZE, size)?;
+    host.write_u64(table + VWT_STRIDE, stride)?;
+    host.write(table + VWT_FLAGS, &flags.to_le_bytes())?;
+    host.write(
+        table + VWT_EXTRA_INHABITANTS,
+        &extra_inhabitants.to_le_bytes(),
+    )?;
+    let label_text = match labels {
+        Some(labels) => {
+            let address = host.alloc(labels.len() + 1)?;
+            host.write(address, labels)?;
+            address
+        }
+        None => 0,
+    };
+    let block = host.alloc(32 + 16 * elements.len())?;
+    let metadata = block + 8;
+    host.write_u64(block, table)?;
+    host.write_u64(metadata, KIND_TUPLE)?;
+    host.write_u64(metadata + 8, elements.len() as u64)?;
+    host.write_u64(metadata + 16, label_text)?;
+    for (index, (&element, &offset)) in elements.iter().zip(&offsets).enumerate() {
+        let entry = metadata + 24 + 16 * index as u64;
+        host.write_u64(entry, element)?;
+        host.write_u64(entry + 8, offset)?;
+    }
+    casts.tuples.insert(key, metadata);
+    Ok(metadata)
+}
+
+/// The (metadata, offset) of each element of tuple metadata.
+fn tuple_elements(host: &dyn SwiftHost, metadata: u64) -> Result<Vec<(u64, u64)>, String> {
+    let count = host.read_u64(metadata + 8)?;
+    if count > 64 {
+        return Err(format!("Swift tuple metadata at {metadata:#x} is corrupt."));
+    }
+    (0..count)
+        .map(|index| {
+            let entry = metadata + 24 + 16 * index;
+            Ok((host.read_u64(entry)?, host.read_u64(entry + 8)?))
+        })
+        .collect()
+}
+
+/// Value witnesses of tuples: each element's witness at its offset. Enum tags use the
+/// element with the most extra inhabitants, or a tag byte after the tuple.
+fn tuple_witness(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let name = call.name;
+    let x = *call.x;
+    let host = &mut *call.host;
+    let index = TUPLE_WITNESSES
+        .iter()
+        .position(|witness| *witness == name)
+        .ok_or("Unknown tuple value witness.")?;
+    // The tuple's own metadata is the last argument.
+    let metadata = match index {
+        1 => x[1],
+        7 => x[3],
+        _ => x[2],
+    };
+    let elements = tuple_elements(host, metadata)?;
+    let witnesses = Witnesses::of(host, metadata)?;
+    match index {
+        0 if !witnesses.inline() => {
+            Err("Copying a tuple that does not fit an existential buffer is unsupported.".into())
+        }
+        // initializeBufferWithCopyOfBuffer, destroy, and the copy and take witnesses.
+        0..=5 => {
+            let (dest, src) = (x[0], x[1]);
+            let offset = match index {
+                0 | 2 => VWT_INIT_COPY,
+                1 => VWT_DESTROY,
+                3 => VWT_ASSIGN_COPY,
+                4 => VWT_INIT_TAKE,
+                _ => VWT_ASSIGN_TAKE,
+            };
+            let mut steps = Vec::new();
+            for (element, at) in elements {
+                let function = Witnesses::of(host, element)?.function(host, offset)?;
+                let args = if index == 1 {
+                    vec![dest + at, element]
+                } else {
+                    vec![dest + at, src + at, element]
+                };
+                steps.push(Step::call(function, args));
+            }
+            run(casts, call, steps, Finish::Value(dest))
+        }
+        // getEnumTagSinglePayload(value, emptyCases) and
+        // storeEnumTagSinglePayload(value, whichCase, emptyCases).
+        _ => {
+            let empty_cases = if index == 6 { x[1] } else { x[2] } & 0xffff_ffff;
+            let mut provider = None;
+            for &(element, at) in &elements {
+                let element_witnesses = Witnesses::of(host, element)?;
+                // The first element with the most extra inhabitants wins.
+                if element_witnesses.extra_inhabitants
+                    > provider.map_or(0, |(w, _, _): (Witnesses, u64, u64)| w.extra_inhabitants)
+                {
+                    provider = Some((element_witnesses, element, at));
+                }
+            }
+            let Some((element, element_metadata, at)) = provider
+                .filter(|(element, ..)| empty_cases <= u64::from(element.extra_inhabitants))
+            else {
+                // One tag byte after the payload: 0 for the payload, then the case.
+                if empty_cases > 255 {
+                    return Err(
+                        "Tuples with more than 255 empty enum cases are unsupported.".into(),
+                    );
+                }
+                if index == 6 {
+                    call.x[0] = u64::from(read_u8(host, x[0] + witnesses.size)?);
+                } else {
+                    host.write(x[0] + witnesses.size, &[x[1] as u8])?;
+                }
+                return Ok(Outcome::Return);
+            };
+            let (offset, args) = if index == 6 {
+                (VWT_GET_TAG, vec![x[0] + at, x[1], element_metadata])
+            } else {
+                (VWT_STORE_TAG, vec![x[0] + at, x[1], x[2], element_metadata])
+            };
+            let function = element.function(host, offset)?;
+            let finish = if index == 6 {
+                Finish::U32Result
+            } else {
+                Finish::Value(0)
+            };
+            run(casts, call, vec![Step::call(function, args)], finish)
+        }
+    }
+}
+
+// Never.
+
+/// `Never`: an enum without cases, so no value ever exists. Generic code still needs
+/// its metadata and its `Error` conformance, for example as the error type of a
+/// closure that cannot throw.
+fn install_never(casts: &State, data: &mut SwiftData, module: u64, error: u64) {
+    let descriptor = data.anonymous(28);
+    data.set_u32(descriptor, CONTEXT_ENUM | CONTEXT_UNIQUE);
+    data.set_relative(descriptor + 4, module);
+    let name = data.c_string(b"Never");
+    data.set_relative(descriptor + 8, name);
+
+    let table = data.anonymous(VWT_BYTES);
+    for index in 0..8 {
+        data.set_u64(table + 8 * index, casts.stubs[NEVER_WITNESS]);
+    }
+    data.set_u64(table + VWT_STRIDE, 1);
+    // Full metadata: the value witness table pointer precedes the address point.
+    let full = data.anonymous(24);
+    data.set_u64(full, table);
+    data.set_u64(full + 8, KIND_ENUM);
+    data.set_u64(full + 16, descriptor);
+    alias(data, NEVER_METADATA, full + 8);
+
+    // Error conformance: the protocol's default implementations witness every
+    // requirement.
+    let conformance = data.symbol(NEVER_ERROR_CONFORMANCE, 16);
+    let witnesses = data.symbol(NEVER_ERROR_TABLE, 8 * (1 + ERROR_REQUIREMENTS.len()));
+    data.set_relative(conformance, error);
+    data.set_relative(conformance + 4, descriptor);
+    data.set_relative(conformance + 8, witnesses);
+    data.set_u64(witnesses, conformance);
+    for (index, (_, _, default)) in ERROR_REQUIREMENTS.into_iter().enumerate() {
+        data.set_u64(witnesses + 8 * (index as u64 + 1), casts.stubs[default]);
+    }
+}
+
+/// `swift_unexpectedError(error, file, fileLength, fileIsASCII, line)`: a `try!`
+/// that received an error.
+fn unexpected_error(casts: &State, call: &SwiftCall<'_>) -> String {
+    let host = &*call.host;
+    let error = call.x[0];
+    // The fourth argument says whether the file name is ASCII; it is UTF-8 either way.
+    let file = static_string(host, call.x[1], call.x[2], 0).unwrap_or_default();
+    let line = call.x[4];
+    let described = (|| -> Result<String, String> {
+        if error == 0 || host.object_class(error)? != casts.swift_error_class {
+            return Ok("an Objective-C error".into());
+        }
+        type_name(casts, host, host.read_u64(error + SWIFT_ERROR_TYPE)?, true)
+    })()
+    .unwrap_or_else(|_| "an error".into());
+    format!(
+        "Fatal error: 'try!' expression unexpectedly raised {described}: file {file}, line {line}"
+    )
 }
 
 #[cfg(test)]
@@ -3641,5 +4139,324 @@ mod tests {
             .run(OPTIONAL_ACCESSOR, regs(&[0, wrapper]), &mut ignore)
             .unwrap();
         assert_eq!(x[0], optional);
+    }
+
+    /// Resolves a mangled type name through `swift_getTypeByMangledNameInContext`.
+    fn resolve(guest: &mut Guest, name: &[u8]) -> u64 {
+        let address = guest.alloc(name);
+        guest
+            .run(
+                GET_TYPE,
+                regs(&[address, name.len() as u64, 0, 0]),
+                &mut ignore,
+            )
+            .unwrap()[0]
+    }
+
+    #[test]
+    fn tuple_names_resolve_to_tuple_metadata() {
+        let mut guest = guest();
+        guest.faked.clear();
+        let string = guest.data("_$sSSN");
+        let any = guest.data(ANY_SYMBOL) + 8;
+        let tuple = resolve(&mut guest, b"SS_ypt");
+        assert_eq!(guest.read_words(tuple, 3), [KIND_TUPLE, 2, 0]);
+        assert_eq!(guest.read_words(tuple + 24, 4), [string, 0, any, 16]);
+        let vwt = guest.host.read_u64(tuple - 8).unwrap();
+        assert_eq!(guest.read_words(vwt + VWT_SIZE, 2), [48, 48]);
+        let flags = read_u32(&guest.host, vwt + VWT_FLAGS).unwrap();
+        assert_eq!(flags, 7 | VW_NON_POD | VW_NON_INLINE);
+        assert_eq!(
+            read_u32(&guest.host, vwt + VWT_EXTRA_INHABITANTS).unwrap(),
+            POINTER_EXTRA_INHABITANTS
+        );
+        // Tuples are unique per element list and labels.
+        assert_eq!(resolve(&mut guest, b"SS_ypt"), tuple);
+        let labeled = resolve(&mut guest, b"3keySS_5valueypt");
+        assert_ne!(labeled, tuple);
+        let labels = guest.host.read_u64(labeled + 16).unwrap();
+        assert_eq!(guest.host.read_c_string(labels).unwrap(), b"key value ");
+        assert_eq!(
+            type_name(&guest.state.casts, &guest.host, string, true).unwrap(),
+            "Swift.String"
+        );
+
+        // A tuple inside generic arguments, and `_` between nested argument lists.
+        let array = resolve(&mut guest, b"SaySS_yptG");
+        assert_eq!(guest.host.read_u64(array + 16).unwrap(), tuple);
+        let dictionary = resolve(&mut guest, b"SDySSyp_G");
+        assert_eq!(guest.read_words(dictionary + 16, 2), [string, any]);
+        assert_eq!(
+            type_name(&guest.state.casts, &guest.host, dictionary, true).unwrap(),
+            "Swift.Dictionary<Swift.String, Any>"
+        );
+        let set = resolve(&mut guest, b"ShySSG");
+        assert_eq!(guest.host.read_u64(set + 16).unwrap(), string);
+        let empty = resolve(&mut guest, b"yt");
+        assert_eq!(guest.read_words(empty, 2), [KIND_TUPLE, 0]);
+    }
+
+    #[test]
+    fn tuple_witnesses_forward_to_each_element() {
+        let mut guest = guest();
+        let small_vwt = guest.vwt(1, 0, 254);
+        let small = guest.value_type(KIND_STRUCT, small_vwt, 0);
+        let large_vwt = guest.vwt(16, 7 | VW_NON_POD, POINTER_EXTRA_INHABITANTS);
+        let large = guest.value_type(KIND_STRUCT, large_vwt, 0);
+        let tuple = tuple_metadata(
+            &mut guest.state.casts,
+            &mut guest.host,
+            &[small, large],
+            None,
+        )
+        .unwrap();
+        // The second element is aligned to 8 bytes.
+        assert_eq!(guest.read_words(tuple + 24, 4), [small, 0, large, 8]);
+        let vwt = guest.host.read_u64(tuple - 8).unwrap();
+        assert_eq!(guest.read_words(vwt + VWT_SIZE, 2), [24, 24]);
+
+        let [dest, src] = [guest.words(&[0; 3]), guest.words(&[0; 3])];
+        let x = guest
+            .witness_call(tuple, VWT_INIT_COPY, &[dest, src, tuple])
+            .unwrap();
+        assert_eq!(x[0], dest);
+        let first = guest.called_with(guest.witness(small, VWT_INIT_COPY));
+        assert_eq!(first[0][..3], [dest, src, small]);
+        let second = guest.called_with(guest.witness(large, VWT_INIT_COPY));
+        assert_eq!(second[0][..3], [dest + 8, src + 8, large]);
+        guest
+            .witness_call(tuple, VWT_DESTROY, &[dest, tuple])
+            .unwrap();
+        let destroyed = guest.called_with(guest.witness(large, VWT_DESTROY));
+        assert_eq!(destroyed[0][..2], [dest + 8, large]);
+
+        // Enum tags come from the element with the most extra inhabitants.
+        let get_tag = guest.witness(large, VWT_GET_TAG);
+        let name = guest.state.stubs[&guest.witness(tuple, VWT_GET_TAG)];
+        let mut respond = |target: u64, x: &mut [u64; 32], _: &mut TestHost| {
+            if target == get_tag {
+                x[0] = 0xffff_ffff_0000_0003;
+            }
+        };
+        let x = guest
+            .run(name, regs(&[dest, 1, tuple]), &mut respond)
+            .unwrap();
+        assert_eq!(x[0], 3);
+        assert_eq!(guest.called_with(get_tag)[0][..3], [dest + 8, 1, large]);
+
+        // Without extra inhabitants, a tag byte follows the payload.
+        let plain_vwt = guest.vwt(8, 7, 0);
+        let plain = guest.value_type(KIND_STRUCT, plain_vwt, 0);
+        let pair = tuple_metadata(
+            &mut guest.state.casts,
+            &mut guest.host,
+            &[plain, plain],
+            None,
+        )
+        .unwrap();
+        let value = guest.words(&[5, 6, 0]);
+        guest
+            .witness_call(pair, VWT_STORE_TAG, &[value, 1, 1, pair])
+            .unwrap();
+        assert_eq!(guest.read_words(value, 3), [5, 6, 1]);
+        let x = guest
+            .witness_call(pair, VWT_GET_TAG, &[value, 1, pair])
+            .unwrap();
+        assert_eq!(x[0], 1);
+    }
+
+    #[test]
+    fn never_has_metadata_and_an_error_conformance() {
+        let mut guest = guest();
+        let never = guest.data(NEVER_METADATA);
+        assert_eq!(guest.host.read_u64(never).unwrap(), KIND_ENUM);
+        let vwt = guest.host.read_u64(never - 8).unwrap();
+        assert_eq!(guest.read_words(vwt + VWT_SIZE, 2), [0, 1]);
+        assert_eq!(
+            type_name(&guest.state.casts, &guest.host, never, true).unwrap(),
+            "Swift.Never"
+        );
+        let table = guest.data(NEVER_ERROR_TABLE);
+        assert_eq!(
+            guest.host.read_u64(table).unwrap(),
+            guest.data(NEVER_ERROR_CONFORMANCE)
+        );
+        assert_eq!(
+            guest.host.read_u64(table + 8).unwrap(),
+            guest.stub(ERROR_DOMAIN)
+        );
+
+        guest.run(WILL_THROW, regs(&[0x10]), &mut ignore).unwrap();
+        let file = guest.alloc(b"Plugin.swift");
+        let error = guest
+            .run(UNEXPECTED_ERROR, regs(&[0, file, 12, 1, 7]), &mut ignore)
+            .unwrap_err();
+        assert!(error.contains("'try!'"), "{error}");
+        assert!(error.contains("Plugin.swift, line 7"), "{error}");
+    }
+
+    #[test]
+    fn nsnumbers_cast_to_bool_and_double_only_when_exact() {
+        let mut guest = guest();
+        let boolean = guest.data("_$sSbN");
+        let double = guest.data("_$sSdN");
+        let root = guest.class("NSObject", 0, false);
+        let number = guest.class("NSNumber", root, false);
+        let wrapper = guest.wrapper(number);
+        let any = guest.data(ANY_SYMBOL) + 8;
+        let dest = guest.words(&[0]);
+        for (value, as_bool, as_double) in [
+            (FakeObject::Bool(true), Some(1), Some(1.0)),
+            (FakeObject::Number(0), Some(0), Some(0.0)),
+            (FakeObject::Number(42), None, Some(42.0)),
+            (FakeObject::Double(2.5), None, Some(2.5)),
+            (FakeObject::Number(i64::MAX), None, None),
+        ] {
+            let object = guest.host.object(value.clone());
+            // The object's isa, which casts read to find its class.
+            guest.host.map(object, &number.to_le_bytes());
+            let src = guest.any(object, wrapper);
+            let x = guest
+                .run(
+                    DYNAMIC_CAST,
+                    regs(&[dest, src, any, boolean, 0]),
+                    &mut ignore,
+                )
+                .unwrap();
+            assert_eq!(x[0], u64::from(as_bool.is_some()), "{value:?} as Bool");
+            if let Some(expected) = as_bool {
+                assert_eq!(guest.host.read(dest, 1).unwrap(), [expected]);
+            }
+            let x = guest
+                .run(
+                    DYNAMIC_CAST,
+                    regs(&[dest, src, any, double, 0]),
+                    &mut ignore,
+                )
+                .unwrap();
+            assert_eq!(x[0], u64::from(as_double.is_some()), "{value:?} as Double");
+            if let Some(expected) = as_double {
+                let bits = guest.host.read_u64(dest).unwrap();
+                assert_eq!(f64::from_bits(bits), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn bools_doubles_and_dictionaries_bridge_to_foundation_objects() {
+        let mut guest = guest();
+        let boolean = guest.data("_$sSbN");
+        let double = guest.data("_$sSdN");
+        let string = guest.data("_$sSSN");
+        let int = guest.data("_$sSiN");
+
+        let flag = guest.alloc(&[1]);
+        let x = guest
+            .run(BRIDGE_ANYTHING_TO_OBJC, regs(&[flag, boolean]), &mut ignore)
+            .unwrap();
+        assert_eq!(guest.host.objc[&x[0]].0, FakeObject::Bool(true));
+        let ratio = guest.words(&[2.5_f64.to_bits()]);
+        let x = guest
+            .run(BRIDGE_ANYTHING_TO_OBJC, regs(&[ratio, double]), &mut ignore)
+            .unwrap();
+        assert_eq!(guest.host.objc[&x[0]].0, FakeObject::Double(2.5));
+
+        // [String: Int] bridges each key and value, then builds the dictionary.
+        let mut entries = Vec::new();
+        for (key, value) in [("a", 1_i64), ("b", 2)] {
+            let words = abi::make_string(&mut guest.host, key.as_bytes()).unwrap();
+            let key: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            entries.push((key, value.to_le_bytes().to_vec()));
+        }
+        let storage =
+            super::super::hashed::build(&guest.state, &mut guest.host, string, int, &entries)
+                .unwrap();
+        let metadata =
+            super::super::hashed::metadata(&mut guest.state, &mut guest.host, string, int, false)
+                .unwrap();
+        let value = guest.words(&[storage]);
+        let [to_string, to_number] = [guest.stub(STRING_TO_NSSTRING), guest.stub(INT_TO_NSNUMBER)];
+        let mut respond = |target: u64, x: &mut [u64; 32], host: &mut TestHost| {
+            x[0] = if target == to_string {
+                let text = abi::read_string(host, [x[0], x[1]]).unwrap();
+                host.object(FakeObject::String(text))
+            } else {
+                assert_eq!(target, to_number);
+                host.object(FakeObject::Number(x[0] as i64))
+            };
+        };
+        let x = guest
+            .run(
+                BRIDGE_ANYTHING_TO_OBJC,
+                regs(&[value, metadata]),
+                &mut respond,
+            )
+            .unwrap();
+        let FakeObject::Dictionary(pairs) = guest.host.objc[&x[0]].0.clone() else {
+            panic!("Expected an NSDictionary.");
+        };
+        let mut pairs: Vec<_> = pairs
+            .into_iter()
+            .map(|(key, value)| {
+                (
+                    guest.host.objc[&key].0.clone(),
+                    guest.host.objc[&value].0.clone(),
+                )
+            })
+            .collect();
+        pairs.sort_by_key(|(key, _)| format!("{key:?}"));
+        assert_eq!(
+            pairs,
+            [
+                (FakeObject::String(b"a".to_vec()), FakeObject::Number(1)),
+                (FakeObject::String(b"b".to_vec()), FakeObject::Number(2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn nsdictionaries_cast_to_swift_dictionaries() {
+        let mut guest = guest();
+        guest.faked.clear();
+        let string = guest.data("_$sSSN");
+        let any = guest.data(ANY_SYMBOL) + 8;
+        let root = guest.class("NSObject", 0, false);
+        let number = guest.class("NSNumber", root, false);
+        let dictionary = guest.class("NSDictionary", root, false);
+        let key = guest
+            .host
+            .object(FakeObject::String(b"flutter.count".to_vec()));
+        let value = guest.host.object(FakeObject::Number(3));
+        guest.host.map(value, &number.to_le_bytes());
+        let object = guest
+            .host
+            .object(FakeObject::Dictionary(vec![(key, value)]));
+        guest.host.map(object, &dictionary.to_le_bytes());
+        let wrapper = guest.wrapper(dictionary);
+        let src = guest.any(object, wrapper);
+        let target =
+            super::super::hashed::metadata(&mut guest.state, &mut guest.host, string, any, false)
+                .unwrap();
+        let dest = guest.words(&[0]);
+        let x = guest
+            .run(
+                DYNAMIC_CAST,
+                regs(&[dest, src, any, target, 0]),
+                &mut ignore,
+            )
+            .unwrap();
+        assert_eq!(x[0], 1);
+        let storage = guest.host.read_u64(dest).unwrap();
+        let entries = super::super::hashed::entries(&guest.host, storage, string, any).unwrap();
+        assert_eq!(entries.len(), 1);
+        let (key, item) = entries[0];
+        let words = guest.read_words(key, 2);
+        assert_eq!(
+            abi::read_string(&guest.host, [words[0], words[1]]).unwrap(),
+            b"flutter.count"
+        );
+        // The value is an Any holding the NSNumber with its class wrapper.
+        let number_wrapper = guest.wrapper(number);
+        assert_eq!(guest.read_words(item, 4), [value, 0, 0, number_wrapper]);
     }
 }

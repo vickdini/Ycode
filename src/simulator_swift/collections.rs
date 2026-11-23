@@ -1,5 +1,5 @@
-//! Array allocation and access, Collection conformances, and Hashable, Equatable, and
-//! RawRepresentable support.
+//! Array allocation and access, Sequence and Collection conformances, and Hashable,
+//! Equatable, and RawRepresentable support.
 //!
 //! Layouts follow the arm64 Swift 5 ABI (include/swift/ABI/Metadata.h):
 //!
@@ -27,6 +27,7 @@ const ALLOCATE_UNINITIALIZED: &str = "_$ss27_allocateUninitializedArrayySayxG_Bp
 const ARRAY_ACCESSOR: &str = "_$sSaMa";
 const ARRAY_SUBSCRIPT: &str = "_$sSayxSicig";
 const COLLECTION_FIRST: &str = "_$sSlsE5first7ElementQzSgvg";
+const ALL_SATISFY: &str = "_$sSTsE10allSatisfyyS2b7ElementQzKXEKF";
 const RAW_HASH_VALUE: &str = "_$sSYsSHRzSH8RawValueSYRpzrlE04hashB0Sivg";
 const RAW_RAW_HASH: &str = "_$sSYsSHRzSH8RawValueSYRpzrlE08_rawHashB04seedS2i_tF";
 const RAW_HASH_INTO: &str = "_$sSYsSHRzSH8RawValueSYRpzrlE4hash4intoys6HasherVz_tF";
@@ -50,6 +51,9 @@ const VWT_STORE_TAG: &str = "_ycode$sSaWV.storeEnumTagSinglePayload";
 const EMPTY_ARRAY_STORAGE: &str = "__swiftEmptyArrayStorage";
 const ARRAY_DESCRIPTOR: &str = "_$sSaMn";
 const COLLECTION_CONFORMANCE: &str = "_$sSayxGSlsMc";
+const SEQUENCE_CONFORMANCE: &str = "_$sSayxGSTsMc";
+const SEQUENCE_PROTOCOL: &str = "_$sSTMp";
+const ARRAY_SEQUENCE_WITNESS: &str = "_ycode$sSayxGSTsWP.unsupported";
 const DESCRIPTION_CONFORMANCE: &str = "_$sSayxGs23CustomStringConvertiblesMc";
 const SWIFT_MODULE: &str = "_$ssMXM";
 const CSC_PROTOCOL: &str = "_$ss23CustomStringConvertibleMp";
@@ -97,12 +101,29 @@ const GENERIC_REQ_PROTOCOL_KEY: u32 = 0x80;
 /// Collection witness table slots after the conformance descriptor. Guest code only
 /// hands the table to host functions such as `first`, so the entries report a gap.
 const COLLECTION_WITNESS_SLOTS: u64 = 40;
+/// Slots in Array's Sequence witness table, which only host functions use.
+const SEQUENCE_WITNESS_SLOTS: u64 = 16;
 
 #[derive(Default)]
 pub struct State {
     /// `Array<Element>` metadata per element metadata.
     metadata: HashMap<u64, u64>,
     layout: Layout,
+    /// `allSatisfy` calls waiting for their predicate, by job id.
+    predicates: HashMap<u64, Predicate>,
+    next_job: u64,
+}
+
+/// An `allSatisfy` over an array: the closure and the elements left to test.
+struct Predicate {
+    function: u64,
+    context: u64,
+    elements: u64,
+    stride: u64,
+    count: u64,
+    next: u64,
+    /// The caller's x20, restored on return.
+    saved_self: u64,
 }
 
 /// Addresses laid out by [`install`].
@@ -114,6 +135,7 @@ struct Layout {
     array_descriptor: u64,
     collection_conformance: u64,
     collection_table: u64,
+    sequence_conformance: u64,
 }
 
 pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
@@ -148,7 +170,12 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         ],
     );
     // Strings installs Int's conformances first, before these protocols exist.
-    for (conformance, protocol) in [("_$sSiSQsMc", equatable), ("_$sSiSHsMc", hashable)] {
+    for (conformance, protocol) in [
+        ("_$sSiSQsMc", equatable),
+        ("_$sSiSHsMc", hashable),
+        ("_$sSSSQsMc", equatable),
+        ("_$sSSSHsMc", hashable),
+    ] {
         if let Some(conformance) = data.existing(conformance) {
             data.set_relative(conformance, protocol);
         }
@@ -189,6 +216,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     );
 
     let collection = protocol(data, "_$sSlMp", module, b"Collection", None, &[], &[]);
+    let sequence = protocol(data, SEQUENCE_PROTOCOL, module, b"Sequence", None, &[], &[]);
     let custom_string_convertible = data.existing(CSC_PROTOCOL).unwrap_or_else(|| {
         let address = protocol(
             data,
@@ -224,6 +252,19 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         collection_table,
     );
 
+    let sequence_table = data.anonymous(8 * (1 + SEQUENCE_WITNESS_SLOTS as usize));
+    let unsupported = data.stub(ARRAY_SEQUENCE_WITNESS);
+    for slot in 1..=SEQUENCE_WITNESS_SLOTS {
+        data.set_u64(sequence_table + 8 * slot, unsupported);
+    }
+    let sequence_conformance = conformance(
+        data,
+        SEQUENCE_CONFORMANCE,
+        sequence,
+        array_descriptor,
+        sequence_table,
+    );
+
     let description_table = data.anonymous(16);
     let description = data.stub(ARRAY_DESCRIPTION);
     data.set_u64(description_table + 8, description);
@@ -242,6 +283,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         array_descriptor,
         collection_conformance,
         collection_table,
+        sequence_conformance,
     };
 }
 
@@ -252,9 +294,11 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         ARRAY_SUBSCRIPT => subscript(state, call),
         COLLECTION_FIRST => first(state, call),
         ARRAY_DESCRIPTION => description(state, call),
-        ARRAY_COLLECTION_WITNESS => {
-            Err("Array's Collection witnesses are only available through host functions.".into())
-        }
+        ARRAY_COLLECTION_WITNESS | ARRAY_SEQUENCE_WITNESS => Err(
+            "Array's Collection and Sequence witnesses are only available through host functions."
+                .into(),
+        ),
+        ALL_SATISFY => all_satisfy(state, call),
         STORAGE_DEINIT | VWT_DESTROY => Ok(Outcome::Return),
         VWT_INIT_BUFFER | VWT_INIT_COPY | VWT_ASSIGN_COPY => copy_array_reference(call, true),
         VWT_INIT_TAKE | VWT_ASSIGN_TAKE => copy_array_reference(call, false),
@@ -373,7 +417,9 @@ fn storage_metadata(data: &mut SwiftData) -> u64 {
     metadata
 }
 
-fn array_value_witnesses(data: &mut SwiftData) -> u64 {
+/// Value witnesses of a single strong native reference, such as an Array, Dictionary,
+/// or Set. Other groups use them for their own reference-sized collections.
+pub(super) fn array_value_witnesses(data: &mut SwiftData) -> u64 {
     let vwt = data.anonymous(VWT_SIZE);
     for (index, name) in [
         VWT_INIT_BUFFER,
@@ -749,6 +795,80 @@ fn first_some(
         store_enum_element(call.host, dest + size, 0, tag_bytes)?;
     }
     Ok(Outcome::Return)
+}
+
+/// `Sequence.allSatisfy(_:)`: x0/x1 the predicate and its context, x2 Self, x3 Self:
+/// Sequence, x20 self's address. The predicate takes each element by address and may
+/// throw through x21. Supports Array.
+fn all_satisfy(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [function, context, metadata, table] = [call.x[0], call.x[1], call.x[2], call.x[3]];
+    let layout = state.collections.layout;
+    let is_array = call.host.read_u64(metadata)? == STRUCT_METADATA_KIND
+        && call.host.read_u64(metadata + 8)? == layout.array_descriptor;
+    if !is_array || call.host.read_u64(table)? != layout.sequence_conformance {
+        return Err("Sequence.allSatisfy is only supported for Array.".into());
+    }
+    let element = call.host.read_u64(metadata + 16)?;
+    let element_layout = TypeLayout::read(call.host, element)?;
+    let buffer = native_buffer(call.host.read_u64(call.x[20])?)?;
+    let predicate = Predicate {
+        function,
+        context,
+        elements: buffer + elements_offset(&element_layout),
+        stride: element_layout.stride,
+        count: call.host.read_u64(buffer + abi::ARRAY_COUNT_OFFSET)?,
+        next: 0,
+        saved_self: call.x[20],
+    };
+    test_next_element(state, call, predicate)
+}
+
+/// Calls the predicate on the next element, or returns true once every element passed.
+fn test_next_element(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+    mut predicate: Predicate,
+) -> Result<Outcome, String> {
+    if predicate.next == predicate.count {
+        call.x[0] = 1;
+        call.x[20] = predicate.saved_self;
+        return Ok(Outcome::Return);
+    }
+    let element = predicate.elements + predicate.next * predicate.stride;
+    predicate.next += 1;
+    let (target, context) = (predicate.function, predicate.context);
+    let collections = &mut state.collections;
+    collections.next_job += 1;
+    let id = collections.next_job;
+    collections.predicates.insert(id, predicate);
+    // The caller clears the error register before a throwing call.
+    call.x[21] = 0;
+    Ok(Outcome::Call {
+        target,
+        args: vec![element],
+        context: Some(context),
+        resume: predicate_returned,
+        data: vec![id],
+    })
+}
+
+fn predicate_returned(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+    data: &[u64],
+) -> Result<Outcome, String> {
+    let predicate = state
+        .collections
+        .predicates
+        .remove(&data[0])
+        .ok_or("Missing allSatisfy continuation.")?;
+    if call.x[21] != 0 || call.x[0] & 1 == 0 {
+        // A thrown error stays in x21; otherwise the element failed the predicate.
+        call.x[0] = 0;
+        call.x[20] = predicate.saved_self;
+        return Ok(Outcome::Return);
+    }
+    test_next_element(state, call, predicate)
 }
 
 /// Array value witnesses that copy the buffer reference: x0 dest, x1 src.
@@ -1889,5 +2009,68 @@ mod tests {
             round(&mut v);
         }
         v[0] ^ v[1] ^ v[2] ^ v[3]
+    }
+
+    #[test]
+    fn all_satisfy_calls_the_predicate_until_an_element_fails() {
+        const PREDICATE: u64 = 0xc000_0000;
+        const CONTEXT: u64 = 0xc000_1000;
+        let (mut state, mut host) = setup();
+        let metadata = array_metadata(&mut state, &mut host, INT_METADATA).unwrap();
+        let elements: Vec<u8> = [2_u64, 4, 5, 6]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let array = abi::alloc_array(&mut host, 0, 8, 4, &elements).unwrap();
+        host.write_u64(SCRATCH, array).unwrap();
+        // swift_getWitnessTable returns this pattern for every element type.
+        let conformance = state.data_symbol(SEQUENCE_CONFORMANCE).unwrap();
+        let table = relative(&host, conformance + 8);
+        assert_eq!(host.read_u64(table).unwrap(), conformance);
+
+        let run_with = |state: &mut SwiftState,
+                        host: &mut TestHost,
+                        limit: u64,
+                        throws: bool|
+         -> ([u64; 32], Vec<u64>) {
+            let mut seen = Vec::new();
+            let mut x = [0; 32];
+            x[..4].copy_from_slice(&[PREDICATE, CONTEXT, metadata, table]);
+            x[20] = SCRATCH;
+            let mut predicate = |target: u64, x: &mut [u64; 32], host: &mut TestHost| {
+                assert_eq!((target, x[20], x[21]), (PREDICATE, CONTEXT, 0));
+                let value = host.read_u64(x[0]).unwrap();
+                seen.push(value);
+                if throws {
+                    x[21] = 0xe770;
+                }
+                x[0] = u64::from(value < limit);
+            };
+            run_guest(state, host, ALL_SATISFY, &mut x, &mut predicate).unwrap();
+            (x, seen)
+        };
+        let (x, seen) = run_with(&mut state, &mut host, 10, false);
+        assert_eq!((x[0], x[20], x[21]), (1, SCRATCH, 0));
+        assert_eq!(seen, [2, 4, 5, 6]);
+        let (x, seen) = run_with(&mut state, &mut host, 5, false);
+        assert_eq!(x[0], 0);
+        assert_eq!(seen, [2, 4, 5]);
+        let (x, seen) = run_with(&mut state, &mut host, 10, true);
+        assert_eq!((x[20], x[21]), (SCRATCH, 0xe770));
+        assert_eq!(seen, [2]);
+
+        // Other sequences are reported rather than misread.
+        let mut x = [0; 32];
+        x[..4].copy_from_slice(&[PREDICATE, CONTEXT, metadata, SCRATCH + 0x80]);
+        host.write_u64(SCRATCH + 0x80, 0).unwrap();
+        let error = run_guest(
+            &mut state,
+            &mut host,
+            ALL_SATISFY,
+            &mut x,
+            &mut |_, _, _| {},
+        )
+        .unwrap_err();
+        assert!(error.contains("only supported for Array"), "{error}");
     }
 }

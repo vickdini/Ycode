@@ -1,4 +1,5 @@
-//! Bridging Swift String, Array, Int, URL, and Data to the simulator's Foundation objects.
+//! Bridging Swift String, Array, Dictionary, Int, Bool, Double, URL, and Data to the
+//! simulator's Foundation objects.
 //!
 //! The Foundation overlay is a resilient library, so client code only touches `URL`
 //! through its metadata and value witness table. This module picks the simplest
@@ -18,7 +19,7 @@
 //! `_capacity`, `_offset`, `_deallocator`, `_needToZero`) with the bytes stored
 //! after the fields.
 
-use super::{Outcome, SwiftCall, SwiftData, SwiftHost, SwiftState, abi};
+use super::{NumberValue, Outcome, SwiftCall, SwiftData, SwiftHost, SwiftState, abi, hashed};
 
 /// Swift metadata kinds.
 const KIND_STRUCT: u64 = 0x200;
@@ -62,6 +63,15 @@ const RANGE_REFERENCE_LOWER: u64 = 16;
 const RANGE_REFERENCE_UPPER: u64 = 24;
 
 const URL_METADATA_ACCESSOR: &str = "_$s10Foundation3URLVMa";
+const NSDICTIONARY_TO_DICTIONARY: &str =
+    "_$sSD10FoundationE36_unconditionallyBridgeFromObjectiveCySDyxq_GSo12NSDictionaryCSgFZ";
+const MAKE_NSDICTIONARY: &str = super::casts::MAKE_NSDICTIONARY;
+const BOOL_TO_NSNUMBER: &str = "_$sSb10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF";
+const DOUBLE_TO_NSNUMBER: &str = "_$sSd10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF";
+const NSNUMBER_TO_BOOL: &str =
+    "_$sSb10FoundationE36_unconditionallyBridgeFromObjectiveCySbSo8NSNumberCSgFZ";
+const NSNUMBER_TO_DOUBLE: &str =
+    "_$sSd10FoundationE36_unconditionallyBridgeFromObjectiveCySdSo8NSNumberCSgFZ";
 const HEAP_OBJECT_DESTROY: &str = "$ycode_foundation_heap_object_destroy";
 const URL_INITIALIZE_BUFFER_WITH_COPY: &str =
     "$ycode_foundation_URL_initializeBufferWithCopyOfBuffer";
@@ -156,6 +166,22 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             [call.x[0], call.x[1]] = [state.foundation.url_metadata, 0];
             Ok(())
         }
+        NSDICTIONARY_TO_DICTIONARY => nsdictionary_to_dictionary(state, call),
+        MAKE_NSDICTIONARY => make_nsdictionary(call),
+        BOOL_TO_NSNUMBER => {
+            let value = NumberValue::Bool(call.x[0] & 1 != 0);
+            call.host
+                .make_nsnumber(value)
+                .map(|object| call.x[0] = object)
+        }
+        DOUBLE_TO_NSNUMBER => {
+            let bits = u64::from_le_bytes(call.v[0][..8].try_into().unwrap());
+            let value = NumberValue::Double(f64::from_bits(bits));
+            call.host
+                .make_nsnumber(value)
+                .map(|object| call.x[0] = object)
+        }
+        NSNUMBER_TO_BOOL | NSNUMBER_TO_DOUBLE => nsnumber_to_value(call),
         "_$s10Foundation4DataV19_bridgeToObjectiveCSo6NSDataCyF" => data_to_nsdata(call),
         "_$s10Foundation4DataV36_unconditionallyBridgeFromObjectiveCyACSo6NSDataCSgFZ" => {
             nsdata_to_data(state, call)
@@ -221,17 +247,8 @@ fn nsarray_to_array(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<
         let stride = call.host.read_u64(table + VWT_STRIDE)?;
         let mut bytes = Vec::with_capacity(items.len() * stride as usize);
         for &item in &items {
-            call.host.foundation_retain(item)?;
-            let class = call.host.object_class(item)?;
-            let metadata = if call.host.class_is_swift(class)? {
-                class
-            } else {
-                state.casts.objc_wrapper(call.host, class)?
-            };
             let start = bytes.len();
-            for word in [item, 0, 0, metadata] {
-                bytes.extend_from_slice(&word.to_le_bytes());
-            }
+            bytes.extend_from_slice(&any_holding(state, call.host, item)?);
             // Optional<Any> uses the metadata word's extra inhabitants, so any
             // trailing bytes stay zero.
             bytes.resize(start + stride as usize, 0);
@@ -249,6 +266,118 @@ fn nsarray_to_array(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<
         items.len() as u64,
         &bytes,
     )?;
+    Ok(())
+}
+
+/// An `Any` holding a new reference to `object`, as `_bridgeAnyObjectToAny` builds it:
+/// the object in the buffer and its class (or Objective-C wrapper) metadata.
+fn any_holding(
+    state: &mut SwiftState,
+    host: &mut dyn SwiftHost,
+    object: u64,
+) -> Result<Vec<u8>, String> {
+    host.foundation_retain(object)?;
+    let class = host.object_class(object)?;
+    let metadata = if host.class_is_swift(class)? {
+        class
+    } else {
+        state.casts.objc_wrapper(host, class)?
+    };
+    Ok([object, 0, 0, metadata]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect())
+}
+
+/// `Dictionary._unconditionallyBridgeFromObjectiveC(_:)`: x0 the `NSDictionary?`, x1
+/// Key, x2 Value. Keys must be `String`; values may be `Any`, `AnyObject` or a class,
+/// or `String`.
+fn nsdictionary_to_dictionary(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+) -> Result<(), String> {
+    let [object, key, value] = [call.x[0], call.x[1], call.x[2]];
+    let pairs = match object {
+        0 => Vec::new(),
+        object => call.host.nsdictionary_entries(object)?,
+    };
+    if !is_swift_string(state, call.host, key)? {
+        return Err(format!(
+            "Bridging NSDictionary to a Swift dictionary with key type {key:#x} is not supported."
+        ));
+    }
+    let mut entries = Vec::with_capacity(pairs.len());
+    for (key_object, value_object) in pairs {
+        let text = call.host.nsstring_bytes(key_object)?;
+        let key_bytes: Vec<u8> = abi::make_string(call.host, &text)?
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let value_bytes = if holds_any(state, call.host, value)? {
+            any_holding(state, call.host, value_object)?
+        } else if is_single_object_reference(call.host, value)? {
+            call.host.foundation_retain(value_object)?;
+            value_object.to_le_bytes().to_vec()
+        } else if is_swift_string(state, call.host, value)? {
+            let text = call.host.nsstring_bytes(value_object)?;
+            abi::make_string(call.host, &text)?
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect()
+        } else {
+            return Err(format!(
+                "Bridging NSDictionary to a Swift dictionary with value type {value:#x} is not supported."
+            ));
+        };
+        entries.push((key_bytes, value_bytes));
+    }
+    call.x[0] = hashed::build(state, call.host, key, value, &entries)?;
+    Ok(())
+}
+
+/// Builds an NSDictionary for a bridged Swift dictionary: x0 and x1 hold `count` key
+/// and value objects (+1 each), which the host frees after the dictionary retains them.
+fn make_nsdictionary(call: &mut SwiftCall<'_>) -> Result<(), String> {
+    let [keys, values, count] = [call.x[0], call.x[1], call.x[2]];
+    let mut entries = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        entries.push((
+            call.host.read_u64(keys + 8 * index)?,
+            call.host.read_u64(values + 8 * index)?,
+        ));
+    }
+    call.x[0] = call.host.make_nsdictionary(&entries)?;
+    for &(key, value) in &entries {
+        call.host.foundation_release(key)?;
+        call.host.foundation_release(value)?;
+    }
+    call.host.free(keys)?;
+    call.host.free(values)?;
+    Ok(())
+}
+
+/// `Bool._unconditionallyBridgeFromObjectiveC(_:)` (result in w0) and Double's (in d0).
+fn nsnumber_to_value(call: &mut SwiftCall<'_>) -> Result<(), String> {
+    let object = call.x[0];
+    if object == 0 {
+        return Err("Swift cannot bridge a nil NSNumber.".into());
+    }
+    let value = call.host.nsnumber_value(object)?;
+    if call.name == NSNUMBER_TO_BOOL {
+        call.x[0] = u64::from(match value {
+            NumberValue::Bool(value) => value,
+            NumberValue::Int(value) => value != 0,
+            NumberValue::Double(value) => value != 0.0,
+        });
+    } else {
+        let value = match value {
+            NumberValue::Bool(value) => f64::from(u8::from(value)),
+            NumberValue::Int(value) => value as f64,
+            NumberValue::Double(value) => value,
+        };
+        call.v[0] = [0; 16];
+        call.v[0][..8].copy_from_slice(&value.to_bits().to_le_bytes());
+    }
     Ok(())
 }
 
@@ -914,5 +1043,130 @@ mod tests {
     fn host_heap_objects_are_freed_by_their_destroy_witness() {
         let (result, ..) = run(HEAP_OBJECT_DESTROY, &[TEST_HEAP_BASE], |_, _| {});
         assert_eq!(result.unwrap(), 0x1234);
+    }
+
+    /// Runs a Foundation import with x registers and d0.
+    fn run_with_double(
+        name: &str,
+        args: &[u64],
+        d0: f64,
+        host: &mut TestHost,
+    ) -> ([u64; 32], [[u8; 16]; 32]) {
+        let (mut state, _) = SwiftState::install().unwrap();
+        let mut x = [0; 32];
+        x[..args.len()].copy_from_slice(args);
+        x[30] = 0x1234;
+        let mut v = [[0; 16]; 32];
+        v[0][..8].copy_from_slice(&d0.to_bits().to_le_bytes());
+        let mut call = SwiftCall {
+            name,
+            x: &mut x,
+            v: &mut v,
+            sp: 0,
+            tid: 0,
+            host,
+        };
+        assert_eq!(state.call(&mut call).unwrap().unwrap(), 0x1234);
+        (x, v)
+    }
+
+    #[test]
+    fn bools_and_doubles_bridge_through_nsnumber() {
+        let (_, data) = SwiftState::install().unwrap();
+        let mut host = TestHost::new(data);
+        let (x, _) = run_with_double(BOOL_TO_NSNUMBER, &[0xff01], 0.0, &mut host);
+        assert_eq!(host.objc[&x[0]].0, FakeObject::Bool(true));
+        let (x, _) = run_with_double(DOUBLE_TO_NSNUMBER, &[], 2.5, &mut host);
+        let number = x[0];
+        assert_eq!(host.objc[&number].0, FakeObject::Double(2.5));
+
+        let (x, v) = run_with_double(NSNUMBER_TO_DOUBLE, &[number], 0.0, &mut host);
+        assert_eq!(f64::from_le_bytes(v[0][..8].try_into().unwrap()), 2.5);
+        let _ = x;
+        let flag = host.object(FakeObject::Number(0));
+        let (x, _) = run_with_double(NSNUMBER_TO_BOOL, &[flag], 0.0, &mut host);
+        assert_eq!(x[0], 0);
+        let (x, _) = run_with_double(NSNUMBER_TO_BOOL, &[number], 0.0, &mut host);
+        assert_eq!(x[0], 1);
+    }
+
+    #[test]
+    fn nsdictionaries_bridge_to_string_keyed_dictionaries() {
+        // Data symbols have the same addresses in every installation.
+        let (installed, _) = SwiftState::install().unwrap();
+        let string = installed.data_symbol("_$sSSN").unwrap();
+        let int = installed.data_symbol("_$sSiN").unwrap();
+        // [String: String]: keys and values both bridge from NSString.
+        let (result, x, _, host) = run(
+            NSDICTIONARY_TO_DICTIONARY,
+            &[TEST_OBJC_BASE + 48, string, string, 0],
+            |_, host| {
+                host.object(FakeObject::String(b"flutter.name".to_vec()));
+                host.object(FakeObject::String(b"Ycode".to_vec()));
+                host.object(FakeObject::Dictionary(vec![(
+                    TEST_OBJC_BASE + 16,
+                    TEST_OBJC_BASE + 32,
+                )]));
+            },
+        );
+        assert_eq!(result.unwrap(), 0x1234);
+        let entries = hashed::entries(&host, x[0], string, string).unwrap();
+        assert_eq!(entries.len(), 1);
+        let (key, value) = entries[0];
+        let read = |address: u64| {
+            let words = [
+                host.read_u64(address).unwrap(),
+                host.read_u64(address + 8).unwrap(),
+            ];
+            abi::read_string(&host, words).unwrap()
+        };
+        assert_eq!(read(key), b"flutter.name");
+        assert_eq!(read(value), b"Ycode");
+
+        // nil is the empty dictionary.
+        let (result, x, state, _) = run(
+            NSDICTIONARY_TO_DICTIONARY,
+            &[0, string, string, 0],
+            |_, _| {},
+        );
+        assert_eq!(result.unwrap(), 0x1234);
+        assert_eq!(
+            Some(x[0]),
+            state.data_symbol("__swiftEmptyDictionarySingleton")
+        );
+
+        // Other key types are reported.
+        let (result, ..) = run(NSDICTIONARY_TO_DICTIONARY, &[0, int, string, 0], |_, _| {});
+        assert!(result.unwrap_err().contains("key type"));
+    }
+
+    #[test]
+    fn bridged_dictionaries_retain_their_entries_and_free_the_slots() {
+        let (result, x, _, host) = run(
+            MAKE_NSDICTIONARY,
+            &[TEST_HEAP_BASE, TEST_HEAP_BASE + 16, 2],
+            |_, host| {
+                let key = host.object(FakeObject::String(b"a".to_vec()));
+                let other = host.object(FakeObject::String(b"b".to_vec()));
+                let value = host.object(FakeObject::Number(1));
+                for (index, word) in [key, other, value, value].into_iter().enumerate() {
+                    host.write_u64(TEST_HEAP_BASE + 8 * index as u64, word)
+                        .unwrap();
+                }
+                host.heap_used = 32;
+            },
+        );
+        assert_eq!(result.unwrap(), 0x1234);
+        let value = TEST_OBJC_BASE + 48;
+        assert_eq!(
+            host.objc[&x[0]].0,
+            FakeObject::Dictionary(vec![
+                (TEST_OBJC_BASE + 16, value),
+                (TEST_OBJC_BASE + 32, value)
+            ])
+        );
+        // The dictionary's references replace the +1 slot references.
+        assert_eq!(host.objc[&value].1, 1);
+        assert_eq!(host.objc[&(TEST_OBJC_BASE + 16)].1, 1);
     }
 }

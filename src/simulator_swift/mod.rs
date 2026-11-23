@@ -15,6 +15,7 @@ pub mod abi;
 mod casts;
 mod collections;
 mod foundation;
+mod hashed;
 mod runtime;
 mod strings;
 
@@ -115,6 +116,30 @@ pub trait SwiftHost {
         Err(format!("Swift cannot read NSNumber {object:#x} here."))
     }
 
+    /// The value an `NSNumber` holds, with its kind.
+    fn nsnumber_value(&self, object: u64) -> Result<NumberValue, String> {
+        self.nsnumber_int(object).map(NumberValue::Int)
+    }
+
+    /// A new `NSNumber` holding a Bool (a `CFBoolean`) or a Double, returned +1.
+    fn make_nsnumber(&mut self, value: NumberValue) -> Result<u64, String> {
+        match value {
+            NumberValue::Int(value) => self.make_nsnumber_int(value),
+            other => Err(format!("Swift cannot create NSNumber {other:?} here.")),
+        }
+    }
+
+    /// The (key, value) objects of an `NSDictionary`, unretained.
+    fn nsdictionary_entries(&mut self, object: u64) -> Result<Vec<(u64, u64)>, String> {
+        Err(format!("Swift cannot read NSDictionary {object:#x} here."))
+    }
+
+    /// A new `NSDictionary` holding `entries`, which it retains, returned +1.
+    fn make_nsdictionary(&mut self, entries: &[(u64, u64)]) -> Result<u64, String> {
+        let _ = entries;
+        Err("Swift cannot create NSDictionary objects here.".into())
+    }
+
     /// The string an `NSURL` was created from: a plain path for file URLs made with
     /// `fileURLWithPath:`, or the full URL text.
     fn nsurl_string(&self, object: u64) -> Result<Vec<u8>, String> {
@@ -179,6 +204,14 @@ pub trait SwiftHost {
     fn class_named(&self, _name: &[u8]) -> Option<u64> {
         None
     }
+}
+
+/// The value of an `NSNumber`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NumberValue {
+    Bool(bool),
+    Int(i64),
+    Double(f64),
 }
 
 /// One Swift import invocation. Handlers read arguments from and write results to
@@ -325,6 +358,7 @@ pub struct SwiftState {
     pub runtime: runtime::State,
     pub strings: strings::State,
     pub collections: collections::State,
+    pub hashed: hashed::State,
     pub casts: casts::State,
     pub foundation: foundation::State,
 }
@@ -338,6 +372,7 @@ impl SwiftState {
         runtime::install(&mut state, &mut data);
         strings::install(&mut state, &mut data);
         collections::install(&mut state, &mut data);
+        hashed::install(&mut state, &mut data);
         casts::install(&mut state, &mut data);
         foundation::install(&mut state, &mut data);
         if data.bytes.len() > SWIFT_DATA_LIMIT {
@@ -364,6 +399,7 @@ impl SwiftState {
         let outcome = runtime::call(self, call)
             .or_else(|| strings::call(self, call))
             .or_else(|| collections::call(self, call))
+            .or_else(|| hashed::call(self, call))
             .or_else(|| casts::call(self, call))
             .or_else(|| foundation::call(self, call))?;
         let return_pc = call.x[30];
@@ -456,8 +492,11 @@ pub mod test_support {
     pub enum FakeObject {
         String(Vec<u8>),
         Number(i64),
+        Bool(bool),
+        Double(f64),
         Url(Vec<u8>),
         Array(Vec<u64>),
+        Dictionary(Vec<(u64, u64)>),
         Data(Vec<u8>),
         SwiftValue { metadata: u64, storage: u64 },
         Null,
@@ -570,6 +609,38 @@ pub mod test_support {
             }
         }
 
+        fn nsnumber_value(&self, object: u64) -> Result<NumberValue, String> {
+            match self.fake(object)? {
+                FakeObject::Number(value) => Ok(NumberValue::Int(*value)),
+                FakeObject::Bool(value) => Ok(NumberValue::Bool(*value)),
+                FakeObject::Double(value) => Ok(NumberValue::Double(*value)),
+                other => Err(format!("{other:?} is not an NSNumber.")),
+            }
+        }
+
+        fn make_nsnumber(&mut self, value: NumberValue) -> Result<u64, String> {
+            Ok(self.object(match value {
+                NumberValue::Int(value) => FakeObject::Number(value),
+                NumberValue::Bool(value) => FakeObject::Bool(value),
+                NumberValue::Double(value) => FakeObject::Double(value),
+            }))
+        }
+
+        fn nsdictionary_entries(&mut self, object: u64) -> Result<Vec<(u64, u64)>, String> {
+            match self.fake(object)? {
+                FakeObject::Dictionary(entries) => Ok(entries.clone()),
+                other => Err(format!("{other:?} is not an NSDictionary.")),
+            }
+        }
+
+        fn make_nsdictionary(&mut self, entries: &[(u64, u64)]) -> Result<u64, String> {
+            for &(key, value) in entries {
+                self.foundation_retain(key)?;
+                self.foundation_retain(value)?;
+            }
+            Ok(self.object(FakeObject::Dictionary(entries.to_vec())))
+        }
+
         fn nsurl_string(&self, object: u64) -> Result<Vec<u8>, String> {
             match self.fake(object)? {
                 FakeObject::Url(bytes) => Ok(bytes.clone()),
@@ -635,6 +706,58 @@ pub mod test_support {
             .call(&mut call)
             .unwrap_or_else(|| Err(format!("No Swift handler for {name}.")));
         (result, x, state, host)
+    }
+
+    /// Return address that ends [`run_guest`].
+    pub const GUEST_DONE: u64 = 0x1234;
+
+    /// Runs an import to completion as the executor does: host stubs dispatch to their
+    /// handlers and continuations resume. Any other target is a guest function, which
+    /// `respond` emulates by setting the result registers before the return to x30.
+    pub fn run_guest(
+        state: &mut SwiftState,
+        host: &mut TestHost,
+        name: &str,
+        x: &mut [u64; 32],
+        respond: &mut dyn FnMut(u64, &mut [u64; 32], &mut TestHost),
+    ) -> Result<(), String> {
+        x[30] = GUEST_DONE;
+        let mut v = [[0; 16]; 32];
+        let mut pc = state
+            .call(&mut SwiftCall {
+                name,
+                x,
+                v: &mut v,
+                sp: 0,
+                tid: 0,
+                host,
+            })
+            .unwrap_or_else(|| Err(format!("No Swift handler for {name}.")))?;
+        for _ in 0..100_000 {
+            if pc == GUEST_DONE {
+                return Ok(());
+            }
+            let mut call = SwiftCall {
+                name: "",
+                x,
+                v: &mut v,
+                sp: 0,
+                tid: 0,
+                host,
+            };
+            if pc == SWIFT_CONTINUATION_RETURN {
+                pc = state.resume(&mut call)?;
+            } else if let Some(&stub) = state.stubs.get(&pc) {
+                call.name = stub;
+                pc = state
+                    .call(&mut call)
+                    .unwrap_or_else(|| Err(format!("No Swift handler for {stub}.")))?;
+            } else {
+                respond(pc, x, host);
+                pc = x[30];
+            }
+        }
+        Err("The Swift handler did not return.".into())
     }
 }
 

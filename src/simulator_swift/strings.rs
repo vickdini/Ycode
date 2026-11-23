@@ -1,4 +1,5 @@
-//! String literals, counting, appending, interpolation, and String and Int metadata and conformances.
+//! String literals, counting, appending, interpolation, prefixes, and String, Int, Bool, and
+//! Double metadata and conformances.
 //!
 //! Strings the host produces are small or immortal (see [`abi::make_string`]), so
 //! copying one never needs a retain and the String value witnesses copy bits.
@@ -12,6 +13,10 @@ use unicode_segmentation::UnicodeSegmentation;
 pub const STRING_METADATA: &str = "_$sSSN";
 /// `Int` type metadata.
 pub const INT_METADATA: &str = "_$sSiN";
+/// `Bool` type metadata.
+pub const BOOL_METADATA: &str = "_$sSbN";
+/// `Double` type metadata.
+pub const DOUBLE_METADATA: &str = "_$sSdN";
 /// The `Swift` module context descriptor, the parent of standard library types.
 pub const SWIFT_MODULE: &str = "_$ssMXM";
 
@@ -27,6 +32,7 @@ const APPEND_DESCRIBABLE: &str =
     "_$ss26DefaultStringInterpolationV06appendC0yyxs06CustomB11ConvertibleRzlF";
 const APPEND_STREAMABLE: &str = "_$ss26DefaultStringInterpolationV06appendC0yyxs06CustomB11ConvertibleRzs20TextOutputStreamableRzlF";
 const TYPE_NAME: &str = "_$ss9_typeName_9qualifiedSSypXp_SbtF";
+const HAS_PREFIX: &str = "_$sSS9hasPrefixySbSSF";
 
 // Host functions reachable only through pointers in the data below.
 const STRING_ACCESSOR: &str = "_$sSSMa";
@@ -37,6 +43,12 @@ const INT_HASH_VALUE: &str = "_$sSiSHsSH9hashValueSivgTW";
 const INT_HASH_INTO: &str = "_$sSiSHsSH4hash4intoys6HasherVz_tFTW";
 const INT_RAW_HASH: &str = "_$sSiSHsSH13_rawHashValue4seedS2i_tFTW";
 const INT_EQUALS: &str = "_$sSiSQsSQ2eeoiySbx_xtFZTW";
+const STRING_HASH_VALUE: &str = "_$sSSSHsSH9hashValueSivgTW";
+const STRING_HASH_INTO: &str = "_$sSSSHsSH4hash4intoys6HasherVz_tFTW";
+const STRING_RAW_HASH: &str = "_$sSSSHsSH13_rawHashValue4seedS2i_tFTW";
+const STRING_EQUALS: &str = "_$sSSSQsSQ2eeoiySbx_xtFZTW";
+const BOOL_ACCESSOR: &str = "_$sSbMa";
+const DOUBLE_ACCESSOR: &str = "_$sSdMa";
 const OBJC_MSG_SEND: &str = "_objc_msgSend";
 
 /// Value witness function names, in table order.
@@ -61,6 +73,27 @@ const INT_WITNESSES: [&str; 8] = [
     "_$sSiWV.storeEnumTagSinglePayload",
 ];
 
+const BOOL_WITNESSES: [&str; 8] = [
+    "_$sSbWV.initializeBufferWithCopyOfBuffer",
+    "_$sSbWV.destroy",
+    "_$sSbWV.initializeWithCopy",
+    "_$sSbWV.assignWithCopy",
+    "_$sSbWV.initializeWithTake",
+    "_$sSbWV.assignWithTake",
+    "_$sSbWV.getEnumTagSinglePayload",
+    "_$sSbWV.storeEnumTagSinglePayload",
+];
+const DOUBLE_WITNESSES: [&str; 8] = [
+    "_$sSdWV.initializeBufferWithCopyOfBuffer",
+    "_$sSdWV.destroy",
+    "_$sSdWV.initializeWithCopy",
+    "_$sSdWV.assignWithCopy",
+    "_$sSdWV.initializeWithTake",
+    "_$sSdWV.assignWithTake",
+    "_$sSdWV.getEnumTagSinglePayload",
+    "_$sSdWV.storeEnumTagSinglePayload",
+];
+
 /// `MetadataKind` values (include/swift/ABI/MetadataKind.def).
 const KIND_STRUCT: u64 = 0x200;
 const KIND_ENUM: u64 = 0x201;
@@ -78,6 +111,9 @@ const VWT_FLAGS_OFFSET: u64 = 80;
 /// `ValueWitnessFlags`: alignment mask 7; String is additionally not POD.
 const STRING_VWT_FLAGS: u32 = 0x0001_0007;
 const INT_VWT_FLAGS: u32 = 0x0000_0007;
+/// Bool is one POD byte; the values 2 through 255 are its 254 extra inhabitants.
+const BOOL_VWT_FLAGS: u32 = 0;
+const BOOL_EXTRA_INHABITANTS: u32 = 254;
 const VWT_NON_INLINE: u32 = 0x0002_0000;
 /// String's extra inhabitants are the `_object` words below 2^31 with a zero count.
 const STRING_EXTRA_INHABITANTS: u32 = 0x7fff_ffff;
@@ -109,6 +145,8 @@ const EMPTY_STRING: [u64; 2] = [0, 0xe000_0000_0000_0000];
 pub struct State {
     string_metadata: u64,
     int_metadata: u64,
+    bool_metadata: u64,
+    double_metadata: u64,
     string_description: u64,
     msg_send: u64,
     sel_description: u64,
@@ -119,6 +157,8 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     // Reserve the symbols other groups reference first, at full size.
     let string_metadata = metadata_slot(data, STRING_METADATA);
     let int_metadata = metadata_slot(data, INT_METADATA);
+    let bool_metadata = metadata_slot(data, BOOL_METADATA);
+    let double_metadata = metadata_slot(data, DOUBLE_METADATA);
     let module = data.symbol(SWIFT_MODULE, 12);
     let swift = data.c_string(b"Swift");
     data.set_u32(module, CONTEXT_MODULE);
@@ -137,6 +177,19 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     let int_vwt = value_witnesses(data, "_$sSiWV", &INT_WITNESSES, 8, INT_VWT_FLAGS, 0);
     let int_descriptor = struct_descriptor(data, "_$sSiMn", module, b"Int", INT_ACCESSOR);
     struct_metadata(data, int_metadata, int_vwt, int_descriptor);
+    let bool_vwt = value_witnesses(
+        data,
+        "_$sSbWV",
+        &BOOL_WITNESSES,
+        1,
+        BOOL_VWT_FLAGS,
+        BOOL_EXTRA_INHABITANTS,
+    );
+    let bool_descriptor = struct_descriptor(data, "_$sSbMn", module, b"Bool", BOOL_ACCESSOR);
+    struct_metadata(data, bool_metadata, bool_vwt, bool_descriptor);
+    let double_vwt = value_witnesses(data, "_$sSdWV", &DOUBLE_WITNESSES, 8, INT_VWT_FLAGS, 0);
+    let double_descriptor = struct_descriptor(data, "_$sSdMn", module, b"Double", DOUBLE_ACCESSOR);
+    struct_metadata(data, double_metadata, double_vwt, double_descriptor);
 
     let describable = protocol_descriptor(
         data,
@@ -195,10 +248,35 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         int_descriptor,
         &hashable,
     );
+    let string_equals = data.stub(STRING_EQUALS);
+    let string_equatable = witness_table(
+        data,
+        "_$sSSSQsWP",
+        "_$sSSSQsMc",
+        data.existing("_$sSQMp"),
+        string_descriptor,
+        &[string_equals],
+    );
+    let string_hashable = [
+        string_equatable,
+        data.stub(STRING_HASH_VALUE),
+        data.stub(STRING_HASH_INTO),
+        data.stub(STRING_RAW_HASH),
+    ];
+    witness_table(
+        data,
+        "_$sSSSHsWP",
+        "_$sSSSHsMc",
+        data.existing("_$sSHMp"),
+        string_descriptor,
+        &string_hashable,
+    );
 
     state.strings = State {
         string_metadata,
         int_metadata,
+        bool_metadata,
+        double_metadata,
         string_description,
         msg_send: data.stub(OBJC_MSG_SEND),
         sel_description: data.c_string(b"description"),
@@ -334,11 +412,12 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         // The value and its metadata in x0/x1, then the CustomStringConvertible table.
         APPEND_DESCRIBABLE | APPEND_STREAMABLE => append_describable(strings, call),
         TYPE_NAME => type_name_call(call),
-        STRING_ACCESSOR | INT_ACCESSOR => {
-            call.x[0] = if call.name == STRING_ACCESSOR {
-                strings.string_metadata
-            } else {
-                strings.int_metadata
+        STRING_ACCESSOR | INT_ACCESSOR | BOOL_ACCESSOR | DOUBLE_ACCESSOR => {
+            call.x[0] = match call.name {
+                STRING_ACCESSOR => strings.string_metadata,
+                INT_ACCESSOR => strings.int_metadata,
+                BOOL_ACCESSOR => strings.bool_metadata,
+                _ => strings.double_metadata,
             };
             call.x[1] = 0;
             Ok(Outcome::Return)
@@ -358,6 +437,23 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             Outcome::Return
         }),
         INT_HASH_INTO => int_hash_into(call),
+        HAS_PREFIX => has_prefix(call),
+        // Witnesses take `self` by address in x20.
+        STRING_HASH_VALUE | STRING_RAW_HASH => load_string(call.host, call.x[20]).map(|bytes| {
+            let seed = if call.name == STRING_RAW_HASH {
+                call.x[0] as i64
+            } else {
+                0
+            };
+            call.x[0] = string_hash(seed, &bytes) as u64;
+            Outcome::Return
+        }),
+        STRING_HASH_INTO => string_hash_into(call),
+        STRING_EQUALS => (|| {
+            let equal = load_string(call.host, call.x[0])? == load_string(call.host, call.x[1])?;
+            call.x[0] = u64::from(equal);
+            Ok(Outcome::Return)
+        })(),
         INT_EQUALS => (|| {
             let equal = call.host.read_u64(call.x[0])? == call.host.read_u64(call.x[1])?;
             call.x[0] = u64::from(equal);
@@ -366,9 +462,14 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         name => {
             if let Some(index) = STRING_WITNESSES.iter().position(|w| *w == name) {
                 value_witness(call, index, 16)
+            } else if let Some(index) = BOOL_WITNESSES.iter().position(|w| *w == name) {
+                value_witness(call, index, 1)
             } else {
-                let index = INT_WITNESSES.iter().position(|w| *w == name)?;
-                value_witness(call, index, 8)
+                let index = INT_WITNESSES
+                    .iter()
+                    .chain(&DOUBLE_WITNESSES)
+                    .position(|w| *w == name)?;
+                value_witness(call, index % 8, 8)
             }
         }
     })
@@ -531,6 +632,38 @@ fn restore_receiver(
 }
 
 /// `Int.hash(into:)`: the inout Hasher in x0, self indirectly in x20.
+/// `String.hasPrefix(_:)`: x0/x1 the prefix, x2/x3 the receiver. Compares UTF-8
+/// bytes, which matches Swift for strings in the same normalization form.
+fn has_prefix(call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let prefix = abi::read_string(call.host, [call.x[0], call.x[1]])?;
+    let text = abi::read_string(call.host, [call.x[2], call.x[3]])?;
+    call.x[0] = u64::from(text.starts_with(&prefix));
+    Ok(Outcome::Return)
+}
+
+/// Feeds a String to a Hasher as `String.hash(into:)` does for NFC UTF-8: the bytes,
+/// then a 0xFF terminator.
+pub fn combine_string(hasher: &mut Hasher, bytes: &[u8]) {
+    hasher.combine_bytes(bytes);
+    hasher.combine_bytes(&[0xff]);
+}
+
+/// `String._rawHashValue(seed:)`; `hashValue` uses seed 0.
+pub fn string_hash(seed: i64, bytes: &[u8]) -> i64 {
+    let mut hasher = Hasher::seeded(seed);
+    combine_string(&mut hasher, bytes);
+    hasher.finalize()
+}
+
+/// `String.hash(into:)` witness: x0 the inout Hasher, x20 the String's address.
+fn string_hash_into(call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let bytes = load_string(call.host, call.x[20])?;
+    let mut hasher = Hasher::load(call.host, call.x[0])?;
+    combine_string(&mut hasher, &bytes);
+    hasher.store(call.host, call.x[0])?;
+    Ok(Outcome::Return)
+}
+
 fn int_hash_into(call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
     let value = call.host.read_u64(call.x[20])?;
     let mut hasher = Hasher::load(call.host, call.x[0])?;
@@ -560,6 +693,14 @@ fn value_witness(call: &mut SwiftCall<'_>, index: usize, size: usize) -> Result<
             let (value, empty_cases) = (call.x[0], call.x[1] as u32);
             call.x[0] = if empty_cases == 0 {
                 0
+            } else if size == 1 {
+                // Bool: 2 + n encodes empty case n.
+                let byte = u64::from(read(call.host, value, 1)?[0]);
+                if byte >= 2 && byte - 2 < u64::from(empty_cases.min(BOOL_EXTRA_INHABITANTS)) {
+                    byte - 1
+                } else {
+                    0
+                }
             } else if size == 16 {
                 let object = call.host.read_u64(value + 8)?;
                 if object < u64::from(empty_cases.min(STRING_EXTRA_INHABITANTS)) {
@@ -578,7 +719,14 @@ fn value_witness(call: &mut SwiftCall<'_>, index: usize, size: usize) -> Result<
         // storeEnumTagSinglePayload(value, whichCase, emptyCases, metadata)
         _ => {
             let (value, case, empty_cases) = (call.x[0], call.x[1] as u32, call.x[2] as u32);
-            if size == 16 {
+            if size == 1 {
+                if case > BOOL_EXTRA_INHABITANTS {
+                    return Err("Swift enum has more empty cases than Bool can encode.".into());
+                }
+                if case != 0 {
+                    call.host.write(value, &[(case + 1) as u8])?;
+                }
+            } else if size == 16 {
                 if case > STRING_EXTRA_INHABITANTS {
                     return Err("Swift enum has more empty cases than String can encode.".into());
                 }
@@ -1588,5 +1736,115 @@ mod tests {
         assert_eq!(float_description(format!("{:?}", 1e16_f64)), "1e+16");
         assert_eq!(float_description(format!("{:?}", 1.0_f64)), "1.0");
         assert_eq!(float_description(format!("{:?}", 0.1_f32)), "0.1");
+    }
+
+    #[test]
+    fn bool_and_double_have_metadata_and_value_witnesses() {
+        let (state, data) = SwiftState::install().unwrap();
+        let host = TestHost::new(data);
+        for (symbol, accessor, size, flags, extra) in [
+            (BOOL_METADATA, BOOL_ACCESSOR, 1, BOOL_VWT_FLAGS, 254),
+            (DOUBLE_METADATA, DOUBLE_ACCESSOR, 8, INT_VWT_FLAGS, 0),
+        ] {
+            let metadata = symbol_in(&state, symbol);
+            assert_eq!(host.read_u64(metadata).unwrap(), KIND_STRUCT);
+            let vwt = host.read_u64(metadata - 8).unwrap();
+            assert_eq!(host.read_u64(vwt + 64).unwrap(), size);
+            assert_eq!(read_u32(&host, vwt + 80).unwrap(), flags);
+            assert_eq!(read_u32(&host, vwt + 84).unwrap(), extra);
+            let (result, x, ..) = run(accessor, &[0], |_, _| {});
+            result.unwrap();
+            assert_eq!(x[0], metadata);
+        }
+
+        // Bool? .none is 2; Bool?? .none is 3.
+        let memory = [1_u8];
+        let (result, _, _, host) = run(BOOL_WITNESSES[7], &[GUEST, 2, 2], |_, host| {
+            host.map(GUEST, &memory);
+        });
+        result.unwrap();
+        assert_eq!(host.read(GUEST, 1).unwrap(), [3]);
+        for (byte, tag) in [(0_u8, 0), (1, 0), (2, 1), (3, 2), (4, 0)] {
+            let (result, x, ..) = run(BOOL_WITNESSES[6], &[GUEST, 2], |_, host| {
+                host.map(GUEST, &[byte]);
+            });
+            result.unwrap();
+            assert_eq!(x[0], tag, "Bool byte {byte}");
+        }
+        // Doubles copy their bits.
+        let bits = 2.5_f64.to_bits().to_le_bytes();
+        let (result, _, _, host) = run(DOUBLE_WITNESSES[2], &[GUEST, GUEST + 8], |_, host| {
+            host.map(GUEST, &[0; 8]);
+            host.map(GUEST + 8, &bits);
+        });
+        result.unwrap();
+        assert_eq!(host.read(GUEST, 8).unwrap(), bits);
+    }
+
+    fn symbol_in(state: &SwiftState, name: &str) -> u64 {
+        state.data_symbol(name).unwrap()
+    }
+
+    #[test]
+    fn string_hashable_witnesses_agree_with_each_other() {
+        let text = b"flutter.counter";
+        let (result, x, ..) = run_on_slot(STRING_HASH_VALUE, &[], text, |_, _| {});
+        result.unwrap();
+        assert_eq!(x[0] as i64, string_hash(0, text));
+        let (result, x, ..) = run_on_slot(STRING_RAW_HASH, &[7], text, |_, _| {});
+        result.unwrap();
+        assert_eq!(x[0] as i64, string_hash(7, text));
+        assert_ne!(string_hash(7, text), string_hash(7, b"flutter.counte"));
+
+        // hash(into:) feeds the same bytes as _rawHashValue(seed:).
+        let (result, _, _, host) = run_on_slot(STRING_HASH_INTO, &[GUEST], text, |_, host| {
+            host.map(GUEST, &[0; abi::HASHER_SIZE]);
+            Hasher::seeded(7).store(host, GUEST).unwrap();
+        });
+        result.unwrap();
+        let hasher = Hasher::load(&host, GUEST).unwrap();
+        assert_eq!(hasher.finalize(), string_hash(7, text));
+
+        for (other, equal) in [(&b"flutter.counter"[..], 1), (b"flutter.count", 0)] {
+            let (result, x, ..) = run(STRING_EQUALS, &[SELF, GUEST], |_, host| {
+                slot(host, SELF, text);
+                slot(host, GUEST, other);
+            });
+            result.unwrap();
+            assert_eq!(x[0], equal);
+        }
+        let (state, _) = SwiftState::install().unwrap();
+        let table = symbol_in(&state, "_$sSSSHsWP");
+        assert_eq!(symbol_in(&state, "_$sSSSQsWP") % 8, 0);
+        assert_ne!(table, 0);
+    }
+
+    #[test]
+    fn has_prefix_compares_utf8_bytes() {
+        for (prefix, text, expected) in [
+            (&b"flutter."[..], &b"flutter.name"[..], 1),
+            (b"flutter.", b"other.name", 0),
+            (b"", b"anything", 1),
+            (b"a long prefix that is not small", b"a long prefix", 0),
+            (b"caf\xc3\xa9", b"caf\xc3\xa9 au lait", 1),
+        ] {
+            let mut scratch = TestHost::new(Vec::new());
+            let prefix_words = string_in(&mut scratch, prefix);
+            let text_words = string_in(&mut scratch, text);
+            let args = [
+                prefix_words[0],
+                prefix_words[1],
+                text_words[0],
+                text_words[1],
+            ];
+            let (result, x, ..) = run(HAS_PREFIX, &args, |_, host| {
+                // The test heap is deterministic, so long strings land at the same
+                // addresses in the host under test.
+                assert_eq!(string_in(host, prefix), prefix_words);
+                assert_eq!(string_in(host, text), text_words);
+            });
+            result.unwrap();
+            assert_eq!(x[0], expected);
+        }
     }
 }
