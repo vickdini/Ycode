@@ -1,4 +1,5 @@
 use crate::{
+    simulator_arm64::{Opcode, OpcodeCache},
     simulator_bitmap::{Bitmap, MAX_BITMAP_BYTES},
     simulator_canvas::{
         self, Affine2D, BitmapOptions, DrawStyle, FillRule, Gradient, GradientGeometry, Path2D,
@@ -3026,6 +3027,7 @@ fn execute_with_io(
             slice_steps = 0;
         }};
     }
+    let mut opcode_cache = OpcodeCache::new();
     for _ in 0..step_limit {
         if threads.len() > 1 && slice_steps >= TIME_SLICE_STEPS {
             yield_to_next_thread!();
@@ -15197,17 +15199,9 @@ fn execute_with_io(
         pc += 4;
         let destination = (instruction & 31) as usize;
         let source = ((instruction >> 5) & 31) as usize;
-        match instruction {
-            // Check common scalar memory, arithmetic, and branch instructions first.
+        match opcode_cache.decode(current_pc, instruction) {
             // 32/64-bit scaled unsigned LDR/STR and signed unscaled or indexed loads and stores.
-            instruction
-                if instruction & 0xbf80_0000 == 0xb900_0000
-                    || instruction & 0xbfa0_0c00 == 0xb800_0000
-                    || instruction & 0xbfa0_0400 == 0xb800_0400
-                    || instruction & 0xbfa0_0c00 == 0xb820_0800
-                    || instruction & 0xbfff_fc00 == 0xb8bf_c000
-                    || matches!(instruction & 0xbfff_fc00, 0x889f_fc00 | 0x88df_fc00) =>
-            {
+            Opcode::LoadStore => {
                 if source == 31 && !sp.is_multiple_of(16) {
                     return Err(format!("Unaligned guest stack pointer {sp:#x}."));
                 }
@@ -15331,7 +15325,7 @@ fn execute_with_io(
                 }
             }
             // ADD/SUB immediate. Rn=31 means SP, while flag-setting Rd=31 discards the result.
-            instruction if instruction & 0x1f80_0000 == 0x1100_0000 => {
+            Opcode::AddSubImmediate => {
                 let shift = ((instruction >> 22) & 1) * 12;
                 let immediate = u64::from((instruction >> 10) & 0xfff) << shift;
                 let base = if source == 31 { sp } else { registers[source] };
@@ -15354,14 +15348,14 @@ fn execute_with_io(
                 }
             }
             // B.cond branches according to the NZCV flags.
-            instruction if instruction & 0xff00_0010 == 0x5400_0000 => {
+            Opcode::BranchConditional => {
                 if flags.matches(instruction & 15) {
                     let displacement = ((((instruction >> 5) & 0x7ffff) as i32) << 13 >> 13) * 4;
                     pc = current_pc.wrapping_add_signed(i64::from(displacement));
                 }
             }
             // CBZ and CBNZ test either the full register or its low 32 bits.
-            instruction if instruction & 0x7e00_0000 == 0x3400_0000 => {
+            Opcode::CompareBranch => {
                 let value = registers[destination];
                 let zero = if instruction >> 31 == 1 {
                     value == 0
@@ -15374,7 +15368,7 @@ fn execute_with_io(
                 }
             }
             // B and BL share the same signed PC-relative displacement.
-            instruction if instruction & 0x7c00_0000 == 0x1400_0000 => {
+            Opcode::BranchImmediate => {
                 let displacement = i64::from((instruction as i32) << 6 >> 4);
                 if instruction >> 31 == 1 {
                     registers[30] = pc;
@@ -15382,18 +15376,15 @@ fn execute_with_io(
                 pc = current_pc.wrapping_add_signed(displacement);
             }
             // Architectural hints (NOP, YIELD, WFE, WFI, SEV, BTI) and memory barriers (DMB/DSB/ISB/CLREX).
-            instruction
-                if instruction & 0xffff_f01f == 0xd503_201f
-                    || (instruction & 0xffff_f01f == 0xd503_301f
-                        && (instruction & 0x0000_00e0) != 0) => {}
-            instruction if instruction & 0xffff_fc1f == 0xd65f_0000 => {
+            Opcode::HintOrBarrier => {}
+            Opcode::Return => {
                 pc = registers[source];
                 if pc == HOST_RETURN {
                     return Ok(registers[0]);
                 }
             }
             // Logical immediate: AND, ORR, EOR, ANDS.
-            instruction if instruction & 0x1f80_0000 == 0x1200_0000 => {
+            Opcode::LogicalImmediate => {
                 let wide = instruction >> 31 == 1;
                 let opc = (instruction >> 29) & 3;
                 let imm = decode_bitmask(
@@ -15426,7 +15417,7 @@ fn execute_with_io(
                 }
             }
             // Logical shifted register: AND/BIC, ORR/ORN (includes MOV), EOR/EON, ANDS/BICS.
-            instruction if instruction & 0x1f00_0000 == 0x0a00_0000 => {
+            Opcode::LogicalShiftedRegister => {
                 let wide = instruction >> 31 == 1;
                 let opc = (instruction >> 29) & 3;
                 let shift_type = (instruction >> 22) & 3;
@@ -15468,7 +15459,7 @@ fn execute_with_io(
                 }
             }
             // Data-processing (1 source): RBIT, REV16, REV32, REV, CLZ, CLS.
-            instruction if instruction & 0x5fff_e000 == 0x5ac0_0000 => {
+            Opcode::DataProcessing1Source => {
                 let wide = instruction >> 31 == 1;
                 let src = if source == 31 { 0 } else { registers[source] };
                 let value = match ((instruction >> 10) & 0x3f, wide) {
@@ -15519,7 +15510,7 @@ fn execute_with_io(
                 }
             }
             // Data-processing (2 source): UDIV, SDIV, LSLV, LSRV, ASRV, RORV.
-            instruction if instruction & 0x5fe0_0000 == 0x1ac0_0000 => {
+            Opcode::DataProcessing2Source => {
                 let wide = instruction >> 31 == 1;
                 let other = ((instruction >> 16) & 31) as usize;
                 let lhs = if source == 31 { 0 } else { registers[source] };
@@ -15558,7 +15549,7 @@ fn execute_with_io(
                 }
             }
             // Data-processing (3 source): MADD/MSUB/MUL, SMADDL/SMSUBL, UMADDL/UMSUBL, SMULH, UMULH.
-            instruction if instruction & 0x1f00_0000 == 0x1b00_0000 => {
+            Opcode::DataProcessing3Source => {
                 let wide = instruction >> 31 == 1;
                 let op31 = (instruction >> 21) & 7;
                 let o0 = (instruction >> 15) & 1;
@@ -15601,7 +15592,7 @@ fn execute_with_io(
                 }
             }
             // Conditional compare (CCMP/CCMN, immediate and register).
-            instruction if instruction & 0x3fe0_0410 == 0x3a40_0000 => {
+            Opcode::ConditionalCompare => {
                 let cond = (instruction >> 12) & 15;
                 if flags.matches(cond) {
                     let wide = instruction >> 31 == 1;
@@ -15623,7 +15614,7 @@ fn execute_with_io(
                 }
             }
             // LDR (literal) for general-purpose and SIMD/FP registers.
-            instruction if instruction & 0x3b00_0000 == 0x1800_0000 => {
+            Opcode::LoadLiteral => {
                 let opc = (instruction >> 30) & 3;
                 let vector = instruction & (1 << 26) != 0;
                 let imm19 = ((((instruction >> 5) & 0x7ffff) as i32) << 13 >> 13) * 4;
@@ -15674,7 +15665,7 @@ fn execute_with_io(
                 }
             }
             // Load/store exclusive (LDXR/LDAXR/STXR/STLXR) in single-threaded guest.
-            instruction if instruction & 0x3fff_7c00 == 0x085f_7c00 => {
+            Opcode::LoadExclusive => {
                 let width = 1_usize << ((instruction >> 30) & 3);
                 let address = if source == 31 { sp } else { registers[source] };
                 let bytes =
@@ -15687,7 +15678,7 @@ fn execute_with_io(
                     registers[destination] = load_word(bytes, 0, width)?;
                 }
             }
-            instruction if instruction & 0x3fe0_7c00 == 0x0800_7c00 => {
+            Opcode::StoreExclusive => {
                 let width = 1_usize << ((instruction >> 30) & 3);
                 let address = if source == 31 { sp } else { registers[source] };
                 let status = ((instruction >> 16) & 31) as usize;
@@ -15706,7 +15697,7 @@ fn execute_with_io(
                 }
             }
             // CAS / CASA / CASL / CASAL in single-threaded guest.
-            instruction if instruction & 0x3fa0_7c00 == 0x08a0_7c00 => {
+            Opcode::CompareAndSwap => {
                 let width = 1_usize << ((instruction >> 30) & 3);
                 let address = if source == 31 { sp } else { registers[source] };
                 let rs = ((instruction >> 16) & 31) as usize;
@@ -15734,7 +15725,7 @@ fn execute_with_io(
                 }
             }
             // EXTR (extract register / ROR immediate).
-            instruction if instruction & 0x7fa0_0000 == 0x1380_0000 => {
+            Opcode::ExtractRegister => {
                 let wide = instruction >> 31 == 1;
                 let n = (instruction >> 22) & 1 != 0;
                 let rm = ((instruction >> 16) & 31) as usize;
@@ -15764,7 +15755,7 @@ fn execute_with_io(
                 }
             }
             // Move-wide encodings share the halfword immediate.
-            instruction if instruction & 0x1f80_0000 == 0x1280_0000 => {
+            Opcode::MoveWide => {
                 let shift = ((instruction >> 21) & 3) * 16;
                 if instruction >> 31 == 0 && shift >= 32 {
                     return Err(format!(
@@ -15791,7 +15782,7 @@ fn execute_with_io(
                 }
             }
             // BR and BLR branch through a register, optionally saving the return address.
-            instruction if instruction & 0xffdf_fc1f == 0xd61f_0000 => {
+            Opcode::BranchRegister => {
                 let target = registers[source];
                 if instruction & (1 << 21) != 0 {
                     registers[30] = pc;
@@ -15799,7 +15790,7 @@ fn execute_with_io(
                 pc = target;
             }
             // Conditional select and its increment/invert/negate forms preserve flags.
-            instruction if instruction & 0x3fe0_0800 == 0x1a80_0000 => {
+            Opcode::ConditionalSelect => {
                 if destination != 31 {
                     let condition = (instruction >> 12) & 15;
                     let other = ((instruction >> 16) & 31) as usize;
@@ -15822,7 +15813,7 @@ fn execute_with_io(
                 }
             }
             // TBZ and TBNZ test the bit selected by the split bit-number field.
-            instruction if instruction & 0x7e00_0000 == 0x3600_0000 => {
+            Opcode::TestBitBranch => {
                 let bit = ((instruction >> 19) & 31) | ((instruction >> 26) & 32);
                 let zero = registers[destination] & (1 << bit) == 0;
                 if zero == (instruction & (1 << 24) == 0) {
@@ -15831,7 +15822,7 @@ fn execute_with_io(
                 }
             }
             // ADR and ADRP use a signed 21-bit immediate split across two fields.
-            instruction if instruction & 0x1f00_0000 == 0x1000_0000 => {
+            Opcode::Address => {
                 let immediate = ((instruction >> 5) & 0x7ffff) << 2 | ((instruction >> 29) & 3);
                 let displacement = i64::from((immediate as i32) << 11 >> 11);
                 if destination != 31 {
@@ -15843,7 +15834,7 @@ fn execute_with_io(
                 }
             }
             // 32/64-bit LDP/STP with signed offset or pre/post-index writeback (and LDNP/STNP).
-            instruction if instruction & 0x7e00_0000 == 0x2800_0000 => {
+            Opcode::LoadStorePair => {
                 let width = if instruction >> 31 == 1 { 8 } else { 4 };
                 let pair_width = width * 2;
                 let mode = (instruction >> 23) & 3;
@@ -15952,7 +15943,7 @@ fn execute_with_io(
                 }
             }
             // SIMD/FP pair loads and stores (LDP/STP/LDNP/STNP for S/D/Q).
-            instruction if instruction & 0x3e00_0000 == 0x2c00_0000 => {
+            Opcode::SimdLoadStorePair => {
                 let width = match (instruction >> 30) & 3 {
                     0 => 4,
                     1 => 8,
@@ -16032,12 +16023,7 @@ fn execute_with_io(
                 }
             }
             // BFM / SBFM / UBFM cover shifts, extensions and bitfield extract/insert aliases.
-            instruction
-                if matches!(
-                    instruction & 0x7f80_0000,
-                    0x1300_0000 | 0x3300_0000 | 0x5300_0000
-                ) =>
-            {
+            Opcode::Bitfield => {
                 let wide = instruction >> 31 == 1;
                 let opc = (instruction >> 29) & 3;
                 let rotate = (instruction >> 16) & 63;
@@ -16087,7 +16073,7 @@ fn execute_with_io(
                 }
             }
             // ADD/SUB extended register.
-            instruction if instruction & 0x1fe0_0000 == 0x0b20_0000 => {
+            Opcode::AddSubExtendedRegister => {
                 let wide = instruction >> 31 == 1;
                 let sub = instruction & (1 << 30) != 0;
                 let set_flags = instruction & (1 << 29) != 0;
@@ -16115,7 +16101,7 @@ fn execute_with_io(
                 }
             }
             // ADD/SUB register with logical or arithmetic shift.
-            instruction if instruction & 0x1f20_0000 == 0x0b00_0000 => {
+            Opcode::AddSubShiftedRegister => {
                 let other = ((instruction >> 16) & 31) as usize;
                 let wide = instruction >> 31 == 1;
                 let amount = (instruction >> 10) & 63;
@@ -16152,7 +16138,7 @@ fn execute_with_io(
                 }
             }
             // ARMv8.4-RCPC2 unscaled acquire/release loads and stores (STLUR*, LDAPUR*).
-            instruction if instruction & 0x3f20_0c00 == 0x1900_0000 => {
+            Opcode::LoadStoreRcpc => {
                 let size = (instruction >> 30) & 3;
                 let width = 1_usize << size;
                 let opc = (instruction >> 22) & 3;
@@ -16223,24 +16209,7 @@ fn execute_with_io(
                 }
             }
             // Halfword loads/stores (STRH, LDRH, LDRSH, STURH, LDURH, pre/post-index, reg-offset, ordered).
-            instruction
-                if matches!(
-                    instruction & 0xffc0_0000,
-                    0x7900_0000 | 0x7940_0000 | 0x7980_0000 | 0x79c0_0000
-                ) || matches!(
-                    instruction & 0xffe0_0c00,
-                    0x7800_0000 | 0x7840_0000 | 0x7880_0000 | 0x78c0_0000
-                ) || matches!(
-                    instruction & 0xffe0_0400,
-                    0x7800_0400 | 0x7840_0400 | 0x7880_0400 | 0x78c0_0400
-                ) || matches!(
-                    instruction & 0xffe0_0c00,
-                    0x7820_0800 | 0x7860_0800 | 0x78a0_0800 | 0x78e0_0800
-                ) || matches!(
-                    instruction & 0xffff_fc00,
-                    0x78bf_c000 | 0x489f_fc00 | 0x48df_fc00
-                ) =>
-            {
+            Opcode::LoadStoreHalfword => {
                 let base = if source == 31 { sp } else { registers[source] };
                 if source == 31 && !base.is_multiple_of(16) {
                     return Err(format!("Unaligned guest stack pointer {base:#x}."));
@@ -16336,13 +16305,7 @@ fn execute_with_io(
                 }
             }
             // STRB / STURB / pre-post-index / register-offset / STLRB.
-            instruction
-                if instruction & 0xffc0_0000 == 0x3900_0000
-                    || instruction & 0xffe0_0c00 == 0x3800_0000
-                    || instruction & 0xffe0_0400 == 0x3800_0400
-                    || instruction & 0xffe0_0c00 == 0x3820_0800
-                    || instruction & 0xffff_fc00 == 0x089f_fc00 =>
-            {
+            Opcode::StoreByte => {
                 let base = if source == 31 { sp } else { registers[source] };
                 if source == 31 && !base.is_multiple_of(16) {
                     return Err(format!("Unaligned guest stack pointer {base:#x}."));
@@ -16401,25 +16364,7 @@ fn execute_with_io(
                 }
             }
             // Byte loads with unsigned scaled, signed unscaled, pre/post-index, reg-offset, or acquire.
-            instruction
-                if matches!(instruction & 0xffff_fc00, 0x38bf_c000 | 0x08df_fc00)
-                    || matches!(
-                        instruction & 0xffc0_0000,
-                        0x3940_0000 | 0x3980_0000 | 0x39c0_0000
-                    )
-                    || matches!(
-                        instruction & 0xffe0_0c00,
-                        0x3840_0000 | 0x3880_0000 | 0x38c0_0000
-                    )
-                    || matches!(
-                        instruction & 0xffe0_0400,
-                        0x3840_0400 | 0x3880_0400 | 0x38c0_0400
-                    )
-                    || matches!(
-                        instruction & 0xffe0_0c00,
-                        0x3860_0800 | 0x38a0_0800 | 0x38e0_0800
-                    ) =>
-            {
+            Opcode::LoadByte => {
                 let base = if source == 31 { sp } else { registers[source] };
                 if source == 31 && !base.is_multiple_of(16) {
                     return Err(format!("Unaligned guest stack pointer {base:#x}."));
@@ -16473,12 +16418,7 @@ fn execute_with_io(
                 }
             }
             // LDRSW loads a 32-bit word and sign-extends to 64 bits (scaled, unscaled, pre/post, reg-offset).
-            instruction
-                if instruction & 0xffc0_0000 == 0xb980_0000
-                    || instruction & 0xffe0_0c00 == 0xb880_0000
-                    || instruction & 0xffe0_0400 == 0xb880_0400
-                    || instruction & 0xffe0_0c00 == 0xb8a0_0800 =>
-            {
+            Opcode::LoadSignedWord => {
                 let base = if source == 31 { sp } else { registers[source] };
                 if source == 31 && !base.is_multiple_of(16) {
                     return Err(format!("Unaligned guest stack pointer {base:#x}."));
@@ -16524,7 +16464,7 @@ fn execute_with_io(
                 }
             }
             // Scalar FP immediate move (FMOV Sd/Dd, #imm8).
-            instruction if instruction & 0xffa0_1fe0 == 0x1e20_1000 => {
+            Opcode::FloatMoveImmediate => {
                 let double = (instruction >> 22) & 3 == 1;
                 let imm8 = (instruction >> 13) & 0xff;
                 let sign = (imm8 >> 7) & 1;
@@ -16545,7 +16485,7 @@ fn execute_with_io(
                 }
             }
             // Scalar FP 1-source: FMOV, FABS, FNEG, FSQRT, FCVT, FRINT*.
-            instruction if instruction & 0xff20_7c00 == 0x1e20_4000 => {
+            Opcode::Float1Source => {
                 let ftype = (instruction >> 22) & 3;
                 let opcode = (instruction >> 15) & 0x3f;
                 if ftype > 1 {
@@ -16595,7 +16535,7 @@ fn execute_with_io(
                 }
             }
             // Scalar FP 2-source: FMUL, FDIV, FADD, FSUB, FMAX, FMIN, FMAXNM, FMINNM.
-            instruction if instruction & 0xff20_0c00 == 0x1e20_0800 => {
+            Opcode::Float2Source => {
                 let ftype = (instruction >> 22) & 3;
                 let opcode = (instruction >> 12) & 15;
                 let rm = ((instruction >> 16) & 31) as usize;
@@ -16636,7 +16576,7 @@ fn execute_with_io(
                 }
             }
             // Scalar FP compare (FCMP / FCMPE).
-            instruction if instruction & 0xff20_fc07 == 0x1e20_2000 => {
+            Opcode::FloatCompare => {
                 let ftype = (instruction >> 22) & 3;
                 let rm = ((instruction >> 16) & 31) as usize;
                 let with_zero = instruction & 8 != 0;
@@ -16680,7 +16620,7 @@ fn execute_with_io(
                 }
             }
             // Scalar FP conditional compare (FCCMP / FCCMPE).
-            instruction if instruction & 0xff20_0c00 == 0x1e20_0400 => {
+            Opcode::FloatConditionalCompare => {
                 let ftype = (instruction >> 22) & 3;
                 let rm = ((instruction >> 16) & 31) as usize;
                 let cond = (instruction >> 12) & 15;
@@ -16731,7 +16671,7 @@ fn execute_with_io(
                 }
             }
             // Scalar FP conditional select (FCSEL).
-            instruction if instruction & 0xff20_0c00 == 0x1e20_0c00 => {
+            Opcode::FloatConditionalSelect => {
                 let ftype = (instruction >> 22) & 3;
                 let cond = (instruction >> 12) & 15;
                 let rm = ((instruction >> 16) & 31) as usize;
@@ -16742,7 +16682,7 @@ fn execute_with_io(
                 vectors[destination] = out;
             }
             // Scalar FP <-> integer conversions and FMOV (general <-> FP).
-            instruction if instruction & 0x7f20_fc00 == 0x1e20_0000 => {
+            Opcode::FloatIntegerConvert => {
                 let sf = instruction >> 31 == 1;
                 let ftype = (instruction >> 22) & 3;
                 let rmode = (instruction >> 19) & 3;
@@ -16826,7 +16766,7 @@ fn execute_with_io(
                 }
             }
             // Scalar FP <-> fixed-point conversions (SCVTF/UCVTF/FCVTZS/FCVTZU with fbits).
-            instruction if instruction & 0x7f20_0000 == 0x1e00_0000 => {
+            Opcode::FloatFixedPointConvert => {
                 let sf = instruction >> 31 == 1;
                 let ftype = (instruction >> 22) & 3;
                 let rmode = (instruction >> 19) & 3;
@@ -16879,7 +16819,7 @@ fn execute_with_io(
                 }
             }
             // SSHL/USHL use a signed 8-bit shift count from each corresponding lane.
-            instruction if instruction & 0x9f20_fc00 == 0x0e20_4400 => {
+            Opcode::SimdVariableShift => {
                 let size = (instruction >> 22) & 3;
                 let lane_bytes = 1_usize << size;
                 let width = if instruction & (1 << 30) != 0 { 16 } else { 8 };
@@ -16910,7 +16850,7 @@ fn execute_with_io(
                 vectors[destination] = result;
             }
             // Scalar FP 3-source fused multiply-add: FMADD, FMSUB, FNMADD, FNMSUB.
-            instruction if instruction & 0xff00_0000 == 0x1f00_0000 => {
+            Opcode::FloatFusedMultiplyAdd => {
                 let ftype = (instruction >> 22) & 3;
                 let o1 = (instruction >> 21) & 1;
                 let o0 = (instruction >> 15) & 1;
@@ -16951,24 +16891,7 @@ fn execute_with_io(
                 }
             }
             // Vector FP 2-source: FADD, FSUB, FMUL, FDIV, FMLA, FMLS, FMAX, FMIN, FMAXNM, FMINNM, FCMEQ, FCMGE, FCMGT.
-            instruction
-                if matches!(
-                    instruction & 0xbfa0_fc00,
-                    0x0e20_d400
-                        | 0x0ea0_d400
-                        | 0x2e20_dc00
-                        | 0x2e20_fc00
-                        | 0x0e20_cc00
-                        | 0x0ea0_cc00
-                        | 0x0e20_f400
-                        | 0x0ea0_f400
-                        | 0x0e20_c400
-                        | 0x0ea0_c400
-                        | 0x0e20_e400
-                        | 0x2e20_e400
-                        | 0x2ea0_e400
-                ) =>
-            {
+            Opcode::SimdFloat2Source => {
                 let wide = instruction & (1 << 30) != 0;
                 let doubles = instruction & (1 << 22) != 0;
                 let rm = ((instruction >> 16) & 31) as usize;
@@ -17077,12 +17000,7 @@ fn execute_with_io(
                 vectors[destination] = out;
             }
             // Vector FP 1-source: FABS, FNEG, FSQRT.
-            instruction
-                if matches!(
-                    instruction & 0xbfbf_fc00,
-                    0x0ea0_f800 | 0x2ea0_f800 | 0x2ea1_f800
-                ) =>
-            {
+            Opcode::SimdFloat1Source => {
                 let wide = instruction & (1 << 30) != 0;
                 let doubles = instruction & (1 << 22) != 0;
                 let op = instruction & 0xbfbf_fc00;
@@ -17118,9 +17036,7 @@ fn execute_with_io(
                 vectors[destination] = out;
             }
             // Vector FP narrow/widen: FCVTN/FCVTN2 (2d -> 2s), FCVTL/FCVTL2 (2s -> 2d).
-            instruction
-                if matches!(instruction & 0xbfbf_fc00, 0x0e21_6800 | 0x0e21_7800) =>
-            {
+            Opcode::SimdFloatResize => {
                 let wide = instruction & (1 << 30) != 0;
                 let sz = instruction & (1 << 22) != 0;
                 let widen = instruction & (1 << 12) != 0;
@@ -17152,9 +17068,7 @@ fn execute_with_io(
                 }
             }
             // Vector SCVTF / UCVTF (int -> float) and FCVTZS / FCVTZU (float -> int).
-            instruction
-                if matches!(instruction & 0x9fbf_fc00, 0x0e21_d800 | 0x0ea1_b800) =>
-            {
+            Opcode::SimdFloatIntegerConvert => {
                 let wide = instruction & (1 << 30) != 0;
                 let unsigned = instruction & (1 << 29) != 0;
                 let doubles = instruction & (1 << 22) != 0;
@@ -17231,12 +17145,7 @@ fn execute_with_io(
                 vectors[destination] = out;
             }
             // Vector FRINT{N,A,M,P,Z,I,X}.
-            instruction
-                if matches!(
-                    instruction & 0x9fbf_fc00,
-                    0x0e21_8800 | 0x0e21_9800 | 0x0ea1_8800 | 0x0ea1_9800
-                ) =>
-            {
+            Opcode::SimdFloatRound => {
                 let wide = instruction & (1 << 30) != 0;
                 let u_bit = (instruction >> 29) & 1;
                 let o2_bit = (instruction >> 23) & 1;
@@ -17273,12 +17182,7 @@ fn execute_with_io(
                 vectors[destination] = out;
             }
             // AdvSIMD vector/scalar FP multiply by indexed element: FMUL, FMULX, FMLA, FMLS.
-            instruction
-                if (instruction & 0x9f80_f400 == 0x0f80_9000
-                    || instruction & 0xbf80_b400 == 0x0f80_1000
-                    || instruction & 0xdf80_f400 == 0x5f80_9000
-                    || instruction & 0xff80_b400 == 0x5f80_1000) =>
-            {
+            Opcode::SimdFloatIndexedMultiply => {
                 let scalar = instruction & (1 << 28) != 0;
                 let wide = instruction & (1 << 30) != 0;
                 let u_bit = instruction & (1 << 29) != 0;
@@ -17360,12 +17264,7 @@ fn execute_with_io(
                 vectors[destination] = out;
             }
             // AdvSIMD vector integer multiply by indexed element: MUL, MLA, MLS (16/32-bit).
-            instruction
-                if matches!(
-                    instruction & 0xbf00_f400,
-                    0x0f00_8000 | 0x2f00_0000 | 0x2f00_4000
-                ) && matches!((instruction >> 22) & 3, 1 | 2) =>
-            {
+            Opcode::SimdIntegerIndexedMultiply => {
                 let wide = instruction & (1 << 30) != 0;
                 let size = (instruction >> 22) & 3;
                 let l_bit = (instruction >> 21) & 1;
@@ -17419,10 +17318,7 @@ fn execute_with_io(
                 vectors[destination] = out;
             }
             // Scalar and vector FABD (floating-point absolute difference).
-            instruction
-                if instruction & 0xffa0_fc00 == 0x7ea0_d400
-                    || instruction & 0xbfa0_fc00 == 0x2ea0_d400 =>
-            {
+            Opcode::SimdFloatAbsoluteDifference => {
                 let scalar = instruction & (1 << 28) != 0;
                 let wide = instruction & (1 << 30) != 0;
                 let doubles = instruction & (1 << 22) != 0;
@@ -17459,17 +17355,14 @@ fn execute_with_io(
                 vectors[destination] = result;
             }
             // ADDP Dd, Vn.2D adds both input lanes into one scalar.
-            instruction if instruction & 0xffff_fc00 == 0x5ef1_b800 => {
+            Opcode::SimdScalarAddPair => {
                 let low = u64_at(&vectors[source], 0)?;
                 let high = u64_at(&vectors[source], 8)?;
                 vectors[destination] = [0; 16];
                 vectors[destination][..8].copy_from_slice(&low.wrapping_add(high).to_le_bytes());
             }
             // NEON permute: UZP1, TRN1, ZIP1, UZP2, TRN2, ZIP2.
-            instruction
-                if instruction & 0xbf20_8c00 == 0x0e00_0800
-                    && matches!((instruction >> 12) & 7, 1 | 2 | 3 | 5 | 6 | 7) =>
-            {
+            Opcode::SimdPermute => {
                 let wide = instruction & (1 << 30) != 0;
                 let size = (instruction >> 22) & 3;
                 let lane_bytes = 1_usize << size;
@@ -17534,7 +17427,7 @@ fn execute_with_io(
                 vectors[destination] = out;
             }
             // Vector across-lanes min/max: SMAXV, UMAXV, SMINV, UMINV.
-            instruction if instruction & 0x9f3e_fc00 == 0x0e30_a800 => {
+            Opcode::SimdReduceMinMax => {
                 let wide = instruction & (1 << 30) != 0;
                 let unsigned = instruction & (1 << 29) != 0;
                 let size = (instruction >> 22) & 3;
@@ -17567,12 +17460,7 @@ fn execute_with_io(
                     .copy_from_slice(&best.to_le_bytes()[..lane_bytes]);
             }
             // REV16/REV32/REV64 reverse lane order within each fixed-width group.
-            instruction
-                if matches!(
-                    instruction & 0xbf3f_fc00,
-                    0x0e20_1800 | 0x2e20_0800 | 0x0e20_0800
-                ) =>
-            {
+            Opcode::SimdReverse => {
                 let group_bytes = match instruction & 0xbf3f_fc00 {
                     0x0e20_1800 => 2,
                     0x2e20_0800 => 4,
@@ -17599,7 +17487,7 @@ fn execute_with_io(
                 vectors[destination] = result;
             }
             // EXT extracts bytes from the concatenated source vectors.
-            instruction if instruction & 0xbfe0_8400 == 0x2e00_0000 => {
+            Opcode::SimdExtract => {
                 let width = if instruction & (1 << 30) != 0 { 16 } else { 8 };
                 let offset = ((instruction >> 11) & 15) as usize;
                 if offset >= width {
@@ -17616,7 +17504,7 @@ fn execute_with_io(
                 vectors[destination] = result;
             }
             // XTN writes the low bits of each source lane into either half of the destination.
-            instruction if instruction & 0xbf3f_fc00 == 0x0e21_2800 => {
+            Opcode::SimdNarrow => {
                 let size = (instruction >> 22) & 3;
                 if size == 3 {
                     return Err(format!("Invalid ARM64 SIMD narrow at {current_pc:#x}."));
@@ -17633,18 +17521,7 @@ fn execute_with_io(
                 }
             }
             // Advanced SIMD shift by immediate (vector & scalar): SHL, SSHR, USHR, SSRA, USRA, SLI, SRI.
-            instruction
-                if (instruction & 0x0078_0000 != 0
-                    && matches!(
-                        instruction & 0x9f80_fc00,
-                        0x0f00_5400 | 0x0f00_0400 | 0x0f00_1400 | 0x0f00_4400
-                    ))
-                    || (instruction & 0x0040_0000 != 0
-                        && matches!(
-                            instruction & 0xdfc0_fc00,
-                            0x5f40_5400 | 0x5f40_0400 | 0x5f40_1400 | 0x5f40_4400
-                        )) =>
-            {
+            Opcode::SimdShiftImmediate => {
                 let scalar = instruction & (1 << 28) != 0;
                 let u = instruction & (1 << 29) != 0;
                 let q = instruction & (1 << 30) != 0;
@@ -17759,9 +17636,7 @@ fn execute_with_io(
                 vectors[destination] = result;
             }
             // SSHLL/USHLL widen lanes from the lower or upper half of the source vector.
-            instruction
-                if instruction & 0x9f80_fc00 == 0x0f00_a400 && instruction & 0x0078_0000 != 0 =>
-            {
+            Opcode::SimdShiftWiden => {
                 let encoded = (instruction >> 16) & 0x7f;
                 let bits = match encoded {
                     8..=15 => 8,
@@ -17791,7 +17666,7 @@ fn execute_with_io(
                 }
             }
             // SCVTF/UCVTF with an integer source in a SIMD register.
-            instruction if instruction & 0x8fbf_fc00 == 0x0e21_d800 => {
+            Opcode::SimdScalarFloatConvert => {
                 let scalar = instruction & (1 << 28) != 0;
                 let wide = instruction & (1 << 30) != 0;
                 let unsigned = instruction & (1 << 29) != 0;
@@ -17845,9 +17720,7 @@ fn execute_with_io(
                 vectors[destination] = result;
             }
             // Advanced SIMD integer MOVI, MVNI, ORR, and BIC with modified immediates.
-            instruction
-                if instruction & 0x9ff8_0c00 == 0x0f00_0400 && (instruction >> 12) & 15 != 15 =>
-            {
+            Opcode::SimdMoveImmediate => {
                 let immediate =
                     u64::from(((instruction >> 16) & 7) << 5 | ((instruction >> 5) & 31));
                 let mode = (instruction >> 12) & 15;
@@ -17884,7 +17757,7 @@ fn execute_with_io(
                 vector[width..].fill(0);
             }
             // Advanced SIMD floating-point FMOV (modified immediate: 2S, 4S, 2D).
-            instruction if instruction & 0x9ff8_fc00 == 0x0f00_f400 => {
+            Opcode::SimdFloatMoveImmediate => {
                 let wide = instruction & (1 << 30) != 0;
                 let double = instruction & (1 << 29) != 0;
                 if double && !wide {
@@ -17918,7 +17791,7 @@ fn execute_with_io(
                 vectors[destination] = out;
             }
             // Vector integer SMAX, SMIN, UMAX, UMIN.
-            instruction if instruction & 0x9f20_f400 == 0x0e20_6400 => {
+            Opcode::SimdIntegerMinMax => {
                 let wide = instruction & (1 << 30) != 0;
                 let unsigned = instruction & (1 << 29) != 0;
                 let size = (instruction >> 22) & 3;
@@ -17949,12 +17822,7 @@ fn execute_with_io(
                 vectors[destination] = out;
             }
             // Vector integer MUL, MLA, MLS.
-            instruction
-                if matches!(
-                    instruction & 0xbf20_fc00,
-                    0x0e20_9c00 | 0x0e20_9400 | 0x2e20_9400
-                ) =>
-            {
+            Opcode::SimdIntegerMultiply => {
                 let wide = instruction & (1 << 30) != 0;
                 let size = (instruction >> 22) & 3;
                 if size == 3 {
@@ -17983,7 +17851,7 @@ fn execute_with_io(
                 vectors[destination] = out;
             }
             // Vector integer ABS and NEG.
-            instruction if instruction & 0x9f3f_fc00 == 0x0e20_b800 => {
+            Opcode::SimdIntegerAbsNeg => {
                 let wide = instruction & (1 << 30) != 0;
                 let is_neg = instruction & (1 << 29) != 0;
                 let size = (instruction >> 22) & 3;
@@ -18008,7 +17876,7 @@ fn execute_with_io(
                 vectors[destination] = out;
             }
             // Vector integer ADD / SUB (.8B/.16B/.4H/.8H/.2S/.4S/.2D).
-            instruction if instruction & 0x9f20_fc00 == 0x0e20_8400 => {
+            Opcode::SimdIntegerAddSub => {
                 let q = (instruction >> 30) & 1;
                 let sub = instruction & (1 << 29) != 0;
                 let size = (instruction >> 22) & 3;
@@ -18029,10 +17897,7 @@ fn execute_with_io(
                 vectors[destination] = out;
             }
             // Vector NOT/MVN (.8B / .16B) and RBIT (.8B / .16B).
-            instruction
-                if instruction & 0xbfff_fc00 == 0x2e20_5800
-                    || instruction & 0xbfff_fc00 == 0x2e60_5800 =>
-            {
+            Opcode::SimdBitwiseNotReverse => {
                 let width = if instruction & (1 << 30) != 0 { 16 } else { 8 };
                 let rbit = instruction & (1 << 22) != 0;
                 let input = vectors[source];
@@ -18043,7 +17908,7 @@ fn execute_with_io(
                 vectors[destination] = out;
             }
             // Vector CNT (.8B / .16B).
-            instruction if instruction & 0xbfff_fc00 == 0x0e20_5800 => {
+            Opcode::SimdCountBits => {
                 let lanes = if instruction & (1 << 30) != 0 { 16 } else { 8 };
                 let mut out = [0_u8; 16];
                 for i in 0..lanes {
@@ -18052,10 +17917,7 @@ fn execute_with_io(
                 vectors[destination] = out;
             }
             // Vector across-lanes sum: UADDLV, SADDLV, ADDV.
-            instruction
-                if instruction & 0x9f3f_fc00 == 0x0e30_3800
-                    || instruction & 0xbf3f_fc00 == 0x0e31_b800 =>
-            {
+            Opcode::SimdReduceSum => {
                 let is_addv = instruction & 0x10000 != 0;
                 let unsigned = instruction & (1 << 29) != 0;
                 let q = (instruction >> 30) & 1;
@@ -18090,12 +17952,7 @@ fn execute_with_io(
                     .copy_from_slice(&result.to_le_bytes()[..out_bytes]);
             }
             // Vector integer comparisons against zero: CMGT, CMGE, CMEQ, CMLE, CMLT (#0).
-            instruction
-                if matches!(
-                    instruction & 0xbf3f_fc00,
-                    0x0e20_8800 | 0x2e20_8800 | 0x0e20_9800 | 0x2e20_9800 | 0x0e20_a800
-                ) =>
-            {
+            Opcode::SimdCompareZero => {
                 let size = (instruction >> 22) & 3;
                 let lane_bytes = 1_usize << size;
                 let width = if instruction & (1 << 30) != 0 { 16 } else { 8 };
@@ -18127,7 +17984,7 @@ fn execute_with_io(
                 vectors[destination] = result;
             }
             // Vector integer register comparisons: CMGT, CMGE, CMHI, CMHS.
-            instruction if instruction & 0x9f20_f400 == 0x0e20_3400 => {
+            Opcode::SimdCompareRegister => {
                 let q = (instruction >> 30) & 1;
                 let unsigned = instruction & (1 << 29) != 0;
                 let size = (instruction >> 22) & 3;
@@ -18168,7 +18025,7 @@ fn execute_with_io(
                 vectors[destination] = out;
             }
             // Vector CMTST and CMEQ (8B/16B, 4H/8H, 2S/4S, 2D).
-            instruction if instruction & 0x9f20_fc00 == 0x0e20_8c00 => {
+            Opcode::SimdTestBitsOrEqual => {
                 let q = (instruction >> 30) & 1;
                 let size = (instruction >> 22) & 3;
                 let equals = instruction & (1 << 29) != 0;
@@ -18194,7 +18051,7 @@ fn execute_with_io(
                 vectors[destination] = out;
             }
             // Vector bitwise logical (AND/BIC/ORR/ORN/EOR/BSL/BIT/BIF .8B/.16B, includes MOV Vd.16B, Vn.16B).
-            instruction if instruction & 0x9f20_fc00 == 0x0e20_1c00 => {
+            Opcode::SimdLogical => {
                 let q = (instruction >> 30) & 1;
                 let u = (instruction >> 29) & 1;
                 let size = (instruction >> 22) & 3;
@@ -18219,10 +18076,7 @@ fn execute_with_io(
                 vectors[destination] = out;
             }
             // UMOV / SMOV (extract vector element to general-purpose register).
-            instruction
-                if instruction & 0xbfe0_fc00 == 0x0e00_3c00
-                    || instruction & 0xbfe0_fc00 == 0x0e00_2c00 =>
-            {
+            Opcode::SimdMoveToGeneral => {
                 let signed = instruction & 0x1000 == 0;
                 let q = (instruction >> 30) & 1;
                 let imm5 = (instruction >> 16) & 0x1f;
@@ -18259,7 +18113,7 @@ fn execute_with_io(
                 }
             }
             // DUP (scalar) copies a selected source vector element into the low scalar lane.
-            instruction if instruction & 0xffe0_fc00 == 0x5e00_0400 => {
+            Opcode::SimdDuplicateScalar => {
                 let selector = (instruction >> 16) & 31;
                 let size = selector.trailing_zeros();
                 if size > 3 {
@@ -18276,7 +18130,7 @@ fn execute_with_io(
                 vectors[destination] = result;
             }
             // INS (element) copies one lane from source vector into a lane of destination vector.
-            instruction if instruction & 0xffe0_8400 == 0x6e00_0400 => {
+            Opcode::SimdInsertElement => {
                 let imm5 = (instruction >> 16) & 31;
                 let imm4 = (instruction >> 11) & 15;
                 let size = imm5.trailing_zeros();
@@ -18294,7 +18148,7 @@ fn execute_with_io(
                     .copy_from_slice(&input[src_off..src_off + lane_bytes]);
             }
             // DUP broadcasts a selected source vector element.
-            instruction if instruction & 0xbfe0_fc00 == 0x0e00_0400 => {
+            Opcode::SimdDuplicateElement => {
                 let selector = (instruction >> 16) & 31;
                 let size = selector.trailing_zeros();
                 let width = if instruction & (1 << 30) != 0 { 16 } else { 8 };
@@ -18311,10 +18165,7 @@ fn execute_with_io(
                 vectors[destination] = result;
             }
             // DUP (general -> vector) and INS (general -> vector element).
-            instruction
-                if instruction & 0xbfe0_fc00 == 0x0e00_0c00
-                    || instruction & 0xffe0_fc00 == 0x4e00_1c00 =>
-            {
+            Opcode::SimdMoveFromGeneral => {
                 let is_ins = instruction & 0x1000 != 0;
                 let imm5 = (instruction >> 16) & 0x1f;
                 let tz = imm5.trailing_zeros();
@@ -18342,10 +18193,7 @@ fn execute_with_io(
                 }
             }
             // Advanced SIMD load/store multiple structures: LD1..LD4, ST1..ST4 (no-offset and post-index).
-            instruction
-                if instruction & 0xbf20_0000 == 0x0c00_0000
-                    && (instruction & (1 << 23) != 0 || (instruction >> 16) & 31 == 0) =>
-            {
+            Opcode::SimdLoadStoreMultiple => {
                 let wide = instruction & (1 << 30) != 0;
                 let post_index = instruction & (1 << 23) != 0;
                 let load = instruction & (1 << 22) != 0;
@@ -18455,10 +18303,7 @@ fn execute_with_io(
                 }
             }
             // Advanced SIMD load single structure and replicate to all lanes: LD1R..LD4R.
-            instruction
-                if instruction & 0xbf40_d000 == 0x0d40_c000
-                    && (instruction & (1 << 23) != 0 || (instruction >> 16) & 31 == 0) =>
-            {
+            Opcode::SimdLoadReplicate => {
                 let wide = instruction & (1 << 30) != 0;
                 let post_index = instruction & (1 << 23) != 0;
                 let r_bit = (instruction >> 21) & 1;
@@ -18507,11 +18352,7 @@ fn execute_with_io(
                 }
             }
             // Advanced SIMD load/store single structure to/from one lane: LD1..LD4, ST1..ST4.
-            instruction
-                if instruction & 0xbf00_0000 == 0x0d00_0000
-                    && ((instruction >> 14) & 3) != 3
-                    && (instruction & (1 << 23) != 0 || (instruction >> 16) & 31 == 0) =>
-            {
+            Opcode::SimdLoadStoreLane => {
                 let q = (instruction >> 30) & 1;
                 let post_index = instruction & (1 << 23) != 0;
                 let load = instruction & (1 << 22) != 0;
@@ -18590,12 +18431,7 @@ fn execute_with_io(
                 }
             }
             // SIMD/FP single-register loads and stores (B/H/S/D/Q) with scaled, unscaled, pre/post, or reg offset.
-            instruction
-                if instruction & 0x3f00_0000 == 0x3d00_0000
-                    || instruction & 0x3f20_0c00 == 0x3c00_0000
-                    || instruction & 0x3f20_0400 == 0x3c00_0400
-                    || instruction & 0x3f20_0c00 == 0x3c20_0800 =>
-            {
+            Opcode::SimdLoadStore => {
                 let size = (instruction >> 30) & 3;
                 let opc_hi = (instruction >> 23) & 1;
                 let width: usize = match (size, opc_hi) {
@@ -18685,10 +18521,7 @@ fn execute_with_io(
                 }
             }
             // ARMv8.1 LSE atomics: LDADD, LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN, SWP (B/H/W/X).
-            instruction
-                if instruction & 0x3f20_8c00 == 0x3820_0000
-                    || instruction & 0x3f20_fc00 == 0x3820_8000 =>
-            {
+            Opcode::AtomicMemory => {
                 let width = 1_usize << ((instruction >> 30) & 3);
                 let address = if source == 31 { sp } else { registers[source] };
                 if !address.is_multiple_of(width as u64) {
@@ -18742,7 +18575,7 @@ fn execute_with_io(
                     registers[destination] = previous;
                 }
             }
-            _ => {
+            Opcode::NeonFallback => {
                 if !crate::simulator_neon::execute(instruction, &mut vectors, &mut registers) {
                     return Err(format!(
                         "Unsupported ARM64 opcode {instruction:#010x} at guest address {current_pc:#x}."

@@ -135,18 +135,25 @@ jobs:
         with:
           ref: ${{ inputs.benchmark_baseline }}
           path: benchmark-baseline
+      - name: Save the current executable for comparison
+        if: inputs.benchmark_baseline != ''
+        shell: bash
+        run: |
+          mkdir -p benchmark-bin
+          cp "target/${{ matrix.target }}/release/${{ matrix.executable }}" benchmark-bin/
       - name: Build the timing baseline
         if: inputs.benchmark_baseline != ''
         working-directory: benchmark-baseline
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        # Reuse dependency outputs from the current build.
+        run: cargo build --release --locked --target ${{ matrix.target }} --target-dir ../target
       - name: Compare Flutter frame timings
         if: inputs.benchmark_baseline != ''
         shell: bash
         run: |
           set -o pipefail
           python tests/flutter_bench.py \
-            "target/${{ matrix.target }}/release/${{ matrix.executable }}" fixture/Runner.app \
-            --baseline "benchmark-baseline/target/${{ matrix.target }}/release/${{ matrix.executable }}" \
+            "benchmark-bin/${{ matrix.executable }}" fixture/Runner.app \
+            --baseline "target/${{ matrix.target }}/release/${{ matrix.executable }}" \
             | tee frames/timings.txt
       - uses: actions/upload-artifact@v4
         if: always()
