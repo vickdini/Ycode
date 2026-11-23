@@ -14,7 +14,7 @@ Update the matching entry alongside each feature change and link the fixture, te
 - [x] Select between 390×844 at 3× and iPhone SE (3rd generation) 375×667 at 2× in the preview or terminal. The real Flutter counter renders and responds to a tap in both configurations on arm64 macOS. [Flutter regression test](../tests/flutter_counter.py)
 - [x] Resolve data imports such as native plugin classes from the declared framework inside the app bundle. A guest regression fixture reads a data symbol through this path.
 - [x] Resolve existing metadata for registered Swift Objective-C classes, including stable Swift classes built for older iOS deployment targets. The guest regression fixture verifies the class lookup. [Swift runtime metadata](https://github.com/swiftlang/swift/blob/main/stdlib/public/runtime/Metadata.cpp)
-- [x] Prepare the main storyboard and set the app delegate's window before the launch callback. The native plugin fixture receives a live Flutter registrar during app launch.
+- [x] Prepare the main storyboard and set the app delegate's window before the launch callback. A Flutter fixture obtains the native registrar and binary messenger during launch and renders both counter frames on arm64 macOS. [Registrar fixture](../tests/fixtures/flutter_registrar.m)
 
 ## Devices and application lifecycle
 
