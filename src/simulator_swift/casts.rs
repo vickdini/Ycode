@@ -173,6 +173,11 @@ const INT_TO_NSNUMBER: &str = "_$sSi10FoundationE19_bridgeToObjectiveCSo8NSNumbe
 const ARRAY_TO_NSARRAY: &str = "_$sSa10FoundationE19_bridgeToObjectiveCSo7NSArrayCyF";
 const BOOL_TO_NSNUMBER: &str = "_$sSb10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF";
 const DOUBLE_TO_NSNUMBER: &str = "_$sSd10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF";
+/// `Foundation.Data` bridges to `NSData`, as Security framework values do.
+const DATA_METADATA: &str = "_$s10Foundation4DataVN";
+const DATA_TO_NSDATA: &str = "_$s10Foundation4DataV19_bridgeToObjectiveCSo6NSDataCyF";
+const DATA_FROM_NSDATA: &str =
+    "_$s10Foundation4DataV36_unconditionallyBridgeFromObjectiveCyACSo6NSDataCSgFZ";
 const DICTIONARY_ACCESSOR: &str = "_$sSDMa";
 const SET_ACCESSOR: &str = "_$sShMa";
 const DICTIONARY_FROM_NSDICTIONARY: &str =
@@ -328,6 +333,8 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         DICTIONARY_STORAGE_DESTROY,
         BOOL_TO_NSNUMBER,
         DOUBLE_TO_NSNUMBER,
+        DATA_TO_NSDATA,
+        DATA_FROM_NSDATA,
         DICTIONARY_ACCESSOR,
         SET_ACCESSOR,
         DICTIONARY_FROM_NSDICTIONARY,
@@ -441,7 +448,15 @@ fn witness_table(
     table
 }
 
-const STANDARD_TYPES: [&str; 6] = ["_$sSSN", "_$sSiN", "_$sSuN", "_$sSbN", "_$sSdN", "_$sSfN"];
+const STANDARD_TYPES: [&str; 7] = [
+    "_$sSSN",
+    "_$sSiN",
+    "_$sSuN",
+    "_$sSbN",
+    "_$sSdN",
+    "_$sSfN",
+    DATA_METADATA,
+];
 
 pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<Outcome, String>> {
     if matches!(
@@ -1111,7 +1126,7 @@ fn resume_seq(
 
 // Mangled type names.
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Node {
     Metadata(u64),
     /// A nominal type's metadata accessor and how many generic arguments it takes.
@@ -1453,7 +1468,18 @@ fn parse_type(
                 let descriptor = parser.symbolic(host, byte)?;
                 nominal(host, descriptor)?
             }
-            b'S' => match parser.next()? {
+            // `S` NATURAL KIND repeats a known type, as in `SDyS2SG` for
+            // `[String: String]`.
+            b'S' => {
+                let repeat = if parser.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                    parser.number()?
+                } else {
+                    1
+                };
+                if !(1..=16).contains(&repeat) {
+                    return Err(parser.error("repeats a standard type too often"));
+                }
+                let node = match parser.next()? {
                 b'S' => standard(casts, &parser, "_$sSSN")?,
                 b'i' => standard(casts, &parser, "_$sSiN")?,
                 b'u' => standard(casts, &parser, "_$sSuN")?,
@@ -1511,7 +1537,12 @@ fn parse_type(
                         other as char
                     )));
                 }
-            },
+                };
+                for _ in 1..repeat {
+                    stack.push(node.clone());
+                }
+                node
+            }
             b'y' if parser.peek() == Some(b'p') => {
                 parser.position += 1;
                 Node::Metadata(casts.any)
@@ -2126,6 +2157,8 @@ fn bridged_class_names(
         Some(&[b"NSString", b"NSObject"])
     } else if is_number(casts, metadata) {
         Some(&[b"NSNumber", b"NSValue", b"NSObject"])
+    } else if Some(metadata) == casts.standard_type(DATA_METADATA) {
+        Some(&[b"NSData", b"NSObject"])
     } else if is_array(casts, host, metadata)? {
         Some(&[b"NSArray", b"NSObject"])
     } else if is_swift_type(host, metadata, "Dictionary")? {
@@ -2210,6 +2243,8 @@ fn bridge_from_object(
         ("NSString", STRING_FROM_NSSTRING, vec![object], 2)
     } else if Some(target) == casts.standard_type("_$sSiN") {
         ("NSNumber", INT_FROM_NSNUMBER, vec![object], 1)
+    } else if Some(target) == casts.standard_type(DATA_METADATA) {
+        ("NSData", DATA_FROM_NSDATA, vec![object], 2)
     } else if is_array(casts, host, target)? {
         let element = host.read_u64(target + 16)?;
         ("NSArray", ARRAY_FROM_NSARRAY, vec![object, element], 1)
@@ -2253,6 +2288,9 @@ fn bridge_from_object(
 /// Whether an `Optional<payload>` value at `value` is `none`, for payloads whose
 /// representation the host knows.
 fn optional_is_nil(host: &dyn SwiftHost, value: u64, payload: u64) -> Result<bool, String> {
+    if is_foundation_data(host, payload)? {
+        return Ok(host.read_u64(value + 8)? & DATA_NONE_TAG == DATA_NONE_TAG);
+    }
     let witnesses = Witnesses::of(host, payload)?;
     if witnesses.extra_inhabitants == 0 {
         return Ok(read_u8(host, value + witnesses.size)? != 0);
@@ -2275,7 +2313,33 @@ fn nil_word(host: &dyn SwiftHost, payload: u64) -> Result<u64, String> {
     }
 }
 
+/// `Optional<Data>.none` sets the top nibble of `Data`'s second word, which no
+/// `Data._Representation` case uses.
+const DATA_NONE_TAG: u64 = 0xf << 60;
+
+/// Whether `metadata` is `Foundation.Data`.
+fn is_foundation_data(host: &dyn SwiftHost, metadata: u64) -> Result<bool, String> {
+    if kind(host, metadata)? != Kind::Struct {
+        return Ok(false);
+    }
+    let Some(descriptor) = descriptor(host, metadata)?.filter(|&descriptor| descriptor != 0)
+    else {
+        return Ok(false);
+    };
+    if context_name(host, descriptor)? != "Data" {
+        return Ok(false);
+    }
+    let parent = indirectable(host, descriptor + 4)?;
+    Ok(parent != 0
+        && read_u32(host, parent)? & 0x1f == CONTEXT_MODULE
+        && context_name(host, parent)? == "Foundation")
+}
+
 fn store_nil(host: &mut dyn SwiftHost, dest: u64, payload: u64) -> Result<(), String> {
+    if is_foundation_data(host, payload)? {
+        host.write_u64(dest, 0)?;
+        return host.write_u64(dest + 8, DATA_NONE_TAG);
+    }
     let witnesses = Witnesses::of(host, payload)?;
     if witnesses.extra_inhabitants == 0 {
         host.write(dest, &vec![0; witnesses.size as usize])?;
@@ -2481,6 +2545,11 @@ fn bridge_value(
             )
         } else if Some(metadata) == casts.standard_type("_$sSiN") {
             (INT_TO_NSNUMBER, vec![host.read_u64(value)?])
+        } else if Some(metadata) == casts.standard_type(DATA_METADATA) {
+            (
+                DATA_TO_NSDATA,
+                vec![host.read_u64(value)?, host.read_u64(value + 8)?],
+            )
         } else if Some(metadata) == casts.standard_type("_$sSbN") {
             let flag = read_u8(host, value)? & 1 != 0;
             return host.make_nsnumber(NumberValue::Bool(flag)).map(Some);
@@ -4520,6 +4589,49 @@ mod tests {
         assert_eq!(guest.host.read_u64(set + 16).unwrap(), string);
         let empty = resolve(&mut guest, b"yt");
         assert_eq!(guest.read_words(empty, 2), [KIND_TUPLE, 0]);
+    }
+
+    #[test]
+    fn repeated_standard_types_and_data_bridge() {
+        let mut guest = guest();
+        guest.faked.clear();
+        let string = guest.data("_$sSSN");
+        // `S2S` is String twice, so this is `[String: String]`.
+        let dictionary = resolve(&mut guest, b"SDyS2SG");
+        assert_eq!(guest.read_words(dictionary + 16, 2), [string, string]);
+        let zero_repeats = guest.alloc(b"S0S");
+        assert!(
+            guest
+                .run(GET_TYPE, regs(&[zero_repeats, 3, 0, 0]), &mut ignore)
+                .is_err()
+        );
+
+        // Data becomes NSData, and Optional<Data>.none becomes NSNull.
+        let data = guest.data(DATA_METADATA);
+        let inline: Vec<u8> = [u64::from_le_bytes(*b"keychain"), 8 << 48]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let value = guest.alloc(&inline);
+        let x = guest
+            .run(BRIDGE_ANYTHING_TO_OBJC, regs(&[value, data]), &mut ignore)
+            .unwrap();
+        assert_eq!(
+            guest.host.nsdata_bytes(x[0]).unwrap(),
+            b"keychain".to_vec()
+        );
+        assert!(is_foundation_data(&guest.host, data).unwrap());
+        assert!(!is_foundation_data(&guest.host, string).unwrap());
+        let none: Vec<u8> = [0_u64, DATA_NONE_TAG]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let none = guest.alloc(&none);
+        assert!(optional_is_nil(&guest.host, none, data).unwrap());
+        assert!(!optional_is_nil(&guest.host, value, data).unwrap());
+        let slot = guest.alloc(&[0xaa; 16]);
+        store_nil(&mut guest.host, slot, data).unwrap();
+        assert_eq!(guest.read_words(slot, 2), [0, DATA_NONE_TAG]);
     }
 
     #[test]

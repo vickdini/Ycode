@@ -63,6 +63,36 @@ const RANGE_REFERENCE_LOWER: u64 = 16;
 const RANGE_REFERENCE_UPPER: u64 = 24;
 
 const URL_METADATA_ACCESSOR: &str = "_$s10Foundation3URLVMa";
+/// `Foundation.Date` is one `Double` (`_time`), so it shares Double's witnesses.
+const DATE_METADATA_ACCESSOR: &str = "_$s10Foundation4DateVMa";
+/// `String.Encoding` is a resilient struct around a `UInt` raw value, passed by
+/// address; it shares Int's witnesses.
+const ENCODING_METADATA_ACCESSOR: &str = "_$sSS10FoundationE8EncodingVMa";
+const ENCODING_UTF8: &str = "_$sSS10FoundationE8EncodingV4utf8ACvgZ";
+const UTF8_RAW_VALUE: u64 = 4;
+const STRING_TO_DATA: &str =
+    "_$sSy10FoundationE4data5using20allowLossyConversionAA4DataVSgSSAAE8EncodingV_SbtF";
+const DATA_TO_STRING: &str = "_$sSS10FoundationE4data8encodingSSSgAA4DataVh_SSAAE8EncodingVtcfC";
+const DATA_COUNT: &str = "_$s10Foundation4DataV5countSivg";
+const DATA_METADATA_ACCESSOR: &str = "_$s10Foundation4DataVMa";
+/// `Data` value witnesses. Data is `@frozen`, so clients copy it inline and use these
+/// only through generic code such as `Any` boxes and `Optional<Data>`.
+const DATA_WITNESSES: [&str; 8] = [
+    "$ycode_foundation_Data_initializeBufferWithCopyOfBuffer",
+    "$ycode_foundation_Data_destroy",
+    "$ycode_foundation_Data_initializeWithCopy",
+    "$ycode_foundation_Data_assignWithCopy",
+    "$ycode_foundation_Data_initializeWithTake",
+    "$ycode_foundation_Data_assignWithTake",
+    "$ycode_foundation_Data_getEnumTagSinglePayload",
+    "$ycode_foundation_Data_storeEnumTagSinglePayload",
+];
+/// Alignment mask 7, not POD, bitwise takable, inline.
+const DATA_VWT_FLAGS: u32 = 0x0001_0007;
+/// `Optional<Data>.none` and further empty cases set the top nibble of the second
+/// word, which no `_Representation` case uses, as the compiler's own layout does.
+const DATA_EXTRA_INHABITANT_TAG: u64 = 0xf << 60;
+const DATA_EXTRA_INHABITANTS: u32 = 0x7fff_ffff;
 const NSDICTIONARY_TO_DICTIONARY: &str =
     "_$sSD10FoundationE36_unconditionallyBridgeFromObjectiveCySDyxq_GSo12NSDictionaryCSgFZ";
 const MAKE_NSDICTIONARY: &str = super::casts::MAKE_NSDICTIONARY;
@@ -87,6 +117,14 @@ const URL_STORE_ENUM_TAG: &str = "$ycode_foundation_URL_storeEnumTagSinglePayloa
 pub struct State {
     /// `Foundation.URL` type metadata.
     url_metadata: u64,
+    /// `Foundation.Date` type metadata.
+    date_metadata: u64,
+    /// `String.Encoding` type metadata.
+    encoding_metadata: u64,
+    /// `Foundation.Data` type metadata.
+    data_metadata: u64,
+    /// The `swift_release` stub the Data witnesses call.
+    release: u64,
     /// Metadata for heap objects the host allocates (`__DataStorage` and array
     /// buffers). It is a plain Swift heap object whose destroy entry frees the
     /// allocation; nothing inspects these buffers' class.
@@ -136,6 +174,78 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     data.set_u64(full + 16, descriptor);
     state.foundation.url_metadata = full + 8;
 
+    let date_descriptor = data.symbol("_$s10Foundation4DateVMn", 28);
+    data.set_u32(date_descriptor, 0x51);
+    data.set_relative(date_descriptor + 4, module);
+    let date_name = data.c_string(b"Date");
+    data.set_relative(date_descriptor + 8, date_name);
+    let date_accessor = data.stub(DATE_METADATA_ACCESSOR);
+    data.set_relative(date_descriptor + 12, date_accessor);
+    data.set_u32(date_descriptor + 20, 1);
+    data.set_u32(date_descriptor + 24, 2);
+    let date = data.symbol("_$s10Foundation4DateVMf", 32);
+    let double_witnesses = data
+        .existing("_$sSdWV")
+        .expect("the strings group installs Double before Foundation");
+    data.set_u64(date, double_witnesses);
+    data.set_u64(date + 8, KIND_STRUCT);
+    data.set_u64(date + 16, date_descriptor);
+    state.foundation.date_metadata = date + 8;
+
+    let encoding_descriptor = data.anonymous(28);
+    data.set_u32(encoding_descriptor, 0x51);
+    data.set_relative(encoding_descriptor + 4, module);
+    let encoding_name = data.c_string(b"Encoding");
+    data.set_relative(encoding_descriptor + 8, encoding_name);
+    let encoding_accessor = data.stub(ENCODING_METADATA_ACCESSOR);
+    data.set_relative(encoding_descriptor + 12, encoding_accessor);
+    data.set_u32(encoding_descriptor + 20, 1);
+    data.set_u32(encoding_descriptor + 24, 2);
+    let encoding = data.anonymous(32);
+    let int_witnesses = data
+        .existing("_$sSiWV")
+        .expect("the strings group installs Int before Foundation");
+    data.set_u64(encoding, int_witnesses);
+    data.set_u64(encoding + 8, KIND_STRUCT);
+    data.set_u64(encoding + 16, encoding_descriptor);
+    state.foundation.encoding_metadata = encoding + 8;
+
+    let data_descriptor = data.symbol("_$s10Foundation4DataVMn", 28);
+    data.set_u32(data_descriptor, 0x51);
+    data.set_relative(data_descriptor + 4, module);
+    let data_name = data.c_string(b"Data");
+    data.set_relative(data_descriptor + 8, data_name);
+    let data_accessor = data.stub(DATA_METADATA_ACCESSOR);
+    data.set_relative(data_descriptor + 12, data_accessor);
+    data.set_u32(data_descriptor + 20, 1);
+    data.set_u32(data_descriptor + 24, 2);
+    let data_vwt = data.anonymous(VWT_BYTES);
+    for (index, name) in DATA_WITNESSES.iter().enumerate() {
+        let stub = data.stub(name);
+        data.set_u64(data_vwt + 8 * index as u64, stub);
+    }
+    data.set_u64(data_vwt + VWT_SIZE, 16);
+    data.set_u64(data_vwt + VWT_SIZE + 8, 16);
+    data.set_u32(data_vwt + VWT_SIZE + 16, DATA_VWT_FLAGS);
+    data.set_u32(data_vwt + VWT_SIZE + 20, DATA_EXTRA_INHABITANTS);
+    let data_full = data.anonymous(32);
+    data.set_u64(data_full, data_vwt);
+    data.set_u64(data_full + 8, KIND_STRUCT);
+    data.set_u64(data_full + 16, data_descriptor);
+    data.alias("_$s10Foundation4DataVN", data_full + 8);
+    state.foundation.data_metadata = data_full + 8;
+    state.foundation.release = data.stub("_swift_release");
+
+    // `String: StringProtocol`, which `data(using:)` callers pass along. The host
+    // implements that method for String itself, so the table has no witnesses.
+    let string_protocol = data.symbol("_$sSSSysMc", 16);
+    let string_protocol_table = data.anonymous(8);
+    if let Some(string_descriptor) = data.existing("_$sSSMn") {
+        data.set_relative(string_protocol + 4, string_descriptor);
+    }
+    data.set_relative(string_protocol + 8, string_protocol_table);
+    data.set_u64(string_protocol_table, string_protocol);
+
     // Heap metadata header: destroy, value witnesses, then the kind.
     let heap = data.anonymous(24);
     let destroy = data.stub(HEAP_OBJECT_DESTROY);
@@ -145,6 +255,9 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
 }
 
 pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<Outcome, String>> {
+    if let Some(index) = DATA_WITNESSES.iter().position(|name| *name == call.name) {
+        return Some(data_witness(state, call, index));
+    }
     let result = match call.name {
         "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF" => string_to_nsstring(call),
         "_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ" => {
@@ -168,6 +281,24 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             [call.x[0], call.x[1]] = [state.foundation.url_metadata, 0];
             Ok(())
         }
+        DATE_METADATA_ACCESSOR => {
+            [call.x[0], call.x[1]] = [state.foundation.date_metadata, 0];
+            Ok(())
+        }
+        ENCODING_METADATA_ACCESSOR => {
+            [call.x[0], call.x[1]] = [state.foundation.encoding_metadata, 0];
+            Ok(())
+        }
+        DATA_METADATA_ACCESSOR => {
+            [call.x[0], call.x[1]] = [state.foundation.data_metadata, 0];
+            Ok(())
+        }
+        ENCODING_UTF8 => call.host.write_u64(call.x[8], UTF8_RAW_VALUE),
+        STRING_TO_DATA => string_to_data(state, call),
+        DATA_TO_STRING => data_to_string(call),
+        DATA_COUNT => data_bytes(call.host, [call.x[0], call.x[1]]).map(|bytes| {
+            call.x[0] = bytes.len() as u64;
+        }),
         NSDICTIONARY_TO_DICTIONARY => nsdictionary_to_dictionary(state, call),
         MAKE_NSDICTIONARY => make_nsdictionary(call),
         BOOL_TO_NSNUMBER => {
@@ -256,6 +387,14 @@ fn nsarray_to_array(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<
             bytes.resize(start + stride as usize, 0);
         }
         (stride, bytes)
+    } else if let Some((key, value)) = hashed::dictionary_types(state, call.host, element)? {
+        // `[[CFString: Any]]`, as `SecItemCopyMatching` returns for several items.
+        let mut bytes = Vec::with_capacity(items.len() * 8);
+        for &item in &items {
+            let storage = dictionary_from_nsdictionary(state, call.host, item, key, value)?;
+            bytes.extend_from_slice(&storage.to_le_bytes());
+        }
+        (8, bytes)
     } else {
         return Err(format!(
             "Bridging NSArray to a Swift array of element type {element:#x} is not supported."
@@ -299,30 +438,49 @@ fn nsdictionary_to_dictionary(
     call: &mut SwiftCall<'_>,
 ) -> Result<(), String> {
     let [object, key, value] = [call.x[0], call.x[1], call.x[2]];
+    call.x[0] = dictionary_from_nsdictionary(state, call.host, object, key, value)?;
+    Ok(())
+}
+
+/// Builds native `Dictionary<Key, Value>` storage from an NSDictionary. Keys are
+/// Strings or, for `[CFString: Any]` and similar, the key objects themselves.
+fn dictionary_from_nsdictionary(
+    state: &mut SwiftState,
+    host: &mut dyn SwiftHost,
+    object: u64,
+    key: u64,
+    value: u64,
+) -> Result<u64, String> {
     let pairs = match object {
         0 => Vec::new(),
-        object => call.host.nsdictionary_entries(object)?,
+        object => host.nsdictionary_entries(object)?,
     };
-    if !is_swift_string(state, call.host, key)? {
+    let string_keys = is_swift_string(state, host, key)?;
+    if !string_keys && !hashed::is_object_type(host, key) {
         return Err(format!(
             "Bridging NSDictionary to a Swift dictionary with key type {key:#x} is not supported."
         ));
     }
     let mut entries = Vec::with_capacity(pairs.len());
     for (key_object, value_object) in pairs {
-        let text = call.host.nsstring_bytes(key_object)?;
-        let key_bytes: Vec<u8> = abi::make_string(call.host, &text)?
-            .iter()
-            .flat_map(|word| word.to_le_bytes())
-            .collect();
-        let value_bytes = if holds_any(state, call.host, value)? {
-            any_holding(state, call.host, value_object)?
-        } else if is_single_object_reference(call.host, value)? {
-            call.host.foundation_retain(value_object)?;
+        let key_bytes: Vec<u8> = if string_keys {
+            let text = host.nsstring_bytes(key_object)?;
+            abi::make_string(host, &text)?
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect()
+        } else {
+            host.foundation_retain(key_object)?;
+            key_object.to_le_bytes().to_vec()
+        };
+        let value_bytes = if holds_any(state, host, value)? {
+            any_holding(state, host, value_object)?
+        } else if is_single_object_reference(host, value)? {
+            host.foundation_retain(value_object)?;
             value_object.to_le_bytes().to_vec()
-        } else if is_swift_string(state, call.host, value)? {
-            let text = call.host.nsstring_bytes(value_object)?;
-            abi::make_string(call.host, &text)?
+        } else if is_swift_string(state, host, value)? {
+            let text = host.nsstring_bytes(value_object)?;
+            abi::make_string(host, &text)?
                 .iter()
                 .flat_map(|word| word.to_le_bytes())
                 .collect()
@@ -333,8 +491,7 @@ fn nsdictionary_to_dictionary(
         };
         entries.push((key_bytes, value_bytes));
     }
-    call.x[0] = hashed::build(state, call.host, key, value, &entries)?;
-    Ok(())
+    hashed::build(state, host, key, value, &entries)
 }
 
 /// Builds an NSDictionary for a bridged Swift dictionary: x0 and x1 hold `count` key
@@ -645,6 +802,115 @@ fn nsdata_to_data(state: &SwiftState, call: &mut SwiftCall<'_>) -> Result<(), St
         object => call.host.nsdata_bytes(object)?,
     };
     [call.x[0], call.x[1]] = make_data(call.host, state.foundation.heap_metadata, &bytes)?;
+    Ok(())
+}
+
+/// The heap objects a `Data` value holds strong references to: the storage of a
+/// slice, and the range reference and storage of a large representation.
+fn data_references([low, high]: [u64; 2]) -> Vec<u64> {
+    if high & DATA_EXTRA_INHABITANT_TAG == DATA_EXTRA_INHABITANT_TAG {
+        return Vec::new();
+    }
+    match high >> DATA_TAG_SHIFT {
+        DATA_SLICE => vec![high & DATA_PAYLOAD_MASK],
+        DATA_LARGE => vec![low, high & DATA_PAYLOAD_MASK],
+        _ => Vec::new(),
+    }
+}
+
+/// `Data`'s value witnesses, in table order. Copies retain the referenced objects
+/// and destroys and assignments release them through `swift_release`, so the last
+/// release frees host-made storage as usual.
+fn data_witness(state: &mut SwiftState, call: &mut SwiftCall<'_>, index: usize) -> Result<Outcome, String> {
+    let [a, b] = [call.x[0], call.x[1]];
+    let host = &mut *call.host;
+    let load = |host: &dyn SwiftHost, address: u64| -> Result<[u64; 2], String> {
+        Ok([host.read_u64(address)?, host.read_u64(address + 8)?])
+    };
+    let store = |host: &mut dyn SwiftHost, address: u64, [low, high]: [u64; 2]| {
+        host.write_u64(address, low)?;
+        host.write_u64(address + 8, high)
+    };
+    let mut releases = Vec::new();
+    match index {
+        // initializeBufferWithCopyOfBuffer, initializeWithCopy, assignWithCopy
+        0 | 2 | 3 => {
+            let value = load(host, b)?;
+            for object in data_references(value) {
+                super::runtime::retain(host, object)?;
+            }
+            if index == 3 {
+                releases = data_references(load(host, a)?);
+            }
+            store(host, a, value)?;
+        }
+        1 => releases = data_references(load(host, a)?),
+        // initializeWithTake, assignWithTake
+        4 | 5 => {
+            if index == 5 {
+                releases = data_references(load(host, a)?);
+            }
+            let value = load(host, b)?;
+            store(host, a, value)?;
+        }
+        // getEnumTagSinglePayload(value, emptyCases, metadata)
+        6 => {
+            let [low, high] = load(host, a)?;
+            call.x[0] = if high == DATA_EXTRA_INHABITANT_TAG && low < (b & 0xffff_ffff) {
+                low + 1
+            } else {
+                0
+            };
+            return Ok(Outcome::Return);
+        }
+        // storeEnumTagSinglePayload(value, whichCase, emptyCases, metadata)
+        _ => {
+            let case = b & 0xffff_ffff;
+            if case != 0 {
+                store(host, a, [case - 1, DATA_EXTRA_INHABITANT_TAG])?;
+            }
+            return Ok(Outcome::Return);
+        }
+    }
+    let steps = releases
+        .into_iter()
+        .map(|object| super::casts::Step::call(state.foundation.release, vec![object]))
+        .collect();
+    super::casts::run(&mut state.casts, call, steps, super::casts::Finish::Value(a))
+}
+
+fn check_utf8(host: &dyn SwiftHost, encoding: u64) -> Result<(), String> {
+    match host.read_u64(encoding)? {
+        UTF8_RAW_VALUE => Ok(()),
+        other => Err(format!("String.Encoding with raw value {other} is unsupported.")),
+    }
+}
+
+/// `StringProtocol.data(using:allowLossyConversion:)` for `String`: x0 the encoding's
+/// address, x2 the `Self` metadata, and x20 the string's address. Returns
+/// `Optional<Data>`; UTF-8 always succeeds.
+fn string_to_data(state: &SwiftState, call: &mut SwiftCall<'_>) -> Result<(), String> {
+    if state.data_symbol(super::strings::STRING_METADATA) != Some(call.x[2]) {
+        return Err("data(using:) is supported on String only.".into());
+    }
+    check_utf8(call.host, call.x[0])?;
+    let value = [call.host.read_u64(call.x[20])?, call.host.read_u64(call.x[20] + 8)?];
+    let bytes = abi::read_string(call.host, value)?;
+    [call.x[0], call.x[1]] = make_data(call.host, state.foundation.heap_metadata, &bytes)?;
+    Ok(())
+}
+
+/// `String(data:encoding:)`: the borrowed `Data` in x0 and x1 and the encoding's
+/// address in x2. Returns `Optional<String>`, which is `nil` (two zero words) for
+/// bytes that are not valid UTF-8.
+fn data_to_string(call: &mut SwiftCall<'_>) -> Result<(), String> {
+    check_utf8(call.host, call.x[2])?;
+    let bytes = data_bytes(call.host, [call.x[0], call.x[1]])?;
+    [call.x[0], call.x[1]] = if std::str::from_utf8(&bytes).is_ok() {
+        abi::make_string(call.host, &bytes)?
+    } else {
+        [0, 0]
+    };
     Ok(())
 }
 
@@ -1256,5 +1522,129 @@ mod tests {
         // The dictionary's references replace the +1 slot references.
         assert_eq!(host.objc[&value].1, 1);
         assert_eq!(host.objc[&(TEST_OBJC_BASE + 16)].1, 1);
+    }
+
+    fn call_in(state: &mut SwiftState, host: &mut TestHost, name: &str, x: &mut [u64; 32]) {
+        run_guest(state, host, name, x, &mut |target, _, _| {
+            panic!("unexpected guest call to {target:#x}")
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn strings_convert_to_and_from_utf8_data() {
+        let (mut state, data) = SwiftState::install().unwrap();
+        let mut host = TestHost::new(data);
+        let encoding = host.alloc(8).unwrap();
+        let mut x = [0; 32];
+        x[8] = encoding;
+        call_in(&mut state, &mut host, ENCODING_UTF8, &mut x);
+        assert_eq!(host.read_u64(encoding).unwrap(), UTF8_RAW_VALUE);
+
+        let text = "a value longer than fourteen bytes, café";
+        let string = abi::make_string(&mut host, text.as_bytes()).unwrap();
+        let receiver = host.alloc(16).unwrap();
+        host.write_u64(receiver, string[0]).unwrap();
+        host.write_u64(receiver + 8, string[1]).unwrap();
+        let mut x = [0; 32];
+        x[0] = encoding;
+        x[2] = state.data_symbol("_$sSSN").unwrap();
+        x[20] = receiver;
+        call_in(&mut state, &mut host, STRING_TO_DATA, &mut x);
+        let value = [x[0], x[1]];
+        assert_eq!(data_bytes(&host, value).unwrap(), text.as_bytes());
+
+        let mut x = [0; 32];
+        [x[0], x[1], x[2]] = [value[0], value[1], encoding];
+        call_in(&mut state, &mut host, DATA_TO_STRING, &mut x);
+        assert_eq!(abi::read_string(&host, [x[0], x[1]]).unwrap(), text.as_bytes());
+        // Invalid UTF-8 is nil.
+        let invalid = make_data(&mut host, state.foundation.heap_metadata, b"\xff\xfe").unwrap();
+        let mut x = [0; 32];
+        [x[0], x[1], x[2]] = [invalid[0], invalid[1], encoding];
+        call_in(&mut state, &mut host, DATA_TO_STRING, &mut x);
+        assert_eq!([x[0], x[1]], [0, 0]);
+        let mut x = [0; 32];
+        [x[0], x[1]] = value;
+        call_in(&mut state, &mut host, DATA_COUNT, &mut x);
+        assert_eq!(x[0], text.len() as u64);
+        // Other encodings are reported.
+        host.write_u64(encoding, 1).unwrap();
+        let (result, ..) = run(DATA_TO_STRING, &[invalid[0], invalid[1], encoding], |_, _| {});
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn data_value_witnesses_retain_release_and_encode_nil() {
+        let (mut state, data) = SwiftState::install().unwrap();
+        let mut host = TestHost::new(data);
+        let mut x = [0; 32];
+        call_in(&mut state, &mut host, DATA_METADATA_ACCESSOR, &mut x);
+        let metadata = x[0];
+        assert_eq!(Some(metadata), state.data_symbol("_$s10Foundation4DataVN"));
+        let table = host.read_u64(metadata - 8).unwrap();
+        assert_eq!(host.read_u64(table + VWT_SIZE).unwrap(), 16);
+
+        let value = make_data(&mut host, state.foundation.heap_metadata, &[7; 32]).unwrap();
+        let storage = value[1] & DATA_PAYLOAD_MASK;
+        let refcount = host.read_u64(storage + 8).unwrap();
+        let (src, dest) = (host.alloc(16).unwrap(), host.alloc(16).unwrap());
+        host.write_u64(src, value[0]).unwrap();
+        host.write_u64(src + 8, value[1]).unwrap();
+        // initializeWithCopy retains the storage.
+        let mut x = [0; 32];
+        [x[0], x[1], x[2]] = [dest, src, metadata];
+        call_in(&mut state, &mut host, DATA_WITNESSES[2], &mut x);
+        assert_eq!(x[0], dest);
+        assert_eq!(host.read_u64(dest + 8).unwrap(), value[1]);
+        assert!(host.read_u64(storage + 8).unwrap() > refcount);
+        // destroy releases it through swift_release.
+        let mut x = [0; 32];
+        [x[0], x[1]] = [dest, metadata];
+        call_in(&mut state, &mut host, DATA_WITNESSES[1], &mut x);
+        assert_eq!(host.read_u64(storage + 8).unwrap(), refcount);
+
+        // Optional<Data>.none uses the top nibble of the second word.
+        let mut x = [0; 32];
+        [x[0], x[1], x[2]] = [dest, 1, 1];
+        call_in(&mut state, &mut host, DATA_WITNESSES[7], &mut x);
+        assert_eq!(host.read_u64(dest + 8).unwrap(), 0xf << 60);
+        let mut x = [0; 32];
+        [x[0], x[1]] = [dest, 1];
+        call_in(&mut state, &mut host, DATA_WITNESSES[6], &mut x);
+        assert_eq!(x[0], 1);
+        let mut x = [0; 32];
+        [x[0], x[1]] = [src, 1];
+        call_in(&mut state, &mut host, DATA_WITNESSES[6], &mut x);
+        assert_eq!(x[0], 0);
+        assert!(data_references([0, 0xf << 60]).is_empty());
+    }
+
+    #[test]
+    fn nsarrays_of_object_keyed_dictionaries_bridge_to_native_dictionaries() {
+        let (mut state, data) = SwiftState::install().unwrap();
+        let mut host = TestHost::new(data);
+        // `[CFString: String]`: a foreign class key, as Security queries use.
+        let int_witnesses = state.data_symbol("_$sSiWV").unwrap();
+        let key_type = host.alloc(24).unwrap();
+        host.write_u64(key_type, int_witnesses).unwrap();
+        host.write_u64(key_type + 8, 0x203).unwrap();
+        let key_type = key_type + 8;
+        let any = state.data_symbol("_$sSSN").unwrap();
+        let element = hashed::metadata(&mut state, &mut host, key_type, any, false).unwrap();
+        let key = host.object(FakeObject::String(b"acct".to_vec()));
+        let value = host.object(FakeObject::String(b"token".to_vec()));
+        let item = host.object(FakeObject::Dictionary(vec![(key, value)]));
+        let array = host.object(FakeObject::Array(vec![item, item]));
+        let mut x = [0; 32];
+        [x[0], x[1]] = [array, element];
+        call_in(&mut state, &mut host, NSARRAY_TO_ARRAY, &mut x);
+        let buffer = x[0];
+        assert_eq!(host.read_u64(buffer + abi::ARRAY_COUNT_OFFSET).unwrap(), 2);
+        let storage = host.read_u64(buffer + abi::ARRAY_ELEMENTS_OFFSET).unwrap();
+        let entries = hashed::entries(&host, storage, key_type, any).unwrap();
+        assert_eq!(entries.len(), 1);
+        // The key object itself is the key.
+        assert_eq!(host.read_u64(entries[0].0).unwrap(), key);
     }
 }
