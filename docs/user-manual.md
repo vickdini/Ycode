@@ -22,7 +22,18 @@ Select **Save screenshot…** or press **Ctrl+S** on Windows or Linux to save th
 
 Select **Restart app** to stop the current session and launch the same app bundle again in the simulator window.
 
-Use **Device** to switch between the default 390 × 844-point iPhone display and the iPhone SE (3rd generation) display at 375 × 667 points. Changing the display restarts the app. The selector controls the portrait screen size and display scale. [Apple's iPhone SE display specifications](https://support.apple.com/en-us/111866)
+Use **Device** to choose the simulated device. Changing the device restarts the app. Each device sets the screen size and scale, the safe area and status bar in both orientations, and the traits that the app reads from UIKit:
+
+| Device | `YCODE_DEVICE_PROFILE` | Points (portrait) | Scale | Safe area, portrait (top, bottom) | Safe area, landscape | Status bar | Idiom and size classes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| iPhone (390 × 844), default | `iphone` | 390 × 844 | 3× | none | none | hidden | phone; compact width, regular height; compact in landscape |
+| iPhone SE (3rd generation) | `iphone-se` | 375 × 667 | 2× | none | none | hidden | phone; compact width, regular height; compact in landscape |
+| iPhone 16 Pro | `iphone-16-pro` | 402 × 874 | 3× | 62, 34 | 62 left and right, 21 bottom | 54 pt; hidden in landscape | phone; compact width, regular height; compact in landscape |
+| iPhone 16 Pro Max | `iphone-16-pro-max` | 440 × 956 | 3× | 62, 34 | 62 left and right, 21 bottom | 54 pt; hidden in landscape | phone; compact width, regular height; regular width, compact height in landscape |
+| iPad Pro 11-inch (M4) | `ipad-pro-11` | 834 × 1210 | 2× | 24, 20 | 24 top, 20 bottom | 24 pt | pad; regular width and height |
+| iPad (9th generation) | `ipad-9th-gen` | 810 × 1080 | 2× | 20, 0 | 20 top | 20 pt | pad; regular width and height |
+
+The `iphone` and `iphone-se` devices have no status bar or home indicator, so apps can use the whole screen. Choose one of the other devices to see your app's safe-area layout. `UIDevice.model` and `UIDevice.name` report `iPhone` or `iPad`, as iOS 16 and later do for apps without the device name entitlement. As in Xcode's simulator, `uname` and `hw.machine` report `arm64`. `SIMULATOR_MODEL_IDENTIFIER` holds the device's model identifier, such as `iPhone17,1`, and `SIMULATOR_DEVICE_NAME` holds the device name. The screen sizes come from [Apple's Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines/layout) and [iPad Pro specifications](https://www.apple.com/ipad-pro/specs/). The safe areas come from measurements of Xcode's simulator by [Use Your Loaf](https://useyourloaf.com/blog/iphone-16-screen-sizes/).
 
 Use **Rotate to landscape** or **Rotate to portrait** to relayout a running Flutter preview. Wait for the resized frame before interacting again. This preview supports one landscape direction and applies the new size immediately.
 
@@ -36,7 +47,7 @@ You can also launch the simulator from a terminal:
 ./ycode preview /path/to/Runner.app
 ```
 
-Set `YCODE_DEVICE_PROFILE` to `iphone-se` before running `preview` or `simulate` to start with the smaller display. The default is `iphone`.
+Set `YCODE_DEVICE_PROFILE` to a value from the table above, such as `ipad-pro-11`, before running `preview` or `simulate` to start on that device. The default is `iphone`.
 
 Each app gets its own writable container at `/home/ycode` with `Documents`, `Library`, `Library/Caches`, `Library/Application Support`, and `tmp`. The app bundle is read-only. By default, the container is kept in memory and resets on every launch or restart. To keep the app's files between runs, set `YCODE_APP_CONTAINER` to a folder on your computer before running `preview` or `simulate`. Ycode loads that folder at launch and copies the app's changes into it. A file's contents are saved when the app closes the file or flushes it to disk.
 
