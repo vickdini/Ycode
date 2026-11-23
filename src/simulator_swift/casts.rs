@@ -1,12 +1,3560 @@
 //! Dynamic casts, metadata lookup by mangled name, witness tables, errors, and Any bridging.
+//!
+//! Layouts follow the arm64 Swift 5 ABI: `include/swift/ABI/Metadata.h` and
+//! `MetadataValues.h` for metadata, descriptors, and flags, `docs/ABI/Mangling.rst` for
+//! type names, and `stdlib/public/runtime` (`DynamicCast.cpp`, `MetadataLookup.cpp`,
+//! `ProtocolConformance.cpp`, `ErrorObject.mm`) for runtime behavior.
+//!
+//! Work that needs guest code (metadata accessors, value witnesses, witness table
+//! accessors, Foundation bridging) runs as a [`Seq`] of guest calls, or as a [`TypeJob`]
+//! for mangled names, resumed through [`Outcome::Call`].
 
-use super::{Outcome, SwiftCall, SwiftData, SwiftState};
+use std::collections::{BTreeMap, VecDeque};
+
+use super::{Outcome, SwiftCall, SwiftData, SwiftHost, SwiftState, abi};
+
+// MetadataKind values. Kinds above `LAST_ENUMERATED_KIND` are class isa pointers.
+const KIND_STRUCT: u64 = 0x200;
+const KIND_ENUM: u64 = 0x201;
+const KIND_OPTIONAL: u64 = 0x202;
+const KIND_FOREIGN_CLASS: u64 = 0x203;
+const KIND_EXISTENTIAL: u64 = 0x303;
+const KIND_METATYPE: u64 = 0x304;
+const KIND_OBJC_WRAPPER: u64 = 0x305;
+const KIND_EXISTENTIAL_METATYPE: u64 = 0x306;
+const LAST_ENUMERATED_KIND: u64 = 0x7ff;
+
+// Value witness table layout.
+const VWT_DESTROY: u64 = 8;
+const VWT_INIT_COPY: u64 = 16;
+const VWT_INIT_TAKE: u64 = 32;
+const VWT_GET_TAG: u64 = 48;
+const VWT_STORE_TAG: u64 = 56;
+const VWT_SIZE: u64 = 64;
+const VWT_STRIDE: u64 = 72;
+const VWT_FLAGS: u64 = 80;
+const VWT_EXTRA_INHABITANTS: u64 = 84;
+const VWT_GET_ENUM_TAG: u64 = 88;
+const VWT_BYTES: usize = 88;
+const ENUM_VWT_BYTES: usize = 112;
+
+// ValueWitnessFlags.
+const VW_ALIGN_MASK: u32 = 0xff;
+const VW_NON_POD: u32 = 0x1_0000;
+const VW_NON_INLINE: u32 = 0x2_0000;
+const VW_NON_BITWISE_TAKABLE: u32 = 0x10_0000;
+const VW_HAS_ENUM_WITNESSES: u32 = 0x20_0000;
+
+/// Extra inhabitants of a heap object pointer on arm64 Darwin, capped at `INT_MAX`.
+const POINTER_EXTRA_INHABITANTS: u32 = 0x7fff_ffff;
+/// Words in an existential's inline value buffer.
+const BUFFER_BYTES: u64 = 24;
+/// A heap box's value follows its object header.
+const BOX_HEADER: u64 = abi::HEAP_OBJECT_HEADER;
+
+// ExistentialTypeFlags.
+const EXISTENTIAL_CLASS_CONSTRAINT_ANY: u32 = 0x8000_0000;
+const EXISTENTIAL_HAS_SUPERCLASS: u32 = 0x4000_0000;
+const EXISTENTIAL_WITNESS_TABLES: u32 = 0x00ff_ffff;
+const SPECIAL_PROTOCOL_ERROR: u32 = 1;
+
+// DynamicCastFlags.
+const CAST_UNCONDITIONAL: u64 = 1;
+const CAST_TAKE_ON_SUCCESS: u64 = 2;
+const CAST_DESTROY_ON_FAILURE: u64 = 4;
+
+// ContextDescriptorKind and flags.
+const CONTEXT_MODULE: u32 = 0;
+const CONTEXT_EXTENSION: u32 = 1;
+const CONTEXT_ANONYMOUS: u32 = 2;
+const CONTEXT_PROTOCOL: u32 = 3;
+const CONTEXT_CLASS: u32 = 16;
+const CONTEXT_STRUCT: u32 = 17;
+const CONTEXT_ENUM: u32 = 18;
+const CONTEXT_UNIQUE: u32 = 0x40;
+const CONTEXT_GENERIC: u32 = 0x80;
+/// Offset of the generic context header after a type context descriptor's fields.
+const CLASS_GENERIC_HEADER: u64 = 44;
+const VALUE_GENERIC_HEADER: u64 = 28;
+
+// ProtocolRequirementFlags.
+const REQUIREMENT_KIND_MASK: u32 = 0xf;
+const REQUIREMENT_BASE_PROTOCOL: u32 = 0;
+const REQUIREMENT_METHOD: u32 = 1;
+const REQUIREMENT_GETTER: u32 = 3;
+const REQUIREMENT_INSTANCE: u32 = 0x10;
+/// Protocol descriptor header before the requirement signature and requirements.
+const PROTOCOL_HEADER: u64 = 24;
+const GENERIC_REQUIREMENT_BYTES: u64 = 12;
+
+// ConformanceFlags.
+const CONFORMANCE_RETROACTIVE: u32 = 0x40;
+const CONFORMANCE_RESILIENT: u32 = 0x1_0000;
+const CONFORMANCE_GENERIC_TABLE: u32 = 0x2_0000;
+
+/// Symbolic reference to a base protocol's witness table accessor (Mangling.rst).
+const SYMBOLIC_ASSOCIATED_CONFORMANCE_ACCESS: u8 = 0x07;
+
+/// A Swift error box (`SwiftError` in ErrorObject.h): an NSError-sized header, the
+/// value's metadata and Error conformance, two Hashable cache words, then the value.
+pub const SWIFT_ERROR_TYPE: u64 = 40;
+pub const SWIFT_ERROR_CONFORMANCE: u64 = 48;
+pub const SWIFT_ERROR_HEADER: u64 = 72;
+
+const ANY_SYMBOL: &str = "_$sypN";
+const ANY_OBJECT_SYMBOL: &str = "_$syXlN";
+const ERROR_PROTOCOL: &str = "_$ss5ErrorMp";
+const ERROR_REQUIREMENTS: [(&str, u32, &str); 4] = [
+    (
+        "_$ss5ErrorP7_domainSSvgTq",
+        REQUIREMENT_GETTER,
+        ERROR_DOMAIN,
+    ),
+    ("_$ss5ErrorP5_codeSivgTq", REQUIREMENT_GETTER, ERROR_CODE),
+    (
+        "_$ss5ErrorP9_userInfoyXlSgvgTq",
+        REQUIREMENT_GETTER,
+        ERROR_USER_INFO,
+    ),
+    (
+        "_$ss5ErrorP19_getEmbeddedNSErroryXlSgyFTq",
+        REQUIREMENT_METHOD,
+        ERROR_EMBEDDED,
+    ),
+];
+const ERROR_DOMAIN: &str = "_$ss5ErrorPsE7_domainSSvg";
+const ERROR_CODE: &str = "_$ss5ErrorPsE5_codeSivg";
+const ERROR_USER_INFO: &str = "_$ss5ErrorPsE9_userInfoyXlSgvg";
+const ERROR_EMBEDDED: &str = "_$ss5ErrorPsE19_getEmbeddedNSErroryXlSgyF";
+
+const GET_TYPE: &str = "_swift_getTypeByMangledNameInContext";
+const GET_TYPE_IN_STATE: &str = "_swift_getTypeByMangledNameInContextInMetadataState";
+const GET_WITNESS_TABLE: &str = "_swift_getWitnessTable";
+const DYNAMIC_CAST: &str = "_swift_dynamicCast";
+const GET_DYNAMIC_TYPE: &str = "_swift_getDynamicType";
+const GET_ERROR_VALUE: &str = "_swift_getErrorValue";
+const ASSERTION_FAILURE: &str =
+    "_$ss17_assertionFailure__4file4line5flagss5NeverOs12StaticStringV_A2HSus6UInt32VtF";
+const BRIDGE_ANY_OBJECT_TO_ANY: &str = "_$ss018_bridgeAnyObjectToB0yypyXlSgF";
+const BRIDGE_ANYTHING_TO_OBJC: &str = "_$ss27_bridgeAnythingToObjectiveCyyXlxlF";
+const OPTIONAL_ACCESSOR: &str = "_$sSqMa";
+
+// Functions owned by other groups or the simulator, called through stubs.
+const SWIFT_RETAIN: &str = "_swift_retain";
+const SWIFT_RELEASE: &str = "_swift_release";
+const UNKNOWN_RETAIN: &str = "_swift_unknownObjectRetain";
+const UNKNOWN_RELEASE: &str = "_swift_unknownObjectRelease";
+const ARRAY_ACCESSOR: &str = "_$sSaMa";
+const STRING_FROM_NSSTRING: &str =
+    "_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ";
+const INT_FROM_NSNUMBER: &str =
+    "_$sSi10FoundationE36_unconditionallyBridgeFromObjectiveCySiSo8NSNumberCSgFZ";
+const ARRAY_FROM_NSARRAY: &str =
+    "_$sSa10FoundationE36_unconditionallyBridgeFromObjectiveCySayxGSo7NSArrayCSgFZ";
+const STRING_TO_NSSTRING: &str = "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF";
+const INT_TO_NSNUMBER: &str = "_$sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF";
+const ARRAY_TO_NSARRAY: &str = "_$sSa10FoundationE19_bridgeToObjectiveCSo7NSArrayCyF";
+
+// Value witnesses of the existential and Optional metadata this group creates.
+const ANY_WITNESSES: [&str; 8] = [
+    "__ycode_swift_any_initializeBufferWithCopyOfBuffer",
+    "__ycode_swift_any_destroy",
+    "__ycode_swift_any_initializeWithCopy",
+    "__ycode_swift_any_assignWithCopy",
+    "__ycode_swift_any_initializeWithTake",
+    "__ycode_swift_any_assignWithTake",
+    "__ycode_swift_any_getEnumTagSinglePayload",
+    "__ycode_swift_any_storeEnumTagSinglePayload",
+];
+const OBJECT_WITNESSES: [&str; 8] = [
+    "__ycode_swift_object_initializeBufferWithCopyOfBuffer",
+    "__ycode_swift_object_destroy",
+    "__ycode_swift_object_initializeWithCopy",
+    "__ycode_swift_object_assignWithCopy",
+    "__ycode_swift_object_initializeWithTake",
+    "__ycode_swift_object_assignWithTake",
+    "__ycode_swift_object_getEnumTagSinglePayload",
+    "__ycode_swift_object_storeEnumTagSinglePayload",
+];
+const OPTIONAL_WITNESSES: [&str; 11] = [
+    "__ycode_swift_optional_initializeBufferWithCopyOfBuffer",
+    "__ycode_swift_optional_destroy",
+    "__ycode_swift_optional_initializeWithCopy",
+    "__ycode_swift_optional_assignWithCopy",
+    "__ycode_swift_optional_initializeWithTake",
+    "__ycode_swift_optional_assignWithTake",
+    "__ycode_swift_optional_getEnumTagSinglePayload",
+    "__ycode_swift_optional_storeEnumTagSinglePayload",
+    "__ycode_swift_optional_getEnumTag",
+    "__ycode_swift_optional_destructiveProjectEnumData",
+    "__ycode_swift_optional_destructiveInjectEnumTag",
+];
 
 #[derive(Default)]
-pub struct State {}
+pub struct State {
+    /// Objective-C class → its `ObjCClassWrapper` metadata. Shared with the
+    /// simulator's `swift_getObjCClassMetadata` family.
+    pub objc_wrappers: BTreeMap<u64, u64>,
+    /// Mangled name address → resolved metadata, for lookups without generic arguments.
+    types: BTreeMap<u64, u64>,
+    /// Payload metadata → `Optional<Payload>` metadata.
+    optionals: BTreeMap<u64, u64>,
+    /// Array metadata produced by `_$sSaMa` for mangled names → element metadata.
+    arrays: BTreeMap<u64, u64>,
+    /// (conformance descriptor, type) → instantiated witness table.
+    witness_tables: BTreeMap<(u64, u64), u64>,
+    seqs: BTreeMap<u64, Seq>,
+    type_jobs: BTreeMap<u64, TypeJob>,
+    next_job: u64,
+    stubs: BTreeMap<&'static str, u64>,
+    /// Standard library metadata installed by other groups, refreshed per call.
+    standard: BTreeMap<&'static str, u64>,
+    any: u64,
+    any_object: u64,
+    object_vwt: u64,
+    optional_descriptor: u64,
+    /// Isa of [`SWIFT_ERROR_HEADER`]-style boxes created for Swift errors.
+    pub swift_error_class: u64,
+}
 
-pub fn install(_state: &mut SwiftState, _data: &mut SwiftData) {}
+impl State {
+    fn stub(&self, name: &str) -> Result<u64, String> {
+        self.stubs
+            .get(name)
+            .copied()
+            .ok_or_else(|| format!("Swift casts did not reserve a stub for {name}."))
+    }
 
-pub fn call(_state: &mut SwiftState, _call: &mut SwiftCall<'_>) -> Option<Result<Outcome, String>> {
-    None
+    fn job_id(&mut self) -> u64 {
+        self.next_job += 1;
+        self.next_job
+    }
+
+    /// Returns the `ObjCClassWrapper` metadata for a plain Objective-C class, creating it
+    /// once. Its value witnesses are those of an unknown-object reference.
+    pub fn objc_wrapper(&mut self, host: &mut dyn SwiftHost, class: u64) -> Result<u64, String> {
+        if let Some(&wrapper) = self.objc_wrappers.get(&class) {
+            return Ok(wrapper);
+        }
+        let record = host.alloc(24)?;
+        host.write_u64(record, self.object_vwt)?;
+        host.write_u64(record + 8, KIND_OBJC_WRAPPER)?;
+        host.write_u64(record + 16, class)?;
+        self.objc_wrappers.insert(class, record + 8);
+        Ok(record + 8)
+    }
+
+    /// Objective-C class for a class metadata record, unwrapping `ObjCClassWrapper`s.
+    pub fn objc_class_for_metadata(&self, metadata: u64) -> Option<u64> {
+        self.objc_wrappers
+            .iter()
+            .find_map(|(&class, &wrapper)| (wrapper == metadata).then_some(class))
+    }
+}
+
+pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
+    let casts = &mut state.casts;
+    for name in [
+        GET_TYPE,
+        GET_TYPE_IN_STATE,
+        GET_WITNESS_TABLE,
+        DYNAMIC_CAST,
+        GET_DYNAMIC_TYPE,
+        GET_ERROR_VALUE,
+        ASSERTION_FAILURE,
+        BRIDGE_ANY_OBJECT_TO_ANY,
+        BRIDGE_ANYTHING_TO_OBJC,
+        OPTIONAL_ACCESSOR,
+        ERROR_DOMAIN,
+        ERROR_CODE,
+        ERROR_USER_INFO,
+        ERROR_EMBEDDED,
+        SWIFT_RETAIN,
+        SWIFT_RELEASE,
+        UNKNOWN_RETAIN,
+        UNKNOWN_RELEASE,
+        ARRAY_ACCESSOR,
+        STRING_FROM_NSSTRING,
+        INT_FROM_NSNUMBER,
+        ARRAY_FROM_NSARRAY,
+        STRING_TO_NSSTRING,
+        INT_TO_NSNUMBER,
+        ARRAY_TO_NSARRAY,
+    ]
+    .into_iter()
+    .chain(ANY_WITNESSES)
+    .chain(OBJECT_WITNESSES)
+    .chain(OPTIONAL_WITNESSES)
+    {
+        casts.stubs.insert(name, data.stub(name));
+    }
+
+    // The Swift module context, parent of the descriptors below.
+    let module = data.anonymous(12);
+    data.set_u32(module, CONTEXT_MODULE | CONTEXT_UNIQUE);
+    let module_name = data.c_string(b"Swift");
+    data.set_relative(module + 8, module_name);
+
+    // Any and AnyObject are full metadata symbols: the value witness table pointer
+    // precedes the address point (guest code adds 8).
+    let any_vwt = witness_table(
+        data,
+        casts,
+        &ANY_WITNESSES,
+        32,
+        7 | VW_NON_POD | VW_NON_INLINE,
+    );
+    let any = data.symbol(ANY_SYMBOL, 24);
+    data.set_u64(any, any_vwt);
+    data.set_u64(any + 8, KIND_EXISTENTIAL);
+    data.set_u32(any + 16, EXISTENTIAL_CLASS_CONSTRAINT_ANY);
+    casts.any = any + 8;
+
+    let object_vwt = witness_table(data, casts, &OBJECT_WITNESSES, 8, 7 | VW_NON_POD);
+    let any_object = data.symbol(ANY_OBJECT_SYMBOL, 24);
+    data.set_u64(any_object, object_vwt);
+    data.set_u64(any_object + 8, KIND_EXISTENTIAL);
+    casts.any_object = any_object + 8;
+    casts.object_vwt = object_vwt;
+
+    // Optional's nominal type descriptor: a generic enum with one payload case.
+    let optional = data.anonymous(48);
+    data.set_u32(optional, CONTEXT_ENUM | CONTEXT_UNIQUE | CONTEXT_GENERIC);
+    data.set_relative(optional + 4, module);
+    let optional_name = data.c_string(b"Optional");
+    data.set_relative(optional + 8, optional_name);
+    data.set_relative(optional + 12, casts.stubs[OPTIONAL_ACCESSOR]);
+    data.set_u32(optional + 20, 1);
+    data.set_u32(optional + 24, 1);
+    let header = optional + VALUE_GENERIC_HEADER + 8;
+    // One key generic parameter and no requirements.
+    data.set_bytes(header, &[1, 0, 0, 0, 1, 0, 0, 0, 0x80]);
+    casts.optional_descriptor = optional;
+
+    // protocol Error: _domain, _code, _userInfo getters and _getEmbeddedNSError().
+    let error = data.symbol(
+        ERROR_PROTOCOL,
+        PROTOCOL_HEADER as usize + 8 * ERROR_REQUIREMENTS.len(),
+    );
+    // Kind, uniqueness, then kind-specific bits: not class-bound, resilient, and the
+    // Error special protocol.
+    data.set_u32(
+        error,
+        CONTEXT_PROTOCOL | CONTEXT_UNIQUE | (1 << 16) | (1 << 17) | (1 << 18),
+    );
+    data.set_relative(error + 4, module);
+    let error_name = data.c_string(b"Error");
+    data.set_relative(error + 8, error_name);
+    data.set_u32(error + 16, ERROR_REQUIREMENTS.len() as u32);
+    for (index, (symbol, kind, default)) in ERROR_REQUIREMENTS.into_iter().enumerate() {
+        let requirement = error + PROTOCOL_HEADER + 8 * index as u64;
+        data.set_u32(requirement, kind | REQUIREMENT_INSTANCE);
+        data.set_relative(requirement + 4, casts.stubs[default]);
+        alias(data, symbol, requirement);
+    }
+    alias(data, "_$ss5ErrorTL", error + PROTOCOL_HEADER - 8);
+
+    casts.swift_error_class = data.anonymous(16);
+}
+
+/// Names a data symbol inside another symbol, such as a protocol requirement.
+fn alias(data: &mut SwiftData, name: &'static str, address: u64) {
+    data.symbols.insert(name, address);
+    data.sizes.insert(name, 8);
+}
+
+fn witness_table(
+    data: &mut SwiftData,
+    casts: &State,
+    functions: &[&'static str; 8],
+    size: u64,
+    flags: u32,
+) -> u64 {
+    let table = data.anonymous(VWT_BYTES);
+    for (index, name) in functions.iter().enumerate() {
+        data.set_u64(table + 8 * index as u64, casts.stubs[name]);
+    }
+    data.set_u64(table + VWT_SIZE, size);
+    data.set_u64(table + VWT_STRIDE, size);
+    data.set_u32(table + VWT_FLAGS, flags);
+    data.set_u32(table + VWT_EXTRA_INHABITANTS, POINTER_EXTRA_INHABITANTS);
+    table
+}
+
+const STANDARD_TYPES: [&str; 6] = ["_$sSSN", "_$sSiN", "_$sSuN", "_$sSbN", "_$sSdN", "_$sSfN"];
+
+pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<Outcome, String>> {
+    if matches!(
+        call.name,
+        GET_TYPE | GET_TYPE_IN_STATE | DYNAMIC_CAST | BRIDGE_ANYTHING_TO_OBJC
+    ) {
+        for symbol in STANDARD_TYPES {
+            if let Some(address) = state.data_symbol(symbol) {
+                state.casts.standard.insert(symbol, address);
+            }
+        }
+    }
+    let casts = &mut state.casts;
+    Some(match call.name {
+        GET_TYPE => {
+            let [name, length, _context, arguments] = [call.x[0], call.x[1], call.x[2], call.x[3]];
+            get_type(casts, call, 0, name, length, arguments)
+        }
+        GET_TYPE_IN_STATE => {
+            let [request, name, length] = [call.x[0], call.x[1], call.x[2]];
+            let arguments = call.x[4];
+            get_type(casts, call, request, name, length, arguments)
+        }
+        GET_WITNESS_TABLE => get_witness_table(casts, call),
+        DYNAMIC_CAST => dynamic_cast(casts, call),
+        GET_DYNAMIC_TYPE => get_dynamic_type(casts, call),
+        GET_ERROR_VALUE => get_error_value(casts, call),
+        ASSERTION_FAILURE => Err(assertion_failure(call)),
+        BRIDGE_ANY_OBJECT_TO_ANY => bridge_any_object_to_any(casts, call),
+        BRIDGE_ANYTHING_TO_OBJC => bridge_anything(casts, call),
+        OPTIONAL_ACCESSOR => optional_metadata(casts, call.host, call.x[1]).map(|metadata| {
+            call.x[0] = metadata;
+            call.x[1] = 0;
+            Outcome::Return
+        }),
+        ERROR_DOMAIN => type_name(casts, &*call.host, call.x[0], true).and_then(|name| {
+            [call.x[0], call.x[1]] = abi::make_string(call.host, name.as_bytes())?;
+            Ok(Outcome::Return)
+        }),
+        ERROR_CODE => error_code(casts, call),
+        ERROR_USER_INFO | ERROR_EMBEDDED => {
+            call.x[0] = 0;
+            Ok(Outcome::Return)
+        }
+        name if ANY_WITNESSES.contains(&name) => any_witness(casts, call),
+        name if OBJECT_WITNESSES.contains(&name) => object_witness(casts, call),
+        name if OPTIONAL_WITNESSES.contains(&name) => optional_witness(casts, call),
+        _ => return None,
+    })
+}
+
+// Guest memory helpers.
+
+fn read_u32(host: &dyn SwiftHost, address: u64) -> Result<u32, String> {
+    host.read(address, 4)
+        .and_then(|bytes| bytes.first_chunk::<4>().copied())
+        .map(u32::from_le_bytes)
+        .ok_or_else(|| format!("Swift read outside mapped memory at {address:#x}."))
+}
+
+fn read_u16(host: &dyn SwiftHost, address: u64) -> Result<u16, String> {
+    host.read(address, 2)
+        .and_then(|bytes| bytes.first_chunk::<2>().copied())
+        .map(u16::from_le_bytes)
+        .ok_or_else(|| format!("Swift read outside mapped memory at {address:#x}."))
+}
+
+fn read_u8(host: &dyn SwiftHost, address: u64) -> Result<u8, String> {
+    host.read(address, 1)
+        .map(|bytes| bytes[0])
+        .ok_or_else(|| format!("Swift read outside mapped memory at {address:#x}."))
+}
+
+/// Target of a 32-bit relative pointer, or 0 when the offset is 0 (null).
+fn relative(host: &dyn SwiftHost, address: u64) -> Result<u64, String> {
+    let offset = read_u32(host, address)? as i32;
+    Ok(if offset == 0 {
+        0
+    } else {
+        address.wrapping_add_signed(offset.into())
+    })
+}
+
+/// A relative indirectable pointer: with the low bit set it addresses a pointer slot.
+fn indirectable(host: &dyn SwiftHost, address: u64) -> Result<u64, String> {
+    let target = relative(host, address)?;
+    if target & 1 == 0 {
+        return Ok(target);
+    }
+    host.read_u64(target & !1)
+}
+
+fn copy(host: &mut dyn SwiftHost, dest: u64, src: u64, len: u64) -> Result<(), String> {
+    if dest == src || len == 0 {
+        return Ok(());
+    }
+    let bytes = host
+        .read(src, len as usize)
+        .ok_or_else(|| format!("Swift value outside mapped memory at {src:#x}."))?;
+    host.write(dest, &bytes)
+}
+
+// Metadata inspection.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Class,
+    Struct,
+    Enum,
+    Optional,
+    ForeignClass,
+    Existential,
+    Metatype,
+    ObjcWrapper,
+    ExistentialMetatype,
+    Other(u64),
+}
+
+impl Kind {
+    fn is_class(self) -> bool {
+        matches!(self, Kind::Class | Kind::ObjcWrapper | Kind::ForeignClass)
+    }
+}
+
+fn kind(host: &dyn SwiftHost, metadata: u64) -> Result<Kind, String> {
+    if metadata == 0 {
+        return Err("Swift runtime received null type metadata.".into());
+    }
+    Ok(match host.read_u64(metadata)? {
+        KIND_STRUCT => Kind::Struct,
+        KIND_ENUM => Kind::Enum,
+        KIND_OPTIONAL => Kind::Optional,
+        KIND_FOREIGN_CLASS => Kind::ForeignClass,
+        KIND_EXISTENTIAL => Kind::Existential,
+        KIND_METATYPE => Kind::Metatype,
+        KIND_OBJC_WRAPPER => Kind::ObjcWrapper,
+        KIND_EXISTENTIAL_METATYPE => Kind::ExistentialMetatype,
+        0 => Kind::Class,
+        kind if kind > LAST_ENUMERATED_KIND => Kind::Class,
+        kind => Kind::Other(kind),
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Witnesses {
+    table: u64,
+    size: u64,
+    flags: u32,
+    extra_inhabitants: u32,
+}
+
+impl Witnesses {
+    fn of(host: &dyn SwiftHost, metadata: u64) -> Result<Self, String> {
+        let table = host.read_u64(metadata.wrapping_sub(8))?;
+        if table == 0 {
+            return Err(format!(
+                "Swift metadata at {metadata:#x} has no value witness table."
+            ));
+        }
+        Ok(Self {
+            table,
+            size: host.read_u64(table + VWT_SIZE)?,
+            flags: read_u32(host, table + VWT_FLAGS)?,
+            extra_inhabitants: read_u32(host, table + VWT_EXTRA_INHABITANTS)?,
+        })
+    }
+
+    fn function(&self, host: &dyn SwiftHost, offset: u64) -> Result<u64, String> {
+        host.read_u64(self.table + offset)
+    }
+
+    fn align_mask(&self) -> u64 {
+        u64::from(self.flags & VW_ALIGN_MASK)
+    }
+
+    fn inline(&self) -> bool {
+        self.flags & VW_NON_INLINE == 0
+    }
+
+    fn bitwise_takable(&self) -> bool {
+        self.flags & VW_NON_BITWISE_TAKABLE == 0
+    }
+
+    /// Offset of a value inside its existential heap box.
+    fn box_offset(&self) -> u64 {
+        (BOX_HEADER + self.align_mask()) & !self.align_mask()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Existential {
+    /// Inline buffer, metadata, then witness tables.
+    Opaque { witness_tables: u32 },
+    /// One object reference followed by witness tables.
+    Class,
+    /// One reference to an error box or NSError.
+    Error,
+}
+
+struct ExistentialInfo {
+    representation: Existential,
+    protocols: u32,
+    superclass: bool,
+}
+
+fn existential(host: &dyn SwiftHost, metadata: u64) -> Result<ExistentialInfo, String> {
+    let flags = read_u32(host, metadata + 8)?;
+    let protocols = read_u32(host, metadata + 12)?;
+    let representation = if (flags >> 24) & 0x3f == SPECIAL_PROTOCOL_ERROR {
+        Existential::Error
+    } else if flags & EXISTENTIAL_CLASS_CONSTRAINT_ANY != 0 {
+        Existential::Opaque {
+            witness_tables: flags & EXISTENTIAL_WITNESS_TABLES,
+        }
+    } else {
+        Existential::Class
+    };
+    Ok(ExistentialInfo {
+        representation,
+        protocols,
+        superclass: flags & EXISTENTIAL_HAS_SUPERCLASS != 0,
+    })
+}
+
+/// The value inside an existential container and its dynamic type. `boxed` values live
+/// in a shared heap box and cannot be taken.
+struct Opened {
+    value: u64,
+    metadata: u64,
+    boxed: bool,
+}
+
+fn open_existential(
+    casts: &mut State,
+    host: &mut dyn SwiftHost,
+    container: u64,
+    metadata: u64,
+) -> Result<Opened, String> {
+    match existential(host, metadata)?.representation {
+        Existential::Opaque { .. } => {
+            let inner = host.read_u64(container + BUFFER_BYTES)?;
+            if inner == 0 {
+                return Err(format!(
+                    "Swift existential at {container:#x} holds no value."
+                ));
+            }
+            let witnesses = Witnesses::of(host, inner)?;
+            if witnesses.inline() {
+                Ok(Opened {
+                    value: container,
+                    metadata: inner,
+                    boxed: false,
+                })
+            } else {
+                let boxed = host.read_u64(container)?;
+                Ok(Opened {
+                    value: boxed + witnesses.box_offset(),
+                    metadata: inner,
+                    boxed: true,
+                })
+            }
+        }
+        Existential::Class => {
+            let object = host.read_u64(container)?;
+            Ok(Opened {
+                value: container,
+                metadata: object_type(casts, host, object)?,
+                boxed: false,
+            })
+        }
+        Existential::Error => {
+            let object = host.read_u64(container)?;
+            if object != 0 && host.object_class(object)? == casts.swift_error_class {
+                let inner = host.read_u64(object + SWIFT_ERROR_TYPE)?;
+                let witnesses = Witnesses::of(host, inner)?;
+                let offset =
+                    (SWIFT_ERROR_HEADER + witnesses.align_mask()) & !witnesses.align_mask();
+                Ok(Opened {
+                    value: object + offset,
+                    metadata: inner,
+                    boxed: true,
+                })
+            } else {
+                Ok(Opened {
+                    value: container,
+                    metadata: object_type(casts, host, object)?,
+                    boxed: false,
+                })
+            }
+        }
+    }
+}
+
+/// Dynamic type metadata of a class instance: Swift classes are their own metadata,
+/// Objective-C classes get a wrapper.
+fn object_type(casts: &mut State, host: &mut dyn SwiftHost, object: u64) -> Result<u64, String> {
+    if object == 0 {
+        return Err("Swift runtime received a null object reference.".into());
+    }
+    let class = host.object_class(object)?;
+    if host.class_is_swift(class)? {
+        Ok(class)
+    } else {
+        casts.objc_wrapper(host, class)
+    }
+}
+
+/// The class object a class-like metadata record describes.
+fn metadata_class(host: &dyn SwiftHost, metadata: u64) -> Result<u64, String> {
+    match kind(host, metadata)? {
+        Kind::Class => Ok(metadata),
+        Kind::ObjcWrapper => host.read_u64(metadata + 8),
+        Kind::ForeignClass => Err(format!(
+            "Swift foreign class metadata at {metadata:#x} is unsupported."
+        )),
+        other => Err(format!(
+            "Swift metadata at {metadata:#x} of kind {other:?} is not a class."
+        )),
+    }
+}
+
+fn is_subclass(host: &dyn SwiftHost, mut class: u64, target: u64) -> Result<bool, String> {
+    for _ in 0..1024 {
+        if class == 0 {
+            return Ok(false);
+        }
+        if class == target {
+            return Ok(true);
+        }
+        class = host.class_superclass(class)?;
+    }
+    Err(format!(
+        "Objective-C superclass chain at {class:#x} does not end."
+    ))
+}
+
+/// Whether `class` or a superclass has the Objective-C name `name`.
+fn inherits_named(host: &dyn SwiftHost, mut class: u64, name: &[u8]) -> Result<bool, String> {
+    for _ in 0..1024 {
+        if class == 0 {
+            return Ok(false);
+        }
+        if host.class_name(class)? == name {
+            return Ok(true);
+        }
+        class = host.class_superclass(class)?;
+    }
+    Err(format!(
+        "Objective-C superclass chain at {class:#x} does not end."
+    ))
+}
+
+/// Nominal type descriptor of struct, enum, Optional, and Swift class metadata.
+fn descriptor(host: &dyn SwiftHost, metadata: u64) -> Result<Option<u64>, String> {
+    Ok(match kind(host, metadata)? {
+        Kind::Struct | Kind::Enum | Kind::Optional => Some(host.read_u64(metadata + 8)?),
+        Kind::Class if host.class_is_swift(metadata)? => {
+            Some(host.read_u64(metadata + 64)?).filter(|descriptor| *descriptor != 0)
+        }
+        _ => None,
+    })
+}
+
+fn context_name(host: &dyn SwiftHost, descriptor: u64) -> Result<String, String> {
+    let name = relative(host, descriptor + 8)?;
+    Ok(String::from_utf8_lossy(&host.read_c_string(name)?).into_owned())
+}
+
+/// Whether metadata is `Swift.<name>`, judged by its nominal type descriptor.
+fn is_swift_type(host: &dyn SwiftHost, metadata: u64, name: &str) -> Result<bool, String> {
+    let Some(descriptor) = descriptor(host, metadata)? else {
+        return Ok(false);
+    };
+    if context_name(host, descriptor)? != name {
+        return Ok(false);
+    }
+    let parent = indirectable(host, descriptor + 4)?;
+    Ok(parent != 0
+        && read_u32(host, parent)? & 0x1f == CONTEXT_MODULE
+        && context_name(host, parent)? == "Swift")
+}
+
+/// Offset of a type context descriptor's generic header.
+fn generic_header(host: &dyn SwiftHost, descriptor: u64) -> Result<Option<u64>, String> {
+    let flags = read_u32(host, descriptor)?;
+    if flags & CONTEXT_GENERIC == 0 {
+        return Ok(None);
+    }
+    let offset = match flags & 0x1f {
+        CONTEXT_CLASS => CLASS_GENERIC_HEADER,
+        CONTEXT_STRUCT | CONTEXT_ENUM => VALUE_GENERIC_HEADER,
+        kind => {
+            return Err(format!(
+                "Swift context descriptor kind {kind} at {descriptor:#x} has no generic header."
+            ));
+        }
+    };
+    // Skip the instantiation cache and default pattern.
+    Ok(Some(descriptor + offset + 8))
+}
+
+/// Qualified (`Module.Type`) or bare type name, as `_typeName` prints it.
+pub fn type_name(
+    casts: &State,
+    host: &dyn SwiftHost,
+    metadata: u64,
+    qualified: bool,
+) -> Result<String, String> {
+    if metadata == casts.any {
+        return Ok("Any".into());
+    }
+    if metadata == casts.any_object {
+        return Ok(if qualified {
+            "Swift.AnyObject".into()
+        } else {
+            "AnyObject".into()
+        });
+    }
+    let kind = kind(host, metadata)?;
+    match kind {
+        Kind::ObjcWrapper => {
+            let class = host.read_u64(metadata + 8)?;
+            return Ok(String::from_utf8_lossy(&host.class_name(class)?).into_owned());
+        }
+        Kind::Class if descriptor(host, metadata)?.is_none() => {
+            return Ok(String::from_utf8_lossy(&host.class_name(metadata)?).into_owned());
+        }
+        Kind::Metatype => {
+            let instance = host.read_u64(metadata + 8)?;
+            return Ok(format!(
+                "{}.Type",
+                type_name(casts, host, instance, qualified)?
+            ));
+        }
+        Kind::Existential => {
+            let info = existential(host, metadata)?;
+            if info.superclass {
+                return Err(
+                    "Swift existentials with a superclass constraint are unsupported.".into(),
+                );
+            }
+            let mut names = Vec::new();
+            for index in 0..u64::from(info.protocols) {
+                let protocol = host.read_u64(metadata + 16 + 8 * index)?;
+                if protocol & 1 != 0 {
+                    return Err(
+                        "Objective-C protocols in Swift existentials are unsupported.".into(),
+                    );
+                }
+                names.push(context_path(host, protocol, qualified)?);
+            }
+            if names.is_empty() {
+                names.push(
+                    if qualified {
+                        "Swift.AnyObject"
+                    } else {
+                        "AnyObject"
+                    }
+                    .into(),
+                );
+            }
+            return Ok(names.join(" & "));
+        }
+        _ => {}
+    }
+    let Some(descriptor) = descriptor(host, metadata)? else {
+        return Err(format!(
+            "Swift type names for metadata of kind {kind:?} at {metadata:#x} are unsupported."
+        ));
+    };
+    let mut name = context_path(host, descriptor, qualified)?;
+    if matches!(kind, Kind::Struct | Kind::Enum | Kind::Optional)
+        && let Some(header) = generic_header(host, descriptor)?
+    {
+        let params = read_u16(host, header)?;
+        let arguments = (0..u64::from(params))
+            .map(|index| {
+                let argument = host.read_u64(metadata + 16 + 8 * index)?;
+                type_name(casts, host, argument, qualified)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        name = format!("{name}<{}>", arguments.join(", "));
+    }
+    Ok(name)
+}
+
+fn context_path(host: &dyn SwiftHost, descriptor: u64, qualified: bool) -> Result<String, String> {
+    let mut parts = vec![context_name(host, descriptor)?];
+    let mut context = indirectable(host, descriptor + 4)?;
+    while qualified && context != 0 && parts.len() < 64 {
+        match read_u32(host, context)? & 0x1f {
+            CONTEXT_ANONYMOUS => parts.push(format!("(unknown context at ${context:x})")),
+            CONTEXT_EXTENSION => {
+                return Err("Swift type names inside extensions are unsupported.".into());
+            }
+            _ => parts.push(context_name(host, context)?),
+        }
+        context = indirectable(host, context + 4)?;
+    }
+    parts.reverse();
+    Ok(parts.join("."))
+}
+
+fn describe(casts: &State, host: &dyn SwiftHost, metadata: u64) -> String {
+    type_name(casts, host, metadata, true).unwrap_or_else(|_| format!("<metadata {metadata:#x}>"))
+}
+
+// Sequences of guest calls.
+
+enum Step {
+    /// Calls a guest function, then stores `store` result registers at `into`.
+    Call {
+        target: u64,
+        args: Vec<u64>,
+        into: u64,
+        store: usize,
+    },
+    Copy {
+        dest: u64,
+        src: u64,
+        len: u64,
+    },
+    Write {
+        address: u64,
+        byte: u8,
+    },
+}
+
+impl Step {
+    fn call(target: u64, args: Vec<u64>) -> Self {
+        Step::Call {
+            target,
+            args,
+            into: 0,
+            store: 0,
+        }
+    }
+}
+
+enum Finish {
+    /// Returns `x0 = value`.
+    Value(u64),
+    /// Leaves the last call's result registers in place.
+    Result,
+    /// Returns the last call's 32-bit result zero-extended.
+    U32Result,
+    /// Caches and returns an instantiated witness table.
+    WitnessTable { key: (u64, u64), table: u64 },
+}
+
+pub struct Seq {
+    steps: VecDeque<Step>,
+    finish: Finish,
+    pending: (u64, usize),
+}
+
+fn run(
+    casts: &mut State,
+    call: &mut SwiftCall<'_>,
+    steps: Vec<Step>,
+    finish: Finish,
+) -> Result<Outcome, String> {
+    continue_seq(
+        casts,
+        call,
+        Seq {
+            steps: steps.into(),
+            finish,
+            pending: (0, 0),
+        },
+    )
+}
+
+fn continue_seq(
+    casts: &mut State,
+    call: &mut SwiftCall<'_>,
+    mut seq: Seq,
+) -> Result<Outcome, String> {
+    while let Some(step) = seq.steps.pop_front() {
+        match step {
+            Step::Copy { dest, src, len } => copy(call.host, dest, src, len)?,
+            Step::Write { address, byte } => call.host.write(address, &[byte])?,
+            Step::Call {
+                target,
+                args,
+                into,
+                store,
+            } => {
+                seq.pending = (into, store);
+                let id = casts.job_id();
+                casts.seqs.insert(id, seq);
+                return Ok(Outcome::Call {
+                    target,
+                    args,
+                    context: None,
+                    resume: resume_seq,
+                    data: vec![id],
+                });
+            }
+        }
+    }
+    match seq.finish {
+        Finish::Value(value) => call.x[0] = value,
+        Finish::Result => {}
+        Finish::U32Result => call.x[0] &= 0xffff_ffff,
+        Finish::WitnessTable { key, table } => {
+            casts.witness_tables.insert(key, table);
+            call.x[0] = table;
+        }
+    }
+    Ok(Outcome::Return)
+}
+
+fn resume_seq(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+    data: &[u64],
+) -> Result<Outcome, String> {
+    let casts = &mut state.casts;
+    let seq = casts
+        .seqs
+        .remove(&data[0])
+        .ok_or("Missing Swift cast continuation.")?;
+    let (into, store) = seq.pending;
+    for index in 0..store {
+        call.host
+            .write_u64(into + 8 * index as u64, call.x[index])?;
+    }
+    continue_seq(casts, call, seq)
+}
+
+// Mangled type names.
+
+#[derive(Debug)]
+enum Node {
+    Metadata(u64),
+    /// A nominal type's metadata accessor and how many generic arguments it takes.
+    Nominal {
+        accessor: u64,
+        params: usize,
+        arguments: Vec<Node>,
+    },
+    Optional(Box<Node>),
+    /// The start of a bound generic argument list (`y`).
+    Arguments,
+}
+
+enum Op {
+    Push(u64),
+    Access { accessor: u64, arguments: usize },
+    Optional,
+}
+
+pub struct TypeJob {
+    ops: Vec<Op>,
+    next: usize,
+    stack: Vec<u64>,
+    request: u64,
+    cache: Option<u64>,
+}
+
+fn get_type(
+    casts: &mut State,
+    call: &mut SwiftCall<'_>,
+    request: u64,
+    name: u64,
+    length: u64,
+    arguments: u64,
+) -> Result<Outcome, String> {
+    if arguments == 0
+        && let Some(&metadata) = casts.types.get(&name)
+    {
+        call.x[0] = metadata;
+        return Ok(Outcome::Return);
+    }
+    let node = parse_type(casts, call.host, name, length, arguments)?;
+    let mut ops = Vec::new();
+    compile(node, &mut ops)?;
+    run_type_job(
+        casts,
+        call,
+        TypeJob {
+            ops,
+            next: 0,
+            stack: Vec::new(),
+            request,
+            cache: (arguments == 0).then_some(name),
+        },
+    )
+}
+
+fn compile(node: Node, ops: &mut Vec<Op>) -> Result<(), String> {
+    match node {
+        Node::Metadata(metadata) => ops.push(Op::Push(metadata)),
+        Node::Optional(payload) => {
+            compile(*payload, ops)?;
+            ops.push(Op::Optional);
+        }
+        Node::Nominal {
+            accessor,
+            params,
+            arguments,
+        } => {
+            if arguments.len() != params {
+                return Err(format!(
+                    "Swift generic type takes {params} arguments but the mangled name binds {}.",
+                    arguments.len()
+                ));
+            }
+            if params > 3 {
+                return Err(
+                    "Swift metadata accessors with more than three arguments are unsupported."
+                        .into(),
+                );
+            }
+            for argument in arguments {
+                compile(argument, ops)?;
+            }
+            ops.push(Op::Access {
+                accessor,
+                arguments: params,
+            });
+        }
+        Node::Arguments => {
+            return Err("Unterminated generic arguments in Swift mangled name.".into());
+        }
+    }
+    Ok(())
+}
+
+fn run_type_job(
+    casts: &mut State,
+    call: &mut SwiftCall<'_>,
+    mut job: TypeJob,
+) -> Result<Outcome, String> {
+    while let Some(op) = job.ops.get(job.next) {
+        job.next += 1;
+        match *op {
+            Op::Push(metadata) => job.stack.push(metadata),
+            Op::Optional => {
+                let payload = job.stack.pop().ok_or("Swift type stack underflow.")?;
+                job.stack
+                    .push(optional_metadata(casts, call.host, payload)?);
+            }
+            Op::Access {
+                accessor,
+                arguments,
+            } => {
+                let start = job
+                    .stack
+                    .len()
+                    .checked_sub(arguments)
+                    .ok_or("Swift type stack underflow.")?;
+                let mut args = vec![job.request];
+                args.extend(job.stack.drain(start..));
+                let id = casts.job_id();
+                casts.type_jobs.insert(id, job);
+                return Ok(Outcome::Call {
+                    target: accessor,
+                    args,
+                    context: None,
+                    resume: resume_type_job,
+                    data: vec![id, accessor],
+                });
+            }
+        }
+    }
+    let metadata = job.stack.pop().ok_or("Swift type stack underflow.")?;
+    if let Some(name) = job.cache {
+        casts.types.insert(name, metadata);
+    }
+    call.x[0] = metadata;
+    Ok(Outcome::Return)
+}
+
+fn resume_type_job(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+    data: &[u64],
+) -> Result<Outcome, String> {
+    let casts = &mut state.casts;
+    let mut job = casts
+        .type_jobs
+        .remove(&data[0])
+        .ok_or("Missing Swift metadata continuation.")?;
+    let metadata = call.x[0];
+    if metadata == 0 {
+        return Err(format!(
+            "Swift metadata accessor at {:#x} returned null.",
+            data[1]
+        ));
+    }
+    if data[1] == casts.stub(ARRAY_ACCESSOR)? {
+        // Remember Array metadata so casts recognize it even without a descriptor.
+        // Its element type is the first generic argument, after the descriptor.
+        let element = call.host.read_u64(metadata + 16)?;
+        casts.arrays.insert(metadata, element);
+    }
+    job.stack.push(metadata);
+    run_type_job(casts, call, job)
+}
+
+struct Parser {
+    start: u64,
+    bytes: Vec<u8>,
+    position: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.position).copied()
+    }
+
+    fn next(&mut self) -> Result<u8, String> {
+        let byte = self.peek().ok_or_else(|| self.error("ends early"))?;
+        self.position += 1;
+        Ok(byte)
+    }
+
+    fn error(&self, problem: &str) -> String {
+        format!(
+            "Swift mangled type name \"{}\" {problem} at offset {}.",
+            self.bytes.escape_ascii(),
+            self.position
+        )
+    }
+
+    fn number(&mut self) -> Result<usize, String> {
+        let start = self.position;
+        while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+            self.position += 1;
+        }
+        std::str::from_utf8(&self.bytes[start..self.position])
+            .ok()
+            .and_then(|digits| digits.parse().ok())
+            .ok_or_else(|| self.error("expects a number"))
+    }
+
+    /// Parses an INDEX: `_` is 0 and `n_` is n + 1.
+    fn index(&mut self) -> Result<usize, String> {
+        if self.peek() == Some(b'_') {
+            self.position += 1;
+            return Ok(0);
+        }
+        let index = self.number()? + 1;
+        if self.next()? != b'_' {
+            return Err(self.error("has a malformed generic parameter index"));
+        }
+        Ok(index)
+    }
+
+    fn identifier(&mut self) -> Result<Vec<u8>, String> {
+        let length = self.number()?;
+        let name = self
+            .bytes
+            .get(self.position..self.position + length)
+            .ok_or_else(|| self.error("has a truncated identifier"))?
+            .to_vec();
+        self.position += length;
+        Ok(name)
+    }
+
+    /// Resolves a symbolic reference: kind 1 points at a context descriptor and kind 2
+    /// at a pointer slot (for example a bound import) holding one.
+    fn symbolic(&mut self, host: &dyn SwiftHost, kind: u8) -> Result<u64, String> {
+        let at = self.start + self.position as u64;
+        let offset = self
+            .bytes
+            .get(self.position..self.position + 4)
+            .ok_or_else(|| self.error("has a truncated symbolic reference"))?;
+        let offset = i32::from_le_bytes(offset.try_into().unwrap());
+        self.position += 4;
+        let target = at.wrapping_add_signed(offset.into());
+        match kind {
+            1 => Ok(target),
+            2 => {
+                let descriptor = host.read_u64(target)?;
+                if descriptor == 0 {
+                    return Err(self.error("references an unbound context descriptor slot"));
+                }
+                Ok(descriptor)
+            }
+            _ => Err(self.error(&format!(
+                "has unsupported symbolic reference kind {kind:#x}"
+            ))),
+        }
+    }
+}
+
+/// Reads a mangled name, including the 4-byte payloads of symbolic references.
+fn read_mangled(host: &dyn SwiftHost, start: u64, length: u64) -> Result<Vec<u8>, String> {
+    let length = usize::try_from(length)
+        .ok()
+        .filter(|length| *length <= 4096)
+        .ok_or("Swift mangled type name exceeds the size budget.")?;
+    host.read(start, length)
+        .ok_or_else(|| format!("Swift mangled type name outside mapped memory at {start:#x}."))
+}
+
+/// Parses the subset of the type mangling grammar that compiled code passes to
+/// `swift_getTypeByMangledNameInContext`. Mangled types are postfix, so the parser
+/// keeps a stack of operands.
+fn parse_type(
+    casts: &mut State,
+    host: &mut dyn SwiftHost,
+    start: u64,
+    length: u64,
+    arguments: u64,
+) -> Result<Node, String> {
+    let mut parser = Parser {
+        start,
+        bytes: read_mangled(host, start, length)?,
+        position: 0,
+    };
+    let mut stack: Vec<Node> = Vec::new();
+    while parser.peek().is_some() {
+        let byte = parser.next()?;
+        let node = match byte {
+            1 | 2 => {
+                let descriptor = parser.symbolic(host, byte)?;
+                nominal(host, descriptor)?
+            }
+            b'S' => match parser.next()? {
+                b'S' => standard(casts, &parser, "_$sSSN")?,
+                b'i' => standard(casts, &parser, "_$sSiN")?,
+                b'u' => standard(casts, &parser, "_$sSuN")?,
+                b'b' => standard(casts, &parser, "_$sSbN")?,
+                b'd' => standard(casts, &parser, "_$sSdN")?,
+                b'f' => standard(casts, &parser, "_$sSfN")?,
+                b'a' => Node::Nominal {
+                    accessor: casts.stub(ARRAY_ACCESSOR)?,
+                    params: 1,
+                    arguments: Vec::new(),
+                },
+                b'q' => Node::Nominal {
+                    accessor: casts.stub(OPTIONAL_ACCESSOR)?,
+                    params: 1,
+                    arguments: Vec::new(),
+                },
+                b'g' => {
+                    let payload = stack
+                        .pop()
+                        .filter(|node| !matches!(node, Node::Arguments))
+                        .ok_or_else(|| parser.error("has Sg without a type"))?;
+                    Node::Optional(Box::new(payload))
+                }
+                b'o' => {
+                    let name = parser.identifier()?;
+                    if parser.next()? != b'C' {
+                        return Err(parser.error("only supports Objective-C classes after So"));
+                    }
+                    let class = host.class_named(&name).ok_or_else(|| {
+                        parser.error(&format!(
+                            "names the unknown Objective-C class {}",
+                            name.escape_ascii()
+                        ))
+                    })?;
+                    Node::Metadata(if host.class_is_swift(class)? {
+                        class
+                    } else {
+                        casts.objc_wrapper(host, class)?
+                    })
+                }
+                other => {
+                    return Err(parser.error(&format!(
+                        "uses unsupported standard type S{}",
+                        other as char
+                    )));
+                }
+            },
+            b'y' if parser.peek() == Some(b'p') => {
+                parser.position += 1;
+                Node::Metadata(casts.any)
+            }
+            b'y' if parser.bytes[parser.position..].starts_with(b"Xl") => {
+                parser.position += 2;
+                Node::Metadata(casts.any_object)
+            }
+            b'y' => Node::Arguments,
+            b'G' => {
+                let marker = stack
+                    .iter()
+                    .rposition(|node| matches!(node, Node::Arguments))
+                    .ok_or_else(|| parser.error("closes generic arguments it never opened"))?;
+                let bound: Vec<Node> = stack.drain(marker + 1..).collect();
+                stack.pop();
+                match stack.pop() {
+                    Some(Node::Nominal {
+                        accessor,
+                        params,
+                        arguments,
+                    }) if arguments.is_empty() => {
+                        if accessor == casts.stub(OPTIONAL_ACCESSOR)? && bound.len() == 1 {
+                            Node::Optional(Box::new(bound.into_iter().next().unwrap()))
+                        } else {
+                            Node::Nominal {
+                                accessor,
+                                params,
+                                arguments: bound,
+                            }
+                        }
+                    }
+                    _ => return Err(parser.error("binds generic arguments to a non-generic type")),
+                }
+            }
+            b'x' => generic_argument(host, &parser, arguments, 0)?,
+            b'q' if parser.peek() == Some(b'd') => {
+                return Err(parser.error("uses an unsupported nested generic parameter"));
+            }
+            // `qz` is parameter 0 (usually spelled `x`); `q` INDEX is INDEX + 1.
+            b'q' if parser.peek() == Some(b'z') => {
+                parser.position += 1;
+                generic_argument(host, &parser, arguments, 0)?
+            }
+            b'q' => {
+                let index = parser.index()? + 1;
+                generic_argument(host, &parser, arguments, index)?
+            }
+            other => {
+                return Err(parser.error(&format!(
+                    "uses unsupported operator '{}'",
+                    (other as char).escape_debug()
+                )));
+            }
+        };
+        stack.push(node);
+    }
+    match (stack.pop(), stack.is_empty()) {
+        (Some(node), true) if !matches!(node, Node::Arguments) => Ok(node),
+        _ => Err(parser.error("does not describe exactly one type")),
+    }
+}
+
+fn standard(casts: &State, parser: &Parser, symbol: &'static str) -> Result<Node, String> {
+    casts
+        .standard_type(symbol)
+        .map(Node::Metadata)
+        .ok_or_else(|| parser.error(&format!("needs {symbol}, which is not installed")))
+}
+
+fn generic_argument(
+    host: &dyn SwiftHost,
+    parser: &Parser,
+    arguments: u64,
+    index: usize,
+) -> Result<Node, String> {
+    if arguments == 0 {
+        return Err(parser.error("uses a generic parameter without generic arguments"));
+    }
+    Ok(Node::Metadata(host.read_u64(arguments + 8 * index as u64)?))
+}
+
+fn nominal(host: &dyn SwiftHost, descriptor: u64) -> Result<Node, String> {
+    let flags = read_u32(host, descriptor)?;
+    if !matches!(flags & 0x1f, CONTEXT_CLASS | CONTEXT_STRUCT | CONTEXT_ENUM) {
+        return Err(format!(
+            "Swift symbolic reference to context descriptor kind {} at {descriptor:#x} is not a nominal type.",
+            flags & 0x1f
+        ));
+    }
+    let accessor = relative(host, descriptor + 12)?;
+    if accessor == 0 {
+        return Err(format!(
+            "Swift type descriptor at {descriptor:#x} has no metadata accessor."
+        ));
+    }
+    let params = match generic_header(host, descriptor)? {
+        None => 0,
+        Some(header) => {
+            let params = read_u16(host, header)?;
+            let keys = read_u16(host, header + 4)?;
+            if params != keys {
+                return Err(format!(
+                    "Swift generic type {} has generic requirements, which are unsupported.",
+                    context_name(host, descriptor)?
+                ));
+            }
+            usize::from(params)
+        }
+    };
+    Ok(Node::Nominal {
+        accessor,
+        params,
+        arguments: Vec::new(),
+    })
+}
+
+/// Returns the unique `Optional<payload>` metadata, creating it with an enum value
+/// witness table whose functions are this group's stubs.
+fn optional_metadata(
+    casts: &mut State,
+    host: &mut dyn SwiftHost,
+    payload: u64,
+) -> Result<u64, String> {
+    if let Some(&metadata) = casts.optionals.get(&payload) {
+        return Ok(metadata);
+    }
+    let witnesses = Witnesses::of(host, payload)?;
+    // A payload's extra inhabitants encode `none`; otherwise a tag byte follows it.
+    let (size, extra_inhabitants) = if witnesses.extra_inhabitants > 0 {
+        (witnesses.size, witnesses.extra_inhabitants - 1)
+    } else {
+        (witnesses.size + 1, 0)
+    };
+    let align_mask = witnesses.align_mask();
+    let stride = ((size + align_mask) & !align_mask).max(1);
+    let mut flags = witnesses.flags & (VW_ALIGN_MASK | VW_NON_POD | VW_NON_BITWISE_TAKABLE);
+    flags |= VW_HAS_ENUM_WITNESSES;
+    if size > BUFFER_BYTES || align_mask > 7 || !witnesses.bitwise_takable() {
+        flags |= VW_NON_INLINE;
+    }
+    let table = host.alloc(ENUM_VWT_BYTES + 32)?;
+    for (index, name) in OPTIONAL_WITNESSES.iter().enumerate() {
+        let offset = if index < 8 {
+            8 * index as u64
+        } else {
+            VWT_GET_ENUM_TAG + 8 * (index as u64 - 8)
+        };
+        host.write_u64(table + offset, casts.stub(name)?)?;
+    }
+    host.write_u64(table + VWT_SIZE, size)?;
+    host.write_u64(table + VWT_STRIDE, stride)?;
+    host.write(table + VWT_FLAGS, &flags.to_le_bytes())?;
+    host.write(
+        table + VWT_EXTRA_INHABITANTS,
+        &extra_inhabitants.to_le_bytes(),
+    )?;
+    let full = table + ENUM_VWT_BYTES as u64;
+    host.write_u64(full, table)?;
+    host.write_u64(full + 8, KIND_OPTIONAL)?;
+    host.write_u64(full + 16, casts.optional_descriptor)?;
+    host.write_u64(full + 24, payload)?;
+    casts.optionals.insert(payload, full + 8);
+    Ok(full + 8)
+}
+
+// Witness tables.
+
+fn get_witness_table(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [conformance, metadata, arguments] = [call.x[0], call.x[1], call.x[2]];
+    let host = &mut *call.host;
+    let flags = read_u32(host, conformance + 12)?;
+    let pattern = relative(host, conformance + 8)?;
+    if flags & CONFORMANCE_GENERIC_TABLE == 0 {
+        call.x[0] = pattern;
+        return Ok(Outcome::Return);
+    }
+    let key = (conformance, metadata);
+    if let Some(&table) = casts.witness_tables.get(&key) {
+        call.x[0] = table;
+        return Ok(Outcome::Return);
+    }
+
+    // Trailing objects: retroactive context, conditional requirements, resilient
+    // witnesses, then the generic witness table.
+    let mut cursor = conformance + 16;
+    if flags & CONFORMANCE_RETROACTIVE != 0 {
+        cursor += 4;
+    }
+    let conditional = u64::from((flags >> 8) & 0xff);
+    cursor += GENERIC_REQUIREMENT_BYTES * conditional;
+    let mut resilient = None;
+    if flags & CONFORMANCE_RESILIENT != 0 {
+        let count = u64::from(read_u32(host, cursor)?);
+        resilient = Some((cursor + 4, count));
+        cursor += 4 + 8 * count;
+    }
+    let pattern_words = u64::from(read_u16(host, cursor)?);
+    let private = read_u16(host, cursor + 2)?;
+    let instantiator = relative(host, cursor + 4)?;
+    let private_words = u64::from(private >> 1).max(conditional);
+
+    let protocol = indirectable(host, conformance)?;
+    if protocol == 0 || read_u32(host, protocol)? & 0x1f != CONTEXT_PROTOCOL {
+        return Err(format!(
+            "Swift conformance at {conformance:#x} does not reference a protocol."
+        ));
+    }
+    let signature = u64::from(read_u32(host, protocol + 12)?);
+    let count = u64::from(read_u32(host, protocol + 16)?);
+    let requirements = protocol + PROTOCOL_HEADER + GENERIC_REQUIREMENT_BYTES * signature;
+    let words = (1 + count).max(pattern_words);
+
+    let block = host.alloc(8 * (private_words + words) as usize)?;
+    let table = block + 8 * private_words;
+    if pattern != 0 {
+        copy(host, table, pattern, 8 * pattern_words)?;
+    }
+    host.write_u64(table, conformance)?;
+    for index in 0..conditional {
+        let argument = host.read_u64(arguments + 8 * index)?;
+        host.write_u64(table - 8 * (index + 1), argument)?;
+    }
+    if let Some((witnesses, witness_count)) = resilient {
+        for index in 0..witness_count {
+            let entry = witnesses + 8 * index;
+            let requirement = indirectable(host, entry)?;
+            if requirement == 0 {
+                continue;
+            }
+            let slot = requirement.wrapping_sub(requirements);
+            if requirement < requirements || slot >= 8 * count || slot % 8 != 0 {
+                return Err(format!(
+                    "Swift conformance at {conformance:#x} has a witness for a requirement outside its protocol."
+                ));
+            }
+            let implementation = relative(host, entry + 4)?;
+            host.write_u64(table + 8 + slot, implementation)?;
+        }
+    }
+    let mut steps = Vec::new();
+    for index in 0..count {
+        let requirement = requirements + 8 * index;
+        let slot = table + 8 * (index + 1);
+        if host.read_u64(slot)? == 0 {
+            let default = relative(host, requirement + 4)?;
+            host.write_u64(slot, default)?;
+        }
+        let witness = host.read_u64(slot)?;
+        if read_u32(host, requirement)? & REQUIREMENT_KIND_MASK == REQUIREMENT_BASE_PROTOCOL
+            && witness & 1 != 0
+        {
+            // A base protocol witness is a mangled reference to its table accessor,
+            // realized eagerly because callers load base tables directly.
+            let mut name = witness & !1;
+            if read_u8(host, name)? == 0xff {
+                name += 1;
+            }
+            if read_u8(host, name)? != SYMBOLIC_ASSOCIATED_CONFORMANCE_ACCESS {
+                return Err(format!(
+                    "Swift base protocol witness at {name:#x} is not an accessor reference."
+                ));
+            }
+            let accessor = relative(host, name + 1)?;
+            steps.push(Step::Call {
+                target: accessor,
+                args: vec![metadata, metadata, table],
+                into: slot,
+                store: 1,
+            });
+        }
+    }
+    if instantiator != 0 {
+        steps.push(Step::call(instantiator, vec![table, metadata, arguments]));
+    }
+    run(casts, call, steps, Finish::WitnessTable { key, table })
+}
+
+// Dynamic casts.
+
+fn dynamic_cast(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [dest, src, source, target, flags] =
+        [call.x[0], call.x[1], call.x[2], call.x[3], call.x[4]];
+    let take = flags & CAST_TAKE_ON_SUCCESS != 0;
+    let mut steps = Vec::new();
+    if cast(
+        casts, call.host, dest, src, source, target, take, &mut steps,
+    )? {
+        return run(casts, call, steps, Finish::Value(1));
+    }
+    if flags & CAST_UNCONDITIONAL != 0 {
+        let source = actual_type(casts, call.host, src, source).unwrap_or(source);
+        return Err(format!(
+            "Could not cast value of type '{}' ({source:#x}) to '{}' ({target:#x}).",
+            describe(casts, call.host, source),
+            describe(casts, call.host, target)
+        ));
+    }
+    let mut steps = Vec::new();
+    if flags & CAST_DESTROY_ON_FAILURE != 0 {
+        let destroy = Witnesses::of(call.host, source)?.function(call.host, VWT_DESTROY)?;
+        steps.push(Step::call(destroy, vec![src, source]));
+    }
+    run(casts, call, steps, Finish::Value(0))
+}
+
+/// The innermost dynamic type of a value, for diagnostics.
+fn actual_type(
+    casts: &mut State,
+    host: &mut dyn SwiftHost,
+    value: u64,
+    metadata: u64,
+) -> Result<u64, String> {
+    if kind(host, metadata)? == Kind::Existential {
+        let opened = open_existential(casts, host, value, metadata)?;
+        return actual_type(casts, host, opened.value, opened.metadata);
+    }
+    Ok(metadata)
+}
+
+/// Moves (`take`) or copies a value of type `metadata`.
+fn transfer(
+    host: &dyn SwiftHost,
+    dest: u64,
+    src: u64,
+    metadata: u64,
+    take: bool,
+    steps: &mut Vec<Step>,
+) -> Result<(), String> {
+    let witnesses = Witnesses::of(host, metadata)?;
+    if take && witnesses.bitwise_takable() {
+        steps.push(Step::Copy {
+            dest,
+            src,
+            len: witnesses.size,
+        });
+    } else {
+        let offset = if take { VWT_INIT_TAKE } else { VWT_INIT_COPY };
+        steps.push(Step::call(
+            witnesses.function(host, offset)?,
+            vec![dest, src, metadata],
+        ));
+    }
+    Ok(())
+}
+
+/// Plans a cast of the value at `src` from `source` to `target` into `dest`. Returns
+/// whether it succeeds; `steps` run only on success.
+#[allow(clippy::too_many_arguments)]
+fn cast(
+    casts: &mut State,
+    host: &mut dyn SwiftHost,
+    dest: u64,
+    src: u64,
+    source: u64,
+    target: u64,
+    take: bool,
+    steps: &mut Vec<Step>,
+) -> Result<bool, String> {
+    if source == target {
+        transfer(host, dest, src, source, take, steps)?;
+        return Ok(true);
+    }
+    let source_kind = kind(host, source)?;
+    let target_kind = kind(host, target)?;
+
+    if source_kind == Kind::Existential {
+        let opened = open_existential(casts, host, src, source)?;
+        if !opened.boxed {
+            return cast(
+                casts,
+                host,
+                dest,
+                opened.value,
+                opened.metadata,
+                target,
+                take,
+                steps,
+            );
+        }
+        // A boxed value is copied out; taking then releases the container.
+        let mut inner = Vec::new();
+        if !cast(
+            casts,
+            host,
+            dest,
+            opened.value,
+            opened.metadata,
+            target,
+            false,
+            &mut inner,
+        )? {
+            return Ok(false);
+        }
+        steps.extend(inner);
+        if take {
+            let destroy = Witnesses::of(host, source)?.function(host, VWT_DESTROY)?;
+            steps.push(Step::call(destroy, vec![src, source]));
+        }
+        return Ok(true);
+    }
+
+    if target_kind == Kind::Optional {
+        let payload = host.read_u64(target + 16)?;
+        if source_kind == Kind::Optional {
+            let source_payload = host.read_u64(source + 16)?;
+            if optional_is_nil(host, src, source_payload)? {
+                store_nil(host, dest, payload)?;
+                return Ok(true);
+            }
+            return cast(casts, host, dest, src, source_payload, target, take, steps);
+        }
+        if !cast(casts, host, dest, src, source, payload, take, steps)? {
+            return Ok(false);
+        }
+        let witnesses = Witnesses::of(host, payload)?;
+        if witnesses.extra_inhabitants == 0 {
+            // The tag byte follows the payload; write it after the payload moves.
+            steps.push(Step::Write {
+                address: dest + witnesses.size,
+                byte: 0,
+            });
+        }
+        return Ok(true);
+    }
+
+    if source_kind == Kind::Optional {
+        let payload = host.read_u64(source + 16)?;
+        if optional_is_nil(host, src, payload)? {
+            return Ok(false);
+        }
+        return cast(casts, host, dest, src, payload, target, take, steps);
+    }
+
+    if target_kind == Kind::Existential {
+        let info = existential(host, target)?;
+        if info.protocols != 0 || info.superclass {
+            return Err(format!(
+                "Casting to the protocol existential '{}' is unsupported.",
+                describe(casts, host, target)
+            ));
+        }
+        return match info.representation {
+            Existential::Opaque { .. } => {
+                let witnesses = Witnesses::of(host, source)?;
+                if !witnesses.inline() {
+                    return Err(format!(
+                        "Boxing a value of type '{}' into Any is unsupported.",
+                        describe(casts, host, source)
+                    ));
+                }
+                host.write_u64(dest + BUFFER_BYTES, source)?;
+                transfer(host, dest, src, source, take, steps)?;
+                Ok(true)
+            }
+            Existential::Class if source_kind.is_class() => {
+                move_reference(casts, host, dest, src, take, steps)?;
+                Ok(true)
+            }
+            Existential::Class => {
+                if bridgeable_value(casts, host, source)? {
+                    return Err(format!(
+                        "Bridging a value of type '{}' to AnyObject in a cast is unsupported.",
+                        describe(casts, host, source)
+                    ));
+                }
+                Ok(false)
+            }
+            Existential::Error => Err("Casting to Error is unsupported.".into()),
+        };
+    }
+
+    if target_kind.is_class() {
+        if !source_kind.is_class() {
+            if bridgeable_value(casts, host, source)? {
+                return Err(format!(
+                    "Bridging a value of type '{}' to the class '{}' is unsupported.",
+                    describe(casts, host, source),
+                    describe(casts, host, target)
+                ));
+            }
+            return Ok(false);
+        }
+        let object = host.read_u64(src)?;
+        if object == 0 {
+            return Ok(false);
+        }
+        let class = host.object_class(object)?;
+        if !is_subclass(host, class, metadata_class(host, target)?)? {
+            return Ok(false);
+        }
+        move_reference(casts, host, dest, src, take, steps)?;
+        return Ok(true);
+    }
+
+    if source_kind.is_class() {
+        return bridge_from_object(casts, host, dest, src, target, take, steps);
+    }
+    Ok(false)
+}
+
+fn move_reference(
+    casts: &State,
+    host: &mut dyn SwiftHost,
+    dest: u64,
+    src: u64,
+    take: bool,
+    steps: &mut Vec<Step>,
+) -> Result<(), String> {
+    let object = host.read_u64(src)?;
+    steps.push(Step::Copy { dest, src, len: 8 });
+    if !take {
+        steps.push(Step::call(casts.stub(UNKNOWN_RETAIN)?, vec![object]));
+    }
+    Ok(())
+}
+
+/// Whether a value type bridges to an Objective-C class through Foundation.
+fn bridgeable_value(casts: &State, host: &dyn SwiftHost, metadata: u64) -> Result<bool, String> {
+    Ok(Some(metadata) == casts.standard_type("_$sSSN")
+        || Some(metadata) == casts.standard_type("_$sSiN")
+        || is_array(casts, host, metadata)?)
+}
+
+fn is_array(casts: &State, host: &dyn SwiftHost, metadata: u64) -> Result<bool, String> {
+    Ok(casts.arrays.contains_key(&metadata) || is_swift_type(host, metadata, "Array")?)
+}
+
+/// Bridges an Objective-C object to String, Int, or Array through Foundation's
+/// `_unconditionallyBridgeFromObjectiveC`, after checking the object's class.
+#[allow(clippy::too_many_arguments)]
+fn bridge_from_object(
+    casts: &mut State,
+    host: &mut dyn SwiftHost,
+    dest: u64,
+    src: u64,
+    target: u64,
+    take: bool,
+    steps: &mut Vec<Step>,
+) -> Result<bool, String> {
+    let object = host.read_u64(src)?;
+    if object == 0 {
+        return Ok(false);
+    }
+    let class = host.object_class(object)?;
+    let (class_name, function, args, words) = if Some(target) == casts.standard_type("_$sSSN") {
+        ("NSString", STRING_FROM_NSSTRING, vec![object], 2)
+    } else if Some(target) == casts.standard_type("_$sSiN") {
+        ("NSNumber", INT_FROM_NSNUMBER, vec![object], 1)
+    } else if is_array(casts, host, target)? {
+        let element = host.read_u64(target + 16)?;
+        ("NSArray", ARRAY_FROM_NSARRAY, vec![object, element], 1)
+    } else {
+        for symbol in ["_$sSbN", "_$sSdN", "_$sSfN", "_$sSuN"] {
+            if Some(target) == casts.standard_type(symbol)
+                && inherits_named(host, class, b"NSNumber")?
+            {
+                return Err(format!(
+                    "Bridging NSNumber to '{}' is unsupported.",
+                    describe(casts, host, target)
+                ));
+            }
+        }
+        return Ok(false);
+    };
+    if !inherits_named(host, class, class_name.as_bytes())? {
+        return Ok(false);
+    }
+    steps.push(Step::Call {
+        target: casts.stub(function)?,
+        args,
+        into: dest,
+        store: words,
+    });
+    if take {
+        steps.push(Step::call(casts.stub(UNKNOWN_RELEASE)?, vec![object]));
+    }
+    Ok(true)
+}
+
+/// Whether an `Optional<payload>` value at `value` is `none`, for payloads whose
+/// representation the host knows.
+fn optional_is_nil(host: &dyn SwiftHost, value: u64, payload: u64) -> Result<bool, String> {
+    let witnesses = Witnesses::of(host, payload)?;
+    if witnesses.extra_inhabitants == 0 {
+        return Ok(read_u8(host, value + witnesses.size)? != 0);
+    }
+    Ok(host.read_u64(value + nil_word(host, payload)?)? == 0)
+}
+
+/// Offset of the word whose zero value (extra inhabitant 0) encodes `none`.
+fn nil_word(host: &dyn SwiftHost, payload: u64) -> Result<u64, String> {
+    let payload_kind = kind(host, payload)?;
+    match payload_kind {
+        kind if kind.is_class() => Ok(0),
+        Kind::Existential => Ok(match existential(host, payload)?.representation {
+            Existential::Opaque { .. } => BUFFER_BYTES,
+            Existential::Class | Existential::Error => 0,
+        }),
+        _ => Err(format!(
+            "Swift casts of Optional with a payload of kind {payload_kind:?} at {payload:#x} are unsupported."
+        )),
+    }
+}
+
+fn store_nil(host: &mut dyn SwiftHost, dest: u64, payload: u64) -> Result<(), String> {
+    let witnesses = Witnesses::of(host, payload)?;
+    if witnesses.extra_inhabitants == 0 {
+        host.write(dest, &vec![0; witnesses.size as usize])?;
+        return host.write(dest + witnesses.size, &[1]);
+    }
+    let word = nil_word(host, payload)?;
+    host.write(dest, &vec![0; witnesses.size as usize])?;
+    host.write_u64(dest + word, 0)
+}
+
+impl State {
+    fn standard_type(&self, symbol: &str) -> Option<u64> {
+        self.standard.get(symbol).copied()
+    }
+}
+
+// Dynamic types and errors.
+
+fn get_dynamic_type(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [value, metadata] = [call.x[0], call.x[1]];
+    call.x[0] = dynamic_type(casts, call.host, value, metadata)?;
+    Ok(Outcome::Return)
+}
+
+fn dynamic_type(
+    casts: &mut State,
+    host: &mut dyn SwiftHost,
+    value: u64,
+    metadata: u64,
+) -> Result<u64, String> {
+    match kind(host, metadata)? {
+        kind if kind.is_class() => {
+            let object = host.read_u64(value)?;
+            object_type(casts, host, object)
+        }
+        Kind::Existential => {
+            let opened = open_existential(casts, host, value, metadata)?;
+            dynamic_type(casts, host, opened.value, opened.metadata)
+        }
+        Kind::ExistentialMetatype => {
+            Err("swift_getDynamicType of an existential metatype is unsupported.".into())
+        }
+        _ => Ok(metadata),
+    }
+}
+
+fn get_error_value(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [error, _scratch, out] = [call.x[0], call.x[1], call.x[2]];
+    let host = &mut *call.host;
+    if error == 0 {
+        return Err("swift_getErrorValue received a null error.".into());
+    }
+    let class = host.object_class(error)?;
+    if class != casts.swift_error_class {
+        return Err(format!(
+            "swift_getErrorValue of an Objective-C error ({}) is unsupported.",
+            String::from_utf8_lossy(&host.class_name(class).unwrap_or_default())
+        ));
+    }
+    let metadata = host.read_u64(error + SWIFT_ERROR_TYPE)?;
+    let conformance = host.read_u64(error + SWIFT_ERROR_CONFORMANCE)?;
+    let align_mask = Witnesses::of(host, metadata)?.align_mask();
+    let value = error + ((SWIFT_ERROR_HEADER + align_mask) & !align_mask);
+    host.write_u64(out, value)?;
+    host.write_u64(out + 8, metadata)?;
+    host.write_u64(out + 16, conformance)?;
+    Ok(Outcome::Return)
+}
+
+fn error_code(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [value, metadata] = [call.x[20], call.x[0]];
+    if kind(call.host, metadata)? != Kind::Enum {
+        call.x[0] = 1;
+        return Ok(Outcome::Return);
+    }
+    let get_tag = Witnesses::of(call.host, metadata)?.function(call.host, VWT_GET_ENUM_TAG)?;
+    run(
+        casts,
+        call,
+        vec![Step::call(get_tag, vec![value, metadata])],
+        Finish::U32Result,
+    )
+}
+
+fn static_string(
+    host: &dyn SwiftHost,
+    start: u64,
+    count: u64,
+    flags: u8,
+) -> Result<String, String> {
+    if flags & 1 != 0 {
+        // A single Unicode scalar stored in place of the pointer.
+        return char::from_u32(start as u32)
+            .map(String::from)
+            .ok_or_else(|| "Invalid Unicode scalar in a Swift StaticString.".into());
+    }
+    let count = usize::try_from(count)
+        .ok()
+        .filter(|count| *count <= 1 << 20)
+        .ok_or("Swift StaticString exceeds the size budget.")?;
+    if count == 0 {
+        return Ok(String::new());
+    }
+    let bytes = host
+        .read(start, count)
+        .ok_or_else(|| format!("Swift StaticString outside mapped memory at {start:#x}."))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// `_assertionFailure(_:_:file:line:flags:)`: three StaticStrings (pointer, count,
+/// flags byte) fill x0–x7 and the file's flags byte, line, and flags go on the stack.
+fn assertion_failure(call: &mut SwiftCall<'_>) -> String {
+    let host = &*call.host;
+    let decode = || -> Result<String, String> {
+        let prefix = static_string(host, call.x[0], call.x[1], call.x[2] as u8)?;
+        let message = static_string(host, call.x[3], call.x[4], call.x[5] as u8)?;
+        let file = static_string(host, call.x[6], call.x[7], read_u8(host, call.sp)?)?;
+        let line = host.read_u64(call.sp + 8)?;
+        let separator = if message.is_empty() { "" } else { ": " };
+        Ok(format!(
+            "{prefix}{separator}{message}: file {file}, line {line}"
+        ))
+    };
+    decode().unwrap_or_else(|error| format!("Swift assertion failure (undecodable: {error})"))
+}
+
+// Bridging.
+
+fn bridge_any_object_to_any(
+    casts: &mut State,
+    call: &mut SwiftCall<'_>,
+) -> Result<Outcome, String> {
+    let [object, result] = [call.x[0], call.x[8]];
+    let host = &mut *call.host;
+    host.write(result, &[0; 32])?;
+    if object == 0 {
+        // `nil as Any` holds an `Optional<AnyObject>.none`.
+        let metadata = optional_metadata(casts, host, casts.any_object)?;
+        host.write_u64(result + BUFFER_BYTES, metadata)?;
+        return Ok(Outcome::Return);
+    }
+    let metadata = object_type(casts, host, object)?;
+    host.write_u64(result, object)?;
+    host.write_u64(result + BUFFER_BYTES, metadata)?;
+    // The argument is borrowed; the Any owns a new reference.
+    run(
+        casts,
+        call,
+        vec![Step::call(casts.stub(UNKNOWN_RETAIN)?, vec![object])],
+        Finish::Value(object),
+    )
+}
+
+fn bridge_anything(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [mut value, mut metadata] = [call.x[0], call.x[1]];
+    let host = &mut *call.host;
+    for _ in 0..64 {
+        let value_kind = kind(host, metadata)?;
+        if value_kind.is_class() {
+            let object = host.read_u64(value)?;
+            let retain = casts.stub(UNKNOWN_RETAIN)?;
+            return run(
+                casts,
+                call,
+                vec![Step::call(retain, vec![object])],
+                Finish::Value(object),
+            );
+        }
+        match value_kind {
+            Kind::Existential => {
+                let opened = open_existential(casts, host, value, metadata)?;
+                [value, metadata] = [opened.value, opened.metadata];
+                continue;
+            }
+            Kind::Optional => {
+                let payload = host.read_u64(metadata + 16)?;
+                if optional_is_nil(host, value, payload)? {
+                    return Err(format!(
+                        "Bridging nil of type '{}' to NSNull is unsupported.",
+                        describe(casts, host, metadata)
+                    ));
+                }
+                metadata = payload;
+                continue;
+            }
+            _ => {}
+        }
+        let (function, args) = if Some(metadata) == casts.standard_type("_$sSSN") {
+            (
+                STRING_TO_NSSTRING,
+                vec![host.read_u64(value)?, host.read_u64(value + 8)?],
+            )
+        } else if Some(metadata) == casts.standard_type("_$sSiN") {
+            (INT_TO_NSNUMBER, vec![host.read_u64(value)?])
+        } else if is_array(casts, host, metadata)? {
+            (
+                ARRAY_TO_NSARRAY,
+                vec![host.read_u64(value)?, host.read_u64(metadata + 16)?],
+            )
+        } else {
+            return Err(format!(
+                "Bridging a value of type '{}' to Objective-C is unsupported.",
+                describe(casts, host, metadata)
+            ));
+        };
+        let target = casts.stub(function)?;
+        return run(casts, call, vec![Step::call(target, args)], Finish::Result);
+    }
+    Err("Swift value nests too many existentials to bridge.".into())
+}
+
+// Value witnesses for Any (a 32-byte opaque existential).
+
+fn any_witness(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let name = call.name;
+    let x = *call.x;
+    let host = &mut *call.host;
+    match name {
+        "__ycode_swift_any_destroy" => {
+            let value = x[0];
+            let inner = host.read_u64(value + BUFFER_BYTES)?;
+            let witnesses = Witnesses::of(host, inner)?;
+            let step = if witnesses.inline() {
+                Step::call(witnesses.function(host, VWT_DESTROY)?, vec![value, inner])
+            } else {
+                Step::call(casts.stub(SWIFT_RELEASE)?, vec![host.read_u64(value)?])
+            };
+            run(casts, call, vec![step], Finish::Value(0))
+        }
+        "__ycode_swift_any_initializeWithCopy" => {
+            let [dest, src] = [x[0], x[1]];
+            let inner = host.read_u64(src + BUFFER_BYTES)?;
+            host.write_u64(dest + BUFFER_BYTES, inner)?;
+            let witnesses = Witnesses::of(host, inner)?;
+            let step = if witnesses.inline() {
+                Step::call(
+                    witnesses.function(host, VWT_INIT_COPY)?,
+                    vec![dest, src, inner],
+                )
+            } else {
+                let boxed = host.read_u64(src)?;
+                host.write_u64(dest, boxed)?;
+                Step::call(casts.stub(SWIFT_RETAIN)?, vec![boxed])
+            };
+            run(casts, call, vec![step], Finish::Value(dest))
+        }
+        "__ycode_swift_any_initializeBufferWithCopyOfBuffer" => {
+            // Any does not fit a buffer, so buffers hold a shared box.
+            let [dest, src] = [x[0], x[1]];
+            let boxed = host.read_u64(src)?;
+            host.write_u64(dest, boxed)?;
+            let retain = casts.stub(SWIFT_RETAIN)?;
+            run(
+                casts,
+                call,
+                vec![Step::call(retain, vec![boxed])],
+                Finish::Value(boxed + BOX_HEADER),
+            )
+        }
+        "__ycode_swift_any_assignWithCopy" => {
+            let [dest, src, metadata] = [x[0], x[1], x[2]];
+            if dest == src {
+                call.x[0] = dest;
+                return Ok(Outcome::Return);
+            }
+            let steps = vec![
+                Step::call(casts.stub(ANY_WITNESSES[1])?, vec![dest, metadata]),
+                Step::call(casts.stub(ANY_WITNESSES[2])?, vec![dest, src, metadata]),
+            ];
+            run(casts, call, steps, Finish::Value(dest))
+        }
+        "__ycode_swift_any_initializeWithTake" => {
+            copy(host, x[0], x[1], 32)?;
+            call.x[0] = x[0];
+            Ok(Outcome::Return)
+        }
+        "__ycode_swift_any_assignWithTake" => {
+            let [dest, src, metadata] = [x[0], x[1], x[2]];
+            let steps = vec![
+                Step::call(casts.stub(ANY_WITNESSES[1])?, vec![dest, metadata]),
+                Step::Copy { dest, src, len: 32 },
+            ];
+            run(casts, call, steps, Finish::Value(dest))
+        }
+        "__ycode_swift_any_getEnumTagSinglePayload" => {
+            call.x[0] = pointer_tag(host, x[0] + BUFFER_BYTES, x[1])?;
+            Ok(Outcome::Return)
+        }
+        "__ycode_swift_any_storeEnumTagSinglePayload" => {
+            store_pointer_tag(host, x[0] + BUFFER_BYTES, x[1], x[2])?;
+            Ok(Outcome::Return)
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// `getEnumTagSinglePayload` for a pointer's extra inhabitants: values below the
+/// inhabitant count are invalid pointers that encode empty cases.
+fn pointer_tag(host: &dyn SwiftHost, word: u64, empty_cases: u64) -> Result<u64, String> {
+    let empty_cases = empty_cases & 0xffff_ffff;
+    if empty_cases > u64::from(POINTER_EXTRA_INHABITANTS) {
+        return Err(
+            "Swift enums with more empty cases than pointer extra inhabitants are unsupported."
+                .into(),
+        );
+    }
+    let value = host.read_u64(word)?;
+    Ok(if value < empty_cases { value + 1 } else { 0 })
+}
+
+fn store_pointer_tag(
+    host: &mut dyn SwiftHost,
+    word: u64,
+    tag: u64,
+    empty_cases: u64,
+) -> Result<(), String> {
+    let [tag, empty_cases] = [tag & 0xffff_ffff, empty_cases & 0xffff_ffff];
+    if empty_cases > u64::from(POINTER_EXTRA_INHABITANTS) {
+        return Err(
+            "Swift enums with more empty cases than pointer extra inhabitants are unsupported."
+                .into(),
+        );
+    }
+    if tag == 0 {
+        return Ok(());
+    }
+    host.write_u64(word, tag - 1)
+}
+
+// Value witnesses for AnyObject and Objective-C class wrappers (one reference).
+
+fn object_witness(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let name = call.name;
+    let x = *call.x;
+    let host = &mut *call.host;
+    let retain = casts.stub(UNKNOWN_RETAIN)?;
+    let release = casts.stub(UNKNOWN_RELEASE)?;
+    match name {
+        "__ycode_swift_object_destroy" => {
+            let object = host.read_u64(x[0])?;
+            run(
+                casts,
+                call,
+                vec![Step::call(release, vec![object])],
+                Finish::Value(0),
+            )
+        }
+        "__ycode_swift_object_initializeWithCopy"
+        | "__ycode_swift_object_initializeBufferWithCopyOfBuffer" => {
+            let object = host.read_u64(x[1])?;
+            host.write_u64(x[0], object)?;
+            run(
+                casts,
+                call,
+                vec![Step::call(retain, vec![object])],
+                Finish::Value(x[0]),
+            )
+        }
+        "__ycode_swift_object_assignWithCopy" => {
+            let [old, new] = [host.read_u64(x[0])?, host.read_u64(x[1])?];
+            host.write_u64(x[0], new)?;
+            let steps = vec![
+                Step::call(retain, vec![new]),
+                Step::call(release, vec![old]),
+            ];
+            run(casts, call, steps, Finish::Value(x[0]))
+        }
+        "__ycode_swift_object_initializeWithTake" => {
+            copy(host, x[0], x[1], 8)?;
+            call.x[0] = x[0];
+            Ok(Outcome::Return)
+        }
+        "__ycode_swift_object_assignWithTake" => {
+            let old = host.read_u64(x[0])?;
+            copy(host, x[0], x[1], 8)?;
+            run(
+                casts,
+                call,
+                vec![Step::call(release, vec![old])],
+                Finish::Value(x[0]),
+            )
+        }
+        "__ycode_swift_object_getEnumTagSinglePayload" => {
+            call.x[0] = pointer_tag(host, x[0], x[1])?;
+            Ok(Outcome::Return)
+        }
+        "__ycode_swift_object_storeEnumTagSinglePayload" => {
+            store_pointer_tag(host, x[0], x[1], x[2])?;
+            Ok(Outcome::Return)
+        }
+        _ => unreachable!(),
+    }
+}
+
+// Value witnesses for Optional<Payload>.
+
+const OPTIONAL_DESTROY: u64 = 0;
+const OPTIONAL_INIT_COPY: u64 = 1;
+const OPTIONAL_INIT_TAKE: u64 = 2;
+const OPTIONAL_GET_ENUM_TAG: u64 = 3;
+const OPTIONAL_INJECT_NONE: u64 = 4;
+
+fn optional_witness(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let name = call.name;
+    let x = *call.x;
+    let host = &mut *call.host;
+    // `self` is the last argument.
+    let (operation, a, b, metadata) = match name {
+        "__ycode_swift_optional_destroy" => (OPTIONAL_DESTROY, x[0], 0, x[1]),
+        "__ycode_swift_optional_initializeWithCopy" => (OPTIONAL_INIT_COPY, x[0], x[1], x[2]),
+        "__ycode_swift_optional_initializeWithTake" => (OPTIONAL_INIT_TAKE, x[0], x[1], x[2]),
+        "__ycode_swift_optional_getEnumTag" => (OPTIONAL_GET_ENUM_TAG, x[0], 0, x[1]),
+        "__ycode_swift_optional_initializeBufferWithCopyOfBuffer" => {
+            let [dest, src, metadata] = [x[0], x[1], x[2]];
+            let witnesses = Witnesses::of(host, metadata)?;
+            if witnesses.inline() {
+                (OPTIONAL_INIT_COPY, dest, src, metadata)
+            } else {
+                let boxed = host.read_u64(src)?;
+                host.write_u64(dest, boxed)?;
+                let retain = casts.stub(SWIFT_RETAIN)?;
+                let value = boxed + witnesses.box_offset();
+                return run(
+                    casts,
+                    call,
+                    vec![Step::call(retain, vec![boxed])],
+                    Finish::Value(value),
+                );
+            }
+        }
+        "__ycode_swift_optional_assignWithCopy" | "__ycode_swift_optional_assignWithTake" => {
+            let [dest, src, metadata] = [x[0], x[1], x[2]];
+            if dest == src {
+                call.x[0] = dest;
+                return Ok(Outcome::Return);
+            }
+            let initialize = if name.ends_with("Copy") {
+                OPTIONAL_WITNESSES[2]
+            } else {
+                OPTIONAL_WITNESSES[4]
+            };
+            let steps = vec![
+                Step::call(casts.stub(OPTIONAL_WITNESSES[1])?, vec![dest, metadata]),
+                Step::call(casts.stub(initialize)?, vec![dest, src, metadata]),
+            ];
+            return run(casts, call, steps, Finish::Value(dest));
+        }
+        "__ycode_swift_optional_getEnumTagSinglePayload"
+        | "__ycode_swift_optional_storeEnumTagSinglePayload" => {
+            let store = name.contains("store");
+            let metadata = if store { x[3] } else { x[2] };
+            let payload = host.read_u64(metadata + 16)?;
+            let witnesses = Witnesses::of(host, payload)?;
+            let empty_cases = (if store { x[2] } else { x[1] }) & 0xffff_ffff;
+            let own = u64::from(witnesses.extra_inhabitants.saturating_sub(1));
+            if empty_cases > own {
+                return Err(
+                    "Swift enums wrapping Optional beyond its extra inhabitants are unsupported."
+                        .into(),
+                );
+            }
+            if empty_cases == 0 {
+                call.x[0] = 0;
+                return Ok(Outcome::Return);
+            }
+            // Optional's own empty cases are the payload's inhabitants after `none`.
+            if store {
+                let tag = x[1] & 0xffff_ffff;
+                if tag == 0 {
+                    return Ok(Outcome::Return);
+                }
+                let function = witnesses.function(host, VWT_STORE_TAG)?;
+                let step = Step::call(function, vec![x[0], tag + 1, empty_cases + 1, payload]);
+                return run(casts, call, vec![step], Finish::Value(0));
+            }
+            let function = witnesses.function(host, VWT_GET_TAG)?;
+            return Ok(Outcome::Call {
+                target: function,
+                args: vec![x[0], empty_cases + 1, payload],
+                context: None,
+                resume: resume_optional_extra_tag,
+                data: Vec::new(),
+            });
+        }
+        "__ycode_swift_optional_destructiveProjectEnumData" => return Ok(Outcome::Return),
+        "__ycode_swift_optional_destructiveInjectEnumTag" => {
+            let [value, tag, metadata] = [x[0], x[1] & 0xffff_ffff, x[2]];
+            let payload = host.read_u64(metadata + 16)?;
+            let witnesses = Witnesses::of(host, payload)?;
+            if witnesses.extra_inhabitants == 0 {
+                if tag != 0 {
+                    host.write(value, &vec![0; witnesses.size as usize])?;
+                }
+                host.write(value + witnesses.size, &[u8::from(tag != 0)])?;
+                return Ok(Outcome::Return);
+            }
+            if tag == 0 {
+                return Ok(Outcome::Return);
+            }
+            (OPTIONAL_INJECT_NONE, value, 0, metadata)
+        }
+        _ => unreachable!(),
+    };
+    let payload = host.read_u64(metadata + 16)?;
+    let witnesses = Witnesses::of(host, payload)?;
+    if operation == OPTIONAL_INIT_TAKE && witnesses.bitwise_takable() {
+        let size = Witnesses::of(host, metadata)?.size;
+        copy(host, a, b, size)?;
+        call.x[0] = a;
+        return Ok(Outcome::Return);
+    }
+    if operation == OPTIONAL_INJECT_NONE {
+        let function = witnesses.function(host, VWT_STORE_TAG)?;
+        return run(
+            casts,
+            call,
+            vec![Step::call(function, vec![a, 1, 1, payload])],
+            Finish::Value(0),
+        );
+    }
+    let tagged = if operation == OPTIONAL_DESTROY || operation == OPTIONAL_GET_ENUM_TAG {
+        a
+    } else {
+        b
+    };
+    let data = vec![operation, a, b, metadata];
+    if witnesses.extra_inhabitants == 0 {
+        let none = read_u8(host, tagged + witnesses.size)? != 0;
+        return optional_continue(casts, call, &data, none);
+    }
+    Ok(Outcome::Call {
+        target: witnesses.function(host, VWT_GET_TAG)?,
+        args: vec![tagged, 1, payload],
+        context: None,
+        resume: resume_optional_tag,
+        data,
+    })
+}
+
+fn resume_optional_extra_tag(
+    _: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+    _: &[u64],
+) -> Result<Outcome, String> {
+    let tag = call.x[0] & 0xffff_ffff;
+    // Payload tag 1 is `none`, a valid Optional; later tags are Optional's empty cases.
+    call.x[0] = tag.saturating_sub(1);
+    Ok(Outcome::Return)
+}
+
+fn resume_optional_tag(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+    data: &[u64],
+) -> Result<Outcome, String> {
+    let none = call.x[0] & 0xffff_ffff != 0;
+    optional_continue(&mut state.casts, call, data, none)
+}
+
+fn optional_continue(
+    casts: &mut State,
+    call: &mut SwiftCall<'_>,
+    data: &[u64],
+    none: bool,
+) -> Result<Outcome, String> {
+    let [operation, a, b, metadata] = [data[0], data[1], data[2], data[3]];
+    let host = &mut *call.host;
+    let payload = host.read_u64(metadata + 16)?;
+    let witnesses = Witnesses::of(host, payload)?;
+    match operation {
+        OPTIONAL_GET_ENUM_TAG => {
+            call.x[0] = u64::from(none);
+            Ok(Outcome::Return)
+        }
+        OPTIONAL_DESTROY if none => Ok(Outcome::Return),
+        OPTIONAL_DESTROY => {
+            let destroy = witnesses.function(host, VWT_DESTROY)?;
+            run(
+                casts,
+                call,
+                vec![Step::call(destroy, vec![a, payload])],
+                Finish::Value(0),
+            )
+        }
+        _ if none => {
+            let size = Witnesses::of(host, metadata)?.size;
+            copy(host, a, b, size)?;
+            call.x[0] = a;
+            Ok(Outcome::Return)
+        }
+        _ => {
+            if witnesses.extra_inhabitants == 0 {
+                host.write(a + witnesses.size, &[0])?;
+            }
+            let offset = if operation == OPTIONAL_INIT_COPY {
+                VWT_INIT_COPY
+            } else {
+                VWT_INIT_TAKE
+            };
+            let function = witnesses.function(host, offset)?;
+            run(
+                casts,
+                call,
+                vec![Step::call(function, vec![a, b, payload])],
+                Finish::Value(a),
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::*;
+    use super::super::{SWIFT_CONTINUATION_RETURN, SwiftHost};
+    use super::*;
+
+    const DONE: u64 = 0x1234;
+    const STACK: u64 = 0x5000_0000;
+    /// Fake guest function addresses for value witnesses and accessors.
+    const GUEST_CODE: u64 = 0x6000_0000;
+
+    type Respond<'a> = &'a mut dyn FnMut(u64, &mut [u64; 32], &mut TestHost);
+
+    fn ignore(target: u64, _: &mut [u64; 32], _: &mut TestHost) {
+        let _ = target;
+    }
+
+    struct Guest {
+        state: SwiftState,
+        host: TestHost,
+        /// Guest functions the handlers called, in order: (target, x0..x3).
+        calls: Vec<(u64, [u64; 4])>,
+        /// Other groups' entry points these tests answer with `respond` instead of
+        /// the real handlers, which have their own tests.
+        faked: Vec<u64>,
+    }
+
+    fn guest() -> Guest {
+        let (state, data) = SwiftState::install().unwrap();
+        let mut host = TestHost::new(data);
+        // A stack page for arguments passed in memory.
+        host.map(STACK, &[0; 256]);
+        let mut guest = Guest {
+            state,
+            host,
+            calls: Vec::new(),
+            faked: Vec::new(),
+        };
+        guest.faked = [
+            ARRAY_ACCESSOR,
+            STRING_FROM_NSSTRING,
+            ARRAY_FROM_NSARRAY,
+            STRING_TO_NSSTRING,
+            INT_TO_NSNUMBER,
+            ARRAY_TO_NSARRAY,
+        ]
+        .into_iter()
+        .map(|name| guest.stub(name))
+        .collect();
+        guest
+    }
+
+    impl Guest {
+        fn stub(&self, name: &str) -> u64 {
+            self.state.casts.stub(name).unwrap()
+        }
+
+        fn data(&self, name: &str) -> u64 {
+            self.state.data_symbol(name).unwrap()
+        }
+
+        /// Runs an import to completion. Host stubs dispatch to their handlers; other
+        /// targets are guest functions emulated by `respond`.
+        fn run(
+            &mut self,
+            name: &str,
+            mut x: [u64; 32],
+            respond: Respond<'_>,
+        ) -> Result<[u64; 32], String> {
+            x[30] = DONE;
+            let mut v = [[0; 16]; 32];
+            let mut pc = self
+                .state
+                .call(&mut SwiftCall {
+                    name,
+                    x: &mut x,
+                    v: &mut v,
+                    sp: STACK,
+                    tid: 0,
+                    host: &mut self.host,
+                })
+                .unwrap_or_else(|| Err(format!("No Swift handler for {name}.")))?;
+            for _ in 0..1000 {
+                if pc == DONE {
+                    return Ok(x);
+                }
+                if pc == SWIFT_CONTINUATION_RETURN {
+                    pc = self.state.resume(&mut SwiftCall {
+                        name: "",
+                        x: &mut x,
+                        v: &mut v,
+                        sp: STACK,
+                        tid: 0,
+                        host: &mut self.host,
+                    })?;
+                    continue;
+                }
+                self.calls.push((pc, [x[0], x[1], x[2], x[3]]));
+                if !self.faked.contains(&pc)
+                    && let Some(&stub) = self.state.stubs.get(&pc)
+                    && let Some(next) = self.state.call(&mut SwiftCall {
+                        name: stub,
+                        x: &mut x,
+                        v: &mut v,
+                        sp: STACK,
+                        tid: 0,
+                        host: &mut self.host,
+                    })
+                {
+                    pc = next?;
+                    continue;
+                }
+                respond(pc, &mut x, &mut self.host);
+                pc = x[30];
+            }
+            Err("Test guest did not finish.".into())
+        }
+
+        /// Runs the host value witness stored at `offset` in `metadata`'s table.
+        fn witness_call(
+            &mut self,
+            metadata: u64,
+            offset: u64,
+            args: &[u64],
+        ) -> Result<[u64; 32], String> {
+            let name = self.state.stubs[&self.witness(metadata, offset)];
+            self.run(name, regs(args), &mut ignore)
+        }
+
+        /// Registers x0–x3 at each call of `target`; only the callee's arguments are
+        /// meaningful.
+        fn called_with(&self, target: u64) -> Vec<[u64; 4]> {
+            self.calls
+                .iter()
+                .filter(|(pc, _)| *pc == target)
+                .map(|(_, args)| *args)
+                .collect()
+        }
+
+        /// The first argument of each call of `target`.
+        fn called(&self, target: u64) -> Vec<u64> {
+            self.called_with(target)
+                .iter()
+                .map(|args| args[0])
+                .collect()
+        }
+
+        fn alloc(&mut self, bytes: &[u8]) -> u64 {
+            let address = self.host.alloc(bytes.len()).unwrap();
+            self.host.write(address, bytes).unwrap();
+            address
+        }
+
+        fn words(&mut self, words: &[u64]) -> u64 {
+            let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            self.alloc(&bytes)
+        }
+
+        fn read_words(&self, address: u64, count: u64) -> Vec<u64> {
+            (0..count)
+                .map(|index| self.host.read_u64(address + 8 * index).unwrap())
+                .collect()
+        }
+
+        fn u32(&mut self, address: u64, value: u32) {
+            self.host.write(address, &value.to_le_bytes()).unwrap();
+        }
+
+        fn u64(&mut self, address: u64, value: u64) {
+            self.host.write_u64(address, value).unwrap();
+        }
+
+        fn relative(&mut self, at: u64, target: u64) {
+            self.u32(at, target.wrapping_sub(at) as u32);
+        }
+
+        fn c_string(&mut self, text: &str) -> u64 {
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.push(0);
+            self.alloc(&bytes)
+        }
+
+        /// A value witness table whose functions are distinct fake guest addresses.
+        fn vwt(&mut self, size: u64, flags: u32, extra_inhabitants: u32) -> u64 {
+            let table = self.host.alloc(ENUM_VWT_BYTES).unwrap();
+            for index in 0..14 {
+                self.u64(table + 8 * index, GUEST_CODE + table + 8 * index);
+            }
+            self.u64(table + VWT_SIZE, size);
+            self.u64(table + VWT_STRIDE, size);
+            self.u32(table + VWT_FLAGS, flags);
+            self.u32(table + VWT_EXTRA_INHABITANTS, extra_inhabitants);
+            table
+        }
+
+        fn witness(&self, metadata: u64, offset: u64) -> u64 {
+            let table = self.host.read_u64(metadata - 8).unwrap();
+            self.host.read_u64(table + offset).unwrap()
+        }
+
+        fn context(&mut self, kind: u32, parent: u64, name: &str, accessor: u64) -> u64 {
+            let descriptor = self.host.alloc(64).unwrap();
+            self.u32(descriptor, kind | CONTEXT_UNIQUE);
+            if parent != 0 {
+                self.relative(descriptor + 4, parent);
+            }
+            let name = self.c_string(name);
+            self.relative(descriptor + 8, name);
+            if accessor != 0 {
+                self.relative(descriptor + 12, accessor);
+            }
+            descriptor
+        }
+
+        fn value_type(&mut self, kind: u64, vwt: u64, descriptor: u64) -> u64 {
+            self.words(&[vwt, kind, descriptor, 0]) + 8
+        }
+
+        /// An Objective-C class (or Swift class metadata when `swift`), preceded by a
+        /// value witness table pointer.
+        fn class(&mut self, name: &str, superclass: u64, swift: bool) -> u64 {
+            let full = self.host.alloc(96).unwrap();
+            let class = full + 8;
+            let read_only = self.host.alloc(32).unwrap();
+            let name = self.c_string(name);
+            self.u64(read_only + 24, name);
+            let vwt = self.vwt(8, 7 | VW_NON_POD, POINTER_EXTRA_INHABITANTS);
+            self.u64(full, vwt);
+            self.u64(class, 0x1_0000_0000 + class);
+            self.u64(class + 8, superclass);
+            self.u64(class + 32, read_only | if swift { 2 } else { 0 });
+            class
+        }
+
+        fn object(&mut self, class: u64) -> u64 {
+            self.words(&[class, 3])
+        }
+
+        fn wrapper(&mut self, class: u64) -> u64 {
+            self.state
+                .casts
+                .objc_wrapper(&mut self.host, class)
+                .unwrap()
+        }
+
+        fn optional(&mut self, payload: u64) -> u64 {
+            optional_metadata(&mut self.state.casts, &mut self.host, payload).unwrap()
+        }
+
+        /// An `Any` holding the 8-byte value `word` of type `metadata`.
+        fn any(&mut self, word: u64, metadata: u64) -> u64 {
+            self.words(&[word, 0, 0, metadata])
+        }
+
+        fn install_standard(
+            &mut self,
+            symbol: &'static str,
+            size: u64,
+            extra_inhabitants: u32,
+        ) -> u64 {
+            let vwt = self.vwt(size, 7, extra_inhabitants);
+            let metadata = self.value_type(KIND_STRUCT, vwt, 0);
+            self.state.symbols.insert(symbol, metadata);
+            metadata
+        }
+    }
+
+    fn regs(args: &[u64]) -> [u64; 32] {
+        let mut x = [0; 32];
+        x[..args.len()].copy_from_slice(args);
+        x
+    }
+
+    #[test]
+    fn mangled_names_resolve_symbolic_references_and_standard_types() {
+        let mut guest = guest();
+        let string = guest.install_standard("_$sSSN", 16, 0x7fff_ffff);
+        let module = guest.context(CONTEXT_MODULE, 0, "Fixture", 0);
+        let accessor = GUEST_CODE + 0x10;
+        let descriptor = guest.context(CONTEXT_STRUCT, module, "Thing", accessor);
+        let vwt = guest.vwt(8, 7, 0);
+        let thing = guest.value_type(KIND_STRUCT, vwt, descriptor);
+        // \x01 refers to the descriptor directly; \x02 through a bound import slot.
+        let slot = guest.words(&[descriptor]);
+        let name = guest.alloc(b"\x01....Sg");
+        guest.relative(name + 1, descriptor);
+        let indirect = guest.alloc(b"\x02....");
+        guest.relative(indirect + 1, slot);
+        let array = guest.alloc(b"SaySSG");
+        let any = guest.alloc(b"ypSg");
+        let elements = guest.alloc(b"SayypSgG");
+
+        let array_accessor = guest.stub(ARRAY_ACCESSOR);
+        let array_type = guest.host.alloc(24).unwrap();
+        let mut respond = |target, x: &mut [u64; 32], host: &mut TestHost| {
+            if target == accessor {
+                assert_eq!(x[0], 0, "complete metadata request");
+                x[0] = thing;
+            } else if target == array_accessor {
+                // Array<Element> metadata keeps its argument after the descriptor.
+                host.write_u64(array_type + 16, x[1]).unwrap();
+                x[0] = array_type;
+            } else {
+                panic!("unexpected guest call {target:#x}");
+            }
+            x[1] = 0;
+        };
+
+        let optional = guest
+            .run(GET_TYPE, regs(&[name, 7, 0, 0]), &mut respond)
+            .unwrap()[0];
+        assert_eq!(guest.host.read_u64(optional).unwrap(), KIND_OPTIONAL);
+        assert_eq!(guest.host.read_u64(optional + 16).unwrap(), thing);
+        // No extra inhabitants: a tag byte follows the payload.
+        let table = guest.host.read_u64(optional - 8).unwrap();
+        assert_eq!(guest.read_words(table + VWT_SIZE, 2), [9, 16]);
+        // Cached per name: no second accessor call.
+        let calls = guest.calls.len();
+        let again = guest
+            .run(GET_TYPE, regs(&[name, 7, 0, 0]), &mut respond)
+            .unwrap();
+        assert_eq!((again[0], guest.calls.len()), (optional, calls));
+
+        let x = guest
+            .run(GET_TYPE, regs(&[indirect, 5, 0, 0]), &mut respond)
+            .unwrap();
+        assert_eq!(x[0], thing);
+
+        let x = guest
+            .run(GET_TYPE, regs(&[array, 6, 0, 0]), &mut respond)
+            .unwrap();
+        assert_eq!(x[0], array_type);
+        assert_eq!(guest.host.read_u64(array_type + 16).unwrap(), string);
+        assert_eq!(guest.state.casts.arrays[&array_type], string);
+
+        let any_optional = guest
+            .run(GET_TYPE, regs(&[any, 4, 0, 0]), &mut respond)
+            .unwrap()[0];
+        let any_metadata = guest.data(ANY_SYMBOL) + 8;
+        assert_eq!(
+            guest.host.read_u64(any_optional + 16).unwrap(),
+            any_metadata
+        );
+        let table = guest.host.read_u64(any_optional - 8).unwrap();
+        assert_eq!(guest.host.read_u64(table + VWT_SIZE).unwrap(), 32);
+        assert_eq!(
+            read_u32(&guest.host, table + VWT_EXTRA_INHABITANTS).unwrap(),
+            0x7fff_fffe
+        );
+
+        // The metadata-state variant passes its request to accessors.
+        let mut abstract_request = |target, x: &mut [u64; 32], host: &mut TestHost| {
+            assert_eq!((target, x[0]), (array_accessor, 0xff));
+            host.write_u64(array_type + 16, x[1]).unwrap();
+            x[0] = array_type;
+        };
+        let x = guest
+            .run(
+                GET_TYPE_IN_STATE,
+                regs(&[0xff, elements, 8, 0, 0]),
+                &mut abstract_request,
+            )
+            .unwrap();
+        assert_eq!(x[0], array_type);
+        assert_eq!(guest.host.read_u64(array_type + 16).unwrap(), any_optional);
+
+        // Generic parameters come from the generic argument array.
+        let param = guest.alloc(b"q_Sg");
+        let arguments = guest.words(&[0, thing]);
+        let x = guest
+            .run(GET_TYPE, regs(&[param, 4, 0, arguments]), &mut respond)
+            .unwrap();
+        assert_eq!(x[0], optional);
+
+        let bad = guest.alloc(b"Sz");
+        let error = guest
+            .run(GET_TYPE, regs(&[bad, 2, 0, 0]), &mut respond)
+            .unwrap_err();
+        assert!(error.contains("unsupported standard type Sz"), "{error}");
+        let objc = guest.alloc(b"So8NSStringC");
+        let error = guest
+            .run(GET_TYPE, regs(&[objc, 12, 0, 0]), &mut respond)
+            .unwrap_err();
+        assert!(
+            error.contains("unknown Objective-C class NSString"),
+            "{error}"
+        );
+    }
+
+    /// A protocol with a base protocol and a method, and a resilient conformance whose
+    /// base witness is a mangled reference to an accessor.
+    #[test]
+    fn witness_tables_instantiate_resilient_conformances() {
+        let mut guest = guest();
+        let protocol = guest.host.alloc(64).unwrap();
+        guest.u32(protocol, CONTEXT_PROTOCOL);
+        guest.u32(protocol + 16, 2);
+        let requirements = protocol + PROTOCOL_HEADER;
+        guest.u32(requirements, REQUIREMENT_BASE_PROTOCOL);
+        guest.u32(requirements + 8, REQUIREMENT_METHOD | REQUIREMENT_INSTANCE);
+        let slots = guest.words(&[protocol, requirements, requirements + 8]);
+
+        let base_accessor = GUEST_CODE + 0x40;
+        let method = GUEST_CODE + 0x80;
+        let mangled = guest.alloc(b"\xff\x07....");
+        guest.relative(mangled + 2, base_accessor);
+
+        let conformance = guest.host.alloc(64).unwrap();
+        guest.relative(conformance, slots + 1);
+        guest.u32(
+            conformance + 12,
+            CONFORMANCE_RESILIENT | CONFORMANCE_GENERIC_TABLE,
+        );
+        guest.u32(conformance + 16, 2);
+        guest.relative(conformance + 20, slots + 8 + 1);
+        guest.relative(conformance + 24, mangled + 1);
+        guest.relative(conformance + 28, slots + 16 + 1);
+        guest.relative(conformance + 32, method);
+        // Generic witness table: no pattern words, requires instantiation.
+        guest.u32(conformance + 36, 1 << 16);
+
+        let metadata = 0x4000;
+        let base_table = 0x7777;
+        let mut respond = |target, x: &mut [u64; 32], _: &mut TestHost| {
+            assert_eq!(target, base_accessor);
+            assert_eq!(&x[..2], &[metadata, metadata]);
+            x[0] = base_table;
+        };
+        let table = guest
+            .run(
+                GET_WITNESS_TABLE,
+                regs(&[conformance, metadata, 0]),
+                &mut respond,
+            )
+            .unwrap()[0];
+        assert_eq!(
+            guest.read_words(table, 3),
+            [conformance, base_table, method]
+        );
+        assert_eq!(guest.called_with(base_accessor)[0][2], table);
+        let x = guest
+            .run(
+                GET_WITNESS_TABLE,
+                regs(&[conformance, metadata, 0]),
+                &mut respond,
+            )
+            .unwrap();
+        assert_eq!((x[0], guest.called(base_accessor).len()), (table, 1));
+
+        // Without a generic witness table the pattern is the table.
+        let plain = guest.host.alloc(16).unwrap();
+        guest.relative(plain + 8, 0x9999);
+        let x = guest
+            .run(GET_WITNESS_TABLE, regs(&[plain, metadata, 0]), &mut ignore)
+            .unwrap();
+        assert_eq!(x[0], 0x9999);
+    }
+
+    #[test]
+    fn error_conformances_use_the_error_protocol_requirements() {
+        let mut guest = guest();
+        let error = guest.data(ERROR_PROTOCOL);
+        assert_eq!(read_u32(&guest.host, error + 16).unwrap(), 4);
+        let mut slot_values = vec![error];
+        for (index, (name, _, default)) in ERROR_REQUIREMENTS.into_iter().enumerate() {
+            let requirement = guest.data(name);
+            assert_eq!(requirement, error + PROTOCOL_HEADER + 8 * index as u64);
+            // Defaults point at the protocol extension implementations.
+            let implementation = relative(&guest.host, requirement + 4).unwrap();
+            assert_eq!(implementation, guest.stub(default));
+            slot_values.push(requirement);
+        }
+        let slots = guest.words(&slot_values);
+        // Witnesses only for _code and _domain, in reverse order; the rest default.
+        let conformance = guest.host.alloc(64).unwrap();
+        guest.relative(conformance, slots + 1);
+        guest.u32(
+            conformance + 12,
+            CONFORMANCE_RESILIENT | CONFORMANCE_GENERIC_TABLE,
+        );
+        guest.u32(conformance + 16, 2);
+        guest.relative(conformance + 20, slots + 16 + 1);
+        guest.relative(conformance + 24, GUEST_CODE + 2);
+        guest.relative(conformance + 28, slots + 8 + 1);
+        guest.relative(conformance + 32, GUEST_CODE + 1);
+        guest.u32(conformance + 36, 1 << 16);
+        let table = guest
+            .run(
+                GET_WITNESS_TABLE,
+                regs(&[conformance, 0x4000, 0]),
+                &mut ignore,
+            )
+            .unwrap()[0];
+        assert_eq!(
+            guest.read_words(table, 5),
+            [
+                conformance,
+                GUEST_CODE + 1,
+                GUEST_CODE + 2,
+                guest.stub(ERROR_USER_INFO),
+                guest.stub(ERROR_EMBEDDED)
+            ]
+        );
+    }
+
+    #[test]
+    fn casts_follow_objective_c_and_swift_class_hierarchies() {
+        let mut guest = guest();
+        let root = guest.class("NSObject", 0, false);
+        let base = guest.class("FlutterError", root, false);
+        let derived = guest.class("_TtC7Fixture11PigeonError", base, true);
+        let other = guest.class("NSNull", root, false);
+        let object = guest.object(derived);
+        let base_metadata = guest.wrapper(base);
+        let other_metadata = guest.wrapper(other);
+        let any = guest.data(ANY_SYMBOL) + 8;
+        let dest = guest.host.alloc(32).unwrap();
+        let release = guest.stub(UNKNOWN_RELEASE);
+        let retain = guest.stub(UNKNOWN_RETAIN);
+
+        // Any → superclass (ObjC wrapper) and → the Swift class itself, taking the value.
+        for target in [base_metadata, derived] {
+            let src = guest.any(object, derived);
+            let x = guest
+                .run(
+                    DYNAMIC_CAST,
+                    regs(&[dest, src, any, target, 6]),
+                    &mut ignore,
+                )
+                .unwrap();
+            assert_eq!((x[0], guest.host.read_u64(dest).unwrap()), (1, object));
+        }
+        assert!(guest.called(retain).is_empty());
+
+        // A copying cast retains.
+        let src = guest.any(object, derived);
+        let x = guest
+            .run(
+                DYNAMIC_CAST,
+                regs(&[dest, src, any, base_metadata, 0]),
+                &mut ignore,
+            )
+            .unwrap();
+        assert_eq!(x[0], 1);
+        assert_eq!(guest.called(retain), [object]);
+
+        // An unrelated class fails; DestroyOnFailure destroys the Any, which destroys
+        // its inline value with the class's value witnesses.
+        let class_destroy = guest.witness(derived, VWT_DESTROY);
+        let x = guest
+            .run(
+                DYNAMIC_CAST,
+                regs(&[dest, src, any, other_metadata, 6]),
+                &mut ignore,
+            )
+            .unwrap();
+        assert_eq!(x[0], 0);
+        let destroyed = guest.called_with(class_destroy);
+        assert_eq!(
+            (destroyed.len(), &destroyed[0][..2]),
+            (1, &[src, derived][..])
+        );
+
+        // Unconditional failure names both types.
+        let error = guest
+            .run(
+                DYNAMIC_CAST,
+                regs(&[dest, src, any, other_metadata, 7]),
+                &mut ignore,
+            )
+            .unwrap_err();
+        assert!(
+            error.contains("'_TtC7Fixture11PigeonError'") && error.contains("to 'NSNull'"),
+            "{error}"
+        );
+
+        // An ObjC object in an Any (from _bridgeAnyObjectToAny) casts to its class and
+        // into Optional; nil casts only to Optional.
+        let plain = guest.object(other);
+        let bridged = guest.host.alloc(32).unwrap();
+        let mut x = regs(&[plain]);
+        x[8] = bridged;
+        guest.run(BRIDGE_ANY_OBJECT_TO_ANY, x, &mut ignore).unwrap();
+        assert_eq!(guest.read_words(bridged, 4), [plain, 0, 0, other_metadata]);
+        assert_eq!(guest.called(retain).last(), Some(&plain));
+        let optional = guest.optional(other_metadata);
+        let x = guest
+            .run(
+                DYNAMIC_CAST,
+                regs(&[dest, bridged, any, optional, 6]),
+                &mut ignore,
+            )
+            .unwrap();
+        assert_eq!((x[0], guest.host.read_u64(dest).unwrap()), (1, plain));
+
+        let mut x = regs(&[0]);
+        x[8] = bridged;
+        guest.run(BRIDGE_ANY_OBJECT_TO_ANY, x, &mut ignore).unwrap();
+        let nil_type = guest.host.read_u64(bridged + 24).unwrap();
+        assert_eq!(nil_type, guest.optional(guest.data(ANY_OBJECT_SYMBOL) + 8));
+        let x = guest
+            .run(
+                DYNAMIC_CAST,
+                regs(&[dest, bridged, any, other_metadata, 2]),
+                &mut ignore,
+            )
+            .unwrap();
+        assert_eq!(x[0], 0);
+        guest.u64(dest, 0xdead);
+        let x = guest
+            .run(
+                DYNAMIC_CAST,
+                regs(&[dest, bridged, any, optional, 2]),
+                &mut ignore,
+            )
+            .unwrap();
+        assert_eq!((x[0], guest.host.read_u64(dest).unwrap()), (1, 0));
+        assert!(guest.called(release).is_empty());
+    }
+
+    #[test]
+    fn casts_unwrap_values_and_bridge_foundation_objects() {
+        let mut guest = guest();
+        let int = guest.install_standard("_$sSiN", 8, 0);
+        let string = guest.install_standard("_$sSSN", 16, 0x7fff_ffff);
+        let root = guest.class("NSObject", 0, false);
+        let ns_string = guest.class("NSString", root, false);
+        let mutable = guest.class("NSMutableString", ns_string, false);
+        let number = guest.class("NSNumber", root, false);
+        let any = guest.data(ANY_SYMBOL) + 8;
+        let dest = guest.host.alloc(32).unwrap();
+
+        // Identical value types move their bytes.
+        let src = guest.any(42, int);
+        let x = guest
+            .run(DYNAMIC_CAST, regs(&[dest, src, any, int, 6]), &mut ignore)
+            .unwrap();
+        assert_eq!((x[0], guest.host.read_u64(dest).unwrap()), (1, 42));
+        // Int into Int? sets the trailing tag byte to `some`.
+        let optional_int = guest.optional(int);
+        guest.host.write(dest + 8, &[1]).unwrap();
+        let x = guest
+            .run(
+                DYNAMIC_CAST,
+                regs(&[dest, src, any, optional_int, 6]),
+                &mut ignore,
+            )
+            .unwrap();
+        assert_eq!(x[0], 1);
+        assert_eq!(
+            guest.host.read(dest, 9).unwrap(),
+            [42, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        // A value type does not cast to an unrelated one.
+        let x = guest
+            .run(
+                DYNAMIC_CAST,
+                regs(&[dest, src, any, string, 0]),
+                &mut ignore,
+            )
+            .unwrap();
+        assert_eq!(x[0], 0);
+
+        // An NSMutableString object bridges to String through Foundation, then the
+        // taken object is released.
+        let text = guest.object(mutable);
+        let wrapper = guest.wrapper(mutable);
+        let src = guest.any(text, wrapper);
+        let bridge = guest.stub(STRING_FROM_NSSTRING);
+        let mut respond = |target, x: &mut [u64; 32], _: &mut TestHost| {
+            if target == bridge {
+                assert_eq!(x[0], text);
+                [x[0], x[1]] = [0x11, 0x22];
+            }
+        };
+        let x = guest
+            .run(
+                DYNAMIC_CAST,
+                regs(&[dest, src, any, string, 6]),
+                &mut respond,
+            )
+            .unwrap();
+        assert_eq!(x[0], 1);
+        assert_eq!(guest.read_words(dest, 2), [0x11, 0x22]);
+        assert_eq!(guest.called(guest.stub(UNKNOWN_RELEASE)), [text]);
+        // It does not bridge to Int.
+        let x = guest
+            .run(DYNAMIC_CAST, regs(&[dest, src, any, int, 0]), &mut ignore)
+            .unwrap();
+        assert_eq!(x[0], 0);
+
+        // NSNumber in an Any? → Int?.
+        let value = guest.object(number);
+        let wrapper = guest.wrapper(number);
+        let optional_any = guest.optional(any);
+        let src = guest.any(value, wrapper);
+        let bridge = guest.stub(INT_FROM_NSNUMBER);
+        let mut respond = |target, x: &mut [u64; 32], _: &mut TestHost| {
+            if target == bridge {
+                x[0] = 7;
+            }
+        };
+        let x = guest
+            .run(
+                DYNAMIC_CAST,
+                regs(&[dest, src, optional_any, optional_int, 6]),
+                &mut respond,
+            )
+            .unwrap();
+        assert_eq!(x[0], 1);
+        assert_eq!(
+            guest.host.read(dest, 9).unwrap(),
+            [7, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        // nil Any? → Int? is nil; → Int fails.
+        let nil = guest.host.alloc(32).unwrap();
+        let x = guest
+            .run(
+                DYNAMIC_CAST,
+                regs(&[dest, nil, optional_any, optional_int, 6]),
+                &mut ignore,
+            )
+            .unwrap();
+        assert_eq!(x[0], 1);
+        assert_eq!(
+            guest.host.read(dest, 9).unwrap(),
+            [0, 0, 0, 0, 0, 0, 0, 0, 1]
+        );
+        let x = guest
+            .run(
+                DYNAMIC_CAST,
+                regs(&[dest, nil, optional_any, int, 6]),
+                &mut ignore,
+            )
+            .unwrap();
+        assert_eq!(x[0], 0);
+
+        // Value → class bridging is reported rather than failing silently.
+        let src = guest.any(1, int);
+        let ns_number = guest.wrapper(number);
+        let error = guest
+            .run(
+                DYNAMIC_CAST,
+                regs(&[dest, src, any, ns_number, 6]),
+                &mut ignore,
+            )
+            .unwrap_err();
+        assert!(error.contains("Bridging a value of type"), "{error}");
+    }
+
+    #[test]
+    fn dynamic_types_and_error_values() {
+        let mut guest = guest();
+        let root = guest.class("NSObject", 0, false);
+        let swift = guest.class("_TtC7Fixture5Thing", root, true);
+        let object = guest.object(swift);
+        let plain = guest.object(root);
+        let any = guest.data(ANY_SYMBOL) + 8;
+
+        let src = guest.any(object, swift);
+        let x = guest
+            .run(GET_DYNAMIC_TYPE, regs(&[src, any, 1]), &mut ignore)
+            .unwrap();
+        assert_eq!(x[0], swift);
+        let slot = guest.words(&[plain]);
+        let x = guest
+            .run(GET_DYNAMIC_TYPE, regs(&[slot, swift, 1]), &mut ignore)
+            .unwrap();
+        assert_eq!(x[0], guest.state.casts.objc_wrappers[&root]);
+        let int = guest.install_standard("_$sSiN", 8, 0);
+        let x = guest
+            .run(GET_DYNAMIC_TYPE, regs(&[slot, int, 1]), &mut ignore)
+            .unwrap();
+        assert_eq!(x[0], int);
+
+        let error = guest.host.alloc(SWIFT_ERROR_HEADER as usize + 8).unwrap();
+        guest.u64(error, guest.state.casts.swift_error_class);
+        guest.u64(error + SWIFT_ERROR_TYPE, int);
+        guest.u64(error + SWIFT_ERROR_CONFORMANCE, 0xc0de);
+        let out = guest.host.alloc(24).unwrap();
+        guest
+            .run(GET_ERROR_VALUE, regs(&[error, 0, out]), &mut ignore)
+            .unwrap();
+        assert_eq!(
+            guest.read_words(out, 3),
+            [error + SWIFT_ERROR_HEADER, int, 0xc0de]
+        );
+        let error = guest
+            .run(GET_ERROR_VALUE, regs(&[plain, 0, out]), &mut ignore)
+            .unwrap_err();
+        assert!(error.contains("Objective-C error (NSObject)"), "{error}");
+    }
+
+    #[test]
+    fn error_protocol_defaults() {
+        let mut guest = guest();
+        let module = guest.context(CONTEXT_MODULE, 0, "path_provider_foundation", 0);
+        let descriptor = guest.context(CONTEXT_STRUCT, module, "PigeonError", 0);
+        let vwt = guest.vwt(8, 7, 0);
+        let value_type = guest.value_type(KIND_STRUCT, vwt, descriptor);
+        let enum_descriptor = guest.context(CONTEXT_ENUM, module, "Failure", 0);
+        let enum_type = guest.value_type(KIND_ENUM, vwt, enum_descriptor);
+        let value = guest.words(&[0]);
+
+        let x = guest
+            .run(ERROR_DOMAIN, regs(&[value_type, 0]), &mut ignore)
+            .unwrap();
+        let domain = abi::read_string(&guest.host, [x[0], x[1]]).unwrap();
+        assert_eq!(domain, b"path_provider_foundation.PigeonError");
+
+        let mut x = regs(&[value_type, 0]);
+        x[20] = value;
+        assert_eq!(guest.run(ERROR_CODE, x, &mut ignore).unwrap()[0], 1);
+        // Enums report their case index through getEnumTag.
+        let get_tag = guest.witness(enum_type, VWT_GET_ENUM_TAG);
+        let mut x = regs(&[enum_type, 0]);
+        x[20] = value;
+        let mut respond = |target, x: &mut [u64; 32], _: &mut TestHost| {
+            assert_eq!((target, x[0], x[1]), (get_tag, value, enum_type));
+            x[0] = 0xffff_ffff_0000_0003;
+        };
+        assert_eq!(guest.run(ERROR_CODE, x, &mut respond).unwrap()[0], 3);
+
+        for name in [ERROR_USER_INFO, ERROR_EMBEDDED] {
+            let x = guest.run(name, regs(&[0x55, 0, 0]), &mut ignore).unwrap();
+            assert_eq!(x[0], 0);
+        }
+    }
+
+    #[test]
+    fn assertion_failures_decode_static_strings() {
+        let mut guest = guest();
+        let prefix = guest.alloc(b"Fatal error");
+        let message = guest.alloc(b"Unexpectedly found nil");
+        let file = guest.alloc(b"path_provider_foundation/messages.g.swift");
+        guest.host.write(STACK, &[2]).unwrap();
+        guest.u64(STACK + 8, 140);
+        let x = regs(&[prefix, 11, 2, message, 22, 2, file, 41]);
+        let error = guest.run(ASSERTION_FAILURE, x, &mut ignore).unwrap_err();
+        assert_eq!(
+            error,
+            "Fatal error: Unexpectedly found nil: file path_provider_foundation/messages.g.swift, line 140"
+        );
+        // An empty message, and a file given as a single Unicode scalar.
+        guest.host.write(STACK, &[3]).unwrap();
+        let x = regs(&[prefix, 11, 2, 0, 0, 2, '✓' as u64, 0]);
+        let error = guest.run(ASSERTION_FAILURE, x, &mut ignore).unwrap_err();
+        assert_eq!(error, "Fatal error: file ✓, line 140");
+    }
+
+    #[test]
+    fn bridging_values_to_objective_c() {
+        let mut guest = guest();
+        let string = guest.install_standard("_$sSSN", 16, 0x7fff_ffff);
+        let int = guest.install_standard("_$sSiN", 8, 0);
+        let root = guest.class("NSObject", 0, false);
+        let object = guest.object(root);
+        let wrapper = guest.wrapper(root);
+        let any = guest.data(ANY_SYMBOL) + 8;
+        let retain = guest.stub(UNKNOWN_RETAIN);
+
+        // Class instances pass through retained, including inside Any.
+        let src = guest.any(object, wrapper);
+        let x = guest
+            .run(BRIDGE_ANYTHING_TO_OBJC, regs(&[src, any]), &mut ignore)
+            .unwrap();
+        assert_eq!(x[0], object);
+        assert_eq!(guest.called(retain), [object]);
+
+        // String and Int go through Foundation's _bridgeToObjectiveC.
+        let value = guest.words(&[0x11, 0x22]);
+        let bridge = guest.stub(STRING_TO_NSSTRING);
+        let mut respond = |target, x: &mut [u64; 32], _: &mut TestHost| {
+            assert_eq!((target, x[0], x[1]), (bridge, 0x11, 0x22));
+            x[0] = 0xabc;
+        };
+        let x = guest
+            .run(
+                BRIDGE_ANYTHING_TO_OBJC,
+                regs(&[value, string]),
+                &mut respond,
+            )
+            .unwrap();
+        assert_eq!(x[0], 0xabc);
+        let bridge = guest.stub(INT_TO_NSNUMBER);
+        let mut respond = |target, x: &mut [u64; 32], _: &mut TestHost| {
+            assert_eq!((target, x[0]), (bridge, 0x11));
+            x[0] = 0xdef;
+        };
+        let x = guest
+            .run(BRIDGE_ANYTHING_TO_OBJC, regs(&[value, int]), &mut respond)
+            .unwrap();
+        assert_eq!(x[0], 0xdef);
+
+        let vwt = guest.vwt(1, 0, 0);
+        let module = guest.context(CONTEXT_MODULE, 0, "Fixture", 0);
+        let descriptor = guest.context(CONTEXT_ENUM, module, "DirectoryType", 0);
+        let enum_type = guest.value_type(KIND_ENUM, vwt, descriptor);
+        let error = guest
+            .run(
+                BRIDGE_ANYTHING_TO_OBJC,
+                regs(&[value, enum_type]),
+                &mut ignore,
+            )
+            .unwrap_err();
+        assert!(error.contains("'Fixture.DirectoryType'"), "{error}");
+    }
+
+    #[test]
+    fn any_and_optional_value_witnesses() {
+        let mut guest = guest();
+        let any = guest.data(ANY_SYMBOL) + 8;
+        assert_eq!(guest.host.read_u64(any).unwrap(), KIND_EXISTENTIAL);
+        assert_eq!(
+            read_u32(&guest.host, any + 8).unwrap(),
+            EXISTENTIAL_CLASS_CONSTRAINT_ANY
+        );
+        let root = guest.class("NSObject", 0, false);
+        let object = guest.object(root);
+        let wrapper = guest.wrapper(root);
+        let release = guest.stub(UNKNOWN_RELEASE);
+        let retain = guest.stub(UNKNOWN_RETAIN);
+
+        // Any's witnesses delegate to the contained type (here an ObjC wrapper, whose
+        // witnesses are unknown-object reference counting).
+        let src = guest.any(object, wrapper);
+        let dest = guest.host.alloc(32).unwrap();
+        let x = guest
+            .witness_call(any, VWT_INIT_COPY, &[dest, src, any])
+            .unwrap();
+        assert_eq!(x[0], dest);
+        assert_eq!(guest.read_words(dest, 4), guest.read_words(src, 4));
+        assert_eq!(guest.called(retain), [object]);
+        guest.witness_call(any, VWT_DESTROY, &[dest, any]).unwrap();
+        assert_eq!(guest.called(release), [object]);
+        // Pointer extra inhabitants: a null metadata word is tag 1 (`none`).
+        let empty = guest.host.alloc(32).unwrap();
+        let tag = guest
+            .witness_call(any, VWT_GET_TAG, &[empty, 1, any])
+            .unwrap();
+        assert_eq!(tag[0], 1);
+        let tag = guest
+            .witness_call(any, VWT_GET_TAG, &[src, 1, any])
+            .unwrap();
+        assert_eq!(tag[0], 0);
+
+        // Optional<NSObject>: destroying `some` releases; destroying `none` does nothing.
+        let optional = guest.optional(wrapper);
+        let slot = guest.words(&[object]);
+        guest
+            .witness_call(optional, VWT_DESTROY, &[slot, optional])
+            .unwrap();
+        assert_eq!(guest.called(release).len(), 2);
+        let nil = guest.words(&[0]);
+        guest
+            .witness_call(optional, VWT_DESTROY, &[nil, optional])
+            .unwrap();
+        assert_eq!(guest.called(release).len(), 2);
+        let tag = guest
+            .witness_call(optional, VWT_GET_ENUM_TAG, &[nil, optional])
+            .unwrap();
+        assert_eq!(tag[0], 1);
+        let tag = guest
+            .witness_call(optional, VWT_GET_ENUM_TAG, &[slot, optional])
+            .unwrap();
+        assert_eq!(tag[0], 0);
+        // Optional<Optional<NSObject>> uses the next extra inhabitant.
+        let one = guest.words(&[1]);
+        let tag = guest
+            .witness_call(optional, VWT_GET_TAG, &[one, 1, optional])
+            .unwrap();
+        assert_eq!(tag[0], 1);
+        let tag = guest
+            .witness_call(optional, VWT_GET_TAG, &[nil, 1, optional])
+            .unwrap();
+        assert_eq!(tag[0], 0);
+        // Copying `some` copies and retains the payload.
+        let copy = guest.host.alloc(8).unwrap();
+        let x = guest
+            .witness_call(optional, VWT_INIT_COPY, &[copy, slot, optional])
+            .unwrap();
+        assert_eq!((x[0], guest.host.read_u64(copy).unwrap()), (copy, object));
+        assert_eq!(guest.called(retain).len(), 2);
+        // The Optional accessor returns the same unique metadata.
+        let x = guest
+            .run(OPTIONAL_ACCESSOR, regs(&[0, wrapper]), &mut ignore)
+            .unwrap();
+        assert_eq!(x[0], optional);
+    }
 }

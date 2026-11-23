@@ -122,6 +122,35 @@ pub trait SwiftHost {
         let _ = object;
         Ok(())
     }
+
+    // Objective-C classes, for casts. The defaults read the class layout from guest
+    // memory; the simulator overrides them for its synthetic Foundation classes.
+
+    /// The class of an object: its isa, or a host Foundation object's synthetic class.
+    fn object_class(&self, object: u64) -> Result<u64, String> {
+        self.read_u64(object)
+    }
+
+    /// The superclass of a class object, or 0 for a root class.
+    fn class_superclass(&self, class: u64) -> Result<u64, String> {
+        self.read_u64(class + 8)
+    }
+
+    /// Whether a class object is Swift class metadata (Swift bits in its data word).
+    fn class_is_swift(&self, class: u64) -> Result<bool, String> {
+        Ok(self.read_u64(class + 32)? & 3 != 0)
+    }
+
+    /// The Objective-C name of a class object, from its `class_ro_t`.
+    fn class_name(&self, class: u64) -> Result<Vec<u8>, String> {
+        let read_only = self.read_u64(class + 32)? & 0x0000_7fff_ffff_fff8;
+        self.read_c_string(self.read_u64(read_only + 24)?)
+    }
+
+    /// The class object with an Objective-C name, if the simulator knows one.
+    fn class_named(&self, _name: &[u8]) -> Option<u64> {
+        None
+    }
 }
 
 /// One Swift import invocation. Handlers read arguments from and write results to

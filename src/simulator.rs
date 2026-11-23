@@ -1435,8 +1435,8 @@ fn readable_regions<'a>(
         )
 }
 
-/// Gives Swift runtime handlers access to guest memory, the guest heap, and the
-/// synthetic Foundation objects.
+/// Gives Swift runtime handlers access to guest memory, the guest heap, classes,
+/// and the synthetic Foundation objects.
 struct SwiftGuest<'a, 'b> {
     text: &'a [(u64, Cow<'b, [u8]>)],
     threads: &'a mut [GuestThread],
@@ -1444,6 +1444,7 @@ struct SwiftGuest<'a, 'b> {
     data: &'a mut Vec<MappedData>,
     object_strings: &'a mut BTreeMap<u64, Vec<u8>>,
     pointer_imports: &'a BTreeMap<u64, String>,
+    classes: &'a BTreeMap<u64, GuestClass>,
     foundation: &'a mut FoundationState,
 }
 
@@ -1538,6 +1539,110 @@ impl SwiftHost for SwiftGuest<'_, '_> {
         }
         Ok(())
     }
+
+    fn object_class(&self, object: u64) -> Result<u64, String> {
+        match self.foundation.objects.get(&object) {
+            Some(object) => Ok(object.kind.class().address(GUEST_SYNTHETIC_CLASS_BASE)),
+            None => self.read_u64(object),
+        }
+    }
+
+    fn class_superclass(&self, class: u64) -> Result<u64, String> {
+        match SyntheticClass::from_address(class, GUEST_SYNTHETIC_CLASS_BASE) {
+            Some(synthetic) => Ok(synthetic
+                .superclass()
+                .map_or(0, |superclass| superclass.address(GUEST_SYNTHETIC_CLASS_BASE))),
+            None => self.read_u64(class + 8),
+        }
+    }
+
+    fn class_is_swift(&self, class: u64) -> Result<bool, String> {
+        if SyntheticClass::from_address(class, GUEST_SYNTHETIC_CLASS_BASE).is_some() {
+            return Ok(false);
+        }
+        let bytes = self
+            .read(class, OBJC_CLASS_DATA_OFFSET as usize + 8)
+            .ok_or_else(|| format!("Unmapped Objective-C class at {class:#x}."))?;
+        objc_class_is_swift(&bytes)
+    }
+
+    fn class_name(&self, class: u64) -> Result<Vec<u8>, String> {
+        if let Some(synthetic) = SyntheticClass::from_address(class, GUEST_SYNTHETIC_CLASS_BASE) {
+            return Ok(synthetic_class_name(synthetic).as_bytes().to_vec());
+        }
+        self.classes
+            .get(&class)
+            .map(|class| class.name.clone())
+            .ok_or_else(|| format!("Unknown Objective-C class at {class:#x}."))
+    }
+
+    fn class_named(&self, name: &[u8]) -> Option<u64> {
+        self.classes
+            .iter()
+            .find_map(|(&address, class)| (class.name == name).then_some(address))
+            .or_else(|| {
+                let symbol = format!("_OBJC_CLASS_$_{}", String::from_utf8_lossy(name));
+                SyntheticClass::from_symbol(&symbol)
+                    .filter(|synthetic| synthetic_class_name(*synthetic).as_bytes() == name)
+                    .map(|synthetic| synthetic.address(GUEST_SYNTHETIC_CLASS_BASE))
+            })
+    }
+}
+
+/// The Objective-C name of a synthetic Foundation or UIKit class.
+fn synthetic_class_name(class: SyntheticClass) -> &'static str {
+    match class {
+        SyntheticClass::NsObject => "NSObject",
+        SyntheticClass::UiResponder => "UIResponder",
+        SyntheticClass::NsString => "NSString",
+        SyntheticClass::NsFileManager => "NSFileManager",
+        SyntheticClass::NsUrl => "NSURL",
+        SyntheticClass::NsNumber => "NSNumber",
+        SyntheticClass::NsBundle => "NSBundle",
+        SyntheticClass::NsDictionary => "NSDictionary",
+        SyntheticClass::NsNotificationCenter => "NSNotificationCenter",
+        SyntheticClass::NsPointerArray => "NSPointerArray",
+        SyntheticClass::UiApplication => "UIApplication",
+        SyntheticClass::NsArray => "NSArray",
+        SyntheticClass::UiViewController => "UIViewController",
+        SyntheticClass::UiView => "UIView",
+        SyntheticClass::UiWindow => "UIWindow",
+        SyntheticClass::NsProcessInfo => "NSProcessInfo",
+        SyntheticClass::UiScreen => "UIScreen",
+        SyntheticClass::NsMutableDictionary => "NSMutableDictionary",
+        SyntheticClass::NsMutableArray => "NSMutableArray",
+        SyntheticClass::NsAssertionHandler => "NSAssertionHandler",
+        SyntheticClass::NsMutableSet => "NSMutableSet",
+        SyntheticClass::CaLayer => "CALayer",
+        SyntheticClass::CfRunLoop => "__NSCFRunLoop",
+        SyntheticClass::CfRunLoopTimer => "__NSCFTimer",
+        SyntheticClass::NsThread => "NSThread",
+        SyntheticClass::CaDisplayLink => "CADisplayLink",
+        SyntheticClass::NsRunLoop => "NSRunLoop",
+        SyntheticClass::CtFontCollection => "__NSCFFontCollection",
+        SyntheticClass::CtFontDescriptor => "UIFontDescriptor",
+        SyntheticClass::NsLocale => "NSLocale",
+        SyntheticClass::NsJsonSerialization => "NSJSONSerialization",
+        SyntheticClass::NsData => "NSData",
+        SyntheticClass::NsNull => "NSNull",
+        SyntheticClass::UiStoryboard => "UIStoryboard",
+        SyntheticClass::UiScrollView => "UIScrollView",
+        SyntheticClass::UiColor => "UIColor",
+        SyntheticClass::CtFont => "UIFont",
+        SyntheticClass::NsOperationQueue => "NSOperationQueue",
+        SyntheticClass::UiGestureRecognizer => "UIGestureRecognizer",
+        SyntheticClass::UiDevice => "UIDevice",
+        SyntheticClass::NsDateFormatter => "NSDateFormatter",
+        SyntheticClass::UiTraitCollection => "UITraitCollection",
+        SyntheticClass::UiWindowScene => "UIWindowScene",
+        SyntheticClass::UiTouch => "UITouch",
+        SyntheticClass::UiEvent => "UIEvent",
+        SyntheticClass::CaMetalLayer => "CAMetalLayer",
+        SyntheticClass::NsNetService => "NSNetService",
+        SyntheticClass::UiPasteboard => "UIPasteboard",
+        SyntheticClass::NsTimer => "NSTimer",
+        SyntheticClass::NsMutableString => "NSMutableString",
+    }
 }
 
 fn writable_slice<'a>(
@@ -1580,8 +1685,6 @@ const OBJC_CLASS_DATA_OFFSET: u64 = 32;
 const OBJC_CLASS_SWIFT_LEGACY: u64 = 1;
 const OBJC_CLASS_SWIFT_STABLE: u64 = 2;
 const SWIFT_CLASS_PRE_STABLE_ABI: u32 = 1;
-/// Swift's MetadataKind::ObjCClassWrapper (0x305) wraps a plain Objective-C class.
-const SWIFT_METADATA_KIND_OBJC_CLASS_WRAPPER: u64 = 0x305;
 
 /// Swift class objects double as their own type metadata; ObjC marks them in the data bits.
 fn objc_class_is_swift(class_bytes: &[u8]) -> Result<bool, String> {
@@ -3201,8 +3304,6 @@ fn execute_with_io(
     let mut bitmaps = BTreeMap::<u64, Bitmap>::new();
     let mut bitmap_bytes = 0usize;
     let mut objects = GuestObjects::default();
-    // Swift caches one ObjCClassWrapper metadata record per plain Objective-C class.
-    let mut objc_class_wrappers = BTreeMap::<u64, u64>::new();
     let mut block_references = BTreeMap::<u64, usize>::new();
     let mut block_helpers = BTreeMap::<usize, Vec<(u64, BlockHelperResult)>>::new();
     let mut dispatch_queue = Vec::<(u64, u64)>::new();
@@ -4536,6 +4637,7 @@ fn execute_with_io(
                     data: &mut data,
                     object_strings: &mut object_strings,
                     pointer_imports: &pointer_imports,
+                    classes: &classes,
                     foundation: &mut foundation,
                 },
             })?;
@@ -5113,6 +5215,7 @@ fn execute_with_io(
                     data: &mut data,
                     object_strings: &mut object_strings,
                     pointer_imports: &pointer_imports,
+                    classes: &classes,
                     foundation: &mut foundation,
                 },
             };
@@ -10607,7 +10710,7 @@ fn execute_with_io(
                     if class == 0 {
                         0
                     } else {
-                        let swift = if SyntheticClass::from_address(
+                        let is_swift = if SyntheticClass::from_address(
                             class,
                             GUEST_SYNTHETIC_CLASS_BASE,
                         )
@@ -10627,29 +10730,29 @@ fn execute_with_io(
                             .ok_or("Unmapped Objective-C class for Swift metadata lookup.")?;
                             objc_class_is_swift(bytes)?
                         };
-                        if swift {
+                        if is_swift {
                             class
-                        } else if let Some(&wrapper) = objc_class_wrappers.get(&class) {
-                            wrapper
                         } else {
-                            let wrapper = heap.alloc(16, 16, true)?;
-                            let offset = (wrapper - heap.base()) as usize;
-                            let record = &mut heap.bytes_mut()[offset..offset + 16];
-                            record[..8].copy_from_slice(
-                                &SWIFT_METADATA_KIND_OBJC_CLASS_WRAPPER.to_le_bytes(),
-                            );
-                            record[8..].copy_from_slice(&class.to_le_bytes());
-                            objc_class_wrappers.insert(class, wrapper);
-                            wrapper
+                            // Swift caches one ObjCClassWrapper per plain class.
+                            swift.casts.objc_wrapper(
+                                &mut SwiftGuest {
+                                    text: &text,
+                                    threads: &mut threads,
+                                    heap: &mut heap,
+                                    data: &mut data,
+                                    object_strings: &mut object_strings,
+                                    pointer_imports: &pointer_imports,
+                                    classes: &classes,
+                                    foundation: &mut foundation,
+                                },
+                                class,
+                            )?
                         }
                     }
                 }
                 "_swift_getObjCClassFromMetadata" => {
                     let value = registers[0];
-                    if let Some((&class, _)) = objc_class_wrappers
-                        .iter()
-                        .find(|(_, wrapper)| **wrapper == value)
-                    {
+                    if let Some(class) = swift.casts.objc_class_for_metadata(value) {
                         class
                     } else if classes.contains_key(&value)
                         || SyntheticClass::from_address(value, GUEST_SYNTHETIC_CLASS_BASE).is_some()
@@ -20839,6 +20942,7 @@ mod tests {
         let mut data = Vec::new();
         let mut object_strings = BTreeMap::new();
         let pointer_imports = BTreeMap::new();
+        let classes = BTreeMap::new();
         let mut foundation = FoundationState::new(GUEST_SYNTHETIC_OBJECT_BASE);
         let mut guest = SwiftGuest {
             text: &[],
@@ -20847,6 +20951,7 @@ mod tests {
             data: &mut data,
             object_strings: &mut object_strings,
             pointer_imports: &pointer_imports,
+            classes: &classes,
             foundation: &mut foundation,
         };
         let string = guest.make_nsstring(b"Documents").unwrap();
