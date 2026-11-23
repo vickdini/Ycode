@@ -1,0 +1,52 @@
+name: Flutter desktop preview
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_run_id:
+        description: Package Ycode run containing the Linux package
+        required: true
+        type: string
+      fixture_tag:
+        description: Release tag holding the Flutter counter fixture
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  linux-preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: ycode-linux-packages
+          path: package
+          run-id: ${{ inputs.package_run_id }}
+          github-token: ${{ github.token }}
+      - name: Install Ycode and the X11 test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ./package/ycode-linux-x64.deb libgl1-mesa-dri xvfb xauth xdotool imagemagick
+      - name: Download the Flutter counter fixture
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_TAG: ${{ inputs.fixture_tag }}
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern flutter-counter.zip -- "$FIXTURE_TAG"
+          python3 -m zipfile -e flutter-counter.zip fixture
+      - name: Tap and restart the app through the Linux preview
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          xvfb-run -a -s '-screen 0 1280x1024x24' \
+            python3 tests/flutter_desktop.py /usr/bin/ycode fixture/Runner.app desktop-frames
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-preview-frames
+          path: desktop-frames/
