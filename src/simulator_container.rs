@@ -20,6 +20,10 @@ pub const CONTAINER_LAYOUT: [&str; 6] = [
     "tmp",
 ];
 const MAX_CONTAINER_BYTES: usize = 256 * 1024 * 1024;
+/// Host folder, inside a mirrored container, for simulator state the guest must not
+/// see (see [`Container::write_private`]). It is not loaded into the guest tree.
+pub const PRIVATE_DIR: &str = ".ycode";
+const MAX_PRIVATE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 1023;
 const MAX_NAME_BYTES: usize = 255;
 /// Guest wall clock epoch, matching `time`, `gettimeofday` and `clock_gettime`.
@@ -210,6 +214,8 @@ pub struct Container {
     next_ino: u64,
     bytes: usize,
     host_root: Option<PathBuf>,
+    /// Private files by name (see [`Container::read_private`]).
+    private: BTreeMap<String, Vec<u8>>,
     /// Guest monotonic time, advanced by the simulator, used for modification times.
     pub clock_ns: u64,
 }
@@ -559,6 +565,31 @@ impl Container {
         }
     }
 
+    /// A file in the private area: simulator state kept with the app's data but
+    /// outside the guest file system, such as the keychain.
+    pub fn read_private(&self, name: &str) -> Option<&[u8]> {
+        self.private.get(name).map(Vec::as_slice)
+    }
+
+    /// Replaces a private file and, with a host mirror, writes it to
+    /// `<host folder>/.ycode/<name>`, which the guest's file APIs never reach.
+    pub fn write_private(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        if name.is_empty() || name.contains(['/', '\\', ':']) || name.starts_with('.') {
+            return Err(format!("Invalid private container file name {name:?}."));
+        }
+        if bytes.len() > MAX_PRIVATE_BYTES {
+            return Err(format!("Private container file {name} is too large."));
+        }
+        self.private.insert(name.to_owned(), bytes.to_vec());
+        if let Some(root) = &self.host_root {
+            let dir = root.join(PRIVATE_DIR);
+            fs::create_dir_all(&dir)
+                .and_then(|()| fs::write(dir.join(name), bytes))
+                .map_err(|error| format!("Could not save {}: {error}", dir.join(name).display()))?;
+        }
+        Ok(())
+    }
+
     /// Mirrors the container to `dir` on the host, loading whatever an earlier
     /// session stored there. Symbolic links and oversized trees are skipped.
     pub fn persist_to(&mut self, dir: &Path) -> Result<(), String> {
@@ -569,6 +600,17 @@ impl Container {
         let dir = fs::canonicalize(dir)
             .map_err(|error| format!("Could not open {}: {error}", dir.display()))?;
         self.load_host_dir(&dir, CONTAINER_ROOT, 0);
+        if let Ok(entries) = fs::read_dir(dir.join(PRIVATE_DIR)) {
+            for entry in entries.flatten() {
+                if let Ok(name) = entry.file_name().into_string()
+                    && entry.file_type().is_ok_and(|kind| kind.is_file())
+                    && entry.metadata().is_ok_and(|meta| meta.len() <= MAX_PRIVATE_BYTES as u64)
+                    && let Ok(bytes) = fs::read(entry.path())
+                {
+                    self.private.insert(name, bytes);
+                }
+            }
+        }
         self.host_root = Some(dir);
         for node in self.nodes.values_mut() {
             node.dirty = false;
@@ -588,7 +630,10 @@ impl Container {
                 continue;
             };
             let path = format!("{guest}/{name}");
-            if path.len() > MAX_PATH_BYTES || name.len() > MAX_NAME_BYTES {
+            if path.len() > MAX_PATH_BYTES
+                || name.len() > MAX_NAME_BYTES
+                || (depth == 0 && name == PRIVATE_DIR)
+            {
                 continue;
             }
             let mtime_ns = metadata
@@ -623,7 +668,12 @@ impl Container {
     /// separators or drive prefixes are kept in memory only.
     fn host_path(&self, path: &str) -> Option<PathBuf> {
         let mut host = self.host_root.clone()?;
-        for part in path.strip_prefix(CONTAINER_ROOT)?.split('/') {
+        let relative = path.strip_prefix(CONTAINER_ROOT)?;
+        // The guest may create its own `.ycode`, but only in memory.
+        if relative.split('/').find(|part| !part.is_empty()) == Some(PRIVATE_DIR) {
+            return None;
+        }
+        for part in relative.split('/') {
             if part.contains(['\\', ':']) {
                 return None;
             }
@@ -787,6 +837,35 @@ mod tests {
         assert_eq!(reloaded.contents(file), b"kept");
         reloaded.unlink(&docs("saved/note.txt")).unwrap();
         assert!(!dir.join("Documents/saved/note.txt").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn private_files_persist_outside_the_guest_tree() {
+        let dir = std::env::temp_dir().join(format!("ycode-private-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut memory = Container::new();
+        memory.write_private("keychain.plist", b"items").unwrap();
+        assert_eq!(memory.read_private("keychain.plist"), Some(&b"items"[..]));
+        assert!(memory.write_private("../escape", b"").is_err());
+        assert!(memory.write_private(".hidden", b"").is_err());
+
+        let mut container = Container::new();
+        container.persist_to(&dir).unwrap();
+        container.write_private("keychain.plist", b"saved").unwrap();
+        assert_eq!(fs::read(dir.join(".ycode/keychain.plist")).unwrap(), b"saved");
+        // A guest `.ycode` stays in memory and never reaches the host folder.
+        let root = format!("{CONTAINER_ROOT}/{PRIVATE_DIR}");
+        container.mkdir(&root, 0o755).unwrap();
+        let file = container.create_file(&format!("{root}/keychain.plist"), 0o644).unwrap();
+        container.write(file, 0, b"guest").unwrap();
+        container.flush(file);
+        assert_eq!(fs::read(dir.join(".ycode/keychain.plist")).unwrap(), b"saved");
+
+        let mut reloaded = Container::new();
+        reloaded.persist_to(&dir).unwrap();
+        assert_eq!(reloaded.read_private("keychain.plist"), Some(&b"saved"[..]));
+        assert_eq!(reloaded.lookup(&root), Err(ENOENT));
         fs::remove_dir_all(&dir).unwrap();
     }
 }
