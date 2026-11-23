@@ -1,0 +1,630 @@
+//! Runtime initialization of type metadata the compiler could not lay out
+//! statically: `swift_getSingletonMetadata` and `swift_updateClassMetadata2`.
+//!
+//! A type whose layout depends on a resilient type from another module (for example
+//! a class with a stored `URL`) is emitted with "singleton metadata
+//! initialization": its accessor calls `swift_getSingletonMetadata`, which runs the
+//! descriptor's completion function once and publishes the result in the
+//! descriptor's initialization cache. For a class, the completion function computes
+//! the field layouts and calls `swift_updateClassMetadata2`, which lays out the
+//! fields, writes the field offset vector and the field offset globals the
+//! Objective-C ivars point at, and records the instance size in the metadata and in
+//! the class's `class_ro_t`.
+//!
+//! This follows `stdlib/public/runtime/Metadata.cpp` for non-generic types without
+//! resilient superclasses on an Objective-C runtime that provides
+//! `_objc_realizeClassFromSwift`. The simulator's Objective-C runtime reads the
+//! instance size from `class_ro_t` when it allocates, so realizing the class needs
+//! no further step.
+
+use std::collections::BTreeSet;
+
+use super::runtime::{
+    POINTER_EXTRA_INHABITANTS, REFERENCE_VWT_FLAGS, RELEASE, RETAIN, VWT_BYTES, VWT_FLAGS_OFFSET,
+    VWT_SIZE_OFFSET, pointer_enum_tag, refcount_ops, store_pointer_enum_tag,
+};
+use super::{Outcome, SwiftCall, SwiftData, SwiftHost, SwiftState};
+
+/// Value witnesses of `() -> ()` (`$syycWV`), which the compiler uses for every
+/// escaping Swift closure: a function pointer and a retained native context.
+const FUNCTION_WITNESSES: [&str; 8] = [
+    "_$syycWV.initializeBufferWithCopyOfBuffer",
+    "_$syycWV.destroy",
+    "_$syycWV.initializeWithCopy",
+    "_$syycWV.assignWithCopy",
+    "_$syycWV.initializeWithTake",
+    "_$syycWV.assignWithTake",
+    "_$syycWV.getEnumTagSinglePayload",
+    "_$syycWV.storeEnumTagSinglePayload",
+];
+const FUNCTION_SIZE: u64 = 16;
+
+/// `ContextDescriptorKind` values, in the low five bits of the descriptor flags.
+const KIND_CLASS: u32 = 16;
+const KIND_STRUCT: u32 = 17;
+const KIND_ENUM: u32 = 18;
+/// `ContextDescriptorFlags::isGeneric`.
+const FLAG_GENERIC: u32 = 0x80;
+/// `TypeContextDescriptorFlags`: the metadata initialization kind in the low two
+/// kind-specific bits, and `Class_HasResilientSuperclass`.
+const INITIALIZATION_SHIFT: u32 = 16;
+const SINGLETON_INITIALIZATION: u32 = 1;
+const HAS_RESILIENT_SUPERCLASS: u32 = 1 << (16 + 13);
+
+/// Size of the fixed part of a class descriptor (flags through
+/// `FieldOffsetVectorOffset`) and of a struct or enum descriptor.
+const CLASS_DESCRIPTOR_SIZE: u64 = 44;
+const VALUE_DESCRIPTOR_SIZE: u64 = 28;
+
+/// `MetadataState::Complete` and `LayoutComplete`.
+const STATE_COMPLETE: u64 = 0;
+const STATE_LAYOUT_COMPLETE: u64 = 0x3f;
+
+/// Class metadata offsets from its address point (Objective-C interop, arm64).
+const CLASS_VWT: i64 = -8;
+const CLASS_SUPERCLASS: u64 = 8;
+const CLASS_DATA: u64 = 32;
+const CLASS_FLAGS: u64 = 40;
+const CLASS_INSTANCE_SIZE: u64 = 48;
+const CLASS_INSTANCE_ALIGN_MASK: u64 = 52;
+/// `ClassFlags::UsesSwiftRefcounting`.
+const USES_SWIFT_REFCOUNTING: u32 = 2;
+/// `SWIFT_CLASS_IS_SWIFT_MASK` for the stable Objective-C ABI.
+const CLASS_IS_SWIFT: u64 = 2;
+const RO_POINTER_MASK: u64 = 0x0000_7fff_ffff_fff8;
+
+/// `class_ro_t` offsets (64-bit).
+const RO_INSTANCE_START: u64 = 4;
+const RO_INSTANCE_SIZE: u64 = 8;
+const RO_IVARS: u64 = 48;
+/// `ivar_t`: offset pointer, name, type, log2 alignment, size.
+const IVAR_ENTRY_SIZE: u64 = 32;
+const IVAR_OFFSET: u64 = 0;
+const IVAR_LOG2_ALIGNMENT: u64 = 24;
+const IVAR_SIZE: u64 = 28;
+
+/// A `TypeLayout`: size, stride, flags (alignment mask in the low byte), extra
+/// inhabitants.
+const LAYOUT_FLAGS: u64 = 16;
+const ALIGNMENT_MASK: u32 = 0xff;
+
+/// `getInitialLayoutForHeapObject`: the 16-byte header, 8-byte aligned.
+const HEAP_HEADER_SIZE: u64 = 16;
+const HEAP_HEADER_ALIGN_MASK: u64 = 7;
+/// `malloc` alignment, which layout after an Objective-C superclass assumes.
+const OBJC_ALIGN_MASK: u64 = 15;
+
+const ROOT_SWIFT_CLASS: &[u8] = b"_TtCs12_SwiftObject";
+
+#[derive(Default)]
+pub struct State {
+    /// Descriptors whose completion function is running.
+    initializing: BTreeSet<u64>,
+}
+
+pub fn install(_state: &mut SwiftState, data: &mut SwiftData) {
+    let table = data.symbol("_$syycWV", VWT_BYTES);
+    for (index, witness) in FUNCTION_WITNESSES.iter().enumerate() {
+        let stub = data.stub(witness);
+        data.set_u64(table + index as u64 * 8, stub);
+    }
+    data.set_u64(table + VWT_SIZE_OFFSET, FUNCTION_SIZE);
+    data.set_u64(table + VWT_SIZE_OFFSET + 8, FUNCTION_SIZE);
+    // Pointer aligned, not POD, stored inline, bitwise takable.
+    data.set_u32(table + VWT_FLAGS_OFFSET, REFERENCE_VWT_FLAGS);
+    data.set_u32(table + VWT_FLAGS_OFFSET + 4, POINTER_EXTRA_INHABITANTS);
+}
+
+pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<Outcome, String>> {
+    if let Some(index) = FUNCTION_WITNESSES.iter().position(|w| *w == call.name) {
+        return Some(function_witness(state, call, index));
+    }
+    Some(match call.name {
+        "_swift_getSingletonMetadata" => get_singleton_metadata(state, call),
+        "_swift_updateClassMetadata2" | "_swift_updateClassMetadata" => {
+            let [class, _flags, count, layouts, offsets] =
+                [call.x[0], call.x[1], call.x[2], call.x[3], call.x[4]];
+            update_class_metadata(call.host, class, count, layouts, offsets).map(|()| {
+                // No dependency: the superclass is always complete here.
+                call.x[0] = 0;
+                call.x[1] = 0;
+                Outcome::Return
+            })
+        }
+        _ => return None,
+    })
+}
+
+/// The value witnesses of a thick function: copies retain the context word.
+fn function_witness(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+    index: usize,
+) -> Result<Outcome, String> {
+    let [a, b, c] = [call.x[0], call.x[1], call.x[2]];
+    let copy = |host: &mut dyn SwiftHost| -> Result<u64, String> {
+        let function = host.read_u64(b)?;
+        let context = host.read_u64(b + 8)?;
+        host.write_u64(a, function)?;
+        host.write_u64(a + 8, context)?;
+        Ok(context)
+    };
+    match index {
+        // initializeBufferWithCopyOfBuffer, initializeWithCopy
+        0 | 2 => {
+            let context = copy(call.host)?;
+            refcount_ops(state, call, false, Some(a), &[(RETAIN, context)])
+        }
+        // destroy
+        1 => {
+            let context = call.host.read_u64(a + 8)?;
+            refcount_ops(state, call, false, None, &[(RELEASE, context)])
+        }
+        // assignWithCopy
+        3 => {
+            let old = call.host.read_u64(a + 8)?;
+            let new = copy(call.host)?;
+            refcount_ops(
+                state,
+                call,
+                false,
+                Some(a),
+                &[(RETAIN, new), (RELEASE, old)],
+            )
+        }
+        // initializeWithTake
+        4 => {
+            copy(call.host)?;
+            call.x[0] = a;
+            Ok(Outcome::Return)
+        }
+        // assignWithTake
+        5 => {
+            let old = call.host.read_u64(a + 8)?;
+            copy(call.host)?;
+            refcount_ops(state, call, false, Some(a), &[(RELEASE, old)])
+        }
+        6 => {
+            call.x[0] = u64::from(pointer_enum_tag(call.host, a, FUNCTION_SIZE, b as u32)?);
+            Ok(Outcome::Return)
+        }
+        7 => {
+            store_pointer_enum_tag(call.host, a, FUNCTION_SIZE, b as u32, c as u32)?;
+            Ok(Outcome::Return)
+        }
+        _ => unreachable!("function value witness index {index}"),
+    }
+}
+
+fn read_u32(host: &dyn SwiftHost, address: u64) -> Result<u32, String> {
+    host.read(address, 4)
+        .and_then(|bytes| bytes.first_chunk::<4>().copied())
+        .map(u32::from_le_bytes)
+        .ok_or_else(|| format!("Swift read outside mapped memory at {address:#x}."))
+}
+
+fn write_u32(host: &mut dyn SwiftHost, address: u64, value: u32) -> Result<(), String> {
+    host.write(address, &value.to_le_bytes())
+}
+
+/// Resolves the 32-bit relative pointer at `address`, or `None` when it is null.
+fn relative(host: &dyn SwiftHost, address: u64) -> Result<Option<u64>, String> {
+    let offset = read_u32(host, address)? as i32;
+    Ok((offset != 0).then(|| address.wrapping_add_signed(offset.into())))
+}
+
+/// The address of a descriptor's `SingletonMetadataInitialization` record.
+fn singleton_initialization(host: &dyn SwiftHost, descriptor: u64) -> Result<u64, String> {
+    let flags = read_u32(host, descriptor)?;
+    if flags & FLAG_GENERIC != 0 {
+        return Err(format!(
+            "swift_getSingletonMetadata on generic type descriptor {descriptor:#x}."
+        ));
+    }
+    if (flags >> INITIALIZATION_SHIFT) & 3 != SINGLETON_INITIALIZATION {
+        return Err(format!(
+            "Type descriptor {descriptor:#x} has no singleton metadata initialization."
+        ));
+    }
+    match flags & 0x1f {
+        KIND_CLASS if flags & HAS_RESILIENT_SUPERCLASS != 0 => Err(format!(
+            "Class descriptor {descriptor:#x} has a resilient superclass, whose metadata the simulator cannot relocate."
+        )),
+        KIND_CLASS => Ok(descriptor + CLASS_DESCRIPTOR_SIZE),
+        KIND_STRUCT | KIND_ENUM => Ok(descriptor + VALUE_DESCRIPTOR_SIZE),
+        kind => Err(format!(
+            "Type descriptor {descriptor:#x} has unsupported kind {kind}."
+        )),
+    }
+}
+
+/// `swift_getSingletonMetadata(request, descriptor)`: returns the complete metadata
+/// in x0 and its state in x1, running the completion function the first time.
+fn get_singleton_metadata(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+) -> Result<Outcome, String> {
+    let descriptor = call.x[1];
+    let init = singleton_initialization(call.host, descriptor)?;
+    let cache =
+        relative(call.host, init)?.ok_or("Singleton metadata initialization without a cache.")?;
+    let cached = call.host.read_u64(cache)?;
+    if cached != 0 {
+        call.x[0] = cached;
+        call.x[1] = STATE_COMPLETE;
+        return Ok(Outcome::Return);
+    }
+    let metadata = relative(call.host, init + 4)?
+        .ok_or("Singleton metadata initialization without incomplete metadata.")?;
+    if read_u32(call.host, descriptor)? & 0x1f == KIND_CLASS {
+        prepare_class(state, call.host, metadata)?;
+    }
+    if !state.metadata.initializing.insert(descriptor) {
+        // A cycle through this type's own fields: hand back the metadata, whose
+        // layout the caller may use, as the runtime does for a blocked request.
+        call.x[0] = metadata;
+        call.x[1] = STATE_LAYOUT_COMPLETE;
+        return Ok(Outcome::Return);
+    }
+    let Some(completion) = relative(call.host, init + 8)? else {
+        state.metadata.initializing.remove(&descriptor);
+        call.host.write_u64(cache, metadata)?;
+        call.x[0] = metadata;
+        call.x[1] = STATE_COMPLETE;
+        return Ok(Outcome::Return);
+    };
+    // `MetadataCompletionContext`: four words of private storage.
+    let context = call.host.alloc(32)?;
+    Ok(Outcome::Call {
+        target: completion,
+        args: vec![metadata, context, 0],
+        context: None,
+        resume: |state, call, data| {
+            let [descriptor, metadata, context, cache] = [data[0], data[1], data[2], data[3]];
+            state.metadata.initializing.remove(&descriptor);
+            call.host.free(context)?;
+            if call.x[0] != 0 {
+                return Err(format!(
+                    "Metadata {metadata:#x} waits on metadata {:#x}, which the simulator cannot schedule.",
+                    call.x[0]
+                ));
+            }
+            call.host.write_u64(cache, metadata)?;
+            call.x[0] = metadata;
+            call.x[1] = STATE_COMPLETE;
+            Ok(Outcome::Return)
+        },
+        data: vec![descriptor, metadata, context, cache],
+    })
+}
+
+/// `SingletonMetadataInitialization::allocate` for a class template: mark it as
+/// Swift type metadata and give it the value witnesses of a class reference.
+fn prepare_class(
+    state: &SwiftState,
+    host: &mut dyn SwiftHost,
+    metadata: u64,
+) -> Result<(), String> {
+    let data = host.read_u64(metadata + CLASS_DATA)?;
+    if data & 3 == 0 {
+        host.write_u64(metadata + CLASS_DATA, data | CLASS_IS_SWIFT)?;
+    }
+    let flags = read_u32(host, metadata + CLASS_FLAGS)?;
+    let witnesses = if flags & USES_SWIFT_REFCOUNTING != 0 {
+        "_$sBoWV"
+    } else {
+        "_$sBOWV"
+    };
+    let table = state
+        .data_symbol(witnesses)
+        .ok_or("The Swift runtime has no class value witness table.")?;
+    host.write_u64(metadata.wrapping_add_signed(CLASS_VWT), table)
+}
+
+/// `swift_updateClassMetadata2` for a non-generic class: lays out `count` fields
+/// with the given type layouts, then copies the offsets to the Objective-C ivars.
+pub fn update_class_metadata(
+    host: &mut dyn SwiftHost,
+    class: u64,
+    count: u64,
+    layouts: u64,
+    offsets: u64,
+) -> Result<(), String> {
+    if count > 4096 {
+        return Err(format!("Class metadata {class:#x} has {count} fields."));
+    }
+    let read_only = host.read_u64(class + CLASS_DATA)? & RO_POINTER_MASK;
+    let superclass = host.read_u64(class + CLASS_SUPERCLASS)?;
+    let has_superclass = superclass != 0
+        && host
+            .class_name(superclass)
+            .map_or(true, |name| name != ROOT_SWIFT_CLASS);
+
+    // initClassFieldOffsetVector
+    let (mut size, mut align_mask) = if !has_superclass {
+        (HEAP_HEADER_SIZE, HEAP_HEADER_ALIGN_MASK)
+    } else if host.class_is_swift(superclass)? {
+        (
+            u64::from(read_u32(host, superclass + CLASS_INSTANCE_SIZE)?),
+            u64::from(read_u32(host, superclass + CLASS_INSTANCE_ALIGN_MASK)? & 0xffff),
+        )
+    } else {
+        (
+            u64::from(read_u32(host, read_only + RO_INSTANCE_START)?),
+            OBJC_ALIGN_MASK,
+        )
+    };
+    let start = u64::from(read_u32(host, read_only + RO_INSTANCE_START)?);
+    if start < size {
+        write_u32(host, read_only + RO_INSTANCE_START, size as u32)?;
+    } else {
+        size = start;
+    }
+    let mut field_layouts = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let layout = host.read_u64(layouts + index * 8)?;
+        let field_size = host.read_u64(layout)?;
+        let field_align = u64::from(read_u32(host, layout + LAYOUT_FLAGS)? & ALIGNMENT_MASK);
+        field_layouts.push((field_size, field_align));
+        let slot = offsets + index * 8;
+        if host.read_u64(slot)? == 0 && field_size == 0 {
+            continue;
+        }
+        let offset = (size + field_align) & !field_align;
+        host.write_u64(slot, offset)?;
+        size = offset + field_size;
+        align_mask = align_mask.max(field_align);
+    }
+    write_u32(host, class + CLASS_INSTANCE_SIZE, size as u32)?;
+    host.write(
+        class + CLASS_INSTANCE_ALIGN_MASK,
+        &(align_mask as u16).to_le_bytes(),
+    )?;
+    if u64::from(read_u32(host, read_only + RO_INSTANCE_SIZE)?) != size {
+        write_u32(host, read_only + RO_INSTANCE_SIZE, size as u32)?;
+    }
+
+    // initObjCClass
+    let ivars = host.read_u64(read_only + RO_IVARS)?;
+    if ivars == 0 {
+        return if count == 0 {
+            Ok(())
+        } else {
+            Err(format!("Class {class:#x} has fields but no ivar list."))
+        };
+    }
+    if u64::from(read_u32(host, ivars + 4)?) != count
+        || u64::from(read_u32(host, ivars)?) != IVAR_ENTRY_SIZE
+    {
+        return Err(format!(
+            "Class {class:#x} ivar list doesn't match its {count} fields."
+        ));
+    }
+    for (index, (field_size, field_align)) in field_layouts.into_iter().enumerate() {
+        let ivar = ivars + 8 + index as u64 * IVAR_ENTRY_SIZE;
+        let global = host.read_u64(ivar + IVAR_OFFSET)?;
+        if global != 0 {
+            let offset = host.read_u64(offsets + index as u64 * 8)?;
+            host.write_u64(global, offset)?;
+        }
+        if u64::from(read_u32(host, ivar + IVAR_SIZE)?) != field_size {
+            write_u32(host, ivar + IVAR_SIZE, field_size as u32)?;
+            host.write_u64(ivar + 16, 0)?;
+            write_u32(
+                host,
+                ivar + IVAR_LOG2_ALIGNMENT,
+                (field_align + 1).trailing_zeros(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::abi;
+    use super::super::test_support::*;
+    use super::*;
+
+    const REGION: u64 = 0x5000_0000;
+    const SUPERCLASS: u64 = REGION;
+    const SUPER_RO: u64 = REGION + 0x100;
+    const METADATA: u64 = REGION + 0x200;
+    const RO: u64 = REGION + 0x300;
+    const IVARS: u64 = REGION + 0x400;
+    const GLOBALS: u64 = REGION + 0x500;
+    const LAYOUTS: u64 = REGION + 0x600;
+    const LAYOUT_POINTERS: u64 = REGION + 0x700;
+    const DESCRIPTOR: u64 = REGION + 0x800;
+    const CACHE: u64 = REGION + 0x900;
+    const COMPLETION: u64 = REGION + 0xa00;
+    const FIELD_OFFSETS: u64 = METADATA + 0x50;
+
+    fn put_u32(host: &mut TestHost, address: u64, value: u32) {
+        host.write(address, &value.to_le_bytes()).unwrap();
+    }
+
+    fn put_relative(host: &mut TestHost, address: u64, target: u64) {
+        put_u32(host, address, target.wrapping_sub(address) as u32);
+    }
+
+    /// A Swift class with an Objective-C superclass and three fields: a closure,
+    /// a Bool, and a reference, as the compiler leaves it for the runtime.
+    fn map_class(host: &mut TestHost) {
+        host.map(REGION, &[0; 0x1000]);
+        host.write_u64(SUPERCLASS + CLASS_DATA, SUPER_RO).unwrap();
+        host.write_u64(SUPER_RO + 24, SUPER_RO + 0x80).unwrap();
+        host.write(SUPER_RO + 0x80, b"NSObject\0").unwrap();
+        host.write_u64(METADATA + CLASS_SUPERCLASS, SUPERCLASS)
+            .unwrap();
+        host.write_u64(METADATA + CLASS_DATA, RO | CLASS_IS_SWIFT)
+            .unwrap();
+        put_u32(host, RO + RO_INSTANCE_START, 8);
+        put_u32(host, RO + RO_INSTANCE_SIZE, 8);
+        host.write_u64(RO + RO_IVARS, IVARS).unwrap();
+        put_u32(host, IVARS, IVAR_ENTRY_SIZE as u32);
+        put_u32(host, IVARS + 4, 3);
+        let fields = [(16, 7), (1, 0), (8, 7)];
+        for (index, (size, align)) in fields.into_iter().enumerate() {
+            let index = index as u64;
+            let ivar = IVARS + 8 + index * IVAR_ENTRY_SIZE;
+            host.write_u64(ivar + IVAR_OFFSET, GLOBALS + index * 8)
+                .unwrap();
+            // The compiler doesn't know the closure's size.
+            put_u32(host, ivar + IVAR_SIZE, if index == 0 { 0 } else { size });
+            let layout = LAYOUTS + index * 24;
+            host.write_u64(layout, u64::from(size)).unwrap();
+            put_u32(host, layout + LAYOUT_FLAGS, align);
+            host.write_u64(LAYOUT_POINTERS + index * 8, layout).unwrap();
+        }
+    }
+
+    #[test]
+    fn updating_class_metadata_lays_out_fields_after_an_objc_superclass() {
+        let (_, data) = SwiftState::install().unwrap();
+        let mut host = TestHost::new(data);
+        map_class(&mut host);
+        update_class_metadata(&mut host, METADATA, 3, LAYOUT_POINTERS, FIELD_OFFSETS).unwrap();
+        let offsets: Vec<u64> = (0..3)
+            .map(|i| host.read_u64(FIELD_OFFSETS + i * 8).unwrap())
+            .collect();
+        assert_eq!(offsets, [8, 24, 32]);
+        let globals: Vec<u64> = (0..3)
+            .map(|i| host.read_u64(GLOBALS + i * 8).unwrap())
+            .collect();
+        assert_eq!(globals, offsets);
+        assert_eq!(read_u32(&host, METADATA + CLASS_INSTANCE_SIZE).unwrap(), 40);
+        assert_eq!(
+            read_u32(&host, METADATA + CLASS_INSTANCE_ALIGN_MASK).unwrap() & 0xffff,
+            15
+        );
+        assert_eq!(read_u32(&host, RO + RO_INSTANCE_SIZE).unwrap(), 40);
+        assert_eq!(read_u32(&host, RO + RO_INSTANCE_START).unwrap(), 8);
+        // The closure ivar gets its runtime size and alignment.
+        assert_eq!(read_u32(&host, IVARS + 8 + IVAR_SIZE).unwrap(), 16);
+        assert_eq!(read_u32(&host, IVARS + 8 + IVAR_LOG2_ALIGNMENT).unwrap(), 3);
+    }
+
+    #[test]
+    fn updating_class_metadata_checks_the_ivar_list() {
+        let (_, data) = SwiftState::install().unwrap();
+        let mut host = TestHost::new(data);
+        map_class(&mut host);
+        let error = update_class_metadata(&mut host, METADATA, 2, LAYOUT_POINTERS, FIELD_OFFSETS)
+            .unwrap_err();
+        assert!(error.contains("ivar list"), "{error}");
+    }
+
+    fn map_descriptor(host: &mut TestHost, flags: u32) {
+        map_class(host);
+        put_u32(host, DESCRIPTOR, flags);
+        let init = DESCRIPTOR + CLASS_DESCRIPTOR_SIZE;
+        put_relative(host, init, CACHE);
+        put_relative(host, init + 4, METADATA);
+        put_relative(host, init + 8, COMPLETION);
+    }
+
+    #[test]
+    fn singleton_metadata_runs_the_completion_function_once() {
+        let (mut state, data) = SwiftState::install().unwrap();
+        let mut host = TestHost::new(data);
+        map_descriptor(
+            &mut host,
+            KIND_CLASS | (SINGLETON_INITIALIZATION << INITIALIZATION_SHIFT),
+        );
+        let mut completions = 0;
+        for _ in 0..2 {
+            let mut x = [0; 32];
+            x[1] = DESCRIPTOR;
+            run_guest(
+                &mut state,
+                &mut host,
+                "_swift_getSingletonMetadata",
+                &mut x,
+                &mut |pc, x, host| {
+                    assert_eq!(pc, COMPLETION);
+                    assert_eq!((x[0], x[2]), (METADATA, 0));
+                    assert_ne!(x[1], 0, "completion context");
+                    completions += 1;
+                    update_class_metadata(host, x[0], 3, LAYOUT_POINTERS, FIELD_OFFSETS).unwrap();
+                    x[0] = 0;
+                    x[1] = 0;
+                },
+            )
+            .unwrap();
+            assert_eq!((x[0], x[1]), (METADATA, STATE_COMPLETE));
+        }
+        assert_eq!(completions, 1);
+        assert_eq!(host.read_u64(CACHE).unwrap(), METADATA);
+        assert_eq!(host.read_u64(GLOBALS + 8).unwrap(), 24);
+        // A class that uses Objective-C reference counting gets the unknown-object
+        // value witnesses.
+        assert_eq!(
+            host.read_u64(METADATA - 8).unwrap(),
+            state.data_symbol("_$sBOWV").unwrap()
+        );
+    }
+
+    #[test]
+    fn singleton_metadata_rejects_what_it_cannot_initialize() {
+        let singleton = SINGLETON_INITIALIZATION << INITIALIZATION_SHIFT;
+        for (flags, message) in [
+            (KIND_CLASS | FLAG_GENERIC | singleton, "generic"),
+            (KIND_CLASS, "no singleton"),
+            (
+                KIND_CLASS | HAS_RESILIENT_SUPERCLASS | singleton,
+                "resilient superclass",
+            ),
+        ] {
+            let (result, ..) = run(
+                "_swift_getSingletonMetadata",
+                &[0, DESCRIPTOR],
+                |_, host| {
+                    map_descriptor(host, flags);
+                },
+            );
+            let error = result.unwrap_err();
+            assert!(error.contains(message), "{error}");
+        }
+    }
+
+    fn witness(state: &mut SwiftState, host: &mut TestHost, name: &str, args: &[u64]) -> u64 {
+        let mut x = [0; 32];
+        x[..args.len()].copy_from_slice(args);
+        run_guest(state, host, name, &mut x, &mut |pc, _, _| {
+            panic!("unexpected guest call to {pc:#x}")
+        })
+        .unwrap();
+        x[0]
+    }
+
+    #[test]
+    fn closure_value_witnesses_copy_and_retain_the_context() {
+        let (mut state, data) = SwiftState::install().unwrap();
+        let mut host = TestHost::new(data);
+        let table = state.data_symbol("_$syycWV").unwrap();
+        assert_eq!(host.read_u64(table + VWT_SIZE_OFFSET).unwrap(), 16);
+        let context = abi::alloc_object(&mut host, 0x1000, 32).unwrap();
+        let src = host.alloc(16).unwrap();
+        let dst = host.alloc(24).unwrap();
+        host.write_u64(src, 0x1_2345_0000).unwrap();
+        host.write_u64(src + 8, context).unwrap();
+        let copy = "_$syycWV.initializeWithCopy";
+        assert_eq!(witness(&mut state, &mut host, copy, &[dst, src]), dst);
+        assert_eq!(host.read_u64(dst).unwrap(), 0x1_2345_0000);
+        assert_eq!(host.read_u64(dst + 8).unwrap(), context);
+        assert_eq!(
+            host.read_u64(context + 8).unwrap(),
+            abi::INITIAL_REFCOUNT + (1 << 33)
+        );
+        witness(&mut state, &mut host, "_$syycWV.destroy", &[dst]);
+        assert_eq!(host.read_u64(context + 8).unwrap(), abi::INITIAL_REFCOUNT);
+        // Optional closures use the function pointer's extra inhabitants.
+        let get = "_$syycWV.getEnumTagSinglePayload";
+        let store = "_$syycWV.storeEnumTagSinglePayload";
+        assert_eq!(witness(&mut state, &mut host, get, &[dst, 1]), 0);
+        witness(&mut state, &mut host, store, &[dst, 1, 1]);
+        assert_eq!(host.read_u64(dst).unwrap(), 0);
+        assert_eq!(witness(&mut state, &mut host, get, &[dst, 1]), 1);
+    }
+}

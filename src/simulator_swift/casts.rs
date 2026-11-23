@@ -474,6 +474,9 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         GET_WITNESS_TABLE => get_witness_table(casts, call),
         GET_FOREIGN_TYPE => get_foreign_type(casts, call),
         DYNAMIC_CAST => dynamic_cast(casts, call),
+        "_swift_dynamicCastObjCClass" | "_swift_dynamicCastObjCClassUnconditional" => {
+            cast_objc_class(call)
+        }
         GET_DYNAMIC_TYPE => get_dynamic_type(casts, call),
         GET_ERROR_VALUE => get_error_value(casts, call),
         ASSERTION_FAILURE => Err(assertion_failure(call)),
@@ -776,6 +779,22 @@ fn metadata_class(host: &dyn SwiftHost, metadata: u64) -> Result<u64, String> {
             "Swift metadata at {metadata:#x} of kind {other:?} is not a class."
         )),
     }
+}
+
+/// `swift_dynamicCastObjCClass(object, class)`: the object when it is an instance
+/// of `class` or a subclass, otherwise nil. The unconditional form stops the app
+/// instead of returning nil. A nil object casts to nil.
+fn cast_objc_class(call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [object, target] = [call.x[0], call.x[1]];
+    if object != 0 && !is_subclass(&*call.host, call.host.object_class(object)?, target)? {
+        if call.name.ends_with("Unconditional") {
+            return Err(format!(
+                "Could not cast object {object:#x} to Objective-C class {target:#x}."
+            ));
+        }
+        call.x[0] = 0;
+    }
+    Ok(Outcome::Return)
 }
 
 fn is_subclass(host: &dyn SwiftHost, mut class: u64, target: u64) -> Result<bool, String> {
@@ -4784,5 +4803,32 @@ mod tests {
         // The value is an Any holding the NSNumber with its class wrapper.
         let number_wrapper = guest.wrapper(number);
         assert_eq!(guest.read_words(item, 4), [value, 0, 0, number_wrapper]);
+    }
+
+    #[test]
+    fn casts_objects_to_objective_c_classes() {
+        const REGION: u64 = 0x4000_0000;
+        let [class, superclass, unrelated, object] =
+            [REGION, REGION + 0x40, REGION + 0x80, REGION + 0x100];
+        let map = |_: &mut SwiftState, host: &mut TestHost| {
+            host.map(REGION, &[0; 0x200]);
+            host.write_u64(class + 8, superclass).unwrap();
+            host.write_u64(object, class).unwrap();
+        };
+        let cast = "_swift_dynamicCastObjCClass";
+        for (target, expected) in [(class, object), (superclass, object), (unrelated, 0)] {
+            let (result, x, ..) = super::super::test_support::run(cast, &[object, target], map);
+            result.unwrap();
+            assert_eq!(x[0], expected);
+        }
+        let (result, x, ..) = super::super::test_support::run(cast, &[0, unrelated], map);
+        result.unwrap();
+        assert_eq!(x[0], 0);
+        let unconditional = "_swift_dynamicCastObjCClassUnconditional";
+        let (result, x, ..) = super::super::test_support::run(unconditional, &[object, superclass], map);
+        result.unwrap();
+        assert_eq!(x[0], object);
+        let (result, ..) = super::super::test_support::run(unconditional, &[object, unrelated], map);
+        assert!(result.unwrap_err().contains("Could not cast"));
     }
 }

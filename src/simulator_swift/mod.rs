@@ -16,6 +16,7 @@ mod casts;
 mod collections;
 mod foundation;
 mod hashed;
+mod metadata;
 mod runtime;
 mod strings;
 
@@ -372,6 +373,7 @@ pub struct SwiftState {
     pub hashed: hashed::State,
     pub casts: casts::State,
     pub foundation: foundation::State,
+    pub metadata: metadata::State,
 }
 
 impl SwiftState {
@@ -386,6 +388,7 @@ impl SwiftState {
         hashed::install(&mut state, &mut data);
         casts::install(&mut state, &mut data);
         foundation::install(&mut state, &mut data);
+        metadata::install(&mut state, &mut data);
         if data.bytes.len() > SWIFT_DATA_LIMIT {
             return Err("Swift data symbols exceed the simulator budget.".into());
         }
@@ -412,7 +415,8 @@ impl SwiftState {
             .or_else(|| collections::call(self, call))
             .or_else(|| hashed::call(self, call))
             .or_else(|| casts::call(self, call))
-            .or_else(|| foundation::call(self, call))?;
+            .or_else(|| foundation::call(self, call))
+            .or_else(|| metadata::call(self, call))?;
         let return_pc = call.x[30];
         Some(outcome.and_then(|outcome| self.finish(call, outcome, return_pc)))
     }
