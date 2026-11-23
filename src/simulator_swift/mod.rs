@@ -142,6 +142,20 @@ impl SwiftData {
         address
     }
 
+    /// Defines `name` at an address inside data already reserved, such as a method
+    /// descriptor inside its protocol descriptor's requirement list.
+    ///
+    /// # Panics
+    ///
+    /// When `name` is already defined.
+    pub fn alias(&mut self, name: &'static str, address: u64) {
+        assert!(
+            self.symbols.insert(name, address).is_none(),
+            "Swift data symbol {name} is defined twice."
+        );
+        self.sizes.insert(name, 8);
+    }
+
     /// Address of a symbol another group already installed.
     pub fn existing(&self, name: &str) -> Option<u64> {
         self.symbols.get(name).copied()
