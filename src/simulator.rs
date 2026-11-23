@@ -1,3 +1,4 @@
+pub use crate::simulator_device::{DeviceOrientation, DeviceProfile};
 use crate::{
     simulator_arm64::{Opcode, OpcodeCache},
     simulator_bitmap::{Bitmap, MAX_BITMAP_BYTES},
@@ -162,93 +163,6 @@ pub enum SimulatorCommand {
     Touch(TouchEvent),
     Text(TextInputEvent),
     Rotate(DeviceOrientation),
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DeviceOrientation {
-    #[default]
-    Portrait,
-    Landscape,
-}
-
-impl DeviceOrientation {
-    pub fn from_frame(frame: &RenderedFrame) -> Self {
-        if frame.width > frame.height {
-            Self::Landscape
-        } else {
-            Self::Portrait
-        }
-    }
-
-    pub fn rotated(self) -> Self {
-        match self {
-            Self::Portrait => Self::Landscape,
-            Self::Landscape => Self::Portrait,
-        }
-    }
-
-    pub fn logical_size(self, device: DeviceProfile) -> [f64; 2] {
-        let [width, height] = device.logical_size();
-        match self {
-            Self::Portrait => [width, height],
-            Self::Landscape => [height, width],
-        }
-    }
-
-    fn screen_rect(self, device: DeviceProfile) -> [u64; 4] {
-        let [width, height] = self.logical_size(device);
-        [0.0, 0.0, width, height].map(f64::to_bits)
-    }
-
-    fn interface_orientation(self) -> u64 {
-        match self {
-            Self::Portrait => 1,
-            Self::Landscape => 3,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DeviceProfile {
-    #[default]
-    StandardPhone,
-    IphoneSe,
-}
-
-impl DeviceProfile {
-    pub const ALL: [Self; 2] = [Self::StandardPhone, Self::IphoneSe];
-
-    pub fn from_env() -> Result<Self, String> {
-        match std::env::var_os("YCODE_DEVICE_PROFILE").as_deref() {
-            None => Ok(Self::default()),
-            Some(value) if value == "iphone" => Ok(Self::StandardPhone),
-            Some(value) if value == "iphone-se" => Ok(Self::IphoneSe),
-            Some(value) => Err(format!(
-                "Unknown YCODE_DEVICE_PROFILE {value:?}. Use iphone or iphone-se."
-            )),
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::StandardPhone => "iPhone (390 × 844)",
-            Self::IphoneSe => "iPhone SE (3rd generation)",
-        }
-    }
-
-    pub fn logical_size(self) -> [f64; 2] {
-        match self {
-            Self::StandardPhone => [390.0, 844.0],
-            Self::IphoneSe => [375.0, 667.0],
-        }
-    }
-
-    fn display_scale(self) -> f64 {
-        match self {
-            Self::StandardPhone => 3.0,
-            Self::IphoneSe => 2.0,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -3646,6 +3560,7 @@ fn execute_with_io(
     let mut waiting_for_orientation_frame = false;
     let display_scale = device_profile.display_scale();
     let mut screen_rect = orientation.screen_rect(device_profile);
+    let mut safe_area_insets = device_profile.safe_area_insets(orientation).map(f64::to_bits);
     let mut threads = vec![GuestThread::new(
         0,
         GUEST_MAIN_THREAD,
@@ -5742,6 +5657,7 @@ fn execute_with_io(
                 .ok_or("The app has no root view layout callback for rotation.")?;
                 orientation = requested;
                 screen_rect = orientation.screen_rect(device_profile);
+                safe_area_insets = device_profile.safe_area_insets(orientation).map(f64::to_bits);
                 if let Some(view) = guest_views.get_mut(&root_controller_view) {
                     view.set_frame(screen_rect);
                 } else if let Some(SyntheticObjectKind::View { frame, bounds, .. }) = foundation
@@ -8727,7 +8643,9 @@ fn execute_with_io(
                                     )?
                                 }
                                 (SyntheticObjectKind::Application, b"applicationState") => 0,
-                                (SyntheticObjectKind::Application, b"statusBarOrientation") => 1,
+                                (SyntheticObjectKind::Application, b"statusBarOrientation") => {
+                                    orientation.interface_orientation()
+                                }
                                 (
                                     SyntheticObjectKind::Application,
                                     b"userInterfaceLayoutDirection",
@@ -8740,9 +8658,17 @@ fn execute_with_io(
                                     &mut object_strings,
                                     &mut data,
                                 )?,
-                                (SyntheticObjectKind::Application, b"isStatusBarHidden") => 0,
+                                (SyntheticObjectKind::Application, b"isStatusBarHidden") => {
+                                    u64::from(device_profile.status_bar_height(orientation) == 0.0)
+                                }
                                 (SyntheticObjectKind::Application, b"statusBarFrame") => {
-                                    return_rect(&mut vectors, [0; 4]);
+                                    let height = device_profile.status_bar_height(orientation);
+                                    let width = if height == 0.0 {
+                                        0.0
+                                    } else {
+                                        f64::from_bits(screen_rect[2])
+                                    };
+                                    return_rect(&mut vectors, [0.0, 0.0, width, height].map(f64::to_bits));
                                     0
                                 }
                                 (SyntheticObjectKind::Application, b"connectedScenes") => {
@@ -8912,7 +8838,7 @@ fn execute_with_io(
                                     0
                                 }
                                 (SyntheticObjectKind::Window, b"safeAreaInsets") => {
-                                    return_rect(&mut vectors, [0; 4]);
+                                    return_rect(&mut vectors, safe_area_insets);
                                     0
                                 }
                                 (SyntheticObjectKind::Window, b"rootViewController") => {
@@ -8941,11 +8867,17 @@ fn execute_with_io(
                                     SyntheticObjectKind::TraitCollection,
                                     b"accessibilityContrast"
                                     | b"displayGamut"
-                                    | b"layoutDirection"
-                                    | b"userInterfaceIdiom"
-                                    | b"horizontalSizeClass"
-                                    | b"verticalSizeClass",
+                                    | b"layoutDirection",
                                 ) => 0,
+                                (SyntheticObjectKind::TraitCollection, b"userInterfaceIdiom") => {
+                                    device_profile.idiom()
+                                }
+                                (SyntheticObjectKind::TraitCollection, b"horizontalSizeClass") => {
+                                    device_profile.size_classes(orientation)[0]
+                                }
+                                (SyntheticObjectKind::TraitCollection, b"verticalSizeClass") => {
+                                    device_profile.size_classes(orientation)[1]
+                                }
                                 (SyntheticObjectKind::TraitCollection, b"displayScale") => {
                                     vectors[0] = [0; 16];
                                     vectors[0][..8].copy_from_slice(&display_scale.to_le_bytes());
@@ -8967,8 +8899,14 @@ fn execute_with_io(
                                     |s| &mut s.trait_collection,
                                     SyntheticObjectKind::TraitCollection,
                                 )?,
-                                (SyntheticObjectKind::View { .. }, b"safeAreaInsets") => {
-                                    return_rect(&mut vectors, [0; 4]);
+                                (SyntheticObjectKind::View { frame, .. }, b"safeAreaInsets") => {
+                                    // Views that fill the screen inherit the window's insets.
+                                    let fills_screen =
+                                        receiver == root_controller_view || frame == screen_rect;
+                                    return_rect(
+                                        &mut vectors,
+                                        if fills_screen { safe_area_insets } else { [0; 4] },
+                                    );
                                     0
                                 }
                                 (SyntheticObjectKind::View { .. }, b"window") => foundation
@@ -9844,13 +9782,20 @@ fn execute_with_io(
                                 (SyntheticObjectKind::Device, b"systemName") => {
                                     intern_nsstring(b"iOS", &mut object_strings, &mut data)?
                                 }
-                                (SyntheticObjectKind::Device, b"model" | b"name") => {
-                                    intern_nsstring(b"iPhone", &mut object_strings, &mut data)?
-                                }
+                                // Since iOS 16, `name` returns the model unless the app
+                                // has the user-assigned device name entitlement.
+                                (
+                                    SyntheticObjectKind::Device,
+                                    b"model" | b"localizedModel" | b"name",
+                                ) => intern_nsstring(
+                                    device_profile.model().as_bytes(),
+                                    &mut object_strings,
+                                    &mut data,
+                                )?,
                                 (
                                     SyntheticObjectKind::Device,
                                     b"userInterfaceIdiom",
-                                ) => 0,
+                                ) => device_profile.idiom(),
                                 (SyntheticObjectKind::Device, b"orientation") => match orientation {
                                     DeviceOrientation::Portrait => 1,
                                     DeviceOrientation::Landscape => 4,
@@ -11242,7 +11187,15 @@ fn execute_with_io(
                                     SyntheticObjectKind::TraitCollection,
                                 )?,
                                 b"safeAreaInsets" => {
-                                    return_rect(&mut vectors, [0; 4]);
+                                    // Views that fill the screen inherit the window's insets.
+                                    let fills_screen = receiver == root_controller_view
+                                        || guest_views
+                                            .get(&receiver)
+                                            .is_some_and(|view| view.frame == screen_rect);
+                                    return_rect(
+                                        &mut vectors,
+                                        if fills_screen { safe_area_insets } else { [0; 4] },
+                                    );
                                     0
                                 }
                                 b"window" => foundation.singleton(
@@ -16703,7 +16656,38 @@ fn execute_with_io(
                         b"hw.pagesize" | b"vm.pagesize" => Some(4096_u64),
                         _ => None,
                     };
-                    if let Some(val) = value_u64 {
+                    // Like the Xcode simulator, report the host CPU here and in
+                    // uname; the device model is in SIMULATOR_MODEL_IDENTIFIER.
+                    let value_string: Option<&[u8]> = match key.as_slice() {
+                        b"hw.machine" => Some(b"arm64\0"),
+                        b"kern.ostype" => Some(b"Darwin\0"),
+                        _ => None,
+                    };
+                    if let Some(value) = value_string {
+                        let avail = if oldlenp != 0 {
+                            guest_bytes_at(oldlenp, readable_regions(&text, &threads, &heap, &data))
+                                .and_then(|b| u64_at(b, 0).ok())
+                                .unwrap_or(0) as usize
+                        } else {
+                            0
+                        };
+                        if oldlenp != 0
+                            && let Some(slot) =
+                                writable_slice(oldlenp, 8, &mut threads, &mut heap, &mut data)
+                        {
+                            slot.copy_from_slice(&(value.len() as u64).to_le_bytes());
+                        }
+                        if oldp == 0 {
+                            0
+                        } else if avail < value.len() {
+                            posix_result!(Err(12)) // ENOMEM
+                        } else {
+                            writable_slice(oldp, value.len(), &mut threads, &mut heap, &mut data)
+                                .ok_or("sysctlbyname writes outside writable memory.")?
+                                .copy_from_slice(value);
+                            0
+                        }
+                    } else if let Some(val) = value_u64 {
                         let avail = if oldlenp != 0 {
                             guest_bytes_at(oldlenp, readable_regions(&text, &threads, &heap, &data))
                                 .and_then(|b| u64_at(b, 0).ok())
@@ -17023,7 +17007,13 @@ fn execute_with_io(
                     match guest_string(registers[0])? {
                         b"HOME" => GUEST_HOME,
                         b"TMPDIR" => GUEST_TMPDIR,
-                        _ => 0,
+                        name => match device_profile.environment(name) {
+                            Some(value) => {
+                                intern_nsstring(value.as_bytes(), &mut object_strings, &mut data)?
+                                    + simulator_strings::UTF8_BIAS
+                            }
+                            None => 0,
+                        },
                     }
                 }
                 name if simulator_darwin::call_math_import(name, &mut vectors) => 0,
