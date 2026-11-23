@@ -1,5 +1,6 @@
 //! Dictionary: native hash table storage, metadata, literals, iteration, mutation, and
-//! filtering, plus the helpers Foundation bridging builds on. Set has metadata only.
+//! filtering, plus the helpers Foundation bridging builds on. Set supports native
+//! construction from an Array and membership tests.
 //!
 //! Layouts follow the arm64 Swift 5 ABI (`stdlib/public/core/DictionaryStorage.swift`,
 //! `HashTable.swift`, and `NativeDictionary.swift`):
@@ -22,6 +23,8 @@
 //!   arguments: the host finds the `Key: Hashable` conformance itself. `Set<Element>`
 //!   is one storage pointer too, with Element at +16.
 //!
+//! Native Set storage shares the header and key fields, with the bitmap at +56.
+//!
 //! Keys must be `String` or `Int`. Mutation always builds a new table: a unique table's
 //! entries move bitwise, a shared one's are copied with value witnesses. Released
 //! storage frees its memory without destroying its elements, which leak.
@@ -39,6 +42,9 @@ const ITERATOR_DESCRIPTOR: &str = "_$sSD8IteratorVMn";
 const EMPTY_SINGLETON: &str = "__swiftEmptyDictionarySingleton";
 pub const SET_ACCESSOR: &str = "_$sShMa";
 const SET_DESCRIPTOR: &str = "_$sShMn";
+const SET_EMPTY_SINGLETON: &str = "__swiftEmptySetSingleton";
+const SET_FROM_SEQUENCE: &str = "_$sShyShyxGqd__nc7ElementQyd__RszSTRd__lufC";
+const SET_CONTAINS: &str = "_$sSh8containsySbxF";
 const LITERAL: &str = "_$sSD17dictionaryLiteralSDyxq_Gx_q_td_tcfC";
 const MAKE_ITERATOR: &str = "_$sSD12makeIteratorSD0B0Vyxq__GyF";
 const ITERATOR_NEXT: &str = "_$sSD8IteratorV4nextx3key_q_5valuetSgyF";
@@ -67,6 +73,7 @@ const SEED: u64 = 40;
 const RAW_KEYS: u64 = 48;
 const RAW_VALUES: u64 = 56;
 const BITMAP: u64 = 64;
+const SET_BITMAP: u64 = RAW_VALUES;
 const ITERATOR_SIZE: u64 = 40;
 /// Largest table the host builds: 2^20 buckets.
 const MAX_SCALE: u32 = 20;
@@ -117,6 +124,7 @@ struct Layout {
     iterator_vwt: u64,
     iterator_descriptor: u64,
     set_descriptor: u64,
+    empty_set: u64,
     retain: u64,
     release: u64,
 }
@@ -177,6 +185,12 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     data.set_u64(empty + RAW_VALUES, 1);
     data.set_u64(empty + BITMAP, !1);
 
+    let empty_set = data.symbol(SET_EMPTY_SINGLETON, SET_BITMAP as usize + 8);
+    data.set_u64(empty_set, storage_metadata);
+    data.set_u64(empty_set + 8, IMMORTAL_REFCOUNT);
+    data.set_u64(empty_set + RAW_KEYS, 1);
+    data.set_u64(empty_set + SET_BITMAP, !1);
+
     let dictionary_descriptor = generic_descriptor(
         data,
         DICTIONARY_DESCRIPTOR,
@@ -213,6 +227,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         iterator_vwt,
         iterator_descriptor,
         set_descriptor,
+        empty_set,
         retain: data.stub(SWIFT_RETAIN),
         release: data.stub(SWIFT_RELEASE),
     };
@@ -260,12 +275,17 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             Outcome::Return
         }),
         LITERAL
-            if [super::strings::STRING_METADATA, super::strings::INT_METADATA]
-                .iter()
-                .any(|name| state.data_symbol(name) == Some(call.x[1])) =>
+            if [
+                super::strings::STRING_METADATA,
+                super::strings::INT_METADATA,
+            ]
+            .iter()
+            .any(|name| state.data_symbol(name) == Some(call.x[1])) =>
         {
             literal(state, call)
         }
+        SET_FROM_SEQUENCE => set_from_array(state, call),
+        SET_CONTAINS => set_contains(state, call),
         MAKE_ITERATOR => make_iterator(state, call),
         ITERATOR_NEXT => next(state, call),
         SUBSCRIPT_SET => update(state, call),
@@ -480,6 +500,10 @@ struct Table {
 
 impl Table {
     fn read(host: &dyn SwiftHost, storage: u64) -> Result<Self, String> {
+        Self::read_with_bitmap(host, storage, BITMAP)
+    }
+
+    fn read_with_bitmap(host: &dyn SwiftHost, storage: u64, bitmap: u64) -> Result<Self, String> {
         if storage < LEAST_VALID_POINTER || storage & (3 << 62) != 0 {
             return Err(format!(
                 "Unsupported non-native Swift dictionary storage {storage:#x}."
@@ -496,9 +520,13 @@ impl Table {
             storage,
             buckets: 1 << scale,
             seed: host.read_u64(storage + SEED)? as i64,
-            bitmap: storage + BITMAP,
+            bitmap: storage + bitmap,
             keys: host.read_u64(storage + RAW_KEYS)?,
-            values: host.read_u64(storage + RAW_VALUES)?,
+            values: if bitmap == BITMAP {
+                host.read_u64(storage + RAW_VALUES)?
+            } else {
+                0
+            },
         })
     }
 
@@ -575,6 +603,9 @@ impl Table {
 /// `_HashTable.scale(forCapacity:)` with a maximum load factor of 3/4.
 fn scale_for(capacity: u64) -> Result<u32, String> {
     let capacity = capacity.max(1);
+    if capacity > 1 << MAX_SCALE {
+        return Err("Swift hash table exceeds the size budget.".into());
+    }
     let minimum = (capacity * 4).div_ceil(3).max(capacity + 1).max(2);
     let scale = 64 - (minimum - 1).leading_zeros();
     if scale > MAX_SCALE {
@@ -591,23 +622,41 @@ fn alloc_table(
     value: &Element,
     capacity: u64,
 ) -> Result<Table, String> {
+    alloc_hash_storage(state, host, key, Some(value), capacity)
+}
+
+fn alloc_hash_storage(
+    state: &SwiftState,
+    host: &mut dyn SwiftHost,
+    key: &Element,
+    value: Option<&Element>,
+    capacity: u64,
+) -> Result<Table, String> {
+    let bitmap = if value.is_some() { BITMAP } else { SET_BITMAP };
     let scale = scale_for(capacity)?;
     let buckets = 1_u64 << scale;
     let words = buckets.div_ceil(64);
     let key_mask = key.align_mask();
-    let value_mask = value.align_mask();
-    let keys_offset = (BITMAP + 8 * words + key_mask) & !key_mask;
-    let values_offset = (keys_offset + key.stride * buckets + value_mask) & !value_mask;
-    let size = values_offset + value.stride * buckets;
+    let keys_offset = (bitmap + 8 * words + key_mask) & !key_mask;
+    let keys_end = keys_offset + key.stride * buckets;
+    let size = value.map_or(keys_end, |value| {
+        keys_end.next_multiple_of(value.align_mask() + 1) + value.stride * buckets
+    });
     let storage = abi::alloc_object(host, state.hashed.layout.storage_metadata, size)?;
-    host.write(storage + COUNT, &[0; (BITMAP - COUNT) as usize])?;
-    host.write(storage + BITMAP, &vec![0; 8 * words as usize])?;
+    host.write(
+        storage + COUNT,
+        &[0; (BITMAP - COUNT) as usize][..(bitmap - COUNT) as usize],
+    )?;
+    host.write(storage + bitmap, &vec![0; 8 * words as usize])?;
     host.write_u64(storage + CAPACITY, buckets * 3 / 4)?;
     host.write(storage + SCALE, &[scale as u8])?;
     host.write_u64(storage + SEED, u64::from(scale))?;
     host.write_u64(storage + RAW_KEYS, storage + keys_offset)?;
-    host.write_u64(storage + RAW_VALUES, storage + values_offset)?;
-    Table::read(host, storage)
+    if let Some(value) = value {
+        let values_offset = keys_end.next_multiple_of(value.align_mask() + 1);
+        host.write_u64(storage + RAW_VALUES, storage + values_offset)?;
+    }
+    Table::read_with_bitmap(host, storage, bitmap)
 }
 
 /// Whether compiled code may mutate `storage` in place: one strong reference and no
@@ -712,6 +761,61 @@ fn rebuild(
 }
 
 // MARK: - Functions
+
+/// `Set.init<Source: Sequence>`: x0 points to the consumed source Array,
+/// x1 is Element and x2 is Source metadata. Only native Arrays are supported.
+fn set_from_array(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [source, metadata, array] = [call.x[0], call.x[1], call.x[2]];
+    let host = &mut *call.host;
+    if Some(host.read_u64(array + 8)?) != state.data_symbol(super::collections::ARRAY_DESCRIPTOR)
+        || host.read_u64(array + 16)? != metadata
+    {
+        return Err("Swift Set initialization requires an Array of the same element type.".into());
+    }
+    let buffer = host.read_u64(source)?;
+    let count = host.read_u64(buffer + abi::ARRAY_COUNT_OFFSET)?;
+    let mut steps = Vec::new();
+    let storage = if count == 0 {
+        state.hashed.layout.empty_set
+    } else {
+        let element = Element::read(host, metadata)?;
+        let kind = key_kind(state, &element)?;
+        let table = alloc_hash_storage(state, host, &element, None, count)?;
+        let start =
+            (buffer + abi::ARRAY_ELEMENTS_OFFSET).next_multiple_of(element.align_mask() + 1);
+        for index in 0..count {
+            let address = start + index * element.stride;
+            let wanted = read_key(host, kind, address)?;
+            if table.find(host, kind, &element, &wanted)?.is_none() {
+                let bucket = table.claim(host, &wanted)?;
+                let dest = table.key(&element, bucket);
+                if element.is_pod() {
+                    let bytes = read_bytes(host, address, element.size)?;
+                    host.write(dest, &bytes)?;
+                } else {
+                    steps.push(Step::call(
+                        element.witness(host, VW_INIT_COPY)?,
+                        vec![dest, address, metadata],
+                    ));
+                }
+            }
+        }
+        table.storage
+    };
+    steps.push(Step::call(state.hashed.layout.release, vec![buffer]));
+    casts::run(&mut state.casts, call, steps, Finish::Value(storage))
+}
+
+/// `Set.contains`: x0 points to Element, x1 is native storage, x2 is Element metadata.
+fn set_contains(state: &SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [value, storage, metadata] = [call.x[0], call.x[1], call.x[2]];
+    let element = Element::read(call.host, metadata)?;
+    let kind = key_kind(state, &element)?;
+    let table = Table::read_with_bitmap(call.host, storage, SET_BITMAP)?;
+    let wanted = read_key(call.host, kind, value)?;
+    call.x[0] = u64::from(table.find(call.host, kind, &element, &wanted)?.is_some());
+    Ok(Outcome::Return)
+}
 
 /// `Dictionary(dictionaryLiteral:)`: x0 the `[(Key, Value)]` array (consumed), x1 Key,
 /// x2 Value, x3 Key: Hashable. The pairs move into the table.
@@ -1483,5 +1587,41 @@ mod tests {
         assert_eq!(scale_for(6).unwrap(), 3);
         assert_eq!(scale_for(7).unwrap(), 4);
         assert!(scale_for(1 << 30).is_err());
+    }
+
+    #[test]
+    fn set_from_array_deduplicates_and_finds_members() {
+        let mut f = fixture();
+        let int = f.int;
+        let array_metadata =
+            super::super::collections::array_metadata(&mut f.state, &mut f.host, int).unwrap();
+        let elements: Vec<u8> = [17_u64, 29, 17]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        let buffer = abi::alloc_array(
+            &mut f.host,
+            f.state.hashed.layout.storage_metadata,
+            8,
+            3,
+            &elements,
+        )
+        .unwrap();
+        let source = f.words(&[buffer]);
+        let storage = f
+            .run(
+                SET_FROM_SEQUENCE,
+                &[source, int, array_metadata],
+                &mut no_guest,
+            )
+            .unwrap()[0];
+        assert_eq!(f.count(storage), 2);
+        for (value, expected) in [(17, 1), (29, 1), (31, 0)] {
+            let key = f.words(&[value]);
+            let result = f
+                .run(SET_CONTAINS, &[key, storage, int], &mut no_guest)
+                .unwrap();
+            assert_eq!(result[0], expected);
+        }
     }
 }

@@ -65,7 +65,7 @@ const VWT_GET_TAG: &str = "_ycode$sSaWV.getEnumTagSinglePayload";
 const VWT_STORE_TAG: &str = "_ycode$sSaWV.storeEnumTagSinglePayload";
 
 const EMPTY_ARRAY_STORAGE: &str = "__swiftEmptyArrayStorage";
-const ARRAY_DESCRIPTOR: &str = "_$sSaMn";
+pub(super) const ARRAY_DESCRIPTOR: &str = "_$sSaMn";
 const COLLECTION_CONFORMANCE: &str = "_$sSayxGSlsMc";
 const SEQUENCE_CONFORMANCE: &str = "_$sSayxGSTsMc";
 const SEQUENCE_PROTOCOL: &str = "_$sSTMp";

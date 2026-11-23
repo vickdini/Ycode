@@ -19,6 +19,17 @@ Future<String> probe() async {
   await prefs.setStringList('tags', ['a', 'b', 'c']);
   await prefs.setString('doomed', 'gone soon');
   await prefs.remove('doomed');
+  final filtered = await prefs.getAll(allowList: {'name', 'enabled', 'absent'});
+  if (filtered.length != 2 ||
+      filtered['name'] != 'Ycode' ||
+      filtered['enabled'] != true) {
+    throw StateError('Mismatched allow-list results: $filtered');
+  }
+  await prefs.setString('clear-me', 'temporary');
+  await prefs.clear(allowList: {'clear-me', 'absent'});
+  if (await prefs.getString('clear-me') != null) {
+    throw StateError('Allow-list clear did not remove its selected key');
+  }
   final all = await prefs.getAll();
   if (all['name'] != 'Ycode' ||
       all['ratio'] != 2.5 ||
