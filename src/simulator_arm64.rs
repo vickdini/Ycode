@@ -104,7 +104,7 @@ impl OpcodeCache {
         Self(vec![CacheEntry::default(); CACHE_SIZE])
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn decode(&mut self, pc: u64, word: u32) -> Opcode {
         let slot = &mut self.0[(pc as usize >> 2) & (CACHE_SIZE - 1)];
         // The guest can replace JIT code at the same address.

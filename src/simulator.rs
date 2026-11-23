@@ -1286,19 +1286,26 @@ struct Library {
     exports: Vec<u8>,
 }
 
-#[derive(Default)]
-struct PageBloom([u64; 16]);
+struct PageBloom([u64; PAGE_BLOOM_BITS / 64]);
+
+const PAGE_BLOOM_BITS: usize = 16 * 1024;
+
+impl Default for PageBloom {
+    fn default() -> Self {
+        Self([0; PAGE_BLOOM_BITS / 64])
+    }
+}
 
 impl PageBloom {
     #[inline(always)]
     fn mark(&mut self, address: u64) {
-        let bit = ((address >> 12) & 1023) as usize;
+        let bit = (address >> 12) as usize & (PAGE_BLOOM_BITS - 1);
         self.0[bit >> 6] |= 1_u64 << (bit & 63);
     }
 
     #[inline(always)]
     fn may_contain(&self, address: u64) -> bool {
-        let bit = ((address >> 12) & 1023) as usize;
+        let bit = (address >> 12) as usize & (PAGE_BLOOM_BITS - 1);
         (self.0[bit >> 6] >> (bit & 63)) & 1 != 0
     }
 
@@ -16288,7 +16295,7 @@ fn execute_with_io(
                     .ok_or_else(|| {
                         format!("Guest write outside writable memory at {address:#x}.")
                     })?;
-                    bytes.copy_from_slice(&registers[destination].to_le_bytes()[..width]);
+                    store_word(bytes, registers[destination]);
                 }
                 if writeback {
                     if source == 31 {
@@ -16880,7 +16887,7 @@ fn execute_with_io(
                         registers[second] = second_value;
                     }
                 } else {
-                    fast_writable_slice(
+                    let first = fast_writable_slice(
                         address,
                         width,
                         current_tid,
@@ -16891,10 +16898,10 @@ fn execute_with_io(
                     )
                     .ok_or_else(|| {
                         format!("Guest pair write outside writable memory at {address:#x}.")
-                    })?
-                    .copy_from_slice(&registers[destination].to_le_bytes()[..width]);
+                    })?;
+                    store_word(first, registers[destination]);
                     let second_addr = address.wrapping_add(width as u64);
-                    fast_writable_slice(
+                    let second_slot = fast_writable_slice(
                         second_addr,
                         width,
                         current_tid,
@@ -16905,8 +16912,8 @@ fn execute_with_io(
                     )
                     .ok_or_else(|| {
                         format!("Guest pair write outside writable memory at {second_addr:#x}.")
-                    })?
-                    .copy_from_slice(&registers[second].to_le_bytes()[..width]);
+                    })?;
+                    store_word(second_slot, registers[second]);
                 }
                 if mode & 1 != 0 {
                     if source == 31 {
@@ -19628,6 +19635,16 @@ fn extend_register(value: u64, option: u32) -> u64 {
         5 => (value as i16 as i64) as u64,
         6 => (value as i32 as i64) as u64,
         _ => value,
+    }
+}
+
+/// Stores the low `bytes.len()` bytes of `value`, little-endian.
+#[inline(always)]
+fn store_word(bytes: &mut [u8], value: u64) {
+    match bytes.len() {
+        8 => bytes.copy_from_slice(&value.to_le_bytes()),
+        4 => bytes.copy_from_slice(&(value as u32).to_le_bytes()),
+        width => bytes.copy_from_slice(&value.to_le_bytes()[..width]),
     }
 }
 
