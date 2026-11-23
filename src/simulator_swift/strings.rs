@@ -33,12 +33,15 @@ const APPEND_DESCRIBABLE: &str =
 const APPEND_STREAMABLE: &str = "_$ss26DefaultStringInterpolationV06appendC0yyxs06CustomB11ConvertibleRzs20TextOutputStreamableRzlF";
 const TYPE_NAME: &str = "_$ss9_typeName_9qualifiedSSypXp_SbtF";
 const HAS_PREFIX: &str = "_$sSS9hasPrefixySbSSF";
+/// `static String.== (String, String) -> Bool`.
+const EQUALS: &str = "_$sSS2eeoiySbSS_SStFZ";
 
 // Host functions reachable only through pointers in the data below.
 const STRING_ACCESSOR: &str = "_$sSSMa";
 const INT_ACCESSOR: &str = "_$sSiMa";
 const STRING_DESCRIPTION: &str = "_$sSSs23CustomStringConvertiblesSsADP11descriptionSSvgTW";
 const STRING_WRITE: &str = "_$sSSs20TextOutputStreamablesSsADP5write2toyqd__z_ts0aB6StreamRd__lFTW";
+const INT_DESCRIPTION: &str = "_$sSis23CustomStringConvertiblesSsADP11descriptionSSvgTW";
 const INT_HASH_VALUE: &str = "_$sSiSHsSH9hashValueSivgTW";
 const INT_HASH_INTO: &str = "_$sSiSHsSH4hash4intoys6HasherVz_tFTW";
 const INT_RAW_HASH: &str = "_$sSiSHsSH13_rawHashValue4seedS2i_tFTW";
@@ -222,6 +225,15 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         Some(streamable),
         string_descriptor,
         &[string_write],
+    );
+    let int_description = data.stub(INT_DESCRIPTION);
+    witness_table(
+        data,
+        "_$sSis23CustomStringConvertiblesWP",
+        "_$sSis23CustomStringConvertiblesMc",
+        Some(describable),
+        int_descriptor,
+        &[int_description],
     );
     // Equatable and Hashable descriptors belong to another group; the conformance
     // descriptors leave their protocol null rather than reserve those symbols early.
@@ -427,6 +439,12 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             Outcome::Return
         }),
         STRING_WRITE => string_write(strings, call),
+        // `self` by address in x20, as for every witness.
+        INT_DESCRIPTION => (|| {
+            let value = call.host.read_u64(call.x[20])? as i64;
+            [call.x[0], call.x[1]] = abi::make_string(call.host, value.to_string().as_bytes())?;
+            Ok(Outcome::Return)
+        })(),
         INT_HASH_VALUE | INT_RAW_HASH => call.host.read_u64(call.x[20]).map(|value| {
             let seed = if call.name == INT_RAW_HASH {
                 call.x[0] as i64
@@ -449,6 +467,14 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             Outcome::Return
         }),
         STRING_HASH_INTO => string_hash_into(call),
+        // Both strings in registers: x0/x1 and x2/x3. Like the Equatable witness, this
+        // compares UTF-8 contents without Unicode normalization.
+        EQUALS => (|| {
+            let lhs = abi::read_string(call.host, [call.x[0], call.x[1]])?;
+            let rhs = abi::read_string(call.host, [call.x[2], call.x[3]])?;
+            call.x[0] = u64::from(lhs == rhs);
+            Ok(Outcome::Return)
+        })(),
         STRING_EQUALS => (|| {
             let equal = load_string(call.host, call.x[0])? == load_string(call.host, call.x[1])?;
             call.x[0] = u64::from(equal);
@@ -1870,6 +1896,61 @@ mod tests {
             });
             result.unwrap();
             assert_eq!(x[0], expected);
+        }
+    }
+
+    #[test]
+    fn static_equals_compares_two_register_strings() {
+        for (lhs, rhs, expected) in [
+            (&b"tick"[..], &b"tick"[..], 1),
+            (b"tick", b"tock", 0),
+            (b"", b"", 1),
+            (
+                b"a long string that is not small",
+                b"a long string that is not small",
+                1,
+            ),
+            (
+                b"a long string that is not small",
+                b"a long string that is not smalL",
+                0,
+            ),
+        ] {
+            let mut scratch = TestHost::new(Vec::new());
+            let lhs_words = string_in(&mut scratch, lhs);
+            let rhs_words = string_in(&mut scratch, rhs);
+            let args = [lhs_words[0], lhs_words[1], rhs_words[0], rhs_words[1]];
+            let (result, x, ..) = run(EQUALS, &args, |_, host| {
+                assert_eq!(string_in(host, lhs), lhs_words);
+                assert_eq!(string_in(host, rhs), rhs_words);
+            });
+            result.unwrap();
+            assert_eq!(x[0], expected);
+        }
+    }
+
+    #[test]
+    fn int_description_formats_decimal() {
+        let (state, data) = SwiftState::install().unwrap();
+        let host = TestHost::new(data);
+        // The conformance's witness table holds the description getter.
+        let table = symbol(&state, "_$sSis23CustomStringConvertiblesWP");
+        let getter = host.read_u64(table + 8).unwrap();
+        assert_eq!(state.stubs.get(&getter), Some(&INT_DESCRIPTION));
+        for (value, text) in [
+            (42_i64, &b"42"[..]),
+            (-7, b"-7"),
+            (i64::MIN, b"-9223372036854775808"),
+        ] {
+            let (result, x, _, host) = run(
+                INT_DESCRIPTION,
+                &[0; 20].iter().copied().chain([SELF]).collect::<Vec<_>>(),
+                |_, host| {
+                    host.map(SELF, &value.to_le_bytes());
+                },
+            );
+            result.unwrap();
+            assert_eq!(abi::read_string(&host, [x[0], x[1]]).unwrap(), text);
         }
     }
 }
