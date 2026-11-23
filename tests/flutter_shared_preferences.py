@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 
-from flutter_counter import DEVICE_PROFILES, read_frame
+from flutter_counter import DEVICE_PROFILES, read_frame, top_inset
 from flutter_path_provider import ink_bands
 
 
@@ -30,6 +30,7 @@ def result_lines(path, profile):
     """Check the AppBar title and return the ink bands of the body's text lines."""
     width, height, scale, _ = DEVICE_PROFILES[profile]
     pixels = read_frame(path, width, height)
+    top = top_inset(profile)
 
     def dark_pixel(x, y):
         offset = 3 * (y * width + x)
@@ -41,7 +42,7 @@ def result_lines(path, profile):
     for left, right in ((center - 85 * scale, center), (center, center + 85 * scale)):
         ink = sum(
             dark_pixel(x, y)
-            for y in range(8 * scale, 48 * scale)
+            for y in range(8 * scale + top, 48 * scale + top)
             for x in range(left, right)
         )
         if ink < 100 * scale * scale / 9:
@@ -52,7 +53,7 @@ def result_lines(path, profile):
         pixels,
         width,
         scale,
-        range(66 * scale, height - 10 * scale),
+        range(66 * scale + top, height - 10 * scale),
         range(10 * scale, width - 10 * scale),
     )
     summary = ", ".join(

@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from flutter_counter import DEVICE_PROFILES, read_frame
+from flutter_counter import DEVICE_PROFILES, read_frame, top_inset
 
 
 # The plugin call and file round trip finish before Ycode's first frame, so the
@@ -40,6 +40,7 @@ def ink_bands(pixels, width, scale, rows, columns):
 def verify_path_provider(path, profile="iphone"):
     width, height, scale, _ = DEVICE_PROFILES[profile]
     pixels = read_frame(path, width, height)
+    top = top_inset(profile)
 
     def dark_pixel(x, y):
         offset = 3 * (y * width + x)
@@ -51,7 +52,7 @@ def verify_path_provider(path, profile="iphone"):
     for left, right in ((center - 85 * scale, center), (center, center + 85 * scale)):
         ink = sum(
             dark_pixel(x, y)
-            for y in range(8 * scale, 48 * scale)
+            for y in range(8 * scale + top, 48 * scale + top)
             for x in range(left, right)
         )
         if ink < 100 * scale * scale / 9:
@@ -62,7 +63,7 @@ def verify_path_provider(path, profile="iphone"):
         pixels,
         width,
         scale,
-        range(66 * scale, height - 10 * scale),
+        range(66 * scale + top, height - 10 * scale),
         range(10 * scale, width - 10 * scale),
     )
     summary = ", ".join(

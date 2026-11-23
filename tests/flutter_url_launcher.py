@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from flutter_counter import DEVICE_PROFILES, read_frame
+from flutter_counter import DEVICE_PROFILES, read_frame, top_inset
 from flutter_path_provider import ink_bands
 
 
@@ -19,6 +19,7 @@ OPENED_URL = "https://example.com/ycode"
 def verify_url_launcher(path, profile="iphone"):
     width, height, scale, _ = DEVICE_PROFILES[profile]
     pixels = read_frame(path, width, height)
+    top = top_inset(profile)
 
     def dark_pixel(x, y):
         offset = 3 * (y * width + x)
@@ -29,7 +30,7 @@ def verify_url_launcher(path, profile="iphone"):
     for left, right in ((center - 80 * scale, center), (center, center + 80 * scale)):
         ink = sum(
             dark_pixel(x, y)
-            for y in range(8 * scale, 48 * scale)
+            for y in range(8 * scale + top, 48 * scale + top)
             for x in range(left, right)
         )
         if ink < 100 * scale * scale / 9:
@@ -39,7 +40,7 @@ def verify_url_launcher(path, profile="iphone"):
         pixels,
         width,
         scale,
-        range(66 * scale, height - 10 * scale),
+        range(66 * scale + top, height - 10 * scale),
         range(10 * scale, width - 10 * scale),
     )
     summary = ", ".join(

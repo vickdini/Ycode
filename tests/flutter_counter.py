@@ -8,10 +8,23 @@ import subprocess
 
 
 WIDTH, HEIGHT = 1170, 2532
+# Frame size in pixels, scale, and the counter's floating action button in
+# points. The button sits 16 points from the safe area's bottom-right corner.
 DEVICE_PROFILES = {
     "iphone": (WIDTH, HEIGHT, 3, "346,800"),
     "iphone-se": (750, 1334, 2, "331,623"),
+    "iphone-16-pro": (1206, 2622, 3, "358,796"),
+    "iphone-16-pro-max": (1320, 2868, 3, "396,878"),
+    "ipad-pro-11": (1668, 2420, 2, "790,1146"),
+    "ipad-9th-gen": (1620, 2160, 2, "766,1036"),
 }
+# Portrait top safe-area insets in points; the AppBar starts below them.
+TOP_INSETS = {"iphone-16-pro": 62, "iphone-16-pro-max": 62, "ipad-pro-11": 24, "ipad-9th-gen": 20}
+
+
+def top_inset(profile):
+    """Return the profile's portrait top safe-area inset in pixels."""
+    return TOP_INSETS.get(profile, 0) * DEVICE_PROFILES[profile][2]
 COUNTER_MASKS = (
     """
 ......#####......
@@ -75,8 +88,10 @@ def verify_counter(path, digit, profile):
     width, height, scale, _ = DEVICE_PROFILES[profile]
     pixels = read_frame(path, width, height)
     ratio = scale / 3
+    top = top_inset(profile)
     center_x = (width - WIDTH * ratio) / 2
-    center_y = (height - HEIGHT * ratio) / 2
+    # The body sits below the AppBar, which moves down by the top inset.
+    center_y = (height - HEIGHT * ratio + top) / 2
 
     def dark_pixel(x, y):
         offset = 3 * (y * width + x)
@@ -88,7 +103,7 @@ def verify_counter(path, digit, profile):
         left, right = (round(pos * ratio + center_x) for pos in (left, right))
         ink = sum(
             dark_pixel(x, y)
-            for y in range(round(24 * ratio), round(145 * ratio))
+            for y in range(round(24 * ratio) + top, round(145 * ratio) + top)
             for x in range(left, right)
         )
         if ink < 100:
