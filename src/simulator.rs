@@ -15198,6 +15198,189 @@ fn execute_with_io(
         let destination = (instruction & 31) as usize;
         let source = ((instruction >> 5) & 31) as usize;
         match instruction {
+            // Check common scalar memory, arithmetic, and branch instructions first.
+            // 32/64-bit scaled unsigned LDR/STR and signed unscaled or indexed loads and stores.
+            instruction
+                if instruction & 0xbf80_0000 == 0xb900_0000
+                    || instruction & 0xbfa0_0c00 == 0xb800_0000
+                    || instruction & 0xbfa0_0400 == 0xb800_0400
+                    || instruction & 0xbfa0_0c00 == 0xb820_0800
+                    || instruction & 0xbfff_fc00 == 0xb8bf_c000
+                    || matches!(instruction & 0xbfff_fc00, 0x889f_fc00 | 0x88df_fc00) =>
+            {
+                if source == 31 && !sp.is_multiple_of(16) {
+                    return Err(format!("Unaligned guest stack pointer {sp:#x}."));
+                }
+                let base = if source == 31 { sp } else { registers[source] };
+                let width = if instruction & (1 << 30) != 0 { 8 } else { 4 };
+                let acquire = instruction & 0xbfff_fc00 == 0xb8bf_c000;
+                let ordered = matches!(instruction & 0xbfff_fc00, 0x889f_fc00 | 0x88df_fc00);
+                let register_offset =
+                    !acquire && !ordered && instruction & 0xbfa0_0c00 == 0xb820_0800;
+                let displacement = if acquire || ordered {
+                    0
+                } else if register_offset {
+                    let rm = ((instruction >> 16) & 31) as usize;
+                    let option = (instruction >> 13) & 7;
+                    let index = extend_register(if rm == 31 { 0 } else { registers[rm] }, option);
+                    if instruction & (1 << 12) == 0 {
+                        index as i64
+                    } else {
+                        index.wrapping_mul(width as u64) as i64
+                    }
+                } else if instruction & (1 << 24) != 0 {
+                    i64::from((instruction >> 10) & 0xfff) * width as i64
+                } else {
+                    let immediate = ((instruction >> 12) & 0x1ff) as i16;
+                    i64::from(immediate << 7 >> 7)
+                };
+                let scaled = instruction & (1 << 24) != 0;
+                let mode = if scaled || register_offset || acquire || ordered {
+                    0
+                } else {
+                    (instruction >> 10) & 3
+                };
+                let writeback = mode & 1 != 0;
+                if writeback && source != 31 && source == destination {
+                    return Err(format!(
+                        "Unpredictable ARM64 register overlap at {current_pc:#x}."
+                    ));
+                }
+                let updated = base.wrapping_add_signed(displacement);
+                let address = if mode == 1 { base } else { updated };
+                let load = acquire || instruction & (1 << 22) != 0;
+                if load {
+                    let value = if pointer_import_bloom.may_contain(address)
+                        && let Some(name) = pointer_imports.get(&address)
+                    {
+                        if width != 8 {
+                            return Err(format!(
+                                "Partial read of iOS pointer import at {address:#x}."
+                            ));
+                        }
+                        match name.as_str() {
+                            name if is_callable_pointer(name) => address,
+                            "___stack_chk_guard" => STACK_GUARD_ADDRESS,
+                            "__DefaultRuneLocale" => GUEST_DEFAULT_RUNE_LOCALE,
+                            name if SyntheticClass::from_symbol(name).is_some() => {
+                                SyntheticClass::from_symbol(name)
+                                    .unwrap()
+                                    .address(GUEST_SYNTHETIC_CLASS_BASE)
+                            }
+                            name if synthetic_globals.contains_key(name) => synthetic_globals[name],
+                            _ => {
+                                return Err(format!(
+                                    "Unresolved iOS pointer import {name} at {address:#x}."
+                                ));
+                            }
+                        }
+                    } else if address == STACK_GUARD_ADDRESS {
+                        STACK_GUARD_VALUE
+                    } else {
+                        let bytes = fast_read_bytes(
+                            address,
+                            width,
+                            current_tid,
+                            &mut last_data_read,
+                            &text,
+                            &threads,
+                            &heap,
+                            &data,
+                        )
+                        .ok_or_else(|| {
+                            format!("Guest read outside mapped memory at {address:#x}.")
+                        })?;
+                        load_word(bytes, 0, width)?
+                    };
+                    if destination != 31 {
+                        registers[destination] = value;
+                    }
+                } else {
+                    if pointer_import_bloom.may_overlap(
+                        address.saturating_sub(7),
+                        address.saturating_add(width as u64 - 1),
+                    ) && pointer_imports
+                        .range(address.saturating_sub(7)..=address.saturating_add(width as u64 - 1))
+                        .next()
+                        .is_some()
+                    {
+                        return Err(format!(
+                            "Guest write to an iOS pointer import at {address:#x}."
+                        ));
+                    }
+                    let bytes = fast_writable_slice(
+                        address,
+                        width,
+                        current_tid,
+                        &mut last_data_write,
+                        &mut threads,
+                        &mut heap,
+                        &mut data,
+                    )
+                    .ok_or_else(|| {
+                        format!("Guest write outside writable memory at {address:#x}.")
+                    })?;
+                    bytes.copy_from_slice(&registers[destination].to_le_bytes()[..width]);
+                }
+                if writeback {
+                    if source == 31 {
+                        sp = updated;
+                    } else {
+                        registers[source] = updated;
+                    }
+                }
+            }
+            // ADD/SUB immediate. Rn=31 means SP, while flag-setting Rd=31 discards the result.
+            instruction if instruction & 0x1f80_0000 == 0x1100_0000 => {
+                let shift = ((instruction >> 22) & 1) * 12;
+                let immediate = u64::from((instruction >> 10) & 0xfff) << shift;
+                let base = if source == 31 { sp } else { registers[source] };
+                let set_flags = instruction & (1 << 29) != 0;
+                let state = if set_flags {
+                    &mut flags
+                } else {
+                    &mut Flags::default()
+                };
+                let value = state.arithmetic(
+                    base,
+                    immediate,
+                    instruction & (1 << 30) != 0,
+                    instruction >> 31 == 1,
+                );
+                if destination != 31 {
+                    registers[destination] = value;
+                } else if !set_flags {
+                    sp = value;
+                }
+            }
+            // B.cond branches according to the NZCV flags.
+            instruction if instruction & 0xff00_0010 == 0x5400_0000 => {
+                if flags.matches(instruction & 15) {
+                    let displacement = ((((instruction >> 5) & 0x7ffff) as i32) << 13 >> 13) * 4;
+                    pc = current_pc.wrapping_add_signed(i64::from(displacement));
+                }
+            }
+            // CBZ and CBNZ test either the full register or its low 32 bits.
+            instruction if instruction & 0x7e00_0000 == 0x3400_0000 => {
+                let value = registers[destination];
+                let zero = if instruction >> 31 == 1 {
+                    value == 0
+                } else {
+                    value as u32 == 0
+                };
+                if zero == (instruction & (1 << 24) == 0) {
+                    let displacement = ((((instruction >> 5) & 0x7ffff) as i32) << 13 >> 13) * 4;
+                    pc = current_pc.wrapping_add_signed(i64::from(displacement));
+                }
+            }
+            // B and BL share the same signed PC-relative displacement.
+            instruction if instruction & 0x7c00_0000 == 0x1400_0000 => {
+                let displacement = i64::from((instruction as i32) << 6 >> 4);
+                if instruction >> 31 == 1 {
+                    registers[30] = pc;
+                }
+                pc = current_pc.wrapping_add_signed(displacement);
+            }
             // Architectural hints (NOP, YIELD, WFE, WFI, SEV, BTI) and memory barriers (DMB/DSB/ISB/CLREX).
             instruction
                 if instruction & 0xffff_f01f == 0xd503_201f
@@ -15638,26 +15821,6 @@ fn execute_with_io(
                     };
                 }
             }
-            // B.cond branches according to the NZCV flags.
-            instruction if instruction & 0xff00_0010 == 0x5400_0000 => {
-                if flags.matches(instruction & 15) {
-                    let displacement = ((((instruction >> 5) & 0x7ffff) as i32) << 13 >> 13) * 4;
-                    pc = current_pc.wrapping_add_signed(i64::from(displacement));
-                }
-            }
-            // CBZ and CBNZ test either the full register or its low 32 bits.
-            instruction if instruction & 0x7e00_0000 == 0x3400_0000 => {
-                let value = registers[destination];
-                let zero = if instruction >> 31 == 1 {
-                    value == 0
-                } else {
-                    value as u32 == 0
-                };
-                if zero == (instruction & (1 << 24) == 0) {
-                    let displacement = ((((instruction >> 5) & 0x7ffff) as i32) << 13 >> 13) * 4;
-                    pc = current_pc.wrapping_add_signed(i64::from(displacement));
-                }
-            }
             // TBZ and TBNZ test the bit selected by the split bit-number field.
             instruction if instruction & 0x7e00_0000 == 0x3600_0000 => {
                 let bit = ((instruction >> 19) & 31) | ((instruction >> 26) & 32);
@@ -15666,14 +15829,6 @@ fn execute_with_io(
                     let displacement = ((((instruction >> 5) & 0x3fff) as i32) << 18 >> 18) * 4;
                     pc = current_pc.wrapping_add_signed(i64::from(displacement));
                 }
-            }
-            // B and BL share the same signed PC-relative displacement.
-            instruction if instruction & 0x7c00_0000 == 0x1400_0000 => {
-                let displacement = i64::from((instruction as i32) << 6 >> 4);
-                if instruction >> 31 == 1 {
-                    registers[30] = pc;
-                }
-                pc = current_pc.wrapping_add_signed(displacement);
             }
             // ADR and ADRP use a signed 21-bit immediate split across two fields.
             instruction if instruction & 0x1f00_0000 == 0x1000_0000 => {
@@ -15994,29 +16149,6 @@ fn execute_with_io(
                 );
                 if destination != 31 {
                     registers[destination] = value;
-                }
-            }
-            // ADD/SUB immediate. Rn=31 means SP, while flag-setting Rd=31 discards the result.
-            instruction if instruction & 0x1f80_0000 == 0x1100_0000 => {
-                let shift = ((instruction >> 22) & 1) * 12;
-                let immediate = u64::from((instruction >> 10) & 0xfff) << shift;
-                let base = if source == 31 { sp } else { registers[source] };
-                let set_flags = instruction & (1 << 29) != 0;
-                let state = if set_flags {
-                    &mut flags
-                } else {
-                    &mut Flags::default()
-                };
-                let value = state.arithmetic(
-                    base,
-                    immediate,
-                    instruction & (1 << 30) != 0,
-                    instruction >> 31 == 1,
-                );
-                if destination != 31 {
-                    registers[destination] = value;
-                } else if !set_flags {
-                    sp = value;
                 }
             }
             // ARMv8.4-RCPC2 unscaled acquire/release loads and stores (STLUR*, LDAPUR*).
@@ -18608,137 +18740,6 @@ fn execute_with_io(
                 cell.copy_from_slice(&updated.to_le_bytes()[..width]);
                 if destination != 31 {
                     registers[destination] = previous;
-                }
-            }
-            // 32/64-bit scaled unsigned LDR/STR and signed unscaled or indexed loads and stores.
-            instruction
-                if instruction & 0xbf80_0000 == 0xb900_0000
-                    || instruction & 0xbfa0_0c00 == 0xb800_0000
-                    || instruction & 0xbfa0_0400 == 0xb800_0400
-                    || instruction & 0xbfa0_0c00 == 0xb820_0800
-                    || instruction & 0xbfff_fc00 == 0xb8bf_c000
-                    || matches!(instruction & 0xbfff_fc00, 0x889f_fc00 | 0x88df_fc00) =>
-            {
-                if source == 31 && !sp.is_multiple_of(16) {
-                    return Err(format!("Unaligned guest stack pointer {sp:#x}."));
-                }
-                let base = if source == 31 { sp } else { registers[source] };
-                let width = if instruction & (1 << 30) != 0 { 8 } else { 4 };
-                let acquire = instruction & 0xbfff_fc00 == 0xb8bf_c000;
-                let ordered = matches!(instruction & 0xbfff_fc00, 0x889f_fc00 | 0x88df_fc00);
-                let register_offset =
-                    !acquire && !ordered && instruction & 0xbfa0_0c00 == 0xb820_0800;
-                let displacement = if acquire || ordered {
-                    0
-                } else if register_offset {
-                    let rm = ((instruction >> 16) & 31) as usize;
-                    let option = (instruction >> 13) & 7;
-                    let index = extend_register(if rm == 31 { 0 } else { registers[rm] }, option);
-                    if instruction & (1 << 12) == 0 {
-                        index as i64
-                    } else {
-                        index.wrapping_mul(width as u64) as i64
-                    }
-                } else if instruction & (1 << 24) != 0 {
-                    i64::from((instruction >> 10) & 0xfff) * width as i64
-                } else {
-                    let immediate = ((instruction >> 12) & 0x1ff) as i16;
-                    i64::from(immediate << 7 >> 7)
-                };
-                let scaled = instruction & (1 << 24) != 0;
-                let mode = if scaled || register_offset || acquire || ordered {
-                    0
-                } else {
-                    (instruction >> 10) & 3
-                };
-                let writeback = mode & 1 != 0;
-                if writeback && source != 31 && source == destination {
-                    return Err(format!(
-                        "Unpredictable ARM64 register overlap at {current_pc:#x}."
-                    ));
-                }
-                let updated = base.wrapping_add_signed(displacement);
-                let address = if mode == 1 { base } else { updated };
-                let load = acquire || instruction & (1 << 22) != 0;
-                if load {
-                    let value = if pointer_import_bloom.may_contain(address)
-                        && let Some(name) = pointer_imports.get(&address)
-                    {
-                        if width != 8 {
-                            return Err(format!(
-                                "Partial read of iOS pointer import at {address:#x}."
-                            ));
-                        }
-                        match name.as_str() {
-                            name if is_callable_pointer(name) => address,
-                            "___stack_chk_guard" => STACK_GUARD_ADDRESS,
-                            "__DefaultRuneLocale" => GUEST_DEFAULT_RUNE_LOCALE,
-                            name if SyntheticClass::from_symbol(name).is_some() => {
-                                SyntheticClass::from_symbol(name)
-                                    .unwrap()
-                                    .address(GUEST_SYNTHETIC_CLASS_BASE)
-                            }
-                            name if synthetic_globals.contains_key(name) => synthetic_globals[name],
-                            _ => {
-                                return Err(format!(
-                                    "Unresolved iOS pointer import {name} at {address:#x}."
-                                ));
-                            }
-                        }
-                    } else if address == STACK_GUARD_ADDRESS {
-                        STACK_GUARD_VALUE
-                    } else {
-                        let bytes = fast_read_bytes(
-                            address,
-                            width,
-                            current_tid,
-                            &mut last_data_read,
-                            &text,
-                            &threads,
-                            &heap,
-                            &data,
-                        )
-                        .ok_or_else(|| {
-                            format!("Guest read outside mapped memory at {address:#x}.")
-                        })?;
-                        load_word(bytes, 0, width)?
-                    };
-                    if destination != 31 {
-                        registers[destination] = value;
-                    }
-                } else {
-                    if pointer_import_bloom.may_overlap(
-                        address.saturating_sub(7),
-                        address.saturating_add(width as u64 - 1),
-                    ) && pointer_imports
-                        .range(address.saturating_sub(7)..=address.saturating_add(width as u64 - 1))
-                        .next()
-                        .is_some()
-                    {
-                        return Err(format!(
-                            "Guest write to an iOS pointer import at {address:#x}."
-                        ));
-                    }
-                    let bytes = fast_writable_slice(
-                        address,
-                        width,
-                        current_tid,
-                        &mut last_data_write,
-                        &mut threads,
-                        &mut heap,
-                        &mut data,
-                    )
-                    .ok_or_else(|| {
-                        format!("Guest write outside writable memory at {address:#x}.")
-                    })?;
-                    bytes.copy_from_slice(&registers[destination].to_le_bytes()[..width]);
-                }
-                if writeback {
-                    if source == 31 {
-                        sp = updated;
-                    } else {
-                        registers[source] = updated;
-                    }
                 }
             }
             _ => {

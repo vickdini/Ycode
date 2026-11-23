@@ -27,6 +27,9 @@ on:
         description: Also test typing into a Flutter TextField
         default: false
         type: boolean
+      benchmark_baseline:
+        description: Optional timing-enabled Git ref to benchmark against on both hosts
+        type: string
 
 permissions:
   contents: read
@@ -126,6 +129,25 @@ jobs:
       - name: Type into a Flutter TextField
         if: inputs.text
         run: python tests/flutter_text.py target/${{ matrix.target }}/release/${{ matrix.executable }} text-fixture/Runner.app frames
+      - name: Check out the timing baseline
+        if: inputs.benchmark_baseline != ''
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.benchmark_baseline }}
+          path: benchmark-baseline
+      - name: Build the timing baseline
+        if: inputs.benchmark_baseline != ''
+        working-directory: benchmark-baseline
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Compare Flutter frame timings
+        if: inputs.benchmark_baseline != ''
+        shell: bash
+        run: |
+          set -o pipefail
+          python tests/flutter_bench.py \
+            "target/${{ matrix.target }}/release/${{ matrix.executable }}" fixture/Runner.app \
+            --baseline "benchmark-baseline/target/${{ matrix.target }}/release/${{ matrix.executable }}" \
+            | tee frames/timings.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:

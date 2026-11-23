@@ -104,6 +104,14 @@ python tests/flutter_counter.py /path/to/ycode /path/to/Runner.app frames
 
 On Windows, pass the path to `ycode.exe`. The test saves two 1170×2532 screenshots in `frames` and checks for the AppBar title and the counter digit before and after a tap. The GitHub Actions workflow **Flutter simulator compatibility** runs the same test on x86-64 Linux and Windows. It takes a repository release tag whose `flutter-counter.zip` asset contains a top-level `Runner.app` directory prepared as above.
 
+Use the same fixture to measure launch-to-first-frame time and the time from the first frame to the frame after a scripted tap. Build both executables in release mode with timing support, then run the comparison on the same host.
+
+```sh
+python3 tests/flutter_bench.py target/release/ycode /path/to/Runner.app --baseline /path/to/baseline/ycode
+```
+
+The script reports the median of three runs per executable. In GitHub Actions, set `benchmark_baseline` to a Git ref with timing support to build and compare both versions on each host. The workflow saves the measurements as `timings.txt` in each artifact.
+
 To check linear, radial, and sweep gradients, build a second copy of the template with [flutter_gradients.dart](tests/fixtures/flutter_gradients.dart) as its `lib/main.dart`. Run `python tests/flutter_gradients.py /path/to/ycode /path/to/Runner.app frames/gradients.ppm`. The GitHub Actions workflow can run this check when the same fixture release also contains `flutter-gradients.zip`.
 
 For bitmap rendering, build a template copy using [flutter_bitmaps.dart](tests/fixtures/flutter_bitmaps.dart) as its `lib/main.dart`. Run `python tests/flutter_bitmaps.py /path/to/ycode /path/to/Runner.app frames/bitmaps.ppm` to check a transformed raw image and a scaled PNG crop. The GitHub Actions workflow can run this check when the fixture release contains `flutter-bitmaps.zip`.
