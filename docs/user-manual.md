@@ -40,6 +40,8 @@ Each app gets its own writable container at `/home/ycode` with `Documents`, `Lib
 
 Set `YCODE_TIMINGS` to any value before running `simulate` to print timing lines for each rendered frame: the elapsed wall-clock milliseconds, the total number of guest instructions executed, and the instructions executed by each guest thread.
 
+Guest time in `simulate` advances with the instructions the app runs and skips ahead while every app thread waits on a timer. If the app goes 10 minutes of guest time without rendering the next frame, `simulate` stops with an error instead of running until its instruction budget is spent. An app that has finished drawing and waits for input reaches this limit when you ask for more frames than it renders.
+
 Use `--screenshot` to save a full-resolution PNG from the terminal.
 
 ```powershell

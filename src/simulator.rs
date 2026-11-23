@@ -51,6 +51,9 @@ const MH_DYLIB: u32 = 6;
 const LC_MAIN: u32 = 0x8000_0028;
 const MAX_STEPS: u64 = 20_000_000;
 const MAX_APP_STEPS: u64 = 10_000_000_000;
+/// Headless app runs stop when only timers keep firing for this much guest time
+/// after the last frame, instead of fast-forwarding until the step budget ends.
+const MAX_IDLE_GUEST_NS: u64 = 600_000_000_000;
 #[cfg(test)]
 const TEST_MAX_STEPS: u64 = 200_000;
 const STACK_SIZE: usize = THREAD_STACK_SIZE;
@@ -3376,6 +3379,8 @@ fn execute_with_io(
     }
     let trace_flutter = std::env::var_os("YCODE_TRACE_FLUTTER").is_some();
     let report_steps = std::env::var_os("YCODE_TIMINGS").is_some();
+    let headless_app = interactive.as_ref().is_some_and(|io| io.commands.is_none());
+    let mut last_frame_ns = guest_time_ns;
     if trace_flutter {
         eprintln!("[ycode-trace] flutter_hooks={flutter_hooks:?}");
     }
@@ -3489,6 +3494,13 @@ fn execute_with_io(
                     )
                     .min()
             {
+                if headless_app && deadline.saturating_sub(last_frame_ns) > MAX_IDLE_GUEST_NS {
+                    return Err(format!(
+                        "The app went idle without rendering frame {} within {} seconds of guest time.",
+                        rendered_frame_count + 1,
+                        MAX_IDLE_GUEST_NS / 1_000_000_000
+                    ));
+                }
                 guest_time_ns = guest_time_ns.max(deadline);
                 wake_kqueue_waiters(&mut threads, &vfs, guest_time_ns);
                 wake_run_loop_deadlines(&mut threads, &sync, &foundation, guest_time_ns);
@@ -3874,6 +3886,7 @@ fn execute_with_io(
             }
             if let Some(canvas) = cap.canvas {
                 rendered_frame_count += 1;
+                last_frame_ns = guest_time_ns;
                 let frame = canvas.into_frame(rendered_frame_count);
                 if report_steps {
                     let per_thread: Vec<_> = threads
@@ -19786,6 +19799,32 @@ mod tests {
             .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn stops_a_headless_app_that_only_waits_on_timers() {
+        let fixture = fixture(
+            PLATFORM_IOS_SIMULATOR,
+            &[
+                0x1e6e_1000, // fmov d0, #1.0
+                0x9400_0002, // bl to the run loop import
+                0x17ff_fffe, // b to the fmov
+                0xd65f_03c0, // import stub
+            ],
+        );
+        let mut image = load_executable(&fixture).unwrap();
+        image.imports.insert(image.entry + 12, "_CFRunLoopRunInMode");
+        let mut io = InteractiveIo {
+            commands: None,
+            cancelled: None,
+            device_profile: DeviceProfile::default(),
+            on_frame: Box::new(|_, _| false),
+            pending_taps: VecDeque::new(),
+            pending_text: VecDeque::new(),
+        };
+        let error = execute_with_io(&image, [0, 0], |_, _| Ok(0), None, 100_000, Some(&mut io))
+            .unwrap_err();
+        assert!(error.contains("went idle without rendering frame 1"), "{error}");
     }
 
     #[test]
