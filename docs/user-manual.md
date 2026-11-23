@@ -57,6 +57,8 @@ Guest time in `simulate` advances with the instructions the app runs and skips a
 
 Ycode has no browser or other apps, so opening a link keeps your app on screen. The simulator acts as if Safari, Mail, Messages, and Phone are installed: apps can open `http`, `https`, `mailto`, `tel`, and `sms` URLs and the URL schemes in their own `CFBundleURLTypes`. Ycode doesn't yet deliver an app's own URLs back to the app. Each opened URL appears in the preview toolbar and in the terminal as `Guest opened URL: …`. As on a device, checking whether a URL can be opened requires listing its scheme under `LSApplicationQueriesSchemes` in the app's Info.plist. To also open `http` and `https` links in your computer's browser, set `YCODE_OPEN_URLS` to `host` before running `preview` or `simulate`.
 
+Apps can also show a page in an in-app browser (`SFSafariViewController`), for example with Flutter's `launchUrl(uri, mode: LaunchMode.inAppBrowserView)`. Ycode doesn't draw the browser, so your app stays on screen. The page's URL appears in the preview toolbar and in the terminal as `Guest opened URL in app: …`. Ycode then tells the app that the page loaded, and the browser counts as open until the app closes it, for example with `closeInAppWebView()`. The terminal then shows `Guest closed in-app browser: …`. To test how your app handles a user who closes the browser right away, set `YCODE_IN_APP_BROWSER` to `close` before running `preview` or `simulate`. The browser then closes as soon as it opens, before its page finishes loading, and the terminal shows `User closed in-app browser: …`. With `url_launcher`, `launchUrl` then returns `false`.
+
 Use `--screenshot` to save a full-resolution PNG from the terminal.
 
 ```powershell

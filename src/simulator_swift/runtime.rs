@@ -96,15 +96,15 @@ const BRIDGE_OBJC_BIT: u64 = 0x4000_0000_0000_0000;
 /// Pointer extra inhabitants: every value below `LeastValidPointerValue` (4 GiB on
 /// arm64 Darwin) is one, capped at `INT_MAX`.
 const LEAST_VALID_POINTER: u64 = 0x1_0000_0000;
-const POINTER_EXTRA_INHABITANTS: u32 = 0x7fff_ffff;
+pub(super) const POINTER_EXTRA_INHABITANTS: u32 = 0x7fff_ffff;
 
 /// Value witness table layout.
-const VWT_SIZE_OFFSET: u64 = 64;
-const VWT_FLAGS_OFFSET: u64 = 80;
-const VWT_BYTES: usize = 88;
+pub(super) const VWT_SIZE_OFFSET: u64 = 64;
+pub(super) const VWT_FLAGS_OFFSET: u64 = 80;
+pub(super) const VWT_BYTES: usize = 88;
 const VWT_ALIGNMENT_MASK: u32 = 0xff;
 /// Alignment mask 7, non-POD, inline, bitwise takable.
-const REFERENCE_VWT_FLAGS: u32 = 0x0001_0007;
+pub(super) const REFERENCE_VWT_FLAGS: u32 = 0x0001_0007;
 
 const NATIVE_WITNESSES: [&str; 8] = [
     "_$sBoWV.initializeBufferWithCopyOfBuffer",
@@ -960,8 +960,8 @@ fn destroy_box(call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
 }
 
 /// Reference count operations: the low bit is the kind, the rest the count.
-const RETAIN: u64 = 2;
-const RELEASE: u64 = 3;
+pub(super) const RETAIN: u64 = 2;
+pub(super) const RELEASE: u64 = 3;
 
 fn release_n_op(count: u64) -> u64 {
     (count << 1) | 1
@@ -987,7 +987,7 @@ fn restore_registers(x: &mut [u64; 32], saved: &[u64]) {
 /// With `unknown` set, objects that are not native Swift objects go through the
 /// simulator's Objective-C reference counting via a guest call to its stub. A
 /// release that frees a native object calls its heap destroyer first.
-fn refcount_ops(
+pub(super) fn refcount_ops(
     state: &mut SwiftState,
     call: &mut SwiftCall<'_>,
     unknown: bool,
@@ -1132,11 +1132,22 @@ fn witness(
 
 /// `getEnumTagSinglePayloadImpl` for an 8-byte pointer payload.
 fn enum_tag(host: &dyn SwiftHost, value: u64, empty_cases: u32) -> Result<u32, String> {
+    pointer_enum_tag(host, value, 8, empty_cases)
+}
+
+/// `getEnumTagSinglePayloadImpl` for a payload of `size` bytes whose extra
+/// inhabitants are those of the pointer in its first word.
+pub(super) fn pointer_enum_tag(
+    host: &dyn SwiftHost,
+    value: u64,
+    size: u64,
+    empty_cases: u32,
+) -> Result<u32, String> {
     if empty_cases > POINTER_EXTRA_INHABITANTS {
         // One extra tag byte follows the payload.
         let tag = host
-            .read(value + 8, 1)
-            .ok_or_else(|| format!("Swift enum tag outside mapped memory at {:#x}.", value + 8))?
+            .read(value + size, 1)
+            .ok_or_else(|| format!("Swift enum tag outside mapped memory at {:#x}.", value + size))?
             [0];
         if tag != 0 {
             let index = read_u32(host, value)?;
@@ -1161,10 +1172,22 @@ fn store_enum_tag(
     which_case: u32,
     empty_cases: u32,
 ) -> Result<(), String> {
+    store_pointer_enum_tag(host, value, 8, which_case, empty_cases)
+}
+
+/// `storeEnumTagSinglePayloadImpl` for a payload of `size` bytes whose extra
+/// inhabitants are those of the pointer in its first word.
+pub(super) fn store_pointer_enum_tag(
+    host: &mut dyn SwiftHost,
+    value: u64,
+    size: u64,
+    which_case: u32,
+    empty_cases: u32,
+) -> Result<(), String> {
     let tag_bytes = empty_cases > POINTER_EXTRA_INHABITANTS;
     if which_case <= POINTER_EXTRA_INHABITANTS {
         if tag_bytes {
-            host.write(value + 8, &[0])?;
+            host.write(value + size, &[0])?;
         }
         if which_case != 0 {
             host.write_u64(value, u64::from(which_case - 1))?;
@@ -1174,7 +1197,7 @@ fn store_enum_tag(
     let case_index = which_case - 1 - POINTER_EXTRA_INHABITANTS;
     host.write_u64(value, u64::from(case_index))?;
     if tag_bytes {
-        host.write(value + 8, &[1])?;
+        host.write(value + size, &[1])?;
     }
     Ok(())
 }

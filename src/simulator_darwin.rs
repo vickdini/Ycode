@@ -76,6 +76,10 @@ pub enum SyntheticClass {
     SwiftValue = 50,
     SfSafariViewController = 51,
     NsUserDefaults = 52,
+    /// Container controllers the app never gets from the simulator, which code like
+    /// `url_launcher`'s top view controller search casts to.
+    UiNavigationController = 53,
+    UiTabBarController = 54,
 }
 
 impl SyntheticClass {
@@ -133,6 +137,8 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_SFSafariViewController" => Some(Self::SfSafariViewController),
             "_OBJC_CLASS_$_NSTimer" => Some(Self::NsTimer),
             "_OBJC_CLASS_$_NSUserDefaults" => Some(Self::NsUserDefaults),
+            "_OBJC_CLASS_$_UINavigationController" => Some(Self::UiNavigationController),
+            "_OBJC_CLASS_$_UITabBarController" => Some(Self::UiTabBarController),
             "_OBJC_CLASS_$_UIFont" => Some(Self::CtFont),
             "_OBJC_CLASS_$_NSSet" => Some(Self::NsMutableSet),
             "_OBJC_CLASS_$_NSAttributedString" | "_OBJC_CLASS_$_NSMutableAttributedString" => {
@@ -239,6 +245,8 @@ impl SyntheticClass {
             50 => Some(Self::SwiftValue),
             51 => Some(Self::SfSafariViewController),
             52 => Some(Self::NsUserDefaults),
+            53 => Some(Self::UiNavigationController),
+            54 => Some(Self::UiTabBarController),
             _ => None,
         }
     }
@@ -251,7 +259,9 @@ impl SyntheticClass {
             Self::NsMutableArray => Some(Self::NsArray),
             Self::UiScrollView | Self::UiWindow => Some(Self::UiView),
             Self::CaMetalLayer => Some(Self::CaLayer),
-            Self::SfSafariViewController => Some(Self::UiViewController),
+            Self::SfSafariViewController
+            | Self::UiNavigationController
+            | Self::UiTabBarController => Some(Self::UiViewController),
             Self::UiView | Self::UiViewController | Self::UiApplication | Self::UiWindowScene => {
                 Some(Self::UiResponder)
             }
