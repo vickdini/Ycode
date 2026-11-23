@@ -165,6 +165,20 @@ flutter build ios --simulator --debug
 
 Prepare `Runner.app` as for the counter and zip it with `Runner.app` at the top level as `flutter-url-launcher.zip`. Run `python tests/flutter_url_launcher.py /path/to/ycode /path/to/Runner.app frames`. The app asks whether it can open an `https` URL, a `tel` URL, and a URL with an unregistered scheme, then opens `https://example.com/ycode`. It shows `https: true`, `tel: true`, `custom: false`, and `opened: true`. The test checks the AppBar title, the four result lines and their relative widths, and the `Guest opened URL: https://example.com/ycode` line that Ycode prints. The CI fixture asset is `flutter-url-launcher.zip`.
 
+For `url_launcher`'s in-app browser, build another template copy with [flutter_url_launcher_inapp.dart](tests/fixtures/flutter_url_launcher_inapp.dart) as its `lib/main.dart`:
+
+```sh
+flutter create --platforms=ios ycode_url_launcher_inapp_fixture
+cd ycode_url_launcher_inapp_fixture
+cp /path/to/Ycode/tests/fixtures/flutter_url_launcher_inapp.dart lib/main.dart
+flutter pub add url_launcher:6.3.2 url_launcher_ios:6.3.4
+/usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" \
+  -c "Add :LSApplicationQueriesSchemes:0 string https" ios/Runner/Info.plist
+flutter build ios --simulator --debug
+```
+
+Prepare `Runner.app` as for the counter and zip it with `Runner.app` at the top level as `flutter-url-launcher-inapp.zip`. Run `python tests/flutter_url_launcher_inapp.py /path/to/ycode /path/to/Runner.app frames`, then again with `--user-closes`. The app opens `https://example.com/in-app` in `SFSafariViewController`, closes it with `closeInAppWebView()`, and opens `https://example.com/in-app-2`. By default both pages load, and the app shows `in-app: true`, `closed`, and `again: true`. With `--user-closes`, Ycode runs with `YCODE_IN_APP_BROWSER=close`, so the simulated user closes each browser before its page loads and both lines end in `false`. The test checks the AppBar title, the three result lines and their widths, and the `Guest opened URL in app`, `User closed in-app browser`, and `Guest closed in-app browser` lines that Ycode prints. The CI fixture asset is `flutter-url-launcher-inapp.zip`.
+
 For the `shared_preferences` plugin, build a template copy with [flutter_shared_preferences.dart](tests/fixtures/flutter_shared_preferences.dart) as its `lib/main.dart` and pinned plugin versions:
 
 ```sh

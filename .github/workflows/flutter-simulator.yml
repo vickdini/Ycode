@@ -35,6 +35,10 @@ on:
         description: Also test the url_launcher plugin fixture
         default: false
         type: boolean
+      url_launcher_inapp:
+        description: Also test the url_launcher in-app browser fixture
+        default: false
+        type: boolean
       shared_preferences:
         description: Also test the shared_preferences plugin fixture
         default: false
@@ -175,6 +179,20 @@ jobs:
       - name: Query and open URLs with url_launcher
         if: inputs.url_launcher
         run: python tests/flutter_url_launcher.py target/${{ matrix.target }}/release/${{ matrix.executable }} url-launcher-fixture/Runner.app frames
+      - name: Download the url_launcher in-app browser fixture
+        if: inputs.url_launcher_inapp
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_TAG: ${{ inputs.fixture_tag }}
+        shell: bash
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern flutter-url-launcher-inapp.zip -- "$FIXTURE_TAG"
+          python -m zipfile -e flutter-url-launcher-inapp.zip url-launcher-inapp-fixture
+      - name: Open and close url_launcher's in-app browser
+        if: inputs.url_launcher_inapp
+        run: |
+          python tests/flutter_url_launcher_inapp.py target/${{ matrix.target }}/release/${{ matrix.executable }} url-launcher-inapp-fixture/Runner.app frames
+          python tests/flutter_url_launcher_inapp.py target/${{ matrix.target }}/release/${{ matrix.executable }} url-launcher-inapp-fixture/Runner.app frames --user-closes
       - name: Download the shared_preferences fixture
         if: inputs.shared_preferences
         env:
