@@ -150,6 +150,23 @@ flutter build ios --simulator --debug
 
 Prepare `Runner.app` as for the counter. Run `python tests/flutter_swift_lifetimes.py /path/to/ycode /path/to/Runner.app frames`. During launch, the app delegate drops the last strong reference to an object that holds a child object. It then checks that both `deinit`s ran and that a weak local and a weak property read `nil`, and sends the result to Dart over a `FlutterMethodChannel`. The test requires the green `Swift lifetimes OK` panel; a failure shows a red panel with the reason.
 
+For platform channels, create two local plugins, an Objective-C one from [flutter_channels_objc_plugin.m](tests/fixtures/flutter_channels_objc_plugin.m) and a Swift one from [flutter_channels_swift_plugin.swift](tests/fixtures/flutter_channels_swift_plugin.swift). Then build an app that depends on both plugins, with [flutter_channels.dart](tests/fixtures/flutter_channels.dart) as its `lib/main.dart` and [flutter_channels.swift](tests/fixtures/flutter_channels.swift) as its `ios/Runner/AppDelegate.swift`. Build outside folders that a file provider syncs, such as an iCloud Desktop, because code signing rejects the extended attributes those folders add:
+
+```sh
+flutter create --template=plugin --platforms=ios -i objc ycode_objc_probe
+cp /path/to/Ycode/tests/fixtures/flutter_channels_objc_plugin.m ycode_objc_probe/ios/Classes/YcodeObjcProbePlugin.m
+flutter create --template=plugin --platforms=ios ycode_swift_probe
+cp /path/to/Ycode/tests/fixtures/flutter_channels_swift_plugin.swift ycode_swift_probe/ios/Classes/YcodeSwiftProbePlugin.swift
+flutter create --platforms=ios ycode_channels_fixture
+cd ycode_channels_fixture
+flutter pub add 'ycode_objc_probe:{"path":"../ycode_objc_probe"}' 'ycode_swift_probe:{"path":"../ycode_swift_probe"}'
+cp /path/to/Ycode/tests/fixtures/flutter_channels.dart lib/main.dart
+cp /path/to/Ycode/tests/fixtures/flutter_channels.swift ios/Runner/AppDelegate.swift
+flutter build ios --simulator --debug
+```
+
+Prepare `Runner.app` as for the counter and zip it with `Runner.app` at the top level as `flutter-channels.zip`. Run `python tests/flutter_channels.py /path/to/ycode /path/to/Runner.app frames`. `GeneratedPluginRegistrant` registers both plugins. The app delegate streams three events from a block-based `Timer`, reports an error from `DispatchQueue.main.asyncAfter`, and counts up on the main queue until Dart cancels the stream. It also calls into Dart with `invokeMethod` and checks the reply. The Objective-C plugin streams two events from an `NSTimer`. Dart listens to every stream and calls both plugins. When every result matches, it shows a green `Channels OK` panel; otherwise it shows a red panel with the mismatched keys. The test checks that the first frame still shows the grey waiting panel, so later frames must come from the native events. It captures frame 20; the result shows by about frame 8, and Dart keeps redrawing a heartbeat after it.
+
 For the `url_launcher` plugin, build a template copy with [flutter_url_launcher.dart](tests/fixtures/flutter_url_launcher.dart) as its `lib/main.dart`, pinned plugin versions, and the `https` and `tel` schemes declared for querying:
 
 ```sh
