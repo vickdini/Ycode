@@ -2334,11 +2334,11 @@ mod tests {
     #[test]
     fn virtual_dev_urandom_and_dev_null_open_without_host_access() {
         let mut vfs = GuestVfs::new();
-        let fd_null = vfs.open_at(-2, "/dev/null", None).unwrap();
+        let fd_null = vfs.open_with(-2, "/dev/null", 0, 0, None).unwrap();
         assert_eq!(vfs.files.get(&fd_null).unwrap().bytes, b"");
         vfs.close_fd(fd_null);
 
-        let fd_rand = vfs.open_at(-2, "/dev/urandom", None).unwrap();
+        let fd_rand = vfs.open_with(-2, "/dev/urandom", 0, 0, None).unwrap();
         let sample = &vfs.files.get(&fd_rand).unwrap().bytes;
         assert!(sample.len() >= 32);
         assert!(sample.iter().any(|&b| b != 0));

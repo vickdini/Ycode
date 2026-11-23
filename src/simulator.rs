@@ -10,7 +10,9 @@ use crate::{
         NotificationObserver, RUNE_LOCALE_SIZE, SYNTHETIC_STRING_GLOBALS, SyntheticClass,
         SyntheticObjectKind,
     },
-    simulator_container::{DIRENT_BYTES, EBADF, ENAMETOOLONG, EPERM, O_CREAT, O_DIRECTORY, STAT_BYTES},
+    simulator_container::{
+        DIRENT_BYTES, EBADF, ENAMETOOLONG, EPERM, O_CREAT, O_DIRECTORY, STAT_BYTES,
+    },
     simulator_exports, simulator_json, simulator_nib, simulator_rebase, simulator_strings,
     simulator_swift::{SWIFT_CONTINUATION_RETURN, SWIFT_DATA_BASE, SwiftCall, SwiftHost, SwiftState},
     simulator_threads::{
@@ -14591,7 +14593,8 @@ fn execute_with_io(
                     let path = String::from_utf8_lossy(guest_string(path_ptr)?).into_owned();
                     let root = app_bundle_dir.as_deref();
                     // AT_REMOVEDIR is 0x80 on Darwin.
-                    let remove_dir = name == "_rmdir" || (name == "_unlinkat" && registers[2] & 0x80 != 0);
+                    let remove_dir =
+                        name == "_rmdir" || (name == "_unlinkat" && registers[2] & 0x80 != 0);
                     vfs.container.clock_ns = guest_time_ns;
                     let result = match vfs.unlink_at(dir_fd, &path, remove_dir, root) {
                         Err(EPERM) if name == "_remove" => vfs.unlink_at(dir_fd, &path, true, root),
@@ -14603,7 +14606,12 @@ fn execute_with_io(
                     let (from_fd, from_ptr, to_fd, to_ptr) = if name == "_rename" {
                         (-2_i32, registers[0], -2_i32, registers[1])
                     } else {
-                        (registers[0] as i32, registers[1], registers[2] as i32, registers[3])
+                        (
+                            registers[0] as i32,
+                            registers[1],
+                            registers[2] as i32,
+                            registers[3],
+                        )
                     };
                     let from = String::from_utf8_lossy(guest_string(from_ptr)?).into_owned();
                     let to = String::from_utf8_lossy(guest_string(to_ptr)?).into_owned();
@@ -14627,20 +14635,32 @@ fn execute_with_io(
                 }
                 "_realpath" | "_realpath$DARWIN_EXTSN" => {
                     let path = String::from_utf8_lossy(guest_string(registers[0])?).into_owned();
-                    let resolved = vfs
-                        .real_path(&path, app_bundle_dir.as_deref())
-                        .and_then(|path| {
-                            // PATH_MAX is 1024 bytes including the terminator.
-                            if path.len() < 1024 { Ok(path) } else { Err(ENAMETOOLONG) }
-                        });
+                    let resolved =
+                        vfs.real_path(&path, app_bundle_dir.as_deref())
+                            .and_then(|path| {
+                                // PATH_MAX is 1024 bytes including the terminator.
+                                if path.len() < 1024 {
+                                    Ok(path)
+                                } else {
+                                    Err(ENAMETOOLONG)
+                                }
+                            });
                     match resolved {
                         Ok(path) => {
                             let out = match registers[1] {
                                 0 => heap.alloc(1024, 16, true)?,
                                 out => out,
                             };
-                            let slot = writable_slice(out, path.len() + 1, &mut threads, &mut heap, &mut data)
-                                .ok_or_else(|| format!("realpath writes outside writable memory at {out:#x}."))?;
+                            let slot = writable_slice(
+                                out,
+                                path.len() + 1,
+                                &mut threads,
+                                &mut heap,
+                                &mut data,
+                            )
+                            .ok_or_else(|| {
+                                format!("realpath writes outside writable memory at {out:#x}.")
+                            })?;
                             slot[..path.len()].copy_from_slice(path.as_bytes());
                             slot[path.len()] = 0;
                             out
@@ -14653,13 +14673,20 @@ fn execute_with_io(
                 }
                 "_mkdtemp" => {
                     let template_ptr = registers[0];
-                    let template = String::from_utf8_lossy(guest_string(template_ptr)?).into_owned();
+                    let template =
+                        String::from_utf8_lossy(guest_string(template_ptr)?).into_owned();
                     vfs.container.clock_ns = guest_time_ns;
                     match vfs.make_temp_dir(&template, app_bundle_dir.as_deref()) {
                         Ok(path) if path.len() == template.len() => {
-                            writable_slice(template_ptr, path.len(), &mut threads, &mut heap, &mut data)
-                                .ok_or("mkdtemp template is not writable.")?
-                                .copy_from_slice(path.as_bytes());
+                            writable_slice(
+                                template_ptr,
+                                path.len(),
+                                &mut threads,
+                                &mut heap,
+                                &mut data,
+                            )
+                            .ok_or("mkdtemp template is not writable.")?
+                            .copy_from_slice(path.as_bytes());
                             template_ptr
                         }
                         Ok(_) | Err(_) => {
@@ -14670,7 +14697,10 @@ fn execute_with_io(
                 }
                 "_ftruncate" => {
                     vfs.container.clock_ns = guest_time_ns;
-                    posix_result!(vfs.truncate_fd(registers[0] as i32, registers[1] as i64).map(|()| 0))
+                    posix_result!(
+                        vfs.truncate_fd(registers[0] as i32, registers[1] as i64)
+                            .map(|()| 0)
+                    )
                 }
                 "_fsync" => {
                     let fd = registers[0] as i32;
@@ -14682,7 +14712,8 @@ fn execute_with_io(
                 }
                 "_opendir" | "_fdopendir" => {
                     let opened = if name == "_opendir" {
-                        let path = String::from_utf8_lossy(guest_string(registers[0])?).into_owned();
+                        let path =
+                            String::from_utf8_lossy(guest_string(registers[0])?).into_owned();
                         vfs.open_with(-2, &path, O_DIRECTORY, 0, app_bundle_dir.as_deref())
                     } else {
                         Ok(registers[0] as i32)
@@ -14708,9 +14739,15 @@ fn execute_with_io(
                     let handle = registers[0];
                     match vfs.read_dir_stream(handle) {
                         Ok(Some(dirent)) => {
-                            writable_slice(handle, DIRENT_BYTES, &mut threads, &mut heap, &mut data)
-                                .ok_or("Unwritable guest directory stream.")?
-                                .copy_from_slice(&dirent);
+                            writable_slice(
+                                handle,
+                                DIRENT_BYTES,
+                                &mut threads,
+                                &mut heap,
+                                &mut data,
+                            )
+                            .ok_or("Unwritable guest directory stream.")?
+                            .copy_from_slice(&dirent);
                             handle
                         }
                         Ok(None) => 0,
@@ -14725,9 +14762,15 @@ fn execute_with_io(
                     match vfs.read_dir_stream(registers[0]) {
                         Ok(next) => {
                             let found = if let Some(dirent) = next {
-                                writable_slice(entry, DIRENT_BYTES, &mut threads, &mut heap, &mut data)
-                                    .ok_or("Unwritable readdir_r entry.")?
-                                    .copy_from_slice(&dirent);
+                                writable_slice(
+                                    entry,
+                                    DIRENT_BYTES,
+                                    &mut threads,
+                                    &mut heap,
+                                    &mut data,
+                                )
+                                .ok_or("Unwritable readdir_r entry.")?
+                                .copy_from_slice(&dirent);
                                 entry
                             } else {
                                 0
@@ -14752,7 +14795,11 @@ fn execute_with_io(
                     vfs.rewind_dir_stream(registers[0]);
                     0
                 }
-                "_dirfd" => posix_result!(vfs.dir_stream_fd(registers[0]).map(|fd| fd as u64).ok_or(22)),
+                "_dirfd" => posix_result!(
+                    vfs.dir_stream_fd(registers[0])
+                        .map(|fd| fd as u64)
+                        .ok_or(22)
+                ),
                 "_close" => {
                     vfs.close_fd(registers[0] as i32);
                     0
@@ -14896,7 +14943,9 @@ fn execute_with_io(
                             readable_regions(&text, &threads, &heap, &data),
                         )
                         .and_then(|b| b.get(..count))
-                        .ok_or_else(|| format!("write reads outside mapped memory at {buf_ptr:#x}."))?
+                        .ok_or_else(|| {
+                            format!("write reads outside mapped memory at {buf_ptr:#x}.")
+                        })?
                         .to_vec();
                         vfs.container.clock_ns = guest_time_ns;
                         posix_result!(vfs.write_fd(fd, &bytes, None).map(|n| n as u64))
@@ -14907,14 +14956,18 @@ fn execute_with_io(
                 "_pwrite" => {
                     let buf_ptr = registers[1];
                     let count = usize::try_from(registers[2]).unwrap_or(0).min(1_048_576);
-                    let bytes = guest_bytes_at(buf_ptr, readable_regions(&text, &threads, &heap, &data))
-                        .and_then(|b| b.get(..count))
-                        .ok_or_else(|| format!("pwrite reads outside mapped memory at {buf_ptr:#x}."))?
-                        .to_vec();
+                    let bytes =
+                        guest_bytes_at(buf_ptr, readable_regions(&text, &threads, &heap, &data))
+                            .and_then(|b| b.get(..count))
+                            .ok_or_else(|| {
+                                format!("pwrite reads outside mapped memory at {buf_ptr:#x}.")
+                            })?
+                            .to_vec();
                     vfs.container.clock_ns = guest_time_ns;
                     let offset = usize::try_from(registers[3] as i64).map_err(|_| 22);
                     posix_result!(offset.and_then(|offset| {
-                        vfs.write_fd(registers[0] as i32, &bytes, Some(offset)).map(|n| n as u64)
+                        vfs.write_fd(registers[0] as i32, &bytes, Some(offset))
+                            .map(|n| n as u64)
                     }))
                 }
                 "_getaddrinfo" => {
@@ -15738,13 +15791,17 @@ fn execute_with_io(
                         if let Ok(bytes) = &result
                             && !bytes.is_empty()
                         {
-                            writable_slice(buf_ptr, bytes.len(), &mut threads, &mut heap, &mut data)
-                                .ok_or_else(|| {
-                                    format!(
-                                        "{name} writes outside writable memory at {buf_ptr:#x}."
-                                    )
-                                })?
-                                .copy_from_slice(bytes);
+                            writable_slice(
+                                buf_ptr,
+                                bytes.len(),
+                                &mut threads,
+                                &mut heap,
+                                &mut data,
+                            )
+                            .ok_or_else(|| {
+                                format!("{name} writes outside writable memory at {buf_ptr:#x}.")
+                            })?
+                            .copy_from_slice(bytes);
                         }
                         posix_result!(result.map(|bytes| bytes.len() as u64))
                     } else if explicit_offset.is_none()
@@ -21212,7 +21269,10 @@ mod tests {
         .flat_map(u32::to_le_bytes)
         .collect();
         code.extend_from_slice(b"/home/ycode/Documents\0");
-        let image = guest_program(&code, BTreeMap::from([(0x20, "_mkdir"), (0x24, "___error")]));
+        let image = guest_program(
+            &code,
+            BTreeMap::from([(0x20, "_mkdir"), (0x24, "___error")]),
+        );
         assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 17);
     }
 
@@ -21232,9 +21292,15 @@ mod tests {
         .flat_map(u32::to_le_bytes)
         .collect();
         code.extend_from_slice(b"TMPDIR\0");
-        let image = guest_program(&code, BTreeMap::from([(0x18, "_getenv"), (0x1c, "_strlen")]));
+        let image = guest_program(
+            &code,
+            BTreeMap::from([(0x18, "_getenv"), (0x1c, "_strlen")]),
+        );
         let expected = "/home/ycode/tmp/".len() as u64;
-        assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), expected);
+        assert_eq!(
+            execute_entry(&image, [0, 0], call_import).unwrap(),
+            expected
+        );
     }
 
     #[test]

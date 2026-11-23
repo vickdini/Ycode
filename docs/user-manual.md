@@ -36,6 +36,8 @@ You can also launch the simulator from a terminal:
 
 Set `YCODE_DEVICE_PROFILE` to `iphone-se` before running `preview` or `simulate` to start with the smaller display. The default is `iphone`.
 
+Each app gets its own writable container at `/home/ycode` with `Documents`, `Library`, `Library/Caches`, `Library/Application Support`, and `tmp`. The app bundle is read-only. By default, the container is kept in memory and resets on every launch or restart. To keep the app's files between runs, set `YCODE_APP_CONTAINER` to a folder on your computer before running `preview` or `simulate`. Ycode loads that folder at launch and copies the app's changes into it. A file's contents are saved when the app closes the file or flushes it to disk.
+
 Use `--screenshot` to save a full-resolution PNG from the terminal.
 
 ```powershell
