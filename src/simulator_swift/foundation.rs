@@ -1,12 +1,861 @@
 //! Bridging Swift String, Array, Int, URL, and Data to the simulator's Foundation objects.
+//!
+//! The Foundation overlay is a resilient library, so client code only touches `URL`
+//! through its metadata and value witness table. This module picks the simplest
+//! layout that works: a `URL` is one strong `NSURL` pointer (8 bytes, nil = 0 as
+//! the only extra inhabitant clients see in `Optional<URL>`).
+//!
+//! `Data` is different: clients inline the outlined copy and destroy of
+//! `Data._Representation`, a 16-byte enum whose tag is the top two bits of the second
+//! word (0 inline, 1 slice, 2 large, 3 empty). The host builds values in exactly
+//! that encoding so those inlined paths retain and release the right objects:
+//!
+//! - empty: `(0, 0xc000_0000_0000_0000)`
+//! - inline (up to 14 bytes): the bytes, then the length in byte 14
+//! - slice: `Range<Int32>` in the first word, `__DataStorage` | tag in the second
+//!
+//! The host's `__DataStorage` follows the real field order (`_bytes`, `_length`,
+//! `_capacity`, `_offset`, `_deallocator`, `_needToZero`) with the bytes stored
+//! after the fields.
 
-use super::{Outcome, SwiftCall, SwiftData, SwiftState};
+use super::{Outcome, SwiftCall, SwiftData, SwiftHost, SwiftState, abi};
+
+/// Swift metadata kinds.
+const KIND_STRUCT: u64 = 0x200;
+const KIND_HEAP_LOCAL_VARIABLE: u64 = 0x400;
+const KIND_EXISTENTIAL: u64 = 0x303;
+const KIND_OBJC_CLASS_WRAPPER: u64 = 0x305;
+/// Largest value of the metadata kind word; anything above is a class isa pointer.
+const LAST_ENUMERATED_KIND: u64 = 0x7ff;
+
+/// Value witness table layout.
+const VWT_SIZE: u64 = 0x40;
+const VWT_BYTES: usize = 0x58;
+/// Alignment mask 7, not POD, bitwise takable, inline.
+const URL_VWT_FLAGS: u32 = 0x0001_0007;
+/// Object pointers on arm64 use every value below 4 GiB as an extra inhabitant,
+/// capped at `INT_MAX`.
+const POINTER_EXTRA_INHABITANTS: u32 = 0x7fff_ffff;
+const LEAST_VALID_POINTER: u64 = 1 << 32;
+
+/// `Data._Representation` encoding.
+const DATA_TAG_SHIFT: u32 = 62;
+const DATA_PAYLOAD_MASK: u64 = (1 << DATA_TAG_SHIFT) - 1;
+const DATA_INLINE: u64 = 0;
+const DATA_SLICE: u64 = 1;
+const DATA_LARGE: u64 = 2;
+const DATA_EMPTY: u64 = 3;
+const DATA_INLINE_CAPACITY: usize = 14;
+
+/// `__DataStorage` field offsets.
+const STORAGE_BYTES: u64 = 16;
+const STORAGE_LENGTH: u64 = 24;
+const STORAGE_CAPACITY: u64 = 32;
+const STORAGE_OFFSET: u64 = 40;
+/// `_deallocator` (nil closure) at 48 and `_needToZero` at 64 stay zero.
+const STORAGE_HEADER: u64 = 80;
+/// `RangeReference.range` (a `Range<Int>`) in the large representation.
+const RANGE_REFERENCE_LOWER: u64 = 16;
+const RANGE_REFERENCE_UPPER: u64 = 24;
+
+const URL_METADATA_ACCESSOR: &str = "_$s10Foundation3URLVMa";
+const HEAP_OBJECT_DESTROY: &str = "$ycode_foundation_heap_object_destroy";
+const URL_INITIALIZE_BUFFER_WITH_COPY: &str =
+    "$ycode_foundation_URL_initializeBufferWithCopyOfBuffer";
+const URL_DESTROY: &str = "$ycode_foundation_URL_destroy";
+const URL_INITIALIZE_WITH_COPY: &str = "$ycode_foundation_URL_initializeWithCopy";
+const URL_ASSIGN_WITH_COPY: &str = "$ycode_foundation_URL_assignWithCopy";
+const URL_INITIALIZE_WITH_TAKE: &str = "$ycode_foundation_URL_initializeWithTake";
+const URL_ASSIGN_WITH_TAKE: &str = "$ycode_foundation_URL_assignWithTake";
+const URL_GET_ENUM_TAG: &str = "$ycode_foundation_URL_getEnumTagSinglePayload";
+const URL_STORE_ENUM_TAG: &str = "$ycode_foundation_URL_storeEnumTagSinglePayload";
 
 #[derive(Default)]
-pub struct State {}
+pub struct State {
+    /// `Foundation.URL` type metadata.
+    url_metadata: u64,
+    /// Metadata for heap objects the host allocates (`__DataStorage` and array
+    /// buffers). It is a plain Swift heap object whose destroy entry frees the
+    /// allocation; nothing inspects these buffers' class.
+    heap_metadata: u64,
+}
 
-pub fn install(_state: &mut SwiftState, _data: &mut SwiftData) {}
+pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
+    let module = data.anonymous(12);
+    let module_name = data.c_string(b"Foundation");
+    data.set_relative(module + 8, module_name);
 
-pub fn call(_state: &mut SwiftState, _call: &mut SwiftCall<'_>) -> Option<Result<Outcome, String>> {
-    None
+    // TargetStructDescriptor: flags, parent, name, access function, fields,
+    // number of fields, field offset vector offset.
+    let descriptor = data.symbol("_$s10Foundation3URLVMn", 28);
+    data.set_u32(descriptor, 0x51);
+    data.set_relative(descriptor + 4, module);
+    let name = data.c_string(b"URL");
+    data.set_relative(descriptor + 8, name);
+    let accessor = data.stub(URL_METADATA_ACCESSOR);
+    data.set_relative(descriptor + 12, accessor);
+
+    let vwt = data.anonymous(VWT_BYTES);
+    for (index, name) in [
+        URL_INITIALIZE_BUFFER_WITH_COPY,
+        URL_DESTROY,
+        URL_INITIALIZE_WITH_COPY,
+        URL_ASSIGN_WITH_COPY,
+        URL_INITIALIZE_WITH_TAKE,
+        URL_ASSIGN_WITH_TAKE,
+        URL_GET_ENUM_TAG,
+        URL_STORE_ENUM_TAG,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let stub = data.stub(name);
+        data.set_u64(vwt + 8 * index as u64, stub);
+    }
+    data.set_u64(vwt + VWT_SIZE, 8);
+    data.set_u64(vwt + VWT_SIZE + 8, 8);
+    data.set_u32(vwt + VWT_SIZE + 16, URL_VWT_FLAGS);
+    data.set_u32(vwt + VWT_SIZE + 20, POINTER_EXTRA_INHABITANTS);
+
+    let full = data.symbol("_$s10Foundation3URLVMf", 24);
+    data.set_u64(full, vwt);
+    data.set_u64(full + 8, KIND_STRUCT);
+    data.set_u64(full + 16, descriptor);
+    state.foundation.url_metadata = full + 8;
+
+    // Heap metadata header: destroy, value witnesses, then the kind.
+    let heap = data.anonymous(24);
+    let destroy = data.stub(HEAP_OBJECT_DESTROY);
+    data.set_u64(heap, destroy);
+    data.set_u64(heap + 16, KIND_HEAP_LOCAL_VARIABLE);
+    state.foundation.heap_metadata = heap + 16;
+}
+
+pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<Outcome, String>> {
+    let result = match call.name {
+        "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF" => string_to_nsstring(call),
+        "_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ" => {
+            nsstring_to_string(call)
+        }
+        "_$sSa10FoundationE36_unconditionallyBridgeFromObjectiveCySayxGSo7NSArrayCSgFZ" => {
+            nsarray_to_array(state, call)
+        }
+        "_$sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF" => int_to_nsnumber(call),
+        "_$s10Foundation3URLV36_unconditionallyBridgeFromObjectiveCyACSo5NSURLCSgFZ" => {
+            nsurl_to_url(call)
+        }
+        "_$s10Foundation3URLV4pathSSvg" => url_path(call),
+        URL_METADATA_ACCESSOR => {
+            [call.x[0], call.x[1]] = [state.foundation.url_metadata, 0];
+            Ok(())
+        }
+        "_$s10Foundation4DataV19_bridgeToObjectiveCSo6NSDataCyF" => data_to_nsdata(call),
+        "_$s10Foundation4DataV36_unconditionallyBridgeFromObjectiveCyACSo6NSDataCSgFZ" => {
+            nsdata_to_data(state, call)
+        }
+        HEAP_OBJECT_DESTROY => call.host.free(call.x[0]),
+        name if name.starts_with("$ycode_foundation_URL_") => url_witness(call),
+        _ => return None,
+    };
+    Some(result.map(|()| Outcome::Return))
+}
+
+fn string_to_nsstring(call: &mut SwiftCall<'_>) -> Result<(), String> {
+    let bytes = abi::read_string(call.host, [call.x[0], call.x[1]])?;
+    call.x[0] = call.host.make_nsstring(&bytes)?;
+    Ok(())
+}
+
+fn nsstring_to_string(call: &mut SwiftCall<'_>) -> Result<(), String> {
+    let bytes = match call.x[0] {
+        0 => Vec::new(),
+        object => call.host.nsstring_bytes(object)?,
+    };
+    [call.x[0], call.x[1]] = abi::make_string(call.host, &bytes)?;
+    Ok(())
+}
+
+/// `Array<Element>._unconditionallyBridgeFromObjectiveC(_:)` with the `NSArray?` in
+/// x0 and the `Element` metadata in x1. `String` elements are bridged from
+/// `NSString`; class and `AnyObject` elements are retained object pointers.
+fn nsarray_to_array(state: &SwiftState, call: &mut SwiftCall<'_>) -> Result<(), String> {
+    let [array, element] = [call.x[0], call.x[1]];
+    let items = match array {
+        0 => Vec::new(),
+        array => call.host.nsarray_elements(array)?,
+    };
+    if items.is_empty()
+        && let Some(empty) = state.data_symbol("_swiftEmptyArrayStorage")
+    {
+        call.x[0] = empty;
+        return Ok(());
+    }
+    let (stride, bytes) = if is_swift_string(state, call.host, element)? {
+        let mut bytes = Vec::with_capacity(items.len() * 16);
+        for item in &items {
+            let text = call.host.nsstring_bytes(*item)?;
+            for word in abi::make_string(call.host, &text)? {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        (16, bytes)
+    } else if is_single_object_reference(call.host, element)? {
+        for item in &items {
+            call.host.foundation_retain(*item)?;
+        }
+        (
+            8,
+            items.iter().flat_map(|item| item.to_le_bytes()).collect(),
+        )
+    } else {
+        return Err(format!(
+            "Bridging NSArray to a Swift array of element type {element:#x} is not supported."
+        ));
+    };
+    call.x[0] = abi::alloc_array(
+        call.host,
+        state.foundation.heap_metadata,
+        stride,
+        items.len() as u64,
+        &bytes,
+    )?;
+    Ok(())
+}
+
+/// Whether `metadata` is `Swift.String`: the strings group's `$sSSN`, or any struct
+/// metadata whose descriptor names `String` in module `Swift`.
+fn is_swift_string(
+    state: &SwiftState,
+    host: &dyn SwiftHost,
+    metadata: u64,
+) -> Result<bool, String> {
+    if state.data_symbol("_$sSSN") == Some(metadata) {
+        return Ok(true);
+    }
+    if host.read_u64(metadata)? != KIND_STRUCT {
+        return Ok(false);
+    }
+    let descriptor = host.read_u64(metadata + 8)?;
+    let name = relative_target(host, descriptor + 8)?;
+    if host.read_c_string(name)? != b"String" {
+        return Ok(false);
+    }
+    let module = relative_target(host, descriptor + 4)?;
+    let module_name = relative_target(host, module + 8)?;
+    Ok(host.read_c_string(module_name)? == b"Swift")
+}
+
+/// Whether values of `metadata` are a single object pointer: a class, an
+/// Objective-C class wrapper, or a class-bound existential without witness tables
+/// such as `AnyObject`.
+fn is_single_object_reference(host: &dyn SwiftHost, metadata: u64) -> Result<bool, String> {
+    Ok(match host.read_u64(metadata)? {
+        0 | KIND_OBJC_CLASS_WRAPPER => true,
+        KIND_EXISTENTIAL => {
+            let flags = u32::from_le_bytes(
+                host.read(metadata + 8, 4)
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .ok_or("Existential metadata outside mapped memory.")?,
+            );
+            // The class constraint bit is clear for class-bound existentials.
+            flags & 0x8000_0000 == 0 && flags & 0x00ff_ffff == 0
+        }
+        kind => kind > LAST_ENUMERATED_KIND,
+    })
+}
+
+/// Resolves a 32-bit relative pointer, following indirect references (low bit set).
+fn relative_target(host: &dyn SwiftHost, field: u64) -> Result<u64, String> {
+    let offset = host
+        .read(field, 4)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(i32::from_le_bytes)
+        .ok_or_else(|| format!("Relative pointer outside mapped memory at {field:#x}."))?;
+    if offset == 0 {
+        return Err(format!("Null relative pointer at {field:#x}."));
+    }
+    let target = field.wrapping_add_signed(i64::from(offset & !1));
+    if offset & 1 == 0 {
+        Ok(target)
+    } else {
+        host.read_u64(target)
+    }
+}
+
+fn int_to_nsnumber(call: &mut SwiftCall<'_>) -> Result<(), String> {
+    call.x[0] = call.host.make_nsnumber_int(call.x[0] as i64)?;
+    Ok(())
+}
+
+/// `URL._unconditionallyBridgeFromObjectiveC(_:)` writes the `URL` to x8. The URL
+/// keeps its own strong reference to the borrowed `NSURL`.
+fn nsurl_to_url(call: &mut SwiftCall<'_>) -> Result<(), String> {
+    let url = call.x[0];
+    if url == 0 {
+        return Err("Bridging a nil NSURL to URL.".into());
+    }
+    call.host.foundation_retain(url)?;
+    call.host.write_u64(call.x[8], url)
+}
+
+/// `URL.path` with the `URL` passed indirectly in x20.
+fn url_path(call: &mut SwiftCall<'_>) -> Result<(), String> {
+    let url = call.host.read_u64(call.x[20])?;
+    let text = call.host.nsurl_string(url)?;
+    let path = file_path(&text);
+    [call.x[0], call.x[1]] = abi::make_string(call.host, &path)?;
+    Ok(())
+}
+
+/// The decoded path of a URL string, as `URL.path` returns it. Text without a
+/// scheme is a plain file system path from `fileURLWithPath:` and is not decoded.
+fn file_path(text: &[u8]) -> Vec<u8> {
+    let mut path = match text.windows(3).position(|window| window == b"://") {
+        Some(index) => {
+            let rest = &text[index + 3..];
+            let rest = &rest[rest.iter().position(|&b| b == b'/').unwrap_or(rest.len())..];
+            let end = rest
+                .iter()
+                .position(|&b| b == b'?' || b == b'#')
+                .unwrap_or(rest.len());
+            percent_decode(&rest[..end])
+        }
+        None => text.to_vec(),
+    };
+    while path.len() > 1 && path.ends_with(b"/") {
+        path.pop();
+    }
+    path
+}
+
+fn percent_decode(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut index = 0;
+    while index < text.len() {
+        let hex = |offset: usize| {
+            text.get(index + offset)
+                .and_then(|&b| (b as char).to_digit(16))
+        };
+        if text[index] == b'%'
+            && let (Some(high), Some(low)) = (hex(1), hex(2))
+        {
+            out.push((high * 16 + low) as u8);
+            index += 3;
+        } else {
+            out.push(text[index]);
+            index += 1;
+        }
+    }
+    out
+}
+
+/// Value witnesses of `URL`, a single strong `NSURL` pointer.
+fn url_witness(call: &mut SwiftCall<'_>) -> Result<(), String> {
+    // Arguments: destination or value, then source or case count, then metadata.
+    let [a, b] = [call.x[0], call.x[1]];
+    let host = &mut *call.host;
+    match call.name {
+        URL_INITIALIZE_BUFFER_WITH_COPY | URL_INITIALIZE_WITH_COPY => {
+            let url = host.read_u64(b)?;
+            host.foundation_retain(url)?;
+            host.write_u64(a, url)?;
+        }
+        URL_DESTROY => {
+            let url = host.read_u64(a)?;
+            host.foundation_release(url)?;
+        }
+        URL_ASSIGN_WITH_COPY => {
+            let url = host.read_u64(b)?;
+            host.foundation_retain(url)?;
+            let old = host.read_u64(a)?;
+            host.write_u64(a, url)?;
+            host.foundation_release(old)?;
+        }
+        URL_INITIALIZE_WITH_TAKE => {
+            let url = host.read_u64(b)?;
+            host.write_u64(a, url)?;
+        }
+        URL_ASSIGN_WITH_TAKE => {
+            let url = host.read_u64(b)?;
+            let old = host.read_u64(a)?;
+            host.write_u64(a, url)?;
+            host.foundation_release(old)?;
+        }
+        URL_GET_ENUM_TAG => {
+            let empty_cases = b & 0xffff_ffff;
+            let value = host.read_u64(a)?;
+            call.x[0] = if value < LEAST_VALID_POINTER
+                && value < empty_cases.min(u64::from(POINTER_EXTRA_INHABITANTS))
+            {
+                value + 1
+            } else {
+                0
+            };
+            return Ok(());
+        }
+        URL_STORE_ENUM_TAG => {
+            let case = b & 0xffff_ffff;
+            if case != 0 {
+                if case > u64::from(POINTER_EXTRA_INHABITANTS) {
+                    return Err("Optional URL has more empty cases than extra inhabitants.".into());
+                }
+                host.write_u64(a, case - 1)?;
+            }
+            return Ok(());
+        }
+        name => return Err(format!("Unknown URL value witness {name}.")),
+    }
+    // Copy and take witnesses return the destination.
+    call.x[0] = a;
+    Ok(())
+}
+
+/// `Data._bridgeToObjectiveC()` with the representation in x0 and x1.
+fn data_to_nsdata(call: &mut SwiftCall<'_>) -> Result<(), String> {
+    let bytes = data_bytes(call.host, [call.x[0], call.x[1]])?;
+    call.x[0] = call.host.make_nsdata(&bytes)?;
+    Ok(())
+}
+
+fn nsdata_to_data(state: &SwiftState, call: &mut SwiftCall<'_>) -> Result<(), String> {
+    let bytes = match call.x[0] {
+        0 => Vec::new(),
+        object => call.host.nsdata_bytes(object)?,
+    };
+    [call.x[0], call.x[1]] = make_data(call.host, state.foundation.heap_metadata, &bytes)?;
+    Ok(())
+}
+
+/// Builds a `Data` value in its `_Representation` encoding.
+fn make_data(
+    host: &mut dyn SwiftHost,
+    heap_metadata: u64,
+    bytes: &[u8],
+) -> Result<[u64; 2], String> {
+    if bytes.is_empty() {
+        return Ok([0, DATA_EMPTY << DATA_TAG_SHIFT]);
+    }
+    if bytes.len() <= DATA_INLINE_CAPACITY {
+        let mut raw = [0_u8; 16];
+        raw[..bytes.len()].copy_from_slice(bytes);
+        raw[DATA_INLINE_CAPACITY] = bytes.len() as u8;
+        return Ok([
+            u64::from_le_bytes(raw[..8].try_into().unwrap()),
+            u64::from_le_bytes(raw[8..].try_into().unwrap()),
+        ]);
+    }
+    let length = i32::try_from(bytes.len()).map_err(|_| "Data exceeds the Int32 slice range.")?;
+    let length = length as u64;
+    let storage = abi::alloc_object(host, heap_metadata, STORAGE_HEADER + length)?;
+    host.write_u64(storage + STORAGE_BYTES, storage + STORAGE_HEADER)?;
+    host.write_u64(storage + STORAGE_LENGTH, length)?;
+    host.write_u64(storage + STORAGE_CAPACITY, length)?;
+    host.write_u64(storage + STORAGE_OFFSET, 0)?;
+    host.write(storage + STORAGE_HEADER, bytes)?;
+    Ok([length << 32, storage | (DATA_SLICE << DATA_TAG_SHIFT)])
+}
+
+/// Reads the bytes of a `Data` value in any `_Representation` case.
+fn data_bytes(host: &dyn SwiftHost, [low, high]: [u64; 2]) -> Result<Vec<u8>, String> {
+    let (lower, upper, storage) = match high >> DATA_TAG_SHIFT {
+        DATA_EMPTY => return Ok(Vec::new()),
+        DATA_INLINE => {
+            let mut raw = [0_u8; 16];
+            raw[..8].copy_from_slice(&low.to_le_bytes());
+            raw[8..].copy_from_slice(&high.to_le_bytes());
+            let length = usize::from(raw[DATA_INLINE_CAPACITY]);
+            return raw[..DATA_INLINE_CAPACITY]
+                .get(..length)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| "Invalid inline Data length.".into());
+        }
+        DATA_SLICE => (
+            i64::from(low as u32 as i32),
+            i64::from((low >> 32) as u32 as i32),
+            high & DATA_PAYLOAD_MASK,
+        ),
+        DATA_LARGE => (
+            host.read_u64(low + RANGE_REFERENCE_LOWER)? as i64,
+            host.read_u64(low + RANGE_REFERENCE_UPPER)? as i64,
+            high & DATA_PAYLOAD_MASK,
+        ),
+        _ => unreachable!(),
+    };
+    let length = usize::try_from(upper - lower)
+        .ok()
+        .filter(|length| *length <= 1 << 28)
+        .ok_or("Invalid Data slice range.")?;
+    let base = host.read_u64(storage + STORAGE_BYTES)?;
+    let offset = host.read_u64(storage + STORAGE_OFFSET)? as i64;
+    let address = base.wrapping_add_signed(lower - offset);
+    host.read(address, length)
+        .ok_or_else(|| format!("Data bytes outside mapped memory at {address:#x}."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::*;
+    use super::*;
+
+    const STRING_TO_NSSTRING: &str = "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF";
+    const NSSTRING_TO_STRING: &str =
+        "_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ";
+    const NSARRAY_TO_ARRAY: &str =
+        "_$sSa10FoundationE36_unconditionallyBridgeFromObjectiveCySayxGSo7NSArrayCSgFZ";
+    const INT_TO_NSNUMBER: &str = "_$sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF";
+    const NSURL_TO_URL: &str =
+        "_$s10Foundation3URLV36_unconditionallyBridgeFromObjectiveCyACSo5NSURLCSgFZ";
+    const URL_PATH: &str = "_$s10Foundation3URLV4pathSSvg";
+    const DATA_TO_NSDATA: &str = "_$s10Foundation4DataV19_bridgeToObjectiveCSo6NSDataCyF";
+    const NSDATA_TO_DATA: &str =
+        "_$s10Foundation4DataV36_unconditionallyBridgeFromObjectiveCyACSo6NSDataCSgFZ";
+
+    /// Scratch memory for test values passed by address.
+    const SCRATCH: u64 = 0x5000_0000;
+
+    fn string_value(host: &mut TestHost, text: &[u8]) -> [u64; 2] {
+        abi::make_string(host, text).unwrap()
+    }
+
+    #[test]
+    fn strings_bridge_both_ways() {
+        for text in [
+            &b"Documents"[..],
+            b"/home/ycode/Library/Application Support",
+        ] {
+            // The test heap is deterministic, so the value built in a scratch host
+            // matches the one the setup writes into the real one.
+            let value = string_value(&mut TestHost::new(Vec::new()), text);
+            let (result, x, _, host) = run(STRING_TO_NSSTRING, &value, |_, host| {
+                assert_eq!(string_value(host, text), value);
+            });
+            assert_eq!(result.unwrap(), 0x1234);
+            assert_eq!(host.objc[&x[0]].0, FakeObject::String(text.to_vec()));
+        }
+
+        let (result, x, _, host) = run(NSSTRING_TO_STRING, &[TEST_OBJC_BASE + 16], |_, host| {
+            host.object(FakeObject::String(b"/home/ycode/Documents".to_vec()));
+        });
+        assert_eq!(result.unwrap(), 0x1234);
+        assert_eq!(
+            abi::read_string(&host, [x[0], x[1]]).unwrap(),
+            b"/home/ycode/Documents"
+        );
+
+        let (result, x, _, _) = run(NSSTRING_TO_STRING, &[0], |_, _| {});
+        assert_eq!(result.unwrap(), 0x1234);
+        assert_eq!([x[0], x[1]], [0, 0xe000_0000_0000_0000]);
+    }
+
+    #[test]
+    fn ints_become_nsnumbers() {
+        let (result, x, _, host) = run(INT_TO_NSNUMBER, &[(-5_i64) as u64], |_, _| {});
+        assert_eq!(result.unwrap(), 0x1234);
+        assert_eq!(host.objc[&x[0]].0, FakeObject::Number(-5));
+    }
+
+    /// Lays out struct metadata named `module.name` in scratch memory.
+    fn struct_metadata(host: &mut TestHost, module: &str, name: &str) -> u64 {
+        let mut bytes = vec![0_u8; 0x100];
+        // Metadata at 0: kind, descriptor (0x20). Descriptor: flags, parent (0x40),
+        // name (0x60). Module at 0x40 with its name at 0x80.
+        bytes[..8].copy_from_slice(&KIND_STRUCT.to_le_bytes());
+        bytes[8..16].copy_from_slice(&(SCRATCH + 0x20).to_le_bytes());
+        bytes[0x24..0x28].copy_from_slice(&(0x40_i32 - 0x24).to_le_bytes());
+        bytes[0x28..0x2c].copy_from_slice(&(0x60_i32 - 0x28).to_le_bytes());
+        bytes[0x48..0x4c].copy_from_slice(&(0x80_i32 - 0x48).to_le_bytes());
+        bytes[0x60..0x60 + name.len()].copy_from_slice(name.as_bytes());
+        bytes[0x80..0x80 + module.len()].copy_from_slice(module.as_bytes());
+        host.map(SCRATCH, &bytes)
+    }
+
+    #[test]
+    fn arrays_of_strings_bridge_from_nsarray() {
+        let (result, x, state, host) = run(
+            NSARRAY_TO_ARRAY,
+            &[TEST_OBJC_BASE + 48, SCRATCH],
+            |_, host| {
+                host.object(FakeObject::String(b"/home/ycode/Documents".to_vec()));
+                host.object(FakeObject::String(b"tmp".to_vec()));
+                host.object(FakeObject::Array(vec![
+                    TEST_OBJC_BASE + 16,
+                    TEST_OBJC_BASE + 32,
+                ]));
+                struct_metadata(host, "Swift", "String");
+            },
+        );
+        assert_eq!(result.unwrap(), 0x1234);
+        let buffer = x[0];
+        assert_eq!(
+            host.read_u64(buffer).unwrap(),
+            state.foundation.heap_metadata
+        );
+        let bytes = abi::read_array(&host, buffer, 16).unwrap();
+        let words: Vec<u64> = bytes
+            .chunks(8)
+            .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            abi::read_string(&host, [words[0], words[1]]).unwrap(),
+            b"/home/ycode/Documents"
+        );
+        assert_eq!(
+            abi::read_string(&host, [words[2], words[3]]).unwrap(),
+            b"tmp"
+        );
+    }
+
+    #[test]
+    fn arrays_of_objects_retain_their_elements() {
+        let (result, x, _, host) = run(
+            NSARRAY_TO_ARRAY,
+            &[TEST_OBJC_BASE + 32, SCRATCH],
+            |_, host| {
+                host.object(FakeObject::Number(3));
+                host.object(FakeObject::Array(vec![TEST_OBJC_BASE + 16]));
+                // AnyObject: a class-bound existential with no witness tables.
+                let mut metadata = KIND_EXISTENTIAL.to_le_bytes().to_vec();
+                metadata.extend_from_slice(&0_u64.to_le_bytes());
+                host.map(SCRATCH, &metadata);
+            },
+        );
+        assert_eq!(result.unwrap(), 0x1234);
+        assert_eq!(
+            abi::read_array(&host, x[0], 8).unwrap(),
+            (TEST_OBJC_BASE + 16).to_le_bytes()
+        );
+        assert_eq!(host.objc[&(TEST_OBJC_BASE + 16)].1, 2);
+    }
+
+    #[test]
+    fn nil_arrays_are_empty_and_other_elements_are_rejected() {
+        let (result, x, _, host) = run(NSARRAY_TO_ARRAY, &[0, SCRATCH], |_, host| {
+            struct_metadata(host, "Swift", "String");
+        });
+        assert_eq!(result.unwrap(), 0x1234);
+        assert!(abi::read_array(&host, x[0], 16).unwrap().is_empty());
+
+        let (result, ..) = run(
+            NSARRAY_TO_ARRAY,
+            &[TEST_OBJC_BASE + 32, SCRATCH],
+            |_, host| {
+                host.object(FakeObject::Number(3));
+                host.object(FakeObject::Array(vec![TEST_OBJC_BASE + 16]));
+                struct_metadata(host, "Swift", "Int");
+            },
+        );
+        assert!(result.unwrap_err().contains("not supported"));
+    }
+
+    #[test]
+    fn urls_bridge_and_report_decoded_paths() {
+        let url = TEST_OBJC_BASE + 16;
+        let (result, _, _, host) = run(
+            NSURL_TO_URL,
+            &[url, 0, 0, 0, 0, 0, 0, 0, SCRATCH],
+            |_, host| {
+                host.object(FakeObject::Url(b"/home/ycode/Documents".to_vec()));
+                host.map(SCRATCH, &[0xff; 8]);
+            },
+        );
+        assert_eq!(result.unwrap(), 0x1234);
+        assert_eq!(host.read_u64(SCRATCH).unwrap(), url);
+        assert_eq!(host.objc[&url].1, 2);
+
+        for (text, path) in [
+            (&b"/home/ycode/Documents"[..], &b"/home/ycode/Documents"[..]),
+            (
+                b"file:///home/ycode/Shared%20Group/",
+                b"/home/ycode/Shared Group",
+            ),
+            (b"https://example.com/a%2Fb?q=1#f", b"/a/b"),
+            (b"/", b"/"),
+        ] {
+            let mut x = [0_u64; 21];
+            x[20] = SCRATCH;
+            let (result, x, _, host) = run(URL_PATH, &x, |_, host| {
+                host.object(FakeObject::Url(text.to_vec()));
+                host.map(SCRATCH, &url.to_le_bytes());
+            });
+            assert_eq!(result.unwrap(), 0x1234);
+            assert_eq!(abi::read_string(&host, [x[0], x[1]]).unwrap(), path);
+        }
+
+        let (result, ..) = run(NSURL_TO_URL, &[0], |_, _| {});
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn url_metadata_has_a_descriptor_and_value_witnesses() {
+        let (result, x, state, host) = run(URL_METADATA_ACCESSOR, &[0], |_, _| {});
+        assert_eq!(result.unwrap(), 0x1234);
+        let metadata = x[0];
+        assert_eq!(x[1], 0);
+        assert_eq!(metadata, state.foundation.url_metadata);
+        assert_eq!(host.read_u64(metadata).unwrap(), KIND_STRUCT);
+        let descriptor = host.read_u64(metadata + 8).unwrap();
+        assert_eq!(
+            Some(descriptor),
+            state.data_symbol("_$s10Foundation3URLVMn")
+        );
+        assert_eq!(host.read(descriptor, 4).unwrap(), 0x51_u32.to_le_bytes());
+        let name = relative_target(&host, descriptor + 8).unwrap();
+        assert_eq!(host.read_c_string(name).unwrap(), b"URL");
+        let module = relative_target(&host, descriptor + 4).unwrap();
+        let module_name = relative_target(&host, module + 8).unwrap();
+        assert_eq!(host.read_c_string(module_name).unwrap(), b"Foundation");
+        let accessor = relative_target(&host, descriptor + 12).unwrap();
+        assert_eq!(
+            state.stubs().find(|(a, _)| *a == accessor).unwrap().1,
+            URL_METADATA_ACCESSOR
+        );
+        let vwt = host.read_u64(metadata - 8).unwrap();
+        assert_eq!(host.read_u64(vwt + VWT_SIZE).unwrap(), 8);
+        assert_eq!(host.read_u64(vwt + VWT_SIZE + 8).unwrap(), 8);
+    }
+
+    /// Runs the URL value witness at `index` in the table.
+    fn witness(index: u64, args: &[u64], url: &mut TestHost) -> (Result<u64, String>, [u64; 32]) {
+        let (state, data) = SwiftState::install().unwrap();
+        let vwt = {
+            let full = state.data_symbol("_$s10Foundation3URLVMf").unwrap();
+            let offset = (full - super::super::SWIFT_DATA_BASE) as usize;
+            u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
+        };
+        let offset = (vwt + 8 * index - super::super::SWIFT_DATA_BASE) as usize;
+        let stub = u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
+        let name = state.stubs().find(|(a, _)| *a == stub).unwrap().1;
+        let mut state = state;
+        let mut x = [0; 32];
+        x[..args.len()].copy_from_slice(args);
+        x[30] = 0x1234;
+        let mut v = [[0; 16]; 32];
+        let mut call = SwiftCall {
+            name,
+            x: &mut x,
+            v: &mut v,
+            sp: 0,
+            tid: 0,
+            host: url,
+        };
+        let result = state.call(&mut call).unwrap();
+        (result, x)
+    }
+
+    #[test]
+    fn url_value_witnesses_manage_the_nsurl_reference() {
+        let (_, data) = SwiftState::install().unwrap();
+        let mut host = TestHost::new(data);
+        let first = host.object(FakeObject::Url(b"/a".to_vec()));
+        let second = host.object(FakeObject::Url(b"/b".to_vec()));
+        host.map(SCRATCH, &[0; 16]);
+        let [dest, src] = [SCRATCH, SCRATCH + 8];
+        host.write_u64(src, first).unwrap();
+
+        // initializeWithCopy
+        let (result, x) = witness(2, &[dest, src, 0], &mut host);
+        assert_eq!(result.unwrap(), 0x1234);
+        assert_eq!(x[0], dest);
+        assert_eq!(host.read_u64(dest).unwrap(), first);
+        assert_eq!(host.objc[&first].1, 2);
+
+        // assignWithCopy replaces and releases the old URL.
+        host.write_u64(src, second).unwrap();
+        witness(3, &[dest, src, 0], &mut host).0.unwrap();
+        assert_eq!(host.read_u64(dest).unwrap(), second);
+        assert_eq!((host.objc[&first].1, host.objc[&second].1), (1, 2));
+
+        // assignWithTake moves without retaining.
+        host.write_u64(src, first).unwrap();
+        witness(5, &[dest, src, 0], &mut host).0.unwrap();
+        assert_eq!((host.objc[&first].1, host.objc[&second].1), (1, 1));
+
+        // initializeWithTake and initializeBufferWithCopyOfBuffer.
+        witness(4, &[dest, src, 0], &mut host).0.unwrap();
+        assert_eq!(host.objc[&first].1, 1);
+        witness(0, &[dest, src, 0], &mut host).0.unwrap();
+        assert_eq!(host.objc[&first].1, 2);
+
+        // destroy
+        witness(1, &[dest, 0], &mut host).0.unwrap();
+        assert_eq!(host.objc[&first].1, 1);
+
+        // Optional<URL>: nil is the zero pointer.
+        witness(7, &[dest, 1, 1, 0], &mut host).0.unwrap();
+        assert_eq!(host.read_u64(dest).unwrap(), 0);
+        assert_eq!(witness(6, &[dest, 1, 0], &mut host).1[0], 1);
+        witness(7, &[dest, 0, 1, 0], &mut host).0.unwrap();
+        assert_eq!(host.read_u64(dest).unwrap(), 0);
+        host.write_u64(dest, first).unwrap();
+        assert_eq!(witness(6, &[dest, 1, 0], &mut host).1[0], 0);
+    }
+
+    #[test]
+    fn data_round_trips_through_every_size_class() {
+        for bytes in [
+            &b""[..],
+            b"\x01\x02\x03",
+            b"exactly 14 by",
+            b"a message longer than fourteen bytes",
+        ] {
+            let (result, x, _, host) = run(NSDATA_TO_DATA, &[TEST_OBJC_BASE + 16], |_, host| {
+                host.object(FakeObject::Data(bytes.to_vec()));
+            });
+            assert_eq!(result.unwrap(), 0x1234);
+            let tag = x[1] >> DATA_TAG_SHIFT;
+            match bytes.len() {
+                0 => assert_eq!([x[0], x[1]], [0, 0xc000_0000_0000_0000]),
+                1..=14 => assert_eq!(tag, DATA_INLINE),
+                _ => assert_eq!(tag, DATA_SLICE),
+            }
+            assert_eq!(data_bytes(&host, [x[0], x[1]]).unwrap(), bytes);
+
+            let value = [x[0], x[1]];
+            let mut host = host;
+            let (state, _) = SwiftState::install().unwrap();
+            let mut state = state;
+            let mut regs = [0; 32];
+            regs[..2].copy_from_slice(&value);
+            regs[30] = 0x1234;
+            let mut v = [[0; 16]; 32];
+            let mut call = SwiftCall {
+                name: DATA_TO_NSDATA,
+                x: &mut regs,
+                v: &mut v,
+                sp: 0,
+                tid: 0,
+                host: &mut host,
+            };
+            assert_eq!(state.call(&mut call).unwrap().unwrap(), 0x1234);
+            assert_eq!(host.objc[&regs[0]].0, FakeObject::Data(bytes.to_vec()));
+        }
+
+        let (result, x, _, _) = run(NSDATA_TO_DATA, &[0], |_, _| {});
+        assert_eq!(result.unwrap(), 0x1234);
+        assert_eq!(x[1] >> DATA_TAG_SHIFT, DATA_EMPTY);
+    }
+
+    #[test]
+    fn data_reads_large_slices_with_offsets() {
+        let mut host = TestHost::new(vec![0; 64]);
+        let payload = b"0123456789abcdefghij";
+        let storage = abi::alloc_object(&mut host, 0, STORAGE_HEADER + 20).unwrap();
+        host.write(storage + STORAGE_HEADER, payload).unwrap();
+        host.write_u64(storage + STORAGE_BYTES, storage + STORAGE_HEADER)
+            .unwrap();
+        host.write_u64(storage + STORAGE_OFFSET, 100).unwrap();
+        let range = abi::alloc_object(&mut host, 0, 32).unwrap();
+        host.write_u64(range + RANGE_REFERENCE_LOWER, 105).unwrap();
+        host.write_u64(range + RANGE_REFERENCE_UPPER, 110).unwrap();
+        let value = [range, storage | (DATA_LARGE << DATA_TAG_SHIFT)];
+        assert_eq!(data_bytes(&host, value).unwrap(), b"56789");
+        let slice = [102 | (104 << 32), storage | (DATA_SLICE << DATA_TAG_SHIFT)];
+        assert_eq!(data_bytes(&host, slice).unwrap(), b"23");
+    }
+
+    #[test]
+    fn host_heap_objects_are_freed_by_their_destroy_witness() {
+        let (result, ..) = run(HEAP_OBJECT_DESTROY, &[TEST_HEAP_BASE], |_, _| {});
+        assert_eq!(result.unwrap(), 0x1234);
+    }
 }

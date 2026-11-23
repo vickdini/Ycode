@@ -68,6 +68,60 @@ pub trait SwiftHost {
             }
         }
     }
+
+    // Foundation objects, used by the `foundation` group to bridge Swift values.
+
+    /// UTF-8 contents of an `NSString`.
+    fn nsstring_bytes(&self, object: u64) -> Result<Vec<u8>, String> {
+        Err(format!("Swift cannot read NSString {object:#x} here."))
+    }
+
+    /// A new immutable `NSString` with the given UTF-8 contents, returned +1.
+    fn make_nsstring(&mut self, bytes: &[u8]) -> Result<u64, String> {
+        let _ = bytes;
+        Err("Swift cannot create NSString objects here.".into())
+    }
+
+    /// A new `NSNumber` holding a signed integer, returned +1.
+    fn make_nsnumber_int(&mut self, value: i64) -> Result<u64, String> {
+        Err(format!("Swift cannot create NSNumber {value} here."))
+    }
+
+    /// The string an `NSURL` was created from: a plain path for file URLs made with
+    /// `fileURLWithPath:`, or the full URL text.
+    fn nsurl_string(&self, object: u64) -> Result<Vec<u8>, String> {
+        Err(format!("Swift cannot read NSURL {object:#x} here."))
+    }
+
+    /// The objects in an `NSArray`, unretained.
+    fn nsarray_elements(&self, object: u64) -> Result<Vec<u64>, String> {
+        Err(format!("Swift cannot read NSArray {object:#x} here."))
+    }
+
+    /// The bytes of an `NSData`.
+    fn nsdata_bytes(&self, object: u64) -> Result<Vec<u8>, String> {
+        Err(format!("Swift cannot read NSData {object:#x} here."))
+    }
+
+    /// A new `NSData` with a copy of `bytes`, returned +1.
+    fn make_nsdata(&mut self, bytes: &[u8]) -> Result<u64, String> {
+        let _ = bytes;
+        Err("Swift cannot create NSData objects here.".into())
+    }
+
+    /// Retains an Objective-C object the simulator's Foundation manages. Other
+    /// objects are left alone.
+    fn foundation_retain(&mut self, object: u64) -> Result<(), String> {
+        let _ = object;
+        Ok(())
+    }
+
+    /// Releases an Objective-C object the simulator's Foundation manages. Other
+    /// objects are left alone.
+    fn foundation_release(&mut self, object: u64) -> Result<(), String> {
+        let _ = object;
+        Ok(())
+    }
 }
 
 /// One Swift import invocation. Handlers read arguments from and write results to
@@ -335,6 +389,19 @@ pub mod test_support {
     pub struct TestHost {
         pub regions: Vec<(u64, Vec<u8>)>,
         pub heap_used: usize,
+        /// Fake Foundation objects by address, with their reference counts.
+        pub objc: BTreeMap<u64, (FakeObject, i64)>,
+    }
+
+    pub const TEST_OBJC_BASE: u64 = 0x6000_0000;
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum FakeObject {
+        String(Vec<u8>),
+        Number(i64),
+        Url(Vec<u8>),
+        Array(Vec<u64>),
+        Data(Vec<u8>),
     }
 
     impl TestHost {
@@ -343,7 +410,22 @@ pub mod test_support {
             Self {
                 regions: vec![(SWIFT_DATA_BASE, data), (TEST_HEAP_BASE, vec![0; 1 << 20])],
                 heap_used: 0,
+                objc: BTreeMap::new(),
             }
+        }
+
+        /// Adds a fake Foundation object with a reference count of one.
+        pub fn object(&mut self, object: FakeObject) -> u64 {
+            let address = TEST_OBJC_BASE + 16 * (self.objc.len() as u64 + 1);
+            self.objc.insert(address, (object, 1));
+            address
+        }
+
+        fn fake(&self, address: u64) -> Result<&FakeObject, String> {
+            self.objc
+                .get(&address)
+                .map(|(object, _)| object)
+                .ok_or_else(|| format!("No fake Foundation object at {address:#x}."))
         }
 
         /// Maps extra guest bytes, for example a string literal, and returns them.
@@ -385,6 +467,60 @@ pub mod test_support {
         }
 
         fn free(&mut self, _address: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn nsstring_bytes(&self, object: u64) -> Result<Vec<u8>, String> {
+            match self.fake(object)? {
+                FakeObject::String(bytes) => Ok(bytes.clone()),
+                other => Err(format!("{other:?} is not an NSString.")),
+            }
+        }
+
+        fn make_nsstring(&mut self, bytes: &[u8]) -> Result<u64, String> {
+            Ok(self.object(FakeObject::String(bytes.to_vec())))
+        }
+
+        fn make_nsnumber_int(&mut self, value: i64) -> Result<u64, String> {
+            Ok(self.object(FakeObject::Number(value)))
+        }
+
+        fn nsurl_string(&self, object: u64) -> Result<Vec<u8>, String> {
+            match self.fake(object)? {
+                FakeObject::Url(bytes) => Ok(bytes.clone()),
+                other => Err(format!("{other:?} is not an NSURL.")),
+            }
+        }
+
+        fn nsarray_elements(&self, object: u64) -> Result<Vec<u64>, String> {
+            match self.fake(object)? {
+                FakeObject::Array(items) => Ok(items.clone()),
+                other => Err(format!("{other:?} is not an NSArray.")),
+            }
+        }
+
+        fn nsdata_bytes(&self, object: u64) -> Result<Vec<u8>, String> {
+            match self.fake(object)? {
+                FakeObject::Data(bytes) => Ok(bytes.clone()),
+                other => Err(format!("{other:?} is not an NSData.")),
+            }
+        }
+
+        fn make_nsdata(&mut self, bytes: &[u8]) -> Result<u64, String> {
+            Ok(self.object(FakeObject::Data(bytes.to_vec())))
+        }
+
+        fn foundation_retain(&mut self, object: u64) -> Result<(), String> {
+            if let Some((_, count)) = self.objc.get_mut(&object) {
+                *count += 1;
+            }
+            Ok(())
+        }
+
+        fn foundation_release(&mut self, object: u64) -> Result<(), String> {
+            if let Some((_, count)) = self.objc.get_mut(&object) {
+                *count -= 1;
+            }
             Ok(())
         }
     }
