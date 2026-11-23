@@ -22,6 +22,8 @@ Select **Save screenshot…** or press **Ctrl+S** on Windows or Linux to save th
 
 Select **Restart app** to stop the current session and launch the same app bundle again in the simulator window.
 
+Use **Device** to switch between the default 390 × 844-point iPhone display and the iPhone SE (3rd generation) display at 375 × 667 points. Changing the display restarts the app. The selector controls the portrait screen size and display scale. [Apple's iPhone SE display specifications](https://support.apple.com/en-us/111866)
+
 You can also launch the simulator from a terminal:
 
 ```powershell
@@ -31,6 +33,8 @@ You can also launch the simulator from a terminal:
 ```sh
 ./ycode preview /path/to/Runner.app
 ```
+
+Set `YCODE_DEVICE_PROFILE` to `iphone-se` before running `preview` or `simulate` to start with the smaller display. The default is `iphone`.
 
 Use `--screenshot` to save a full-resolution PNG from the terminal.
 

@@ -11,12 +11,13 @@ Update the matching entry alongside each feature change and link the fixture, te
 - [x] Provide a Windows installer, Linux packages, and a VS Code extension with commands for the demo, a Flutter workspace, and a simulator bundle. [Preview release](https://github.com/vickdini/Ycode/releases/tag/v0.2.0-preview.1) · [User manual](user-manual.md)
 - [x] Save a full-resolution PNG from the preview and restart an app from the preview window. Rust regression tests cover PNG pixel fidelity and stopping a busy guest. Desktop verification is tracked below. [User manual](user-manual.md#run-an-ios-simulator-app)
 - [x] Save the final framebuffer as PNG from a headless run, including after a scripted tap. The Flutter counter fixture verified a 1170×2532 PNG and both legacy PPM outputs on arm64 macOS. [Flutter regression test](../tests/flutter_counter.py)
+- [x] Select between 390×844 at 3× and iPhone SE (3rd generation) 375×667 at 2× in the preview or terminal. The real Flutter counter renders and responds to a tap in both configurations on arm64 macOS. [Flutter regression test](../tests/flutter_counter.py)
 - [x] Resolve data imports such as native plugin classes from the declared framework inside the app bundle. A guest regression fixture reads a data symbol through this path.
 - [x] Resolve existing metadata for registered Swift Objective-C classes, including stable Swift classes built for older iOS deployment targets. The guest regression fixture verifies the class lookup. [Swift runtime metadata](https://github.com/swiftlang/swift/blob/main/stdlib/public/runtime/Metadata.cpp)
 
 ## Devices and application lifecycle
 
-- [ ] Select iPhone and iPad profiles with correct logical and physical display sizes, scale factors, safe areas, status bars, and device traits.
+- [ ] Add more iPhone and iPad profiles. Verify each profile's safe areas, status bars, and device traits.
 - [ ] Rotate the guest through supported portrait and landscape orientations. Deliver the change to UIKit, Flutter, and the app's layout and keep touch coordinates aligned.
 - [ ] Simulate face-up and face-down orientation independently of screen rotation. Add iPad resizing, multitasking, and external displays.
 - [ ] Create, duplicate, boot, shut down, restart, reset, and delete persistent simulated devices. Support multiple devices and windows, and select a runtime version per device.

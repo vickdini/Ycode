@@ -104,8 +104,6 @@ const BLOCK_NEEDS_FREE: u32 = 1 << 24;
 const BLOCK_HAS_COPY_DISPOSE: u32 = 1 << 25;
 const DEFAULT_LOCALE: &[u8] = b"en_US";
 const DEFAULT_LANGUAGE: &[u8] = b"en-US";
-const SCREEN_SIZE: [f64; 2] = [390.0, 844.0];
-const SCREEN_SCALE: f64 = 3.0;
 const SCREEN_FPS: u64 = 60;
 const ROOT_VIEW_LIFECYCLE: &[&[u8]] = &[
     b"awakeFromNib",
@@ -147,6 +145,49 @@ pub enum TextInputEvent {
 pub enum SimulatorCommand {
     Touch(TouchEvent),
     Text(TextInputEvent),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeviceProfile {
+    #[default]
+    StandardPhone,
+    IphoneSe,
+}
+
+impl DeviceProfile {
+    pub const ALL: [Self; 2] = [Self::StandardPhone, Self::IphoneSe];
+
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var_os("YCODE_DEVICE_PROFILE").as_deref() {
+            None => Ok(Self::default()),
+            Some(value) if value == "iphone" => Ok(Self::StandardPhone),
+            Some(value) if value == "iphone-se" => Ok(Self::IphoneSe),
+            Some(value) => Err(format!(
+                "Unknown YCODE_DEVICE_PROFILE {value:?}. Use iphone or iphone-se."
+            )),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::StandardPhone => "iPhone (390 × 844)",
+            Self::IphoneSe => "iPhone SE (3rd generation)",
+        }
+    }
+
+    pub fn logical_size(self) -> [f64; 2] {
+        match self {
+            Self::StandardPhone => [390.0, 844.0],
+            Self::IphoneSe => [375.0, 667.0],
+        }
+    }
+
+    fn display_scale(self) -> f64 {
+        match self {
+            Self::StandardPhone => 3.0,
+            Self::IphoneSe => 2.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -209,6 +250,7 @@ struct FlutterFrameCapture {
 struct InteractiveIo<'a> {
     commands: Option<&'a mpsc::Receiver<SimulatorCommand>>,
     cancelled: Option<&'a AtomicBool>,
+    device_profile: DeviceProfile,
     on_frame: Box<dyn FnMut(RenderedFrame, bool) -> bool + 'a>,
     pending_taps: VecDeque<TouchEvent>,
     pending_text: VecDeque<TextInputEvent>,
@@ -309,6 +351,7 @@ pub fn run(path: &Path, screenshot_png: Option<&Path>) -> Result<ExitCode, Strin
         let mut io = InteractiveIo {
             commands: None,
             cancelled: None,
+            device_profile: DeviceProfile::from_env()?,
             on_frame: Box::new(|frame, input_complete| {
                 if let Some(started) = timing {
                     println!(
@@ -380,6 +423,7 @@ pub fn run_app_with_channels(
     commands: mpsc::Receiver<SimulatorCommand>,
     frames: mpsc::Sender<RenderedFrame>,
     cancelled: &AtomicBool,
+    device_profile: DeviceProfile,
 ) -> Result<(), String> {
     let executable = bundle_executable(path)?;
     let image = fs::read(&executable)
@@ -388,6 +432,7 @@ pub fn run_app_with_channels(
     let mut io = InteractiveIo {
         commands: Some(&commands),
         cancelled: Some(cancelled),
+        device_profile,
         on_frame: Box::new(move |frame, _| frames.send(frame).is_err()),
         pending_taps: VecDeque::new(),
         pending_text: VecDeque::new(),
@@ -426,6 +471,7 @@ pub fn run_app_capture_frames(
         let mut io = InteractiveIo {
             commands: None,
             cancelled: None,
+            device_profile: DeviceProfile::default(),
             on_frame: Box::new(|frame, _| {
                 let done = frame.frame_number >= target_frames;
                 captured.push(frame);
@@ -2632,6 +2678,12 @@ fn execute_with_io(
     step_limit: u64,
     mut interactive: Option<&mut InteractiveIo<'_>>,
 ) -> Result<u64, String> {
+    let device_profile = interactive
+        .as_ref()
+        .map_or_else(DeviceProfile::default, |io| io.device_profile);
+    let [screen_width, screen_height] = device_profile.logical_size();
+    let display_scale = device_profile.display_scale();
+    let screen_rect = [0.0, 0.0, screen_width, screen_height].map(f64::to_bits);
     let mut threads = vec![GuestThread::new(
         0,
         GUEST_MAIN_THREAD,
@@ -3200,8 +3252,8 @@ fn execute_with_io(
                         }
                     })
                     .unwrap_or((
-                        (SCREEN_SIZE[0] * SCREEN_SCALE) as u32,
-                        (SCREEN_SIZE[1] * SCREEN_SCALE) as u32,
+                        (screen_width * display_scale) as u32,
+                        (screen_height * display_scale) as u32,
                     ));
                 let out_slot = sp.wrapping_sub(16);
                 if let Some(slot) = writable_slice(out_slot, 16, &mut threads, &mut heap, &mut data)
@@ -7520,9 +7572,7 @@ fn execute_with_io(
                                     )?
                                 }
                                 (SyntheticObjectKind::Window, b"frame" | b"bounds") => {
-                                    let rect = [0.0, 0.0, SCREEN_SIZE[0], SCREEN_SIZE[1]]
-                                        .map(f64::to_bits);
-                                    return_rect(&mut vectors, rect);
+                                    return_rect(&mut vectors, screen_rect);
                                     0
                                 }
                                 (SyntheticObjectKind::Window, b"safeAreaInsets") => {
@@ -7562,7 +7612,7 @@ fn execute_with_io(
                                 ) => 0,
                                 (SyntheticObjectKind::TraitCollection, b"displayScale") => {
                                     vectors[0] = [0; 16];
-                                    vectors[0][..8].copy_from_slice(&SCREEN_SCALE.to_le_bytes());
+                                    vectors[0][..8].copy_from_slice(&display_scale.to_le_bytes());
                                     0
                                 }
                                 (
@@ -7592,7 +7642,7 @@ fn execute_with_io(
                                     )?,
                                 (SyntheticObjectKind::Screen, b"scale" | b"nativeScale") => {
                                     vectors[0] = [0; 16];
-                                    vectors[0][..8].copy_from_slice(&SCREEN_SCALE.to_le_bytes());
+                                    vectors[0][..8].copy_from_slice(&display_scale.to_le_bytes());
                                     0
                                 }
                                 (SyntheticObjectKind::Screen, b"maximumFramesPerSecond") => SCREEN_FPS,
@@ -8164,17 +8214,25 @@ fn execute_with_io(
                                     return Err(format!("Guest NSAssert failed: {desc}"));
                                 }
                                 (SyntheticObjectKind::Screen, b"bounds" | b"nativeBounds") => {
-                                    let scale = if selector == b"nativeBounds" { SCREEN_SCALE } else { 1.0 };
-                                    let rect = [0.0, 0.0, SCREEN_SIZE[0] * scale, SCREEN_SIZE[1] * scale];
-                                    return_rect(&mut vectors, rect.map(f64::to_bits));
+                                    let rect = if selector == b"nativeBounds" {
+                                        [
+                                            0.0,
+                                            0.0,
+                                            screen_width * display_scale,
+                                            screen_height * display_scale,
+                                        ]
+                                        .map(f64::to_bits)
+                                    } else {
+                                        screen_rect
+                                    };
+                                    return_rect(&mut vectors, rect);
                                     0
                                 }
                                 (SyntheticObjectKind::Storyboard { root_class }, b"instantiateInitialViewController") => {
                                     if root_class != "UIViewController" {
                                         return Err(format!("Unsupported custom storyboard root class {root_class}."));
                                     }
-                                    let geometry = [0.0, 0.0, SCREEN_SIZE[0], SCREEN_SIZE[1]].map(f64::to_bits);
-                                    let view = foundation.alloc_view(geometry, false)?;
+                                    let view = foundation.alloc_view(screen_rect, false)?;
                                     foundation.alloc(SyntheticObjectKind::ViewController { view }, false)?
                                 }
                                 (SyntheticObjectKind::ViewController { view }, b"view") => view,
@@ -9772,10 +9830,11 @@ fn execute_with_io(
                                             )?;
                                         }
                                         root_controller_view = view;
-                                        let screen = [0.0, 0.0, SCREEN_SIZE[0], SCREEN_SIZE[1]]
-                                            .map(f64::to_bits);
                                         if objects.live.contains_key(&view) {
-                                            guest_views.entry(view).or_default().set_frame(screen);
+                                            guest_views
+                                                .entry(view)
+                                                .or_default()
+                                                .set_frame(screen_rect);
                                         } else if let Some(SyntheticObjectKind::View {
                                             frame,
                                             bounds,
@@ -9785,8 +9844,8 @@ fn execute_with_io(
                                             .get_mut(&view)
                                             .map(|object| &mut object.kind)
                                         {
-                                            *frame = screen;
-                                            bounds[2..].copy_from_slice(&screen[2..]);
+                                            *frame = screen_rect;
+                                            bounds[2..].copy_from_slice(&screen_rect[2..]);
                                         }
                                     }
                                     0
@@ -18841,6 +18900,7 @@ mod tests {
         let mut io = InteractiveIo {
             commands: None,
             cancelled: Some(&cancelled),
+            device_profile: DeviceProfile::default(),
             on_frame: Box::new(|_, _| false),
             pending_taps: VecDeque::new(),
             pending_text: VecDeque::new(),

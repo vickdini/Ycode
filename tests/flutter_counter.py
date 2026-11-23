@@ -8,6 +8,10 @@ import subprocess
 
 
 WIDTH, HEIGHT = 1170, 2532
+DEVICE_PROFILES = {
+    "iphone": (WIDTH, HEIGHT, 3, "346,800"),
+    "iphone-se": (750, 1334, 2, "331,623"),
+}
 COUNTER_MASKS = (
     """
 ......#####......
@@ -46,48 +50,61 @@ COUNTER_MASKS = (
 )
 
 
-def read_frame(path):
+def read_frame(path, width=WIDTH, height=HEIGHT):
     magic, size, levels, pixels = path.read_bytes().split(b"\n", 3)
-    if (magic, size, levels) != (b"P6", f"{WIDTH} {HEIGHT}".encode(), b"255"):
+    if (magic, size, levels) != (b"P6", f"{width} {height}".encode(), b"255"):
         raise ValueError(f"{path}: unexpected screenshot format or dimensions")
-    if len(pixels) != WIDTH * HEIGHT * 3:
+    if len(pixels) != width * height * 3:
         raise ValueError(f"{path}: unexpected pixel data length")
     return pixels
 
 
-def verify_png(path):
+def verify_png(path, profile):
+    width, height, _, _ = DEVICE_PROFILES[profile]
     with path.open("rb") as file:
         header = file.read(24)
     if (
         header[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
         or len(header) != 24
-        or struct.unpack(">II", header[16:]) != (WIDTH, HEIGHT)
+        or struct.unpack(">II", header[16:]) != (width, height)
     ):
         raise ValueError(f"{path}: unexpected PNG screenshot format or dimensions")
 
 
-def verify_counter(path, digit):
-    pixels = read_frame(path)
+def verify_counter(path, digit, profile):
+    width, height, scale, _ = DEVICE_PROFILES[profile]
+    pixels = read_frame(path, width, height)
+    ratio = scale / 3
+    center_x = (width - WIDTH * ratio) / 2
+    center_y = (height - HEIGHT * ratio) / 2
+
+    def dark_pixel(x, y):
+        offset = 3 * (y * width + x)
+        return max(pixels[offset : offset + 3]) < 120
+
     # The title spans the center of the AppBar, left of the DEBUG ribbon.
     # Check several sections so a small artifact cannot stand in for the title.
     for left, right in ((185, 455), (455, 725), (725, 995)):
-        ink = 0
-        for y in range(24, 145):
-            for x in range(left, right):
-                offset = 3 * (y * WIDTH + x)
-                ink += max(pixels[offset : offset + 3]) < 120
+        left, right = (round(pos * ratio + center_x) for pos in (left, right))
+        ink = sum(
+            dark_pixel(x, y)
+            for y in range(round(24 * ratio), round(145 * ratio))
+            for x in range(left, right)
+        )
         if ink < 100:
             raise ValueError(f"{path}: missing AppBar title ink at x={left}–{right}")
 
-    # Sample the counter glyph rather than matching the entire frame. Allow a
-    # few edge pixels to vary with rasterization across host platforms.
+    # The counter is centered in the body. Scale and recenter the same sample
+    # grid for each device profile. Allow a few edge pixels to vary.
     rows = []
     for y in range(1352, 1410, 4):
-        row = []
-        for x in range(560, 611, 3):
-            offset = 3 * (y * WIDTH + x)
-            row.append("#" if max(pixels[offset : offset + 3]) < 120 else ".")
-        rows.append("".join(row))
+        screen_y = round(y * ratio + center_y)
+        rows.append(
+            "".join(
+                "#" if dark_pixel(round(x * ratio + center_x), screen_y) else "."
+                for x in range(560, 611, 3)
+            )
+        )
     actual = "\n".join(rows)
     expected = COUNTER_MASKS[digit].strip()
     errors = sum(a != b for a, b in zip(actual, expected))
@@ -100,6 +117,7 @@ def main():
     parser.add_argument("ycode", type=Path)
     parser.add_argument("bundle", type=Path)
     parser.add_argument("frames", type=Path)
+    parser.add_argument("--device-profile", choices=DEVICE_PROFILES, default="iphone")
     args = parser.parse_args()
     args.frames.mkdir(parents=True, exist_ok=True)
     first = args.frames / "frame-1.ppm"
@@ -111,7 +129,8 @@ def main():
     env.pop("YCODE_MAX_STEPS", None)
     env.pop("YCODE_DRAG", None)
     env.update(
-        YCODE_TAP="346,800",
+        YCODE_DEVICE_PROFILE=args.device_profile,
+        YCODE_TAP=DEVICE_PROFILES[args.device_profile][3],
         YCODE_TARGET_FRAMES="2",
         YCODE_SCREENSHOT_FRAME1_PPM=str(first.resolve()),
         YCODE_SCREENSHOT_PPM=str(second.resolve()),
@@ -128,9 +147,9 @@ def main():
         check=True,
         timeout=600,
     )
-    verify_counter(first, 0)
-    verify_counter(second, 1)
-    verify_png(png)
+    verify_counter(first, 0, args.device_profile)
+    verify_counter(second, 1, args.device_profile)
+    verify_png(png, args.device_profile)
     print("Flutter rendered the AppBar title and the counter changed from 0 to 1.")
 
 

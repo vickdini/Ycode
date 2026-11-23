@@ -1,6 +1,7 @@
 use crate::{
     simulator::{
-        SimulatorCommand, TextInputEvent, TouchEvent, run_app_with_channels, run_preview_event,
+        DeviceProfile, SimulatorCommand, TextInputEvent, TouchEvent, run_app_with_channels,
+        run_preview_event,
     },
     simulator_canvas::RenderedFrame,
     simulator_fixture::counter_fixture,
@@ -17,9 +18,6 @@ use std::{
     thread,
     time::Duration,
 };
-
-const LOGICAL_SCREEN_WIDTH: f64 = 390.0;
-const LOGICAL_SCREEN_HEIGHT: f64 = 844.0;
 
 pub fn launch() -> Result<ExitCode, String> {
     let preview = Preview::new()?;
@@ -46,7 +44,7 @@ pub fn launch_app(app_path: PathBuf) -> Result<ExitCode, String> {
         .and_then(|name| name.to_str())
         .map(|name| format!("Ycode Simulator — {name}"))
         .unwrap_or_else(|| "Ycode Simulator".to_owned());
-    let app = AppSimulatorWindow::spawn(app_path);
+    let app = AppSimulatorWindow::spawn(app_path, DeviceProfile::from_env()?);
     eframe::run_native(
         &title,
         eframe::NativeOptions {
@@ -67,6 +65,7 @@ pub fn launch_app(app_path: PathBuf) -> Result<ExitCode, String> {
 struct AppSimulatorWindow {
     app_path: PathBuf,
     app_name: String,
+    device_profile: DeviceProfile,
     commands: mpsc::Sender<SimulatorCommand>,
     frames: mpsc::Receiver<RenderedFrame>,
     done: mpsc::Receiver<Result<(), String>>,
@@ -76,12 +75,12 @@ struct AppSimulatorWindow {
     error: Option<String>,
     screenshot_status: Option<Result<String, String>>,
     cancelled: Arc<AtomicBool>,
-    restarting: bool,
+    restart_profile: Option<DeviceProfile>,
     finished: bool,
 }
 
 impl AppSimulatorWindow {
-    fn spawn(app_path: PathBuf) -> Self {
+    fn spawn(app_path: PathBuf, device_profile: DeviceProfile) -> Self {
         let app_name = app_path
             .file_name()
             .and_then(|name| name.to_str())
@@ -94,12 +93,19 @@ impl AppSimulatorWindow {
         let worker_cancelled = Arc::clone(&cancelled);
         let worker_path = app_path.clone();
         thread::spawn(move || {
-            let result = run_app_with_channels(&worker_path, cmd_rx, frame_tx, &worker_cancelled);
+            let result = run_app_with_channels(
+                &worker_path,
+                cmd_rx,
+                frame_tx,
+                &worker_cancelled,
+                device_profile,
+            );
             let _ = done_tx.send(result);
         });
         Self {
             app_path,
             app_name,
+            device_profile,
             commands: cmd_tx,
             frames: frame_rx,
             done: done_rx,
@@ -109,7 +115,7 @@ impl AppSimulatorWindow {
             error: None,
             screenshot_status: None,
             cancelled,
-            restarting: false,
+            restart_profile: None,
             finished: false,
         }
     }
@@ -150,9 +156,16 @@ impl AppSimulatorWindow {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if self.restarting && self.finished {
-            *self = Self::spawn(self.app_path.clone());
+        if let Some(profile) = self.restart_profile
+            && self.finished
+        {
+            *self = Self::spawn(self.app_path.clone(), profile);
         }
+    }
+
+    fn restart(&mut self, device_profile: DeviceProfile) {
+        self.restart_profile = Some(device_profile);
+        self.cancelled.store(true, Ordering::Relaxed);
     }
 
     fn save_screenshot(&mut self) {
@@ -180,13 +193,16 @@ impl Drop for AppSimulatorWindow {
     }
 }
 
-fn screen_point_to_logical(rect: egui::Rect, pos: egui::Pos2) -> (f64, f64) {
+fn screen_point_to_logical(
+    rect: egui::Rect,
+    pos: egui::Pos2,
+    profile: DeviceProfile,
+) -> (f64, f64) {
+    let [width, height] = profile.logical_size();
     let w = f64::from(rect.width()).max(1.0);
     let h = f64::from(rect.height()).max(1.0);
-    let x = ((f64::from(pos.x - rect.left()) / w) * LOGICAL_SCREEN_WIDTH)
-        .clamp(0.0, LOGICAL_SCREEN_WIDTH);
-    let y = ((f64::from(pos.y - rect.top()) / h) * LOGICAL_SCREEN_HEIGHT)
-        .clamp(0.0, LOGICAL_SCREEN_HEIGHT);
+    let x = ((f64::from(pos.x - rect.left()) / w) * width).clamp(0.0, width);
+    let y = ((f64::from(pos.y - rect.top()) / h) * height).clamp(0.0, height);
     (x, y)
 }
 
@@ -208,14 +224,16 @@ impl eframe::App for AppSimulatorWindow {
                     .on_hover_text(ctx.format_shortcut(&screenshot_shortcut))
                     .clicked();
                 if ui
-                    .add_enabled(!self.restarting, egui::Button::new("Restart app"))
+                    .add_enabled(
+                        self.restart_profile.is_none(),
+                        egui::Button::new("Restart app"),
+                    )
                     .clicked()
                 {
-                    self.restarting = true;
-                    self.cancelled.store(true, Ordering::Relaxed);
+                    self.restart(self.device_profile);
                     ctx.request_repaint();
                 }
-                if self.restarting {
+                if self.restart_profile.is_some() {
                     ui.spinner();
                     ui.small("Restarting…");
                 } else if let Some(frame) = &self.latest_frame {
@@ -238,6 +256,23 @@ impl eframe::App for AppSimulatorWindow {
                 }
                 ui.add(egui::Label::new(RichText::new(&self.app_name).strong()).truncate());
             });
+            ui.add_enabled_ui(self.restart_profile.is_none(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Device");
+                    let mut selected = self.device_profile;
+                    egui::ComboBox::from_id_salt("device-profile")
+                        .selected_text(selected.label())
+                        .show_ui(ui, |ui| {
+                            for profile in DeviceProfile::ALL {
+                                ui.selectable_value(&mut selected, profile, profile.label());
+                            }
+                        });
+                    if selected != self.device_profile {
+                        self.restart(selected);
+                        ctx.request_repaint();
+                    }
+                });
+            });
             if let Some(status) = &self.screenshot_status {
                 match status {
                     Ok(message) => ui.small(message),
@@ -254,7 +289,8 @@ impl eframe::App for AppSimulatorWindow {
                 ui.label(RichText::new(error).color(Color32::LIGHT_RED));
             }
             ui.add_space(6.0);
-            let aspect = (LOGICAL_SCREEN_WIDTH / LOGICAL_SCREEN_HEIGHT) as f32;
+            let [width, height] = self.device_profile.logical_size();
+            let aspect = (width / height) as f32;
             let avail = ui.available_size();
             let frame_pad = 24.0_f32;
             let max_w = (avail.x - frame_pad).max(120.0);
@@ -295,10 +331,10 @@ impl eframe::App for AppSimulatorWindow {
                             );
                         }
 
-                        if !self.finished && !self.restarting {
+                        if !self.finished && self.restart_profile.is_none() {
                             let pos = response
                                 .interact_pointer_pos()
-                                .map(|pos| screen_point_to_logical(rect, pos));
+                                .map(|pos| screen_point_to_logical(rect, pos, self.device_profile));
                             let (focused, primary_down) = ctx.input(|input| {
                                 (input.focused, input.pointer.primary_down())
                             });
@@ -486,16 +522,32 @@ mod tests {
     #[test]
     fn maps_screen_rect_coordinates_to_ios_logical_points() {
         let rect = Rect::from_min_size(pos2(20.0, 40.0), vec2(195.0, 422.0));
-        assert_eq!(screen_point_to_logical(rect, pos2(20.0, 40.0)), (0.0, 0.0));
+        let profile = DeviceProfile::StandardPhone;
         assert_eq!(
-            screen_point_to_logical(rect, pos2(117.5, 251.0)),
+            screen_point_to_logical(rect, pos2(20.0, 40.0), profile),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            screen_point_to_logical(rect, pos2(117.5, 251.0), profile),
             (195.0, 422.0)
         );
         assert_eq!(
-            screen_point_to_logical(rect, pos2(215.0, 462.0)),
+            screen_point_to_logical(rect, pos2(215.0, 462.0), profile),
             (390.0, 844.0)
         );
         // Out-of-bounds positions clamp cleanly to logical bounds.
-        assert_eq!(screen_point_to_logical(rect, pos2(-50.0, 999.0)), (0.0, 844.0));
+        assert_eq!(
+            screen_point_to_logical(rect, pos2(-50.0, 999.0), profile),
+            (0.0, 844.0)
+        );
+        let se_rect = Rect::from_min_size(pos2(20.0, 40.0), vec2(187.5, 333.5));
+        assert_eq!(
+            screen_point_to_logical(se_rect, pos2(113.75, 206.75), DeviceProfile::IphoneSe),
+            (187.5, 333.5)
+        );
+        assert_eq!(
+            screen_point_to_logical(se_rect, pos2(220.0, 400.0), DeviceProfile::IphoneSe),
+            (375.0, 667.0)
+        );
     }
 }

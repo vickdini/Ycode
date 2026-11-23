@@ -69,6 +69,8 @@ jobs:
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Render and tap the Flutter counter
         run: python tests/flutter_counter.py target/${{ matrix.target }}/release/${{ matrix.executable }} fixture/Runner.app frames
+      - name: Render and tap the Flutter counter on iPhone SE
+        run: python tests/flutter_counter.py target/${{ matrix.target }}/release/${{ matrix.executable }} fixture/Runner.app frames/iphone-se --device-profile iphone-se
       - name: Download the gradient fixture
         if: inputs.gradients
         env:
