@@ -1186,12 +1186,7 @@ fn apply_library_rebases(
             .checked_sub(original_base)
             .and_then(|offset| mapped_base.checked_add(offset))
             .ok_or("Mach-O rebase location is outside its image.")?;
-        let pointer = data
-            .iter_mut()
-            .find_map(|segment| {
-                let offset = guest_offset(mapped_slot, segment.address, segment.bytes.len(), 8)?;
-                Some(&mut segment.bytes[offset..offset + 8])
-            })
+        let pointer = mapped_data_slice_mut(data, mapped_slot, 8)
             .ok_or("Mach-O rebase location is outside mapped data.")?;
         let target = u64_at(pointer, 0)?;
         let relocated = target
@@ -1201,6 +1196,17 @@ fn apply_library_rebases(
         pointer.copy_from_slice(&relocated.to_le_bytes());
     }
     Ok(())
+}
+
+fn mapped_data_slice_mut(
+    data: &mut [MappedData],
+    address: u64,
+    width: usize,
+) -> Option<&mut [u8]> {
+    data.iter_mut().find_map(|segment| {
+        let offset = guest_offset(address, segment.address, segment.bytes.len(), width)?;
+        Some(&mut segment.bytes[offset..offset + width])
+    })
 }
 
 fn coalesce_mapped_data(data: &mut Vec<MappedData>) {
@@ -1417,12 +1423,17 @@ struct GuestClass {
     bundle_dir: Option<PathBuf>,
 }
 
+const OBJC_CLASS_DATA_OFFSET: u64 = 32;
+const OBJC_CLASS_SWIFT_LEGACY: u64 = 1;
+const OBJC_CLASS_SWIFT_STABLE: u64 = 2;
+const SWIFT_CLASS_PRE_STABLE_ABI: u32 = 1;
+
 #[allow(clippy::too_many_arguments)]
 fn register_image_classes(
     image: &Executable<'_>,
     base: u64,
     text: &[(u64, Cow<'_, [u8]>)],
-    data: &[MappedData],
+    data: &mut [MappedData],
     pointer_imports: &BTreeMap<u64, String>,
     classes: &mut BTreeMap<u64, GuestClass>,
     synthetic_categories: &mut BTreeMap<SyntheticClass, (Vec<u64>, Vec<u64>)>,
@@ -1435,12 +1446,15 @@ fn register_image_classes(
             .ok_or("Invalid Objective-C section address.")
     };
     let empty_heap = GuestHeap::new(GUEST_HEAP_BASE, 0);
+    let read_memory =
+        |address| guest_bytes_at(address, readable_regions(text, &[], &empty_heap, data));
     let read_pointer = |address| {
-        guest_bytes_at(address, readable_regions(text, &[], &empty_heap, data))
+        read_memory(address)
             .and_then(|bytes| bytes.first_chunk::<8>())
             .map(|word| u64::from_le_bytes(*word))
             .ok_or_else(|| format!("Invalid Objective-C pointer at guest address {address:#x}."))
     };
+    let mut swift_class_fixups = Vec::new();
     for segment in &image.data {
         let sections = table(segment.command, 72, u32_at(segment.command, 64)?, 80)?;
         for section in sections.as_chunks::<80>().0 {
@@ -1463,7 +1477,7 @@ fn register_image_classes(
                 let metaclass_read_only = if metaclass != 0 {
                     read_pointer(
                         metaclass
-                            .checked_add(32)
+                            .checked_add(OBJC_CLASS_DATA_OFFSET)
                             .ok_or("Objective-C metaclass address overflow.")?,
                     )
                     .map(|ptr| ptr & !7)
@@ -1472,11 +1486,26 @@ fn register_image_classes(
                     0
                 };
                 // class_data_bits_t uses its low three bits for ABI flags.
-                let read_only = read_pointer(
-                    class
-                        .checked_add(32)
-                        .ok_or("Objective-C class address overflow.")?,
-                )? & !7;
+                let class_data = class
+                    .checked_add(OBJC_CLASS_DATA_OFFSET)
+                    .ok_or("Objective-C class address overflow.")?;
+                let bits = read_pointer(class_data)?;
+                let read_only = bits & !7;
+                // Swift binaries targeting older iOS versions set the legacy bit
+                // even for stable classes. ObjC promotes those classes when loading them.
+                if bits & OBJC_CLASS_SWIFT_LEGACY != 0 {
+                    let class_flags = class_data
+                        .checked_add(8)
+                        .and_then(read_memory)
+                        .and_then(|bytes| u32_at(bytes, 0).ok())
+                        .ok_or("Missing guest Swift class flags.")?;
+                    if class_flags & SWIFT_CLASS_PRE_STABLE_ABI == 0 {
+                        swift_class_fixups.push((
+                            class_data,
+                            (bits & !OBJC_CLASS_SWIFT_LEGACY) | OBJC_CLASS_SWIFT_STABLE,
+                        ));
+                    }
+                }
                 let name_address = read_pointer(
                     read_only
                         .checked_add(24)
@@ -1562,6 +1591,12 @@ fn register_image_classes(
                 }
             }
         }
+    }
+    for (slot, bits) in swift_class_fixups {
+        // This is an image load fixup, so it can update a guest read-only segment.
+        mapped_data_slice_mut(data, slot, 8)
+            .ok_or("Swift class fixup location is outside mapped data.")?
+            .copy_from_slice(&bits.to_le_bytes());
     }
     Ok(())
 }
@@ -2668,7 +2703,7 @@ fn execute_with_io(
         image,
         image.text_base,
         &text,
-        &data,
+        &mut data,
         &pointer_imports,
         &mut classes,
         &mut synthetic_categories,
@@ -10157,6 +10192,30 @@ fn execute_with_io(
                     }
                     // Known class objects have identity semantics for this lookup.
                     value
+                }
+                "_swift_getObjCClassMetadata" => {
+                    let value = registers[0];
+                    if value == 0 {
+                        0
+                    } else {
+                        let class = classes.get(&value).ok_or_else(|| {
+                            format!("Unknown Objective-C class at {value:#x} for Swift metadata lookup.")
+                        })?;
+                        let bytes = guest_bytes_at(
+                            value,
+                            readable_regions(&text, &threads, &heap, &data),
+                        )
+                        .ok_or("Unmapped Objective-C class for Swift metadata lookup.")?;
+                        if u64_at(bytes, OBJC_CLASS_DATA_OFFSET as usize)? & OBJC_CLASS_SWIFT_STABLE
+                            == 0
+                        {
+                            return Err(format!(
+                                "Swift metadata wrappers are unsupported for Objective-C class {}.",
+                                String::from_utf8_lossy(&class.name)
+                            ));
+                        }
+                        value
+                    }
                 }
                 "_swift_getObjCClassFromMetadata" => {
                     let value = registers[0];
@@ -19500,7 +19559,7 @@ mod tests {
             writable: false,
             command: &command,
         });
-        let data = [MappedData {
+        let mut data = [MappedData {
             address: base + 0x1000,
             writable: false,
             executable: false,
@@ -19512,7 +19571,7 @@ mod tests {
             &image,
             base,
             &[],
-            &data,
+            &mut data,
             &BTreeMap::new(),
             &mut classes,
             &mut synthetic_categories,
@@ -19520,6 +19579,70 @@ mod tests {
         )
         .unwrap();
         assert_eq!(classes[&(base + 0x1010)].name, b"Fixture");
+        assert_eq!(u64_at(&data[0].bytes, 48).unwrap(), base + 0x1042);
+    }
+
+    #[test]
+    fn swift_metadata_lookup_handles_stable_and_back_deployed_guest_classes() {
+        let file = fixture(
+            PLATFORM_IOS_SIMULATOR,
+            &[
+                0x1400_0001, // b to the metadata import, keeping the return address
+                0xd65f_03c0, // import stub
+            ],
+        );
+        let mut image = load_executable(&file).unwrap();
+        image
+            .imports
+            .insert(image.entry + 4, "_swift_getObjCClassMetadata");
+        let section_start = image.text_base + 0x1000;
+        let class = section_start + 16;
+        let read_only = section_start + 64;
+        let mut command = [0; 152];
+        command[64..68].copy_from_slice(&1_u32.to_le_bytes());
+        let section = &mut command[72..];
+        section[..16].copy_from_slice(b"__objc_classlist");
+        section[32..40].copy_from_slice(&section_start.to_le_bytes());
+        section[40..48].copy_from_slice(&8_u64.to_le_bytes());
+        let mut bytes = [0; 136];
+        bytes[..8].copy_from_slice(&class.to_le_bytes());
+        bytes[88..96].copy_from_slice(&(section_start + 128).to_le_bytes());
+        bytes[128..136].copy_from_slice(b"Fixture\0");
+
+        assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 0);
+        assert!(
+            execute_entry(&image, [class, 0], call_import)
+                .unwrap_err()
+                .contains("Unknown Objective-C class")
+        );
+        for (objc_flag, swift_flags, supported) in [
+            (OBJC_CLASS_SWIFT_STABLE, 0, true),
+            (OBJC_CLASS_SWIFT_LEGACY, 0, true),
+            (OBJC_CLASS_SWIFT_LEGACY, SWIFT_CLASS_PRE_STABLE_ABI, false),
+            (0, 0, false),
+        ] {
+            bytes[48..56].copy_from_slice(&(read_only | objc_flag).to_le_bytes());
+            bytes[56..60].copy_from_slice(&swift_flags.to_le_bytes());
+            let mut guest = load_executable(&file).unwrap();
+            guest.imports = image.imports.clone();
+            guest.data.push(DataSegment {
+                address: section_start,
+                bytes: &bytes,
+                size: bytes.len(),
+                writable: false,
+                command: &command,
+            });
+            let result = execute_entry(&guest, [class, 0], call_import);
+            if supported {
+                assert_eq!(result.unwrap(), class);
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .contains("Swift metadata wrappers are unsupported")
+                );
+            }
+        }
     }
 
     #[test]

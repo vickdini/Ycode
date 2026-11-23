@@ -12,6 +12,7 @@ Update the matching entry alongside each feature change and link the fixture, te
 - [x] Save a full-resolution PNG from the preview and restart an app from the preview window. Rust regression tests cover PNG pixel fidelity and stopping a busy guest. Desktop verification is tracked below. [User manual](user-manual.md#run-an-ios-simulator-app)
 - [x] Save the final framebuffer as PNG from a headless run, including after a scripted tap. The Flutter counter fixture verified a 1170×2532 PNG and both legacy PPM outputs on arm64 macOS. [Flutter regression test](../tests/flutter_counter.py)
 - [x] Resolve data imports such as native plugin classes from the declared framework inside the app bundle. A guest regression fixture reads a data symbol through this path.
+- [x] Resolve existing metadata for registered Swift Objective-C classes, including stable Swift classes built for older iOS deployment targets. The guest regression fixture verifies the class lookup. [Swift runtime metadata](https://github.com/swiftlang/swift/blob/main/stdlib/public/runtime/Metadata.cpp)
 
 ## Devices and application lifecycle
 
@@ -43,7 +44,7 @@ Update the matching entry alongside each feature change and link the fixture, te
 ## System services and native plugins
 
 - [ ] Resolve bundled Objective-C and Swift plugin dependencies and exercise registration, method channels, event channels, and callbacks end to end.
-- [ ] Run `path_provider` against a writable, per-app guest filesystem. The Flutter 3.32.8 fixture with `path_provider` 2.1.5 and `path_provider_foundation` 2.4.1 resolves its bundled plugin class and now reaches the unsupported `swift_getObjCClassMetadata` call. [Fixture source](../tests/fixtures/flutter_path_provider.dart)
+- [ ] Run `path_provider` against a writable, per-app guest filesystem. The Flutter 3.32.8 fixture with `path_provider` 2.1.5 and `path_provider_foundation` 2.4.1 resolves its bundled plugin class and class metadata. It now reaches the unsupported `swift_getObjectType` call. [Fixture source](../tests/fixtures/flutter_path_provider.dart)
 - [ ] Run `shared_preferences` and `url_launcher`. Add stable app storage, preferences, keychain, app group containers, and URL and universal link handling.
 - [ ] Add privacy prompts and controls for grant, deny, revoke, and reset. Model app-visible permission states for camera, microphone, photos, contacts, location, calendars, and notifications.
 - [ ] Simulate Core Location with fixed coordinates, waypoints, routes, and GPX inputs. Cover motion and sensor events exposed by the reference simulator.
