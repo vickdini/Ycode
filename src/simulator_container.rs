@@ -514,6 +514,26 @@ impl Container {
         Ok(())
     }
 
+    /// The contents of the regular file at `path`, if there is one.
+    pub fn read_file(&self, path: &str) -> Option<&[u8]> {
+        let ino = self.lookup(path).ok()?;
+        (!self.is_dir(ino)).then(|| self.contents(ino))
+    }
+
+    /// Replaces the contents of the file at `path`, creating it with mode 0600 if
+    /// needed, and persists it to the host mirror.
+    pub fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), i32> {
+        let ino = match self.lookup(path) {
+            Ok(ino) => ino,
+            Err(ENOENT) => self.create_file(path, 0o600)?,
+            Err(error) => return Err(error),
+        };
+        self.truncate(ino, 0)?;
+        self.write(ino, 0, bytes)?;
+        self.flush(ino);
+        Ok(())
+    }
+
     /// Persists a modified file to the host mirror, when one is configured.
     pub fn flush(&mut self, ino: u64) {
         let dirty_file = self

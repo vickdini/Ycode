@@ -35,6 +35,10 @@ on:
         description: Also test the url_launcher plugin fixture
         default: false
         type: boolean
+      shared_preferences:
+        description: Also test the shared_preferences plugin fixture
+        default: false
+        type: boolean
       benchmark_baseline:
         description: Optional timing-enabled Git ref to benchmark against on both hosts
         type: string
@@ -163,6 +167,18 @@ jobs:
       - name: Query and open URLs with url_launcher
         if: inputs.url_launcher
         run: python tests/flutter_url_launcher.py target/${{ matrix.target }}/release/${{ matrix.executable }} url-launcher-fixture/Runner.app frames
+      - name: Download the shared_preferences fixture
+        if: inputs.shared_preferences
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_TAG: ${{ inputs.fixture_tag }}
+        shell: bash
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern flutter-shared-preferences.zip -- "$FIXTURE_TAG"
+          python -m zipfile -e flutter-shared-preferences.zip shared-preferences-fixture
+      - name: Store and restore preferences with shared_preferences
+        if: inputs.shared_preferences
+        run: python tests/flutter_shared_preferences.py target/${{ matrix.target }}/release/${{ matrix.executable }} shared-preferences-fixture/Runner.app frames
       - name: Check out the timing baseline
         if: inputs.benchmark_baseline != ''
         uses: actions/checkout@v5

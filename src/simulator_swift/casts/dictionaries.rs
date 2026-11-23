@@ -130,7 +130,7 @@ pub(super) fn literal(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Out
     let (key_size, _, _) = layout(host, key)?;
     let (value_size, _, value_align) = layout(host, value)?;
     let value_offset = (key_size + value_align) & !value_align;
-    let tuple = tuple_metadata(casts, host, &[key, value])?;
+    let tuple = tuple_metadata(casts, host, &[key, value], None)?;
     let (_, tuple_stride, _) = layout(host, tuple)?;
     let (storage, keys, values) = alloc_storage(casts, host, count, key, value)?;
     let (_, key_stride, _) = layout(host, key)?;
