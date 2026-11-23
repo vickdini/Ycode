@@ -87,7 +87,7 @@ def verify_shared_preferences(path, profile="iphone"):
     return bands
 
 
-def verify_preferences_plist(container, bundle, launches):
+def verify_preferences_plist(container, bundle, launches, async_preferences=False):
     """Check the app's preferences file in the persisted app container."""
     with open(bundle / "Info.plist", "rb") as handle:
         identifier = plistlib.load(handle)["CFBundleIdentifier"]
@@ -95,6 +95,12 @@ def verify_preferences_plist(container, bundle, launches):
     with open(path, "rb") as handle:
         stored = plistlib.load(handle)
     expected = dict(EXPECTED_PREFERENCES, **{"flutter.launches": launches})
+    if async_preferences:
+        expected = {
+            key.removeprefix("flutter."): value
+            for key, value in expected.items()
+            if key != "flutter.answer"
+        }
     if stored != expected:
         raise ValueError(f"{path}: expected {expected}, found {stored}")
     return path
@@ -112,6 +118,11 @@ def main():
         help="frame to capture; raise it if the result arrives later",
     )
     parser.add_argument("--device-profile", choices=DEVICE_PROFILES, default="iphone")
+    parser.add_argument(
+        "--async-preferences",
+        action="store_true",
+        help="verify the fixture that uses SharedPreferencesAsync",
+    )
     args = parser.parse_args()
     args.frames.mkdir(parents=True, exist_ok=True)
     frames = args.frames.resolve()
@@ -162,7 +173,9 @@ def main():
                     verify_loading(first, args.device_profile)
                 except ValueError:
                     verify_shared_preferences(first, args.device_profile)
-        plist = verify_preferences_plist(container, args.bundle.resolve(), launch)
+        plist = verify_preferences_plist(
+            container, args.bundle.resolve(), launch, args.async_preferences
+        )
     print(
         "shared_preferences stored, read back, and removed values, showed 4 result "
         f"lines, and kept them across a restart in {plist.name}."

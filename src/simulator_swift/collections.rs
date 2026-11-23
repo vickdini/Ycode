@@ -27,6 +27,22 @@ const ALLOCATE_UNINITIALIZED: &str = "_$ss27_allocateUninitializedArrayySayxG_Bp
 const ARRAY_ACCESSOR: &str = "_$sSaMa";
 const ARRAY_SUBSCRIPT: &str = "_$sSayxSicig";
 const COLLECTION_FIRST: &str = "_$sSlsE5first7ElementQzSgvg";
+const MAKE_INDEXING_ITERATOR: &str = "_$sSlss16IndexingIteratorVyxG0B0RtzrlE04makeB0ACyF";
+const INDEXING_ITERATOR_NEXT: &str = "_$ss16IndexingIteratorV4next7ElementQzSgyF";
+const INDEXING_ITERATOR_ACCESSOR: &str = "_$ss16IndexingIteratorVMa";
+const INDEXING_ITERATOR_DESCRIPTOR: &str = "_$ss16IndexingIteratorVMn";
+const INDEXING_ITERATOR_SIZE: usize = 16;
+const ITERATOR_WITNESSES: [&str; 8] = [
+    "_ycode$ss16IndexingIteratorVWV.initializeBufferWithCopyOfBuffer",
+    "_ycode$ss16IndexingIteratorVWV.destroy",
+    "_ycode$ss16IndexingIteratorVWV.initializeWithCopy",
+    "_ycode$ss16IndexingIteratorVWV.assignWithCopy",
+    "_ycode$ss16IndexingIteratorVWV.initializeWithTake",
+    "_ycode$ss16IndexingIteratorVWV.assignWithTake",
+    "_ycode$ss16IndexingIteratorVWV.getEnumTagSinglePayload",
+    "_ycode$ss16IndexingIteratorVWV.storeEnumTagSinglePayload",
+];
+
 const ALL_SATISFY: &str = "_$sSTsE10allSatisfyyS2b7ElementQzKXEKF";
 const RAW_HASH_VALUE: &str = "_$sSYsSHRzSH8RawValueSYRpzrlE04hashB0Sivg";
 const RAW_RAW_HASH: &str = "_$sSYsSHRzSH8RawValueSYRpzrlE08_rawHashB04seedS2i_tF";
@@ -108,6 +124,7 @@ const SEQUENCE_WITNESS_SLOTS: u64 = 16;
 pub struct State {
     /// `Array<Element>` metadata per element metadata.
     metadata: HashMap<u64, u64>,
+    indexing_iterators: HashMap<u64, u64>,
     layout: Layout,
     /// `allSatisfy` calls waiting for their predicate, by job id.
     predicates: HashMap<u64, Predicate>,
@@ -133,6 +150,9 @@ struct Layout {
     storage_metadata: u64,
     array_vwt: u64,
     array_descriptor: u64,
+    indexing_iterator_descriptor: u64,
+    indexing_iterator_vwt: u64,
+    release: u64,
     collection_conformance: u64,
     collection_table: u64,
     sequence_conformance: u64,
@@ -237,7 +257,25 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     data.set_u64(empty_storage + 8, IMMORTAL_REFCOUNT);
 
     let array_vwt = array_value_witnesses(data);
-    let array_descriptor = array_descriptor(data, module);
+    let array_descriptor =
+        collection_struct_descriptor(data, module, ARRAY_DESCRIPTOR, b"Array", ARRAY_ACCESSOR, 1);
+    let indexing_iterator_descriptor = collection_struct_descriptor(
+        data,
+        module,
+        INDEXING_ITERATOR_DESCRIPTOR,
+        b"IndexingIterator",
+        INDEXING_ITERATOR_ACCESSOR,
+        2,
+    );
+    let indexing_iterator_vwt = data.anonymous(VWT_SIZE);
+    for (index, name) in ITERATOR_WITNESSES.into_iter().enumerate() {
+        let stub = data.stub(name);
+        data.set_u64(indexing_iterator_vwt + 8 * index as u64, stub);
+    }
+    data.set_u64(indexing_iterator_vwt + 64, INDEXING_ITERATOR_SIZE as u64);
+    data.set_u64(indexing_iterator_vwt + 72, INDEXING_ITERATOR_SIZE as u64);
+    data.set_u32(indexing_iterator_vwt + 80, 7 | VW_IS_NON_POD);
+    data.set_u32(indexing_iterator_vwt + 84, POINTER_EXTRA_INHABITANTS);
 
     let collection_table = data.anonymous(8 * (1 + COLLECTION_WITNESS_SLOTS as usize));
     let unsupported = data.stub(ARRAY_COLLECTION_WITNESS);
@@ -281,6 +319,9 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         storage_metadata,
         array_vwt,
         array_descriptor,
+        indexing_iterator_descriptor,
+        indexing_iterator_vwt,
+        release: data.stub("_swift_release"),
         collection_conformance,
         collection_table,
         sequence_conformance,
@@ -293,6 +334,10 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         ARRAY_ACCESSOR => metadata_accessor(state, call),
         ARRAY_SUBSCRIPT => subscript(state, call),
         COLLECTION_FIRST => first(state, call),
+        MAKE_INDEXING_ITERATOR => make_indexing_iterator(state, call),
+        INDEXING_ITERATOR_NEXT => indexing_iterator_next(state, call),
+        INDEXING_ITERATOR_ACCESSOR => indexing_iterator_accessor(state, call),
+        name if ITERATOR_WITNESSES.contains(&name) => indexing_iterator_witness(state, call),
         ARRAY_DESCRIPTION => description(state, call),
         ARRAY_COLLECTION_WITNESS | ARRAY_SEQUENCE_WITNESS => Err(
             "Array's Collection and Sequence witnesses are only available through host functions."
@@ -448,15 +493,22 @@ pub(super) fn array_value_witnesses(data: &mut SwiftData) -> u64 {
     vwt
 }
 
-fn array_descriptor(data: &mut SwiftData, module: u64) -> u64 {
-    let descriptor = data.symbol(ARRAY_DESCRIPTOR, 48);
+fn collection_struct_descriptor(
+    data: &mut SwiftData,
+    module: u64,
+    symbol: &'static str,
+    name: &[u8],
+    accessor: &'static str,
+    fields: u32,
+) -> u64 {
+    let descriptor = data.symbol(symbol, 48);
     data.set_u32(descriptor, GENERIC_STRUCT_FLAGS);
     data.set_relative(descriptor + 4, module);
-    let name = data.c_string(b"Array");
+    let name = data.c_string(name);
     data.set_relative(descriptor + 8, name);
-    let accessor = data.stub(ARRAY_ACCESSOR);
+    let accessor = data.stub(accessor);
     data.set_relative(descriptor + 12, accessor);
-    data.set_u32(descriptor + 20, 1); // NumFields
+    data.set_u32(descriptor + 20, fields); // NumFields
     data.set_u32(descriptor + 24, 3); // FieldOffsetVectorOffset (words)
     let cache = data.anonymous(16 * 8);
     data.set_relative(descriptor + 28, cache);
@@ -752,11 +804,22 @@ fn first(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, St
     {
         return Err("Collection.first is only supported for Array.".into());
     }
-    let element = call.host.read_u64(metadata + 16)?;
+    let element = array_element(&state.collections.layout, call.host, metadata)?;
     let buffer = native_buffer(call.host.read_u64(self_address)?)?;
+    optional_array_element(state, call, buffer, element, 0, dest)
+}
+
+fn optional_array_element(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+    buffer: u64,
+    element: u64,
+    index: u64,
+    dest: u64,
+) -> Result<Outcome, String> {
     let count = call.host.read_u64(buffer + abi::ARRAY_COUNT_OFFSET)?;
     let element_layout = TypeLayout::read(call.host, element)?;
-    if count == 0 {
+    if index >= count {
         if store_single_payload_tag(call.host, dest, 1, 1, &element_layout)? {
             return Ok(Outcome::Return);
         }
@@ -768,7 +831,7 @@ fn first(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, St
             data: Vec::new(),
         });
     }
-    let src = buffer + elements_offset(&element_layout);
+    let src = buffer + elements_offset(&element_layout) + index * element_layout.stride;
     let data = vec![
         dest,
         element_layout.size,
@@ -783,6 +846,138 @@ fn first(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, St
         first_some,
         data,
     )
+}
+
+/// The element metadata of the native Array supported by these collection operations.
+fn array_element(layout: &Layout, host: &dyn SwiftHost, metadata: u64) -> Result<u64, String> {
+    if host.read_u64(metadata)? != STRUCT_METADATA_KIND
+        || host.read_u64(metadata + 8)? != layout.array_descriptor
+    {
+        return Err("This Swift collection operation only supports Array.".into());
+    }
+    host.read_u64(metadata + 16)
+}
+
+/// `Collection.makeIterator()` with `Iterator == IndexingIterator<Self>`.
+/// x0 Self metadata, x1 collection witness table, x20 the consuming self, x8 result.
+fn make_indexing_iterator(state: &SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let layout = &state.collections.layout;
+    array_element(layout, call.host, call.x[0])?;
+    if call.host.read_u64(call.x[1])? != layout.collection_conformance {
+        return Err("IndexingIterator requires Array's Collection conformance.".into());
+    }
+    let buffer = native_buffer(call.host.read_u64(call.x[20])?)?;
+    call.host.write_u64(call.x[8], buffer)?;
+    call.host.write_u64(call.x[8] + 8, 0)?;
+    Ok(Outcome::Return)
+}
+
+/// `IndexingIterator<Array<Element>>` holds the owned array storage reference
+/// at byte 0 and its current index at byte 8.
+fn indexing_iterator_accessor(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+) -> Result<Outcome, String> {
+    let collection = call.x[1];
+    let layout = &state.collections.layout;
+    array_element(layout, call.host, collection)?;
+    let metadata = if let Some(&metadata) = state.collections.indexing_iterators.get(&collection) {
+        metadata
+    } else {
+        let block = call.host.alloc(40)?;
+        let metadata = block + 8;
+        call.host.write_u64(block, layout.indexing_iterator_vwt)?;
+        call.host.write_u64(metadata, STRUCT_METADATA_KIND)?;
+        call.host
+            .write_u64(metadata + 8, layout.indexing_iterator_descriptor)?;
+        call.host.write_u64(metadata + 16, collection)?;
+        // Field offsets of the collection and current index.
+        call.host.write(metadata + 24, &[0, 0, 0, 0, 8, 0, 0, 0])?;
+        state
+            .collections
+            .indexing_iterators
+            .insert(collection, metadata);
+        metadata
+    };
+    call.x[0] = metadata;
+    call.x[1] = 0;
+    Ok(Outcome::Return)
+}
+
+fn indexing_iterator_next(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+) -> Result<Outcome, String> {
+    let [metadata, dest, iterator] = [call.x[0], call.x[8], call.x[20]];
+    let layout = &state.collections.layout;
+    if call.host.read_u64(metadata)? != STRUCT_METADATA_KIND
+        || call.host.read_u64(metadata + 8)? != layout.indexing_iterator_descriptor
+    {
+        return Err("Invalid Swift IndexingIterator metadata.".into());
+    }
+    let collection = call.host.read_u64(metadata + 16)?;
+    let element = array_element(layout, call.host, collection)?;
+    let buffer = native_buffer(call.host.read_u64(iterator)?)?;
+    let index = call.host.read_u64(iterator + 8)?;
+    if index < call.host.read_u64(buffer + abi::ARRAY_COUNT_OFFSET)? {
+        call.host.write_u64(iterator + 8, index + 1)?;
+    }
+    optional_array_element(state, call, buffer, element, index, dest)
+}
+
+fn indexing_iterator_witness(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+) -> Result<Outcome, String> {
+    let index = ITERATOR_WITNESSES
+        .iter()
+        .position(|name| *name == call.name)
+        .ok_or("Unknown IndexingIterator witness.")?;
+    let [dest, src] = [call.x[0], call.x[1]];
+    let release = state.collections.layout.release;
+    let old = if matches!(index, 1 | 3 | 5) {
+        Some(call.host.read_u64(dest)?)
+    } else {
+        None
+    };
+    match index {
+        0 | 2..=5 => {
+            let bytes = call
+                .host
+                .read(src, INDEXING_ITERATOR_SIZE)
+                .ok_or("Swift IndexingIterator outside mapped memory.")?;
+            if index <= 3 {
+                let buffer = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                super::runtime::retain(call.host, buffer)?;
+            }
+            call.host.write(dest, &bytes)?;
+        }
+        6 => return array_enum_tag(call),
+        7 => return store_array_enum_tag(call),
+        _ => {}
+    }
+    if let Some(old) = old {
+        return Ok(Outcome::Call {
+            target: release,
+            args: vec![old],
+            context: None,
+            resume: finish_with_value,
+            data: vec![dest],
+        });
+    }
+    Ok(Outcome::Return)
+}
+
+fn finish_with_value(
+    _: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+    data: &[u64],
+) -> Result<Outcome, String> {
+    let [value] = data[..] else {
+        return Err("Missing Swift iterator witness result.".into());
+    };
+    call.x[0] = value;
+    Ok(Outcome::Return)
 }
 
 /// Marks the copied element as the payload case of `Optional<Element>`.
@@ -1468,6 +1663,36 @@ mod tests {
 
         let (result, ..) = run(ALLOCATE_UNINITIALIZED, &[u64::MAX, INT_METADATA], map_types);
         assert!(result.unwrap_err().contains("negative"));
+    }
+
+    #[test]
+    fn indexing_iterator_reads_each_array_element_then_returns_none() {
+        let (mut state, mut host) = setup();
+        let array = array_metadata(&mut state, &mut host, BYTE_METADATA).unwrap();
+        let buffer = array_of(&state, &mut host, 1, &[9, 27]);
+        let iterator = SCRATCH + 16;
+        let self_address = SCRATCH + 32;
+        host.write_u64(self_address, buffer).unwrap();
+        let collection_table = state.collections.layout.collection_table;
+        let mut x = registers(&[
+            (0, array),
+            (1, collection_table),
+            (8, iterator),
+            (20, self_address),
+        ]);
+        invoke(&mut state, &mut host, MAKE_INDEXING_ITERATOR, &mut x).unwrap();
+        assert_eq!(host.read_u64(iterator).unwrap(), buffer);
+        assert_eq!(host.read_u64(iterator + 8).unwrap(), 0);
+
+        let mut x = registers(&[(1, array)]);
+        invoke(&mut state, &mut host, INDEXING_ITERATOR_ACCESSOR, &mut x).unwrap();
+        let metadata = x[0];
+        for expected in [[9, 0], [27, 0], [0, 1], [0, 1]] {
+            let mut x = registers(&[(0, metadata), (8, SCRATCH), (20, iterator)]);
+            invoke(&mut state, &mut host, INDEXING_ITERATOR_NEXT, &mut x).unwrap();
+            assert_eq!(host.read(SCRATCH, 2).unwrap(), expected);
+        }
+        assert_eq!(host.read_u64(iterator + 8).unwrap(), 2);
     }
 
     #[test]

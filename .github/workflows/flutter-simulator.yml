@@ -39,6 +39,10 @@ on:
         description: Also test the shared_preferences plugin fixture
         default: false
         type: boolean
+      shared_preferences_async:
+        description: Also test the SharedPreferencesAsync plugin fixture
+        default: false
+        type: boolean
       rotation:
         description: Also test Flutter relayout and touch after rotating to landscape
         default: false
@@ -183,6 +187,18 @@ jobs:
       - name: Store and restore preferences with shared_preferences
         if: inputs.shared_preferences
         run: python tests/flutter_shared_preferences.py target/${{ matrix.target }}/release/${{ matrix.executable }} shared-preferences-fixture/Runner.app frames
+      - name: Download the SharedPreferencesAsync fixture
+        if: inputs.shared_preferences_async
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_TAG: ${{ inputs.fixture_tag }}
+        shell: bash
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern flutter-shared-preferences-async.zip -- "$FIXTURE_TAG"
+          python -m zipfile -e flutter-shared-preferences-async.zip shared-preferences-async-fixture
+      - name: Store and restore preferences with SharedPreferencesAsync
+        if: inputs.shared_preferences_async
+        run: python tests/flutter_shared_preferences.py target/${{ matrix.target }}/release/${{ matrix.executable }} shared-preferences-async-fixture/Runner.app frames/shared-preferences-async --async-preferences
       - name: Download the rotation fixture
         if: inputs.rotation
         env:
