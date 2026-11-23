@@ -97,6 +97,21 @@ def click(window, x, y):
     )
 
 
+def wait_for_window(process):
+    end = time.monotonic() + 30
+    while process.poll() is None and time.monotonic() < end:
+        search = subprocess.run(
+            ["xdotool", "search", "--onlyvisible", "--name", "^Ycode Simulator"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if search.returncode == 0 and search.stdout.strip():
+            return search.stdout.splitlines()[-1]
+        time.sleep(0.25)
+    raise RuntimeError(f"Preview window did not open (exit code {process.poll()}); see ycode.log")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ycode", type=Path)
@@ -111,11 +126,7 @@ def main():
             stderr=subprocess.STDOUT,
         )
         try:
-            window = subprocess.check_output(
-                ["xdotool", "search", "--sync", "--onlyvisible", "--name", "^Ycode Simulator"],
-                text=True,
-                timeout=30,
-            ).splitlines()[-1]
+            window = wait_for_window(process)
             x, y, width, height = wait_for_counter(
                 process, window, 0, args.output / "initial.ppm"
             )

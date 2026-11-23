@@ -3,7 +3,7 @@ Version: 0.2.0
 Section: devel
 Priority: optional
 Architecture: amd64
-Depends: libc6 (>= 2.34), libgcc-s1, libgl1, libwayland-client0, libx11-6, libxkbcommon0
+Depends: libc6 (>= 2.34), libgcc-s1, libgl1, libwayland-client0, libx11-6, libxkbcommon0, libxkbcommon-x11-0
 Maintainer: Ycode <vickdini@users.noreply.github.com>
 Description: Flutter project launcher and local iOS Simulator compatibility preview
  Open Flutter projects and preview ARM64 iOS Simulator app bundles.

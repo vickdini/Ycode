@@ -15,7 +15,7 @@ cargo run --locked -- open "/path/to/flutter/project"
 
 The window shows the Runner project, bundle identifiers and deployment targets declared in its build settings, and the display name from `ios/Runner/Info.plist`. **Save display name** applies that edit to the project. **Check toolchain** and **Build release IPA** stream the backend output in the window. If the project has no `ios/` folder, add the Flutter iOS platform before building.
 
-The desktop version needs a graphical session. On Debian or Ubuntu, install `pkg-config libgl1-mesa-dev libxkbcommon-dev libwayland-dev` to build from source. The folder picker uses the desktop file chooser, and the path field can also open a project directly.
+The desktop version needs a graphical session. On Debian or Ubuntu, install `pkg-config libgl1-mesa-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev` to build and run from source. The folder picker uses the desktop file chooser, and the path field can also open a project directly.
 
 ### Toolchain and CLI
 
