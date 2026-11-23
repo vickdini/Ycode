@@ -4,6 +4,7 @@ mod simulator_arm64;
 mod simulator_bitmap;
 mod simulator_canvas;
 mod simulator_container;
+mod simulator_defaults;
 mod simulator_darwin;
 mod simulator_exports;
 mod simulator_fixture;

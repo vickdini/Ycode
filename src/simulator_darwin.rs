@@ -74,6 +74,7 @@ pub enum SyntheticClass {
     NsMutableString = 49,
     /// Swift's box for value types passed to Objective-C as objects.
     SwiftValue = 50,
+    NsUserDefaults = 51,
 }
 
 impl SyntheticClass {
@@ -129,6 +130,7 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_NSNetService" => Some(Self::NsNetService),
             "_OBJC_CLASS_$_UIPasteboard" => Some(Self::UiPasteboard),
             "_OBJC_CLASS_$_NSTimer" => Some(Self::NsTimer),
+            "_OBJC_CLASS_$_NSUserDefaults" => Some(Self::NsUserDefaults),
             "_OBJC_CLASS_$_UIFont" => Some(Self::CtFont),
             "_OBJC_CLASS_$_NSSet" => Some(Self::NsMutableSet),
             "_OBJC_CLASS_$_NSAttributedString" | "_OBJC_CLASS_$_NSMutableAttributedString" => {
@@ -233,6 +235,7 @@ impl SyntheticClass {
             48 => Some(Self::NsTimer),
             49 => Some(Self::NsMutableString),
             50 => Some(Self::SwiftValue),
+            51 => Some(Self::NsUserDefaults),
             _ => None,
         }
     }
@@ -241,6 +244,8 @@ impl SyntheticClass {
         match self {
             Self::NsObject => None,
             Self::NsMutableString => Some(Self::NsString),
+            Self::NsMutableDictionary => Some(Self::NsDictionary),
+            Self::NsMutableArray => Some(Self::NsArray),
             Self::UiScrollView | Self::UiWindow => Some(Self::UiView),
             Self::CaMetalLayer => Some(Self::CaLayer),
             Self::UiView | Self::UiViewController | Self::UiApplication | Self::UiWindowScene => {
@@ -376,6 +381,8 @@ pub enum SyntheticObjectKind {
     PlainObject,
     /// A Swift value boxed as an object: its type metadata and a heap copy.
     SwiftValue { metadata: u64, storage: u64 },
+    /// `NSUserDefaults` for a suite, or for the app's own domain when `None`.
+    UserDefaults { suite: Option<Vec<u8>> },
 }
 
 impl SyntheticObjectKind {
@@ -430,6 +437,7 @@ impl SyntheticObjectKind {
             Self::Event { .. } => SyntheticClass::UiEvent,
             Self::PlainObject => SyntheticClass::NsObject,
             Self::SwiftValue { .. } => SyntheticClass::SwiftValue,
+            Self::UserDefaults { .. } => SyntheticClass::NsUserDefaults,
             Self::Pasteboard { .. } => SyntheticClass::UiPasteboard,
         }
     }
@@ -553,6 +561,7 @@ pub struct FoundationState {
     pub trait_collection: Option<u64>,
     pub key_window: Option<u64>,
     pub window_scene: Option<u64>,
+    pub standard_user_defaults: Option<u64>,
 }
 
 impl FoundationState {
@@ -578,6 +587,7 @@ impl FoundationState {
             trait_collection: None,
             key_window: None,
             window_scene: None,
+            standard_user_defaults: None,
         }
     }
 

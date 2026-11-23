@@ -11,10 +11,13 @@ use crate::{
         SyntheticObjectKind,
     },
     simulator_container::{
-        DIRENT_BYTES, EBADF, ENAMETOOLONG, EPERM, O_CREAT, O_DIRECTORY, STAT_BYTES,
+        Container, DIRENT_BYTES, EBADF, ENAMETOOLONG, EPERM, O_CREAT, O_DIRECTORY, STAT_BYTES,
     },
+    simulator_defaults::UserDefaults,
     simulator_exports, simulator_json, simulator_nib, simulator_rebase, simulator_strings,
-    simulator_swift::{SWIFT_CONTINUATION_RETURN, SWIFT_DATA_BASE, SwiftCall, SwiftHost, SwiftState},
+    simulator_swift::{
+        NumberValue, SWIFT_CONTINUATION_RETURN, SWIFT_DATA_BASE, SwiftCall, SwiftHost, SwiftState,
+    },
     simulator_threads::{
         Flags, GuestThread, MAX_GUEST_THREADS, QsortFrame, RunLoopRecord, SyncState,
         THREAD_STACK_SIZE, THREAD_STACK_STRIDE, TIME_SLICE_STEPS, ThreadState,
@@ -49,6 +52,10 @@ const LC_RPATH: u32 = 0x8000_001c;
 const MH_EXECUTE: u32 = 2;
 const MH_DYLIB: u32 = 6;
 const LC_MAIN: u32 = 0x8000_0028;
+/// NSUserDefaults domain of a freestanding executable without an Info.plist.
+const DEFAULT_BUNDLE_IDENTIFIER: &str = "dev.ycode.guest";
+const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const CF_STRING_ENCODING_ASCII: u32 = 0x0600;
 const MAX_STEPS: u64 = 20_000_000;
 const MAX_APP_STEPS: u64 = 10_000_000_000;
 #[cfg(test)]
@@ -1461,6 +1468,272 @@ impl SwiftGuest<'_, '_> {
             .map(|object| &object.kind)
             .ok_or_else(|| format!("Unknown Foundation object at {object:#x}."))
     }
+
+    fn is_string(&self, object: u64) -> bool {
+        self.object_strings.contains_key(&object) || is_cfstring(object, self.pointer_imports)
+    }
+
+    /// The property list value of a Foundation property list object (NSString,
+    /// NSNumber, NSData, NSArray, or NSDictionary with string keys).
+    fn plist_value(&self, object: u64, depth: usize) -> Result<plist::Value, String> {
+        if depth > 64 {
+            return Err("Property list nests too deeply.".into());
+        }
+        if self.is_string(object) {
+            let bytes = self.nsstring_bytes(object)?;
+            return Ok(String::from_utf8_lossy(&bytes).into_owned().into());
+        }
+        let key_text = |key: &[u8]| -> Result<String, String> {
+            if key.first() == Some(&0) {
+                return Err("Property list dictionary keys must be strings.".into());
+            }
+            Ok(String::from_utf8_lossy(key).into_owned())
+        };
+        Ok(match self.foundation_kind(object)? {
+            SyntheticObjectKind::NumberBool(value) => plist::Value::Boolean(*value),
+            SyntheticObjectKind::NumberInt(value) => plist::Value::Integer((*value).into()),
+            SyntheticObjectKind::NumberFloat(value) => plist::Value::Real(*value),
+            SyntheticObjectKind::Data { .. } => plist::Value::Data(self.nsdata_bytes(object)?),
+            SyntheticObjectKind::Array { items } => plist::Value::Array(
+                items
+                    .iter()
+                    .map(|&item| self.plist_value(item, depth + 1))
+                    .collect::<Result<_, _>>()?,
+            ),
+            SyntheticObjectKind::Dictionary { entries } => plist::Value::Dictionary(entries.clone()),
+            SyntheticObjectKind::MutableDictionary { entries } => {
+                let mut values = plist::Dictionary::new();
+                for (key, &value) in entries {
+                    values.insert(key_text(key)?, self.plist_value(value, depth + 1)?);
+                }
+                plist::Value::Dictionary(values)
+            }
+            SyntheticObjectKind::CfDictionary { entries, .. } => {
+                let mut values = plist::Dictionary::new();
+                for &(key, value) in entries {
+                    let key = key_text(&self.nsstring_bytes(key)?)?;
+                    values.insert(key, self.plist_value(value, depth + 1)?);
+                }
+                plist::Value::Dictionary(values)
+            }
+            other => {
+                return Err(format!(
+                    "Attempt to insert a non-property list object ({:?}) into NSUserDefaults.",
+                    other.class()
+                ));
+            }
+        })
+    }
+
+    /// A new Foundation object for a property list value, returned +1.
+    fn plist_object(&mut self, value: &plist::Value) -> Result<u64, String> {
+        Ok(match value {
+            plist::Value::String(text) => self.make_nsstring(text.as_bytes())?,
+            plist::Value::Boolean(value) => self.make_nsnumber(NumberValue::Bool(*value))?,
+            plist::Value::Integer(value) => {
+                let value = value
+                    .as_signed()
+                    .or_else(|| value.as_unsigned().map(|value| value as i64))
+                    .unwrap_or_default();
+                self.make_nsnumber(NumberValue::Int(value))?
+            }
+            plist::Value::Real(value) => self.make_nsnumber(NumberValue::Double(*value))?,
+            plist::Value::Data(bytes) => self.make_nsdata(bytes)?,
+            plist::Value::Array(items) => {
+                let mut objects = Vec::with_capacity(items.len());
+                for item in items {
+                    objects.push(self.plist_object(item)?);
+                }
+                self.foundation
+                    .alloc(SyntheticObjectKind::Array { items: objects }, false)?
+            }
+            plist::Value::Dictionary(values) => {
+                let mut entries = BTreeMap::new();
+                for (key, value) in values {
+                    entries.insert(key.as_bytes().to_vec(), self.plist_object(value)?);
+                }
+                self.foundation
+                    .alloc(SyntheticObjectKind::MutableDictionary { entries }, false)?
+            }
+            other => {
+                return Err(format!(
+                    "NSUserDefaults values of this property list type are unsupported: {other:?}."
+                ));
+            }
+        })
+    }
+
+    fn plist_dictionary(&self, object: u64) -> Result<plist::Dictionary, String> {
+        self.plist_value(object, 0)?
+            .into_dictionary()
+            .ok_or_else(|| format!("Foundation object {object:#x} is not an NSDictionary."))
+    }
+
+    /// Handles an `NSUserDefaults` instance message for `domain`. Getters return
+    /// autoreleased objects, which this runtime never frees.
+    #[allow(clippy::too_many_arguments)]
+    fn user_defaults_message(
+        &mut self,
+        receiver: u64,
+        domain: &str,
+        selector: &[u8],
+        registers: &[u64; 32],
+        vectors: &mut [[u8; 16]; 32],
+        defaults: &mut UserDefaults,
+        container: &mut Container,
+    ) -> Result<u64, String> {
+        let text = |guest: &Self, object: u64| -> Result<String, String> {
+            Ok(String::from_utf8_lossy(&guest.nsstring_bytes(object)?).into_owned())
+        };
+        let double = |value: f64, vectors: &mut [[u8; 16]; 32], single: bool| {
+            vectors[0] = [0; 16];
+            if single {
+                vectors[0][..4].copy_from_slice(&(value as f32).to_bits().to_le_bytes());
+            } else {
+                vectors[0][..8].copy_from_slice(&value.to_bits().to_le_bytes());
+            }
+        };
+        let number = |value: Option<plist::Value>| -> f64 {
+            match value {
+                Some(plist::Value::Boolean(value)) => f64::from(u8::from(value)),
+                Some(plist::Value::Integer(value)) => value
+                    .as_signed()
+                    .map(|value| value as f64)
+                    .or_else(|| value.as_unsigned().map(|value| value as f64))
+                    .unwrap_or_default(),
+                Some(plist::Value::Real(value)) => value,
+                Some(plist::Value::String(text)) => text.trim().parse().unwrap_or_else(|_| {
+                    f64::from(u8::from(matches!(
+                        text.trim().to_ascii_lowercase().as_str(),
+                        "yes" | "true"
+                    )))
+                }),
+                _ => 0.0,
+            }
+        };
+        let get = |guest: &Self, defaults: &mut UserDefaults, container: &Container, key: u64| {
+            text(guest, key).map(|key| defaults.get(container, domain, &key))
+        };
+        Ok(match selector {
+            b"init" => receiver,
+            b"initWithSuiteName:" => {
+                let suite = match registers[2] {
+                    0 => None,
+                    name => Some(self.nsstring_bytes(name)?),
+                };
+                if let Some(object) = self.foundation.objects.get_mut(&receiver) {
+                    object.kind = SyntheticObjectKind::UserDefaults { suite };
+                }
+                receiver
+            }
+            b"objectForKey:" | b"valueForKey:" => match get(self, defaults, container, registers[2])? {
+                Some(value) => self.plist_object(&value)?,
+                None => 0,
+            },
+            b"stringForKey:" | b"arrayForKey:" | b"dictionaryForKey:" | b"dataForKey:" => {
+                let value = get(self, defaults, container, registers[2])?.filter(|value| {
+                    matches!(
+                        (selector, value),
+                        (b"stringForKey:", plist::Value::String(_))
+                            | (b"arrayForKey:", plist::Value::Array(_))
+                            | (b"dictionaryForKey:", plist::Value::Dictionary(_))
+                            | (b"dataForKey:", plist::Value::Data(_))
+                    )
+                });
+                match value {
+                    Some(value) => self.plist_object(&value)?,
+                    None => 0,
+                }
+            }
+            b"boolForKey:" => u64::from(number(get(self, defaults, container, registers[2])?) != 0.0),
+            b"integerForKey:" => match get(self, defaults, container, registers[2])? {
+                // Integers keep all 64 bits; other values convert through Double.
+                Some(plist::Value::Integer(value)) => value
+                    .as_signed()
+                    .or_else(|| value.as_unsigned().map(|value| value as i64))
+                    .unwrap_or_default() as u64,
+                Some(plist::Value::String(text)) if text.trim().parse::<i64>().is_ok() => {
+                    text.trim().parse::<i64>().unwrap_or_default() as u64
+                }
+                other => number(other) as i64 as u64,
+            },
+            b"doubleForKey:" | b"floatForKey:" => {
+                let value = number(get(self, defaults, container, registers[2])?);
+                double(value, vectors, selector == b"floatForKey:");
+                0
+            }
+            b"setObject:forKey:" | b"setValue:forKey:" => {
+                let key = text(self, registers[3])?;
+                let value = match registers[2] {
+                    0 => None,
+                    object => Some(self.plist_value(object, 0)?),
+                };
+                defaults.set(container, domain, &key, value)?;
+                0
+            }
+            b"setBool:forKey:" | b"setInteger:forKey:" => {
+                let key = text(self, registers[3])?;
+                let value = if selector == b"setBool:forKey:" {
+                    plist::Value::Boolean(registers[2] & 0xff != 0)
+                } else {
+                    plist::Value::Integer((registers[2] as i64).into())
+                };
+                defaults.set(container, domain, &key, Some(value))?;
+                0
+            }
+            b"setDouble:forKey:" | b"setFloat:forKey:" => {
+                // The number is in d0 or s0, so the key is the first integer argument.
+                let key = text(self, registers[2])?;
+                let value = if selector == b"setFloat:forKey:" {
+                    f64::from(f32::from_le_bytes(vectors[0][..4].try_into().unwrap()))
+                } else {
+                    f64::from_le_bytes(vectors[0][..8].try_into().unwrap())
+                };
+                defaults.set(container, domain, &key, Some(plist::Value::Real(value)))?;
+                0
+            }
+            b"removeObjectForKey:" => {
+                let key = text(self, registers[2])?;
+                defaults.set(container, domain, &key, None)?;
+                0
+            }
+            b"persistentDomainForName:" => {
+                let name = text(self, registers[2])?;
+                match defaults.persistent_domain(container, &name) {
+                    Some(values) => self.plist_object(&plist::Value::Dictionary(values))?,
+                    None => 0,
+                }
+            }
+            b"setPersistentDomain:forName:" => {
+                let values = self.plist_dictionary(registers[2])?;
+                let name = text(self, registers[3])?;
+                defaults.set_persistent_domain(container, &name, Some(values))?;
+                0
+            }
+            b"removePersistentDomainForName:" => {
+                let name = text(self, registers[2])?;
+                defaults.set_persistent_domain(container, &name, None)?;
+                0
+            }
+            b"dictionaryRepresentation" => {
+                let values = defaults.representation(container, domain);
+                self.plist_object(&plist::Value::Dictionary(values))?
+            }
+            b"registerDefaults:" => {
+                let values = self.plist_dictionary(registers[2])?;
+                defaults.register(values);
+                0
+            }
+            b"synchronize" => 1,
+            b"addSuiteNamed:" | b"removeSuiteNamed:" => 0,
+            _ => {
+                return Err(format!(
+                    "Unimplemented synthetic instance method -[NSUserDefaults {}].",
+                    String::from_utf8_lossy(selector)
+                ));
+            }
+        })
+    }
 }
 
 impl SwiftHost for SwiftGuest<'_, '_> {
@@ -1545,6 +1818,74 @@ impl SwiftHost for SwiftGuest<'_, '_> {
         }
     }
 
+    fn nsnumber_value(&self, object: u64) -> Result<NumberValue, String> {
+        match *self.foundation_kind(object)? {
+            SyntheticObjectKind::NumberBool(value) => Ok(NumberValue::Bool(value)),
+            SyntheticObjectKind::NumberInt(value) => Ok(NumberValue::Int(value)),
+            SyntheticObjectKind::NumberFloat(value) => Ok(NumberValue::Double(value)),
+            _ => Err(format!("Foundation object {object:#x} is not an NSNumber.")),
+        }
+    }
+
+    fn make_nsnumber(&mut self, value: NumberValue) -> Result<u64, String> {
+        let kind = match value {
+            NumberValue::Bool(value) => SyntheticObjectKind::NumberBool(value),
+            NumberValue::Int(value) => SyntheticObjectKind::NumberInt(value),
+            NumberValue::Double(value) => SyntheticObjectKind::NumberFloat(value),
+        };
+        self.foundation.alloc(kind, false)
+    }
+
+    fn nsdictionary_entries(&mut self, object: u64) -> Result<Vec<(u64, u64)>, String> {
+        let keyed = match self.foundation_kind(object)? {
+            SyntheticObjectKind::CfDictionary { entries, .. } => return Ok(entries.clone()),
+            SyntheticObjectKind::MutableDictionary { entries } => entries
+                .iter()
+                .map(|(key, &value)| (key.clone(), value))
+                .collect::<Vec<_>>(),
+            SyntheticObjectKind::Dictionary { entries } => {
+                let entries = entries.clone();
+                let mut objects = Vec::with_capacity(entries.len());
+                for (key, value) in &entries {
+                    objects.push((key.as_bytes().to_vec(), self.plist_object(value)?));
+                }
+                objects
+            }
+            _ => return Err(format!("Foundation object {object:#x} is not an NSDictionary.")),
+        };
+        keyed
+            .into_iter()
+            .map(|(key, value)| {
+                if key.first() == Some(&0) {
+                    return Err("Swift bridging supports NSDictionary string keys only.".into());
+                }
+                Ok((intern_nsstring(&key, self.object_strings, self.data)?, value))
+            })
+            .collect()
+    }
+
+    fn make_nsdictionary(&mut self, entries: &[(u64, u64)]) -> Result<u64, String> {
+        let mut keyed = BTreeMap::new();
+        for &(key, value) in entries {
+            let key = dict_key_bytes(
+                key,
+                self.object_strings,
+                self.pointer_imports,
+                self.foundation,
+                |address| {
+                    guest_bytes_at(
+                        address,
+                        readable_regions(self.text, self.threads, self.heap, self.data),
+                    )
+                },
+            );
+            self.foundation.retain(value);
+            keyed.insert(key, value);
+        }
+        self.foundation
+            .alloc(SyntheticObjectKind::MutableDictionary { entries: keyed }, false)
+    }
+
     fn nsurl_string(&self, object: u64) -> Result<Vec<u8>, String> {
         match self.foundation_kind(object)? {
             SyntheticObjectKind::Url { path } => Ok(path.clone()),
@@ -1585,10 +1926,26 @@ impl SwiftHost for SwiftGuest<'_, '_> {
     }
 
     fn object_class(&self, object: u64) -> Result<u64, String> {
-        match self.foundation.objects.get(&object) {
-            Some(object) => Ok(object.kind.class().address(GUEST_SYNTHETIC_CLASS_BASE)),
-            None => self.read_u64(object),
+        if let Some(object) = self.foundation.objects.get(&object) {
+            return Ok(object.kind.class().address(GUEST_SYNTHETIC_CLASS_BASE));
         }
+        // Host strings and CFString literals have no usable isa word.
+        if self.object_strings.contains_key(&object) {
+            let mutable = self
+                .data
+                .iter()
+                .any(|segment| segment.address == object && segment.writable);
+            let class = if mutable {
+                SyntheticClass::NsMutableString
+            } else {
+                SyntheticClass::NsString
+            };
+            return Ok(class.address(GUEST_SYNTHETIC_CLASS_BASE));
+        }
+        if is_cfstring(object, self.pointer_imports) {
+            return Ok(SyntheticClass::NsString.address(GUEST_SYNTHETIC_CLASS_BASE));
+        }
+        self.read_u64(object)
     }
 
     fn class_superclass(&self, class: u64) -> Result<u64, String> {
@@ -1687,6 +2044,7 @@ fn synthetic_class_name(class: SyntheticClass) -> &'static str {
         SyntheticClass::NsTimer => "NSTimer",
         SyntheticClass::NsMutableString => "NSMutableString",
         SyntheticClass::SwiftValue => "__SwiftValue",
+        SyntheticClass::NsUserDefaults => "NSUserDefaults",
     }
 }
 
@@ -2023,6 +2381,27 @@ fn find_method_in_list<'a>(
         }
     }
     Ok(None)
+}
+
+/// Stores the addresses of Swift data symbols in the pointer slots that import them.
+/// Guest loads resolve these slots on access, but the Swift runtime also follows
+/// indirect references (such as symbolic references in mangled names) through memory.
+fn bind_swift_data_imports(
+    swift: &SwiftState,
+    pointer_imports: &BTreeMap<u64, String>,
+    data: &mut [MappedData],
+) {
+    for (&slot, name) in pointer_imports {
+        let Some(address) = swift.data_symbol(name) else {
+            continue;
+        };
+        if let Some(segment) = data.iter_mut().find(|segment| {
+            slot >= segment.address && slot + 8 <= segment.address + segment.bytes.len() as u64
+        }) {
+            let offset = (slot - segment.address) as usize;
+            segment.bytes[offset..offset + 8].copy_from_slice(&address.to_le_bytes());
+        }
+    }
 }
 
 fn bound_export(
@@ -2579,8 +2958,11 @@ fn dict_key_bytes<'a>(
     }
 }
 
+/// A pending `CFArrayApplyFunction` or `CFDictionaryApplyFunction`: the callback gets
+/// each item (or key and value) and the context.
 struct CfArrayCallback {
-    remaining: std::collections::VecDeque<u64>,
+    remaining: std::collections::VecDeque<[u64; 2]>,
+    pairs: bool,
     callback: u64,
     context: u64,
     return_pc: u64,
@@ -3114,6 +3496,16 @@ fn execute_with_io(
         &mut synthetic_categories,
         app_bundle_dir.as_deref(),
     )?;
+    // The app's own NSUserDefaults domain.
+    let bundle_identifier = app_bundle_dir
+        .as_deref()
+        .and_then(simulator_darwin::load_bundle_info)
+        .and_then(|info| {
+            info.get("CFBundleIdentifier")
+                .and_then(plist::Value::as_string)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| DEFAULT_BUNDLE_IDENTIFIER.to_owned());
     let mut array_callbacks = BTreeMap::<usize, Vec<CfArrayCallback>>::new();
     let mut fonts = None;
     let mut logs = Vec::new();
@@ -3222,7 +3614,8 @@ fn execute_with_io(
     let cf_false_slot = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
     global_bytes.extend_from_slice(&cf_false_obj.to_le_bytes());
     synthetic_globals.insert("_kCFBooleanFalse", cf_false_slot);
-    let cf_null_obj = foundation.alloc(SyntheticObjectKind::Null, true)?;
+    // `[NSNull null]` and `kCFNull` are the same object; Flutter's codec compares them.
+    let cf_null_obj = foundation.singleton(|s| &mut s.null, SyntheticObjectKind::Null)?;
     let cf_null_slot = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
     global_bytes.extend_from_slice(&cf_null_obj.to_le_bytes());
     synthetic_globals.insert("_kCFNull", cf_null_slot);
@@ -3286,6 +3679,7 @@ fn execute_with_io(
     if let Some(dir) = std::env::var_os("YCODE_APP_CONTAINER").filter(|dir| !dir.is_empty()) {
         vfs.container.persist_to(Path::new(&dir))?;
     }
+    let mut user_defaults = UserDefaults::default();
     let mut next_mmap_addr = GUEST_MMAP_BASE;
     let mut total_mmap_bytes: usize = 0;
     let mut thread_errno_addrs: BTreeMap<usize, u64> = BTreeMap::new();
@@ -3374,6 +3768,7 @@ fn execute_with_io(
     for (address, name) in swift.stubs() {
         imports.insert(address, name.to_owned());
     }
+    bind_swift_data_imports(&swift, &pointer_imports, &mut data);
     let (mut import_bloom, mut pointer_import_bloom) =
         PageBloom::rebuild_imports(&imports, &pointer_imports);
     let mut last_fetch: (bool, usize) = (true, 0);
@@ -4686,9 +5081,14 @@ fn execute_with_io(
             let frame = frames
                 .last_mut()
                 .ok_or("Unexpected CFArray callback return.")?;
-            if let Some(item) = frame.remaining.pop_front() {
+            if let Some([item, value]) = frame.remaining.pop_front() {
                 registers[0] = item;
-                registers[1] = frame.context;
+                if frame.pairs {
+                    registers[1] = value;
+                    registers[2] = frame.context;
+                } else {
+                    registers[1] = frame.context;
+                }
                 registers[30] = CF_ARRAY_CALLBACK_RETURN;
                 pc = frame.callback;
             } else {
@@ -5670,6 +6070,7 @@ fn execute_with_io(
                             &mut binding_libraries,
                             &mut flutter_hooks,
                         )?;
+                        bind_swift_data_imports(&swift, &pointer_imports, &mut data);
                         let (new_call_bloom, new_ptr_bloom) =
                             PageBloom::rebuild_imports(&imports, &pointer_imports);
                         import_bloom = new_call_bloom;
@@ -6286,6 +6687,8 @@ fn execute_with_io(
                                     false,
                                 )?
                             }
+                            SyntheticClass::NsUserDefaults => foundation
+                                .alloc(SyntheticObjectKind::UserDefaults { suite: None }, false)?,
                             SyntheticClass::NsNetService => {
                                 foundation.alloc(SyntheticObjectKind::PlainObject, false)?
                             }
@@ -6708,6 +7111,13 @@ fn execute_with_io(
                                         }
                                     }
                                 }
+                                (SyntheticClass::NsUserDefaults, b"standardUserDefaults") => {
+                                    foundation.singleton(
+                                        |s| &mut s.standard_user_defaults,
+                                        SyntheticObjectKind::UserDefaults { suite: None },
+                                    )?
+                                }
+                                (SyntheticClass::NsUserDefaults, b"resetStandardUserDefaults") => 0,
                                 (SyntheticClass::NsProcessInfo, b"processInfo") => foundation
                                     .singleton(
                                         |s| &mut s.process_info,
@@ -7323,8 +7733,12 @@ fn execute_with_io(
                                         registers[2],
                                         GUEST_SYNTHETIC_CLASS_BASE,
                                     );
+                                    let mut class = Some(kind.class());
+                                    while class.is_some() && class != target {
+                                        class = class.and_then(SyntheticClass::superclass);
+                                    }
                                     u64::from(
-                                        target == Some(kind.class())
+                                        class.is_some()
                                             || target == Some(SyntheticClass::NsObject),
                                     )
                                 }
@@ -9472,6 +9886,30 @@ fn execute_with_io(
                                     foundation.retain(receiver);
                                     receiver
                                 }
+                                (SyntheticObjectKind::UserDefaults { suite }, selector) => {
+                                    let domain = suite
+                                        .map(|suite| String::from_utf8_lossy(&suite).into_owned())
+                                        .unwrap_or_else(|| bundle_identifier.clone());
+                                    let mut guest = SwiftGuest {
+                                        text: &text,
+                                        threads: &mut threads,
+                                        heap: &mut heap,
+                                        data: &mut data,
+                                        object_strings: &mut object_strings,
+                                        pointer_imports: &pointer_imports,
+                                        classes: &classes,
+                                        foundation: &mut foundation,
+                                    };
+                                    guest.user_defaults_message(
+                                        receiver,
+                                        &domain,
+                                        selector,
+                                        &registers,
+                                        &mut vectors,
+                                        &mut user_defaults,
+                                        &mut vfs.container,
+                                    )?
+                                }
                                 (_, b"self" | b"autorelease" | b"hash") => receiver,
                                 (_, b"description" | b"debugDescription") => {
                                     intern_nsstring(b"<object>", &mut object_strings, &mut data)?
@@ -11250,7 +11688,8 @@ fn execute_with_io(
                                     );
                                 }
                                 frames.push(CfArrayCallback {
-                                    remaining: rest.iter().copied().collect(),
+                                    remaining: rest.iter().map(|&item| [item, 0]).collect(),
+                                    pairs: false,
                                     callback,
                                     context,
                                     return_pc: registers[30],
@@ -11397,6 +11836,12 @@ fn execute_with_io(
                         },
                         false,
                     )?
+                }
+                "_CFDictionaryGetCount"
+                    if let Some(SyntheticObjectKind::MutableDictionary { entries }) =
+                        foundation.objects.get(&registers[0]).map(|o| &o.kind) =>
+                {
+                    entries.len() as u64
                 }
                 "_CFDictionaryAddValue"
                 | "_CFDictionarySetValue"
@@ -12100,9 +12545,86 @@ fn execute_with_io(
                         false,
                     )?
                 }
-                "_CFPropertyListCreateWithData"
-                | "_CFStringCreateFromExternalRepresentation" => 0,
-                "_CFDictionaryApplyFunction" => 0,
+                "_CFPropertyListCreateWithData" => 0,
+                "_CFStringCreateFromExternalRepresentation" => {
+                    // (allocator, CFData, encoding). Flutter's standard codec decodes
+                    // message strings this way, always as UTF-8.
+                    let (address, length) =
+                        match foundation.objects.get(&registers[1]).map(|o| &o.kind) {
+                            Some(SyntheticObjectKind::Data { address, length }) => {
+                                (*address, *length)
+                            }
+                            _ => return Err("CFStringCreateFromExternalRepresentation needs CFData.".into()),
+                        };
+                    let encoding = registers[2] as u32;
+                    if encoding != CF_STRING_ENCODING_UTF8 && encoding != CF_STRING_ENCODING_ASCII {
+                        return Err(format!(
+                            "CFStringCreateFromExternalRepresentation encoding {encoding:#x} is unsupported."
+                        ));
+                    }
+                    let bytes = if length == 0 {
+                        Vec::new()
+                    } else {
+                        guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                            .and_then(|b| b.get(..length))
+                            .ok_or("CFString external representation bytes are unmapped.")?
+                            .to_vec()
+                    };
+                    if std::str::from_utf8(&bytes).is_err() {
+                        0
+                    } else {
+                        intern_nsstring(&bytes, &mut object_strings, &mut data)?
+                    }
+                }
+                "_CFDictionaryApplyFunction" => {
+                    // (dictionary, applier(key, value, context), context)
+                    let pairs: Vec<[u64; 2]> =
+                        match foundation.objects.get(&registers[0]).map(|o| &o.kind) {
+                            Some(SyntheticObjectKind::CfDictionary { entries, .. }) => {
+                                entries.iter().map(|&(key, value)| [key, value]).collect()
+                            }
+                            Some(SyntheticObjectKind::MutableDictionary { entries }) => {
+                                let entries: Vec<_> = entries
+                                    .iter()
+                                    .map(|(key, &value)| (key.clone(), value))
+                                    .collect();
+                                let mut pairs = Vec::with_capacity(entries.len());
+                                for (key, value) in entries {
+                                    if key.first() == Some(&0) {
+                                        return Err(
+                                            "CFDictionaryApplyFunction supports string keys only."
+                                                .into(),
+                                        );
+                                    }
+                                    let key = intern_nsstring(&key, &mut object_strings, &mut data)?;
+                                    pairs.push([key, value]);
+                                }
+                                pairs
+                            }
+                            _ => return Err("Invalid CoreFoundation dictionary.".into()),
+                        };
+                    if let Some((&[key, value], rest)) = pairs.split_first() {
+                        let frames = array_callbacks.entry(current_tid).or_default();
+                        if registers[1] == 0 || frames.len() >= 64 {
+                            return Err("Invalid or excessively nested CFDictionary callback.".into());
+                        }
+                        let context = registers[2];
+                        frames.push(CfArrayCallback {
+                            remaining: rest.iter().copied().collect(),
+                            pairs: true,
+                            callback: registers[1],
+                            context,
+                            return_pc: registers[30],
+                        });
+                        pc = registers[1];
+                        registers[0] = key;
+                        registers[1] = value;
+                        registers[2] = context;
+                        registers[30] = CF_ARRAY_CALLBACK_RETURN;
+                        continue;
+                    }
+                    0
+                }
                 "_modff" => {
                     let s0 = f32::from_le_bytes(vectors[0][..4].try_into().unwrap());
                     let int_part = s0.trunc();
@@ -21351,5 +21873,225 @@ mod tests {
         assert!(!guest.foundation.objects.contains_key(&url));
         // Interned strings are not Foundation objects and are left alone.
         guest.foundation_release(string).unwrap();
+    }
+
+    #[test]
+    fn swift_guest_bridges_numbers_dictionaries_and_property_lists() {
+        let mut threads = Vec::new();
+        let mut heap = GuestHeap::new(GUEST_HEAP_BASE, 1 << 20);
+        let mut data = Vec::new();
+        let mut object_strings = BTreeMap::new();
+        let pointer_imports = BTreeMap::new();
+        let classes = BTreeMap::new();
+        let mut foundation = FoundationState::new(GUEST_SYNTHETIC_OBJECT_BASE);
+        let mut guest = SwiftGuest {
+            text: &[],
+            threads: &mut threads,
+            heap: &mut heap,
+            data: &mut data,
+            object_strings: &mut object_strings,
+            pointer_imports: &pointer_imports,
+            classes: &classes,
+            foundation: &mut foundation,
+        };
+        for value in [
+            NumberValue::Bool(true),
+            NumberValue::Int(-3),
+            NumberValue::Double(2.5),
+        ] {
+            let number = guest.make_nsnumber(value).unwrap();
+            assert_eq!(guest.nsnumber_value(number).unwrap(), value);
+        }
+        // Host strings report NSString as their class.
+        let key = guest.make_nsstring(b"flutter.name").unwrap();
+        assert_eq!(
+            guest.object_class(key).unwrap(),
+            SyntheticClass::NsString.address(GUEST_SYNTHETIC_CLASS_BASE)
+        );
+
+        let value = guest.make_nsstring(b"Ycode").unwrap();
+        let dictionary = guest.make_nsdictionary(&[(key, value)]).unwrap();
+        assert_eq!(
+            guest.object_class(dictionary).unwrap(),
+            SyntheticClass::NsMutableDictionary.address(GUEST_SYNTHETIC_CLASS_BASE)
+        );
+        let entries = guest.nsdictionary_entries(dictionary).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(guest.nsstring_bytes(entries[0].0).unwrap(), b"flutter.name");
+        assert_eq!(entries[0].1, value);
+
+        // Property lists convert to Foundation objects and back.
+        let mut values = plist::Dictionary::new();
+        values.insert("name".into(), "Ycode".into());
+        values.insert("answer".into(), 42.into());
+        values.insert("ratio".into(), 2.5.into());
+        values.insert("enabled".into(), true.into());
+        values.insert(
+            "tags".into(),
+            plist::Value::Array(vec!["a".into(), "b".into()]),
+        );
+        values.insert("bytes".into(), plist::Value::Data(vec![1, 2, 3]));
+        let original = plist::Value::Dictionary(values);
+        let object = guest.plist_object(&original).unwrap();
+        assert_eq!(guest.plist_value(object, 0).unwrap(), original);
+        let null = guest.nsnull().unwrap();
+        assert!(guest.plist_value(null, 0).unwrap_err().contains("non-property list"));
+    }
+
+    #[test]
+    fn user_defaults_store_read_and_remove_values() {
+        let mut code: Vec<u8> = [
+            0xa9bf_7bf3_u32, // 0x00: stp x19, x30, [sp, #-16]!
+            0xa9bf_57f4,     // 0x04: stp x20, x21, [sp, #-16]!
+            0xb000_0008,     // 0x08: adrp x8, 0x1000
+            0xf940_0100,     // 0x0c: ldr x0, [x8] (_OBJC_CLASS_$_NSString)
+            0x1000_0401,     // 0x10: adr x1, "stringWithUTF8String:"
+            0x5000_0482,     // 0x14: adr x2, "answer"
+            0x9400_001d,     // 0x18: bl _objc_msgSend (0x8c)
+            0xaa00_03f4,     // 0x1c: mov x20, x0 (the key)
+            0xb000_0008,     // 0x20: adrp x8, 0x1000
+            0xf940_0500,     // 0x24: ldr x0, [x8, #8] (_OBJC_CLASS_$_NSUserDefaults)
+            0x3000_0421,     // 0x28: adr x1, "standardUserDefaults"
+            0x9400_0018,     // 0x2c: bl _objc_msgSend
+            0xaa00_03f3,     // 0x30: mov x19, x0
+            0x5000_0461,     // 0x34: adr x1, "setInteger:forKey:"
+            0xd280_0542,     // 0x38: mov x2, #42
+            0xaa14_03e3,     // 0x3c: mov x3, x20
+            0x9400_0013,     // 0x40: bl _objc_msgSend
+            0xaa13_03e0,     // 0x44: mov x0, x19
+            0x3000_0461,     // 0x48: adr x1, "integerForKey:"
+            0xaa14_03e2,     // 0x4c: mov x2, x20
+            0x9400_000f,     // 0x50: bl _objc_msgSend
+            0xaa00_03f5,     // 0x54: mov x21, x0
+            0xaa13_03e0,     // 0x58: mov x0, x19
+            0x1000_0441,     // 0x5c: adr x1, "removeObjectForKey:"
+            0xaa14_03e2,     // 0x60: mov x2, x20
+            0x9400_000a,     // 0x64: bl _objc_msgSend
+            0xaa13_03e0,     // 0x68: mov x0, x19
+            0x1000_0461,     // 0x6c: adr x1, "objectForKey:"
+            0xaa14_03e2,     // 0x70: mov x2, x20
+            0x9400_0006,     // 0x74: bl _objc_msgSend
+            0xf100_001f,     // 0x78: cmp x0, #0
+            0x9a9f_02a0,     // 0x7c: csel x0, x21, xzr, eq
+            0xa8c1_57f4,     // 0x80: ldp x20, x21, [sp], #16
+            0xa8c1_7bf3,     // 0x84: ldp x19, x30, [sp], #16
+            0xd65f_03c0,     // 0x88: ret
+            0xd503_201f,     // 0x8c: stub (_objc_msgSend)
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        code.extend_from_slice(b"stringWithUTF8String:\0answer\0standardUserDefaults\0");
+        code.extend_from_slice(b"setInteger:forKey:\0integerForKey:\0removeObjectForKey:\0");
+        code.extend_from_slice(b"objectForKey:\0");
+        let mut image = guest_program(&code, BTreeMap::from([(0x8c, "_objc_msgSend")]));
+        image.pointer_imports = BTreeMap::from([
+            (0x1000, "_OBJC_CLASS_$_NSString"),
+            (0x1008, "_OBJC_CLASS_$_NSUserDefaults"),
+        ]);
+        // integerForKey: reads back 42, and objectForKey: is nil after the removal.
+        assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 42);
+    }
+
+    #[test]
+    fn decodes_utf8_cfdata_and_applies_a_function_to_dictionary_entries() {
+        let mut code: Vec<u8> = [
+            0xa9bf_7bf3_u32, // 0x00: stp x19, x30, [sp, #-16]!
+            0xa9bf_57f4,     // 0x04: stp x20, x21, [sp, #-16]!
+            0xd100_43ff,     // 0x08: sub sp, sp, #16
+            0xf900_03ff,     // 0x0c: str xzr, [sp] (the entry count)
+            0xd280_0000,     // 0x10: mov x0, #0
+            0x1000_0641,     // 0x14: adr x1, "hello"
+            0xd280_00a2,     // 0x18: mov x2, #5
+            0x9400_002d,     // 0x1c: bl _CFDataCreate (0xd0)
+            0xaa00_03e1,     // 0x20: mov x1, x0
+            0xd280_0000,     // 0x24: mov x0, #0
+            0x5280_2002,     // 0x28: mov w2, #0x100
+            0x72a1_0002,     // 0x2c: movk w2, #0x800, lsl #16 (kCFStringEncodingUTF8)
+            0x9400_0029,     // 0x30: bl _CFStringCreateFromExternalRepresentation (0xd4)
+            0xaa00_03f3,     // 0x34: mov x19, x0
+            0xb000_0008,     // 0x38: adrp x8, 0x1000
+            0xf940_0500,     // 0x3c: ldr x0, [x8, #8] (_OBJC_CLASS_$_NSString)
+            0x1000_0541,     // 0x40: adr x1, "stringWithUTF8String:"
+            0x5000_04e2,     // 0x44: adr x2, "other"
+            0x9400_0020,     // 0x48: bl _objc_msgSend (0xc8)
+            0xaa00_03f5,     // 0x4c: mov x21, x0
+            0xb000_0008,     // 0x50: adrp x8, 0x1000
+            0xf940_0100,     // 0x54: ldr x0, [x8] (_OBJC_CLASS_$_NSMutableDictionary)
+            0x9400_001d,     // 0x58: bl _objc_alloc (0xcc)
+            0xaa00_03f4,     // 0x5c: mov x20, x0
+            0x5000_04e1,     // 0x60: adr x1, "setObject:forKey:"
+            0xaa13_03e2,     // 0x64: mov x2, x19
+            0xaa13_03e3,     // 0x68: mov x3, x19
+            0x9400_0017,     // 0x6c: bl _objc_msgSend
+            0xaa14_03e0,     // 0x70: mov x0, x20
+            0x5000_0441,     // 0x74: adr x1, "setObject:forKey:"
+            0xaa15_03e2,     // 0x78: mov x2, x21
+            0xaa15_03e3,     // 0x7c: mov x3, x21
+            0x9400_0012,     // 0x80: bl _objc_msgSend
+            0xaa14_03e0,     // 0x84: mov x0, x20
+            0x1000_0181,     // 0x88: adr x1, callback (0xb8)
+            0x9100_03e2,     // 0x8c: mov x2, sp
+            0x9400_0012,     // 0x90: bl _CFDictionaryApplyFunction (0xd8)
+            0xaa13_03e0,     // 0x94: mov x0, x19
+            0x1000_03c1,     // 0x98: adr x1, "length"
+            0x9400_000b,     // 0x9c: bl _objc_msgSend
+            0xf940_03e8,     // 0xa0: ldr x8, [sp]
+            0x8b08_1000,     // 0xa4: add x0, x0, x8, lsl #4
+            0x9100_43ff,     // 0xa8: add sp, sp, #16
+            0xa8c1_57f4,     // 0xac: ldp x20, x21, [sp], #16
+            0xa8c1_7bf3,     // 0xb0: ldp x19, x30, [sp], #16
+            0xd65f_03c0,     // 0xb4: ret
+            0xf940_0048,     // 0xb8: callback: ldr x8, [x2]
+            0x9100_0508,     // 0xbc: add x8, x8, #1
+            0xf900_0048,     // 0xc0: str x8, [x2]
+            0xd65f_03c0,     // 0xc4: ret
+            0xd503_201f,     // 0xc8: stub (_objc_msgSend)
+            0xd503_201f,     // 0xcc: stub (_objc_alloc)
+            0xd503_201f,     // 0xd0: stub (_CFDataCreate)
+            0xd503_201f,     // 0xd4: stub (_CFStringCreateFromExternalRepresentation)
+            0xd503_201f,     // 0xd8: stub (_CFDictionaryApplyFunction)
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        code.extend_from_slice(b"hello\0other\0stringWithUTF8String:\0setObject:forKey:\0length\0");
+        let mut image = guest_program(
+            &code,
+            BTreeMap::from([
+                (0xc8, "_objc_msgSend"),
+                (0xcc, "_objc_alloc"),
+                (0xd0, "_CFDataCreate"),
+                (0xd4, "_CFStringCreateFromExternalRepresentation"),
+                (0xd8, "_CFDictionaryApplyFunction"),
+            ]),
+        );
+        image.pointer_imports = BTreeMap::from([
+            (0x1000, "_OBJC_CLASS_$_NSMutableDictionary"),
+            (0x1008, "_OBJC_CLASS_$_NSString"),
+        ]);
+        // Two entries visited (2 << 4), and "hello" decoded from its UTF-8 bytes (5).
+        assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 37);
+    }
+
+    #[test]
+    fn mutable_collections_are_kinds_of_their_immutable_classes() {
+        assert_eq!(
+            SyntheticClass::NsMutableDictionary.superclass(),
+            Some(SyntheticClass::NsDictionary)
+        );
+        assert_eq!(
+            SyntheticClass::NsMutableArray.superclass(),
+            Some(SyntheticClass::NsArray)
+        );
+        assert_eq!(
+            SyntheticClass::from_symbol("_OBJC_CLASS_$_NSUserDefaults"),
+            Some(SyntheticClass::NsUserDefaults)
+        );
+        let address = SyntheticClass::NsUserDefaults.address(GUEST_SYNTHETIC_CLASS_BASE);
+        assert_eq!(
+            SyntheticClass::from_address(address, GUEST_SYNTHETIC_CLASS_BASE),
+            Some(SyntheticClass::NsUserDefaults)
+        );
     }
 }
