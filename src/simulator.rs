@@ -17,6 +17,7 @@ use crate::{
     simulator_defaults::UserDefaults,
     simulator_chained, simulator_exports, simulator_json,
     simulator_keychain::{self, Keychain, SecurityGuest},
+    simulator_lifecycle::{Argument as LifecycleArgument, Lifecycle, LifecycleEvent, LifecycleIo, Receiver as LifecycleReceiver, Screen, Subject},
     simulator_location,
     simulator_nib, simulator_objc,
     simulator_presentation::{PresentError, Presentations},
@@ -225,6 +226,9 @@ pub enum SimulatorCommand {
     /// Shake the device: `motionBegan:withEvent:` and `motionEnded:withEvent:`
     /// with `UIEventSubtypeMotionShake`.
     Shake,
+    /// Press Home, open the app from the home screen, lock or unlock the
+    /// device, or quit the app.
+    Lifecycle(LifecycleEvent),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -306,6 +310,8 @@ struct InteractiveIo<'a> {
     service_commands: VecDeque<ServiceCommand>,
     /// Shake motion phases to deliver: `true` begins, `false` ends.
     pending_motion: VecDeque<bool>,
+    /// Scripted and preview lifecycle events.
+    lifecycle: LifecycleIo,
 }
 
 impl InteractiveIo<'_> {
@@ -327,6 +333,7 @@ impl InteractiveIo<'_> {
                     self.pending_settings = Some(settings);
                 }
                 Ok(SimulatorCommand::Shake) => self.pending_motion.extend([true, false]),
+                Ok(SimulatorCommand::Lifecycle(event)) => self.lifecycle.commands.push_back(event),
                 Err(mpsc::TryRecvError::Disconnected) => return false,
                 Err(mpsc::TryRecvError::Empty) => return true,
             }
@@ -417,6 +424,12 @@ pub struct ScriptedLinks {
     /// The simulated location (`--location`), which overrides
     /// `YCODE_LOCATION`.
     pub location: Option<String>,
+    /// Lifecycle events after the first frame (`--lifecycle` or
+    /// `YCODE_LIFECYCLE_AFTER_FIRST_FRAME`), such as `home;2s:open`.
+    pub lifecycle: Option<String>,
+    /// Where to save the home screen each time it shows (`--home-screenshot`
+    /// or `YCODE_HOME_SCREENSHOT`).
+    pub home_screenshot: Option<PathBuf>,
 }
 
 impl ScriptedLinks {
@@ -428,6 +441,16 @@ impl ScriptedLinks {
                 .ok()
                 .filter(|url| !url.trim().is_empty())
                 .map(|url| url.trim().to_owned());
+        }
+        if self.lifecycle.is_none() {
+            self.lifecycle = std::env::var("YCODE_LIFECYCLE_AFTER_FIRST_FRAME")
+                .ok()
+                .filter(|spec| !spec.trim().is_empty());
+        }
+        if self.home_screenshot.is_none() {
+            self.home_screenshot = std::env::var_os("YCODE_HOME_SCREENSHOT")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from);
         }
         if let Ok(urls) = std::env::var("YCODE_OPEN_URL") {
             self.open
@@ -479,6 +502,12 @@ pub fn run(
         }
         Err(_) => None,
     };
+    let lifecycle_script = match &links.lifecycle {
+        Some(spec) => crate::simulator_lifecycle::parse_script(spec)
+            .map_err(|error| format!("YCODE_LIFECYCLE_AFTER_FIRST_FRAME: {error}"))?,
+        None => Vec::new(),
+    };
+    let scripted_lifecycle = !lifecycle_script.is_empty();
     let mut target_frames = 1;
     let mut queued_taps = VecDeque::new();
     let mut queued_text = VecDeque::new();
@@ -511,6 +540,7 @@ pub fn run(
     let scripted_links = !links.open.is_empty();
     target_frames += u64::from(scripted_links);
     target_frames += u64::from(scripted_settings.is_some());
+    target_frames += u64::from(scripted_lifecycle);
     if let Some(override_frames) = std::env::var("YCODE_TARGET_FRAMES")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -551,6 +581,7 @@ pub fn run(
                         && text_spec.is_none()
                         && scripted_orientation.is_none()
                         && !scripted_links
+                        && !scripted_lifecycle
                         && scripted_settings.is_none())
                         || input_complete);
                 rendered = Some(frame);
@@ -566,6 +597,11 @@ pub fn run(
             services: service_script,
             service_commands: VecDeque::new(),
             pending_motion: VecDeque::new(),
+            lifecycle: LifecycleIo {
+                script: lifecycle_script,
+                commands: VecDeque::new(),
+                home_screenshot: links.home_screenshot.clone(),
+            },
         };
         execute_with_io(
             &loaded,
@@ -642,6 +678,7 @@ pub fn run_app_with_channels(
         services: ServiceScript::new(Vec::new(), Vec::new(), &[])?.with_location(None)?,
         service_commands: VecDeque::new(),
         pending_motion: VecDeque::new(),
+        lifecycle: LifecycleIo::default(),
     };
     let _ = execute_with_io(
         &loaded,
@@ -693,6 +730,7 @@ pub fn run_app_capture_frames(
             services: ServiceScript::default(),
             service_commands: VecDeque::new(),
             pending_motion: VecDeque::new(),
+            lifecycle: LifecycleIo::default(),
         };
         let _ = execute_with_io(
             &loaded,
@@ -2876,6 +2914,7 @@ fn synthetic_class_name(class: SyntheticClass) -> &'static str {
         SyntheticClass::NsError => "NSError",
         SyntheticClass::NsDate => "NSDate",
         SyntheticClass::ClLocation => "CLLocation",
+        SyntheticClass::NsNotification => "NSNotification",
     }
 }
 
@@ -4176,6 +4215,9 @@ fn timer_callout_arguments(timer: u64, info: u64, target_selector: Option<(u64, 
 }
 
 fn next_display_link_tick(foundation: &FoundationState, run_loop: u64) -> Option<(u64, u64)> {
+    if foundation.display_links_suspended {
+        return None;
+    }
     foundation
         .objects
         .iter()
@@ -5046,6 +5088,16 @@ fn execute_with_io(
             .unwrap_or_default(),
         &mut vfs.container,
     )?;
+    // Active, inactive, and background, with the callbacks still to send.
+    let mut lifecycle = Lifecycle::new(
+        interactive
+            .as_deref_mut()
+            .map(|io| std::mem::take(&mut io.lifecycle.script))
+            .unwrap_or_default(),
+        info_plist
+            .as_ref()
+            .is_some_and(|info| info.contains_key("UIApplicationSceneManifest")),
+    );
     // Completion handlers the services copied, while they run.
     let mut service_blocks = Vec::<u64>::new();
     // A delegate message waiting for its receiver's forwarding target: the
@@ -5227,6 +5279,19 @@ fn execute_with_io(
             }
             if app_launched
                 && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
+                && (lifecycle.has_work(
+                    guest_time_ns,
+                    rendered_frame_count >= 1
+                        && !waiting_for_orientation_frame
+                        && active_touch.is_none(),
+                ) || interactive
+                    .as_deref()
+                    .is_some_and(|io| !io.lifecycle.commands.is_empty()))
+            {
+                threads[0].state = ThreadState::Runnable;
+            }
+            if app_launched
+                && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
                 && (services.has_work(
                         guest_time_ns,
                         rendered_frame_count >= 1
@@ -5257,6 +5322,7 @@ fn execute_with_io(
                         || !io.pending_links.is_empty()
                         || io.pending_settings.is_some()
                         || (app_launched && !io.service_commands.is_empty())
+                        || (app_launched && !io.lifecycle.commands.is_empty())
                         || !io.pending_taps.is_empty()
                         || !io.pending_motion.is_empty()
                         || (!io.pending_text.is_empty() && first_responder.is_some()))
@@ -5286,6 +5352,12 @@ fn execute_with_io(
                         .then(|| services.next_deadline(guest_time_ns))
                         .flatten(),
                     )
+                    .chain(
+                        (app_launched
+                            && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. }))
+                        .then(|| lifecycle.next_deadline())
+                        .flatten(),
+                    )
                     .chain(dispatcher.next_deadline())
                     .min()
             {
@@ -5309,7 +5381,8 @@ fn execute_with_io(
                         rendered_frame_count >= 1
                             && !waiting_for_orientation_frame
                             && active_touch.is_none(),
-                    )))
+                    ))
+                        || (app_launched && lifecycle.has_work(guest_time_ns, rendered_frame_count >= 1)))
                 {
                     threads[0].state = ThreadState::Runnable;
                 }
@@ -5766,7 +5839,8 @@ fn execute_with_io(
                                 && io.pending_orientation.is_none()
                                 && io.pending_links.is_empty()
                                 && io.pending_settings.is_none()
-                                && settings_calls.is_empty(),
+                                && settings_calls.is_empty()
+                                && lifecycle.idle(),
                         )
                     {
                         return Ok(0);
@@ -7002,6 +7076,8 @@ fn execute_with_io(
                 );
             }
             app_launched = true;
+            // UIKit makes the app active once it has launched.
+            lifecycle.launched();
             pc = ROOT_VIEW_LIFECYCLE_RETURN;
         }
         if pc == ROOT_VIEW_LIFECYCLE_RETURN {
@@ -7133,6 +7209,109 @@ fn execute_with_io(
                 {
                     settings_calls.push_back((vc_address, selector, method));
                 }
+            } else if current_tid == 0
+                && app_launched
+                && let Some(message) = {
+                    // Lifecycle callbacks and notifications: scripted events
+                    // wait until the app has drawn and no touch is in progress.
+                    if let Some(io) = interactive.as_deref_mut() {
+                        while let Some(event) = io.lifecycle.commands.pop_front() {
+                            lifecycle.command(event);
+                        }
+                    }
+                    let first_frame = rendered_frame_count >= 1
+                        && !waiting_for_orientation_frame
+                        && active_touch.is_none();
+                    let message = lifecycle.next(guest_time_ns, first_frame, &foundation.observers);
+                    foundation.display_links_suspended = lifecycle.display_suspended();
+                    while let Some(screen) = lifecycle.take_shown() {
+                        if screen == Screen::Home
+                            && let Some(path) = interactive
+                                .as_deref()
+                                .and_then(|io| io.lifecycle.home_screenshot.clone())
+                        {
+                            let app = crate::simulator_home::HomeApp::from_bundle(
+                                executable.and_then(Path::parent),
+                            );
+                            let home = crate::simulator_home::render(
+                                device_profile,
+                                orientation,
+                                &app,
+                                simulator_services::display().badge,
+                            )?;
+                            crate::simulator_home::compose_from_env(&home)?.save_png(&path)?;
+                            eprintln!("Saved the home screen to {}", path.display());
+                        }
+                    }
+                    if message.is_none() && lifecycle.screen() == Screen::Terminated {
+                        return Ok(0);
+                    }
+                    if message.is_none() && headless_app && lifecycle.idle() {
+                        match lifecycle.screen() {
+                            Screen::Terminated => return Ok(0),
+                            // Nothing will draw another frame.
+                            Screen::Home | Screen::Locked { .. } => {
+                                eprintln!("Lifecycle: the script ended with the app in the background.");
+                                return Ok(0);
+                            }
+                            Screen::App => {}
+                        }
+                    }
+                    message
+                }
+            {
+                let app = foundation.singleton(
+                    |s| &mut s.shared_application,
+                    SyntheticObjectKind::Application,
+                )?;
+                let receiver = match message.receiver {
+                    LifecycleReceiver::AppDelegate => app_delegate,
+                    LifecycleReceiver::Object(object) => object,
+                };
+                let argument = match message.argument {
+                    LifecycleArgument::Application => app,
+                    LifecycleArgument::Notification(name, subject) => {
+                        let object = match subject {
+                            Subject::Application => app,
+                            Subject::Scene => foundation.singleton(
+                                |s| &mut s.window_scene,
+                                SyntheticObjectKind::WindowScene,
+                            )?,
+                        };
+                        foundation.alloc(
+                            SyntheticObjectKind::Service(ServiceObject::AppNotification {
+                                name: name.as_bytes().to_vec(),
+                                object,
+                            }),
+                            false,
+                        )?
+                    }
+                };
+                let memory = |address| {
+                    guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                };
+                let parent_lookup = |class| {
+                    guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+                };
+                let method = match objects.live.get(&receiver) {
+                    Some(&(class, _)) => inherited_guest_method(
+                        class,
+                        &message.selector,
+                        &classes,
+                        memory,
+                        parent_lookup,
+                    )?,
+                    None => None,
+                };
+                if let Some((selector, method)) = method {
+                    registers[0] = receiver;
+                    registers[1] = selector;
+                    registers[2] = argument;
+                    registers[30] = MAIN_EVENT_LOOP_RETURN;
+                    pc = method;
+                } else {
+                    pc = MAIN_EVENT_LOOP_RETURN;
+                }
             } else if let Some(idx) = dispatch_queue
                 .iter()
                 .position(|item| item.deadline <= guest_time_ns)
@@ -7167,8 +7346,13 @@ fn execute_with_io(
                 }
                 [registers[0], registers[1], registers[2]] =
                     timer_callout_arguments(timer, *info, *target_selector);
+                let perform_argument = *info;
                 registers[30] = MAIN_EVENT_LOOP_RETURN;
                 pc = *callout;
+                // `performSelector:withObject:afterDelay:` passes its object.
+                if foundation.delayed_performs.remove(&timer) {
+                    registers[2] = perform_argument;
+                }
             } else if current_tid == 0
                 && app_launched
                 && let Some(call) = {
@@ -10141,6 +10325,42 @@ fn execute_with_io(
                                     };
                                     allocate_foundation_data(&bytes, &mut foundation, &mut heap)?
                                 }
+                                // Cancels `performSelector:withObject:afterDelay:`
+                                // requests for the target, and with a selector,
+                                // only those with that selector and object.
+                                (
+                                    SyntheticClass::NsObject,
+                                    b"cancelPreviousPerformRequestsWithTarget:"
+                                    | b"cancelPreviousPerformRequestsWithTarget:selector:object:",
+                                ) => {
+                                    let any = selector == b"cancelPreviousPerformRequestsWithTarget:";
+                                    let (target, wanted, object) = (registers[2], registers[3], registers[4]);
+                                    let cancelled: Vec<u64> = foundation
+                                        .delayed_performs
+                                        .iter()
+                                        .copied()
+                                        .filter(|timer| {
+                                            matches!(
+                                                foundation.objects.get(timer).map(|object| &object.kind),
+                                                Some(SyntheticObjectKind::RunLoopTimer {
+                                                    target_selector: Some((owner, sel)),
+                                                    info,
+                                                    ..
+                                                }) if *owner == target && (any || (*sel == wanted && *info == object))
+                                            )
+                                        })
+                                        .collect();
+                                    for timer in cancelled {
+                                        foundation.delayed_performs.remove(&timer);
+                                        if let Some(SyntheticObjectKind::RunLoopTimer { valid, deadline, .. }) =
+                                            foundation.objects.get_mut(&timer).map(|object| &mut object.kind)
+                                        {
+                                            *valid = false;
+                                            *deadline = None;
+                                        }
+                                    }
+                                    0
+                                }
                                 _ => {
                                     return Err(format!(
                                         "Unimplemented synthetic class method +[{synth_class:?} {}].",
@@ -10897,7 +11117,7 @@ fn execute_with_io(
                                         &mut data,
                                     )?
                                 }
-                                (SyntheticObjectKind::Application, b"applicationState") => 0,
+                                (SyntheticObjectKind::Application, b"applicationState") => lifecycle.state().raw(),
                                 (SyntheticObjectKind::Application, b"statusBarOrientation") => {
                                     orientation.interface_orientation()
                                 }
@@ -11119,7 +11339,7 @@ fn execute_with_io(
                                     root_view_controller.unwrap_or(0)
                                 }
                                 (SyntheticObjectKind::Window, b"isKeyWindow") => 1,
-                                (SyntheticObjectKind::WindowScene, b"activationState") => 0,
+                                (SyntheticObjectKind::WindowScene, b"activationState") => lifecycle.state().raw(),
                                 (SyntheticObjectKind::WindowScene, b"statusBarManager") => foundation
                                     .singleton(
                                         |s| &mut s.status_bar_manager,
@@ -13569,6 +13789,42 @@ fn execute_with_io(
                                         parent_class,
                                     )?)
                                 }
+                                b"performSelector:withObject:afterDelay:"
+                                | b"performSelector:withObject:afterDelay:inModes:" => {
+                                    // A one-shot timer on this thread's run loop.
+                                    let seconds = f64::from_bits(read_rect(&vectors)[0]);
+                                    let delay = duration_ns(seconds).unwrap_or(0).max(1);
+                                    let run_loop = if let Some(rl) = threads[current_tid].run_loop {
+                                        rl
+                                    } else {
+                                        let rl = foundation.alloc(SyntheticObjectKind::RunLoop, true)?;
+                                        threads[current_tid].run_loop = Some(rl);
+                                        rl
+                                    };
+                                    let callout = imports
+                                        .iter()
+                                        .find_map(|(&address, name)| (name == "_objc_msgSend").then_some(address))
+                                        .ok_or("performSelector:withObject:afterDelay: cannot find Objective-C dispatch.")?;
+                                    let timer = foundation.alloc(
+                                        SyntheticObjectKind::RunLoopTimer {
+                                            callout,
+                                            info: registers[3],
+                                            target_selector: Some((receiver, registers[2])),
+                                            deadline: guest_time_ns.checked_add(delay),
+                                            interval: None,
+                                            valid: true,
+                                        },
+                                        false,
+                                    )?;
+                                    foundation.delayed_performs.insert(timer);
+                                    sync.timer_run_loop.insert(timer, run_loop);
+                                    sync.run_loops
+                                        .entry(run_loop)
+                                        .or_insert_with(RunLoopRecord::new)
+                                        .timers
+                                        .push(timer);
+                                    0
+                                }
                                 b"respondsToSelector:" => {
                                     let wanted = guest_string(registers[2])?;
                                     u64::from(
@@ -14536,15 +14792,19 @@ fn execute_with_io(
                         cxx_frames.push((4, Vec::new(), registers[30]));
                         [registers[0], registers[1], registers[2]] =
                             timer_callout_arguments(timer, *info, *target_selector);
+                        let perform_argument = *info;
                         registers[30] = HOST_CONTINUATION_RETURN;
                         pc = *callout;
+                        if foundation.delayed_performs.remove(&timer) {
+                            registers[2] = perform_argument;
+                        }
                         continue;
                     } else if timeout.is_some_and(|deadline| deadline <= guest_time_ns) {
                         3 // kCFRunLoopRunTimedOut
                     } else if rec.pending_wake {
                         rec.pending_wake = false;
                         4 // kCFRunLoopRunHandledSource
-                    } else if seconds > 0.0 && let Some((&display, object)) = foundation.objects.iter_mut().find(|(_, object)| {
+                    } else if seconds > 0.0 && !foundation.display_links_suspended && let Some((&display, object)) = foundation.objects.iter_mut().find(|(_, object)| {
                         matches!(object.kind, SyntheticObjectKind::DisplayLink { run_loop: Some(handle), paused: false, invalidated: false, .. } if handle == rl)
                     }) {
                         let SyntheticObjectKind::DisplayLink { target, selector, preferred_fps, timestamp_ns, .. } = &mut object.kind
@@ -23311,6 +23571,7 @@ mod tests {
             services: ServiceScript::default(),
             service_commands: VecDeque::new(),
             pending_motion: VecDeque::new(),
+            lifecycle: LifecycleIo::default(),
         };
         assert_eq!(
             execute_with_io(
@@ -23358,6 +23619,7 @@ mod tests {
             services: ServiceScript::default(),
             service_commands: VecDeque::new(),
             pending_motion: VecDeque::new(),
+            lifecycle: LifecycleIo::default(),
         };
         let error = execute_with_io(&image, [0, 0], |_, _| Ok(0), None, 100_000, Some(&mut io))
             .unwrap_err();

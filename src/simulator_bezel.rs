@@ -203,6 +203,8 @@ pub struct LayerStyle {
     /// Without a bezel, the color painted outside the screen's rounded
     /// corners: the window background. Transparent leaves them empty.
     pub background: Rgba,
+    /// Light status bar content, for the dark home screen wallpaper.
+    pub light_content: bool,
 }
 
 /// Rasterizes everything drawn over the app's frame: the device body and
@@ -240,6 +242,7 @@ pub fn render_layer(layout: &FrameLayout, px_per_pt: f32, style: &LayerStyle) ->
             &mut pixmap,
             overlay,
             layout.profile,
+            style.light_content,
         );
     }
     Some(pixmap)
@@ -359,7 +362,7 @@ fn push_round_rect(path: &mut PathBuilder, rect: Rect, radius: f32) {
     path.close();
 }
 
-fn round_rect_path(rect: Rect, radius: f32) -> Option<Path> {
+pub(crate) fn round_rect_path(rect: Rect, radius: f32) -> Option<Path> {
     let mut path = PathBuilder::new();
     push_round_rect(&mut path, rect, radius);
     path.finish()
@@ -372,7 +375,7 @@ fn paint(color: Rgba) -> Paint<'static> {
     paint
 }
 
-fn fill(pixmap: &mut Pixmap, path: &Path, color: Rgba, rule: FillRule, transform: Transform) {
+pub(crate) fn fill(pixmap: &mut Pixmap, path: &Path, color: Rgba, rule: FillRule, transform: Transform) {
     pixmap.fill_path(path, &paint(color), rule, transform, None);
 }
 
@@ -386,14 +389,14 @@ fn stroke(pixmap: &mut Pixmap, path: &Path, color: Rgba, width: f32, transform: 
 
 /// How [`fill_text`] places text horizontally.
 #[derive(Clone, Copy)]
-enum TextAlign {
+pub(crate) enum TextAlign {
     Left,
     Center,
 }
 
 /// Fills `text` in the preview's UI font, vertically centered on
 /// `anchor.y` by its cap height, slightly emboldened like the status bar.
-fn fill_text(
+pub(crate) fn fill_text(
     pixmap: &mut Pixmap,
     text: &str,
     anchor: Pos2,
@@ -496,10 +499,12 @@ impl SystemOverlay {
 
     /// Paints the status bar and home indicator; `transform` maps logical
     /// points to image pixels.
-    fn paint(&self, pixmap: &mut Pixmap, transform: Transform, profile: DeviceProfile) {
-        // Dark content, the default style on the light appearance Ycode reports.
-        let ink: Rgba = [10, 10, 12, 255];
-        let faint: Rgba = [10, 10, 12, 115];
+    fn paint(&self, pixmap: &mut Pixmap, transform: Transform, profile: DeviceProfile, light: bool) {
+        // Dark content, the default style on the light appearance Ycode
+        // reports, or light content over the home screen.
+        let shade = if light { 255 } else { 10 };
+        let ink: Rgba = [shade, shade, shade.saturating_add(2), 255];
+        let faint: Rgba = [shade, shade, shade.saturating_add(2), 115];
         if let Some(bar) = self.status_bar {
             let center_y = self.island.map_or(bar.height() / 2.0, |island| island.center().y);
             let pad = profile.idiom() == IDIOM_PAD;
@@ -590,6 +595,17 @@ pub fn compose(
     bezel: bool,
     system_ui: bool,
 ) -> Result<RenderedFrame, String> {
+    compose_styled(frame, profile, bezel, system_ui, false)
+}
+
+/// [`compose`] with light status bar content when `light_content` is set.
+pub fn compose_styled(
+    frame: &RenderedFrame,
+    profile: DeviceProfile,
+    bezel: bool,
+    system_ui: bool,
+    light_content: bool,
+) -> Result<RenderedFrame, String> {
     let failed = || "Could not compose the device frame.".to_owned();
     let orientation = DeviceOrientation::from_frame(frame);
     let layout = FrameLayout::new(profile, orientation, bezel);
@@ -597,6 +613,7 @@ pub fn compose(
     let style = LayerStyle {
         system_ui,
         background: [0; 4],
+        light_content,
     };
     let layer = render_layer(&layout, px_per_pt, &style).ok_or_else(failed)?;
     let mut canvas = Pixmap::new(layer.width(), layer.height()).ok_or_else(failed)?;

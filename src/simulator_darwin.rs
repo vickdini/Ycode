@@ -103,6 +103,8 @@ pub enum SyntheticClass {
     // Simulated location (simulator_location.rs, simulator_services.rs).
     NsDate = 81,
     ClLocation = 82,
+    // Lifecycle notifications (simulator_lifecycle.rs).
+    NsNotification = 83,
 }
 
 impl SyntheticClass {
@@ -187,6 +189,7 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_NSError" => Some(Self::NsError),
             "_OBJC_CLASS_$_NSDate" => Some(Self::NsDate),
             "_OBJC_CLASS_$_CLLocation" => Some(Self::ClLocation),
+            "_OBJC_CLASS_$_NSNotification" => Some(Self::NsNotification),
             "_OBJC_CLASS_$_UNMutableNotificationContent" => Some(Self::UnNotificationContent),
             "_OBJC_CLASS_$_NSUserActivity" => Some(Self::NsUserActivity),
             "_OBJC_CLASS_$_NSTimeZone" => Some(Self::NsTimeZone),
@@ -323,6 +326,7 @@ impl SyntheticClass {
             80 => Some(Self::NsError),
             81 => Some(Self::NsDate),
             82 => Some(Self::ClLocation),
+            83 => Some(Self::NsNotification),
             _ => None,
         }
     }
@@ -683,6 +687,11 @@ pub struct FoundationState {
     /// selector references point to, which every image's references now share, as
     /// the Objective-C runtime uniques them.
     pub selectors: HashMap<Vec<u8>, u64>,
+    /// Display links stop while the app is in the background.
+    pub display_links_suspended: bool,
+    /// Timers that `performSelector:withObject:afterDelay:` scheduled, which
+    /// pass their object rather than themselves.
+    pub delayed_performs: BTreeSet<u64>,
 }
 
 impl FoundationState {
@@ -712,6 +721,8 @@ impl FoundationState {
             status_bar_manager: None,
             standard_user_defaults: None,
             selectors: HashMap::new(),
+            display_links_suspended: false,
+            delayed_performs: BTreeSet::new(),
         }
     }
 

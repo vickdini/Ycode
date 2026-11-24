@@ -21,7 +21,7 @@ The [Build Ycode runs](https://github.com/vickdini/Ycode/actions/workflows/build
 The window shows the app inside a drawing of the device, with its rounded screen corners, side buttons, and Dynamic Island, notch, or Home button. Ycode draws these shapes itself; they approximate the real devices. Only the screen takes touches, so clicks on the bezel do nothing. The window title shows the device, iOS version, and app, such as `iPhone 16 Pro — iOS 18.5 — Runner.app`. The bar below it has these buttons:
 
 - 📷 saves the current app screen as a full-resolution PNG.
-- 🏠 is Home. Ycode has no home screen yet, so it only shows a message and the app stays in front.
+- 🏠 is Home. It sends the app to the background and shows the home screen; see [Home screen, lock, and the app lifecycle](#home-screen-lock-and-the-app-lifecycle).
 - ↺ and ↻ rotate the device left to landscape and right back to portrait.
 - 🔍 opens the view menu: **Show device bezel** switches between the device and the screen alone, **Show status bar** draws the system status bar and home indicator, and the scale modes size the device. **Physical size** shows the device at about its real size, **Point accurate** shows one device point per window point, **Pixel accurate** shows one device pixel per display pixel, and **Fit to window** fits the device in the window. **Zoom in** and **Zoom out** change the size in steps. The window resizes to fit the device when you change the device, rotate, or change the scale. Physical size assumes 96 window points per inch on Windows and Linux and 110 on macOS; set `YCODE_HOST_DPI` to your display's points per inch to make it exact.
 - ☰ opens the side panel with the other controls: **Save screenshot…**, **Restart app**, **Device**, **Open URL**, and the settings.
@@ -29,7 +29,7 @@ The window shows the app inside a drawing of the device, with its rounded screen
 Above the title bar, the **File**, **Device**, **Features**, and **View** menus hold the same commands, arranged like the menus of Xcode's Simulator:
 
 - **File**: **Open App…** opens another `.app` bundle in the window, **Save Screenshot…**, **Restart App**, and **Close**.
-- **Device**: the device model, **Rotate Left**, **Rotate Right**, **Shake**, **Home**, **Lock**, and **Restart**. Ycode has no lock screen yet, so **Lock** only shows a message. **Shake** sends the app a shake motion event: UIKit's `motionBegan:withEvent:` and `motionEnded:withEvent:` with `UIEventSubtypeMotionShake`, to the first responder or the root view controller. If neither handles motion, the terminal shows `Shake: the app doesn't handle motion events.` Flutter's own view controller doesn't, so a Flutter app only sees a shake through a plugin that does.
+- **Device**: the device model, **Rotate Left**, **Rotate Right**, **Shake**, **Home**, **Lock**, and **Restart**. **Home** and **Lock** move the app between the foreground and the background, as described below. **Shake** sends the app a shake motion event: UIKit's `motionBegan:withEvent:` and `motionEnded:withEvent:` with `UIEventSubtypeMotionShake`, to the first responder or the root view controller. If neither handles motion, the terminal shows `Shake: the app doesn't handle motion events.` Flutter's own view controller doesn't, so a Flutter app only sees a shake through a plugin that does.
 - **Features**: **Appearance**, **Text Size**, **Bold Text**, **Increase Contrast**, and **Reduce Motion**, which work like the side panel's settings; **Open URL…**; **Permission Prompt**, which answers the prompt the app is waiting on; **Open Latest Notification**, which taps the latest notification banner; and **Location**, which has no simulated locations yet.
 - **View**: the view options of 🔍 and **Show Controls**, which opens the side panel.
 
@@ -49,6 +49,31 @@ Shake uses Ctrl+Shift+Z on Windows and Linux because Ctrl+Alt acts as AltGr on m
 To open another app, drag its `.app` folder, or a folder that holds one `.app`, onto the window, or choose **File** > **Open App…**. The current app stops and the new one starts on the same device with the same settings. Extract a zip archive before you open the app inside it.
 
 To make a two-finger gesture, such as a pinch, hold Option on macOS or Alt on Windows and Linux with the pointer over the screen. Two circles show where the fingers touch: one under the pointer and one mirrored around the center of the screen. Drag to move both fingers, closer together or farther apart, and release the mouse button to lift them. Hold Shift as well to move both circles together without changing the distance between them; the new center stays until you release Option or Alt. Some Linux desktops move the window when you drag with Alt held; change the desktop's window-move key, for example to Super, to use the gesture there. In `simulate`, set `YCODE_PINCH` to semicolon-separated `x,y` points in portrait to script the same gesture: the first finger follows the points and the second mirrors it around the center of the screen.
+
+### Home screen, lock, and the app lifecycle
+
+**Home** (🏠, ⇧⌘H) sends the app to the background and shows Ycode's home screen: a gradient wallpaper with the app's icon and name and, when the app has set one, its badge. Click the icon (or its name) to bring the app back; it zooms out of the icon. **Lock** (⌘L) turns the screen off and backgrounds the app; press **Lock** again, or **Home**, to unlock and return to what was showing. Locking at the home screen sends the app nothing, since it is already in the background.
+
+The icon is the largest PNG that `CFBundleIcons` names in the app's Info.plist, such as `AppIcon60x60@2x.png`, which Xcode copies into simulator builds, or another `AppIcon*.png` in the bundle. Ycode doesn't read compiled asset catalogs (`Assets.car`), so an app without such a PNG gets its initials on a colored square. The name is `CFBundleDisplayName`, or `CFBundleName`.
+
+The app hears these changes as it would on iOS, in this order:
+
+| Change | Application delegate and notifications | `applicationState` during the callback |
+| --- | --- | --- |
+| Launch | `application:didFinishLaunchingWithOptions:`, then `applicationDidBecomeActive:` and `UIApplicationDidBecomeActiveNotification` | inactive, then active |
+| Home or lock | `applicationWillResignActive:` and `UIApplicationWillResignActiveNotification`, then `applicationDidEnterBackground:` and `UIApplicationDidEnterBackgroundNotification` | active, then background |
+| Open or unlock | `applicationWillEnterForeground:` and `UIApplicationWillEnterForegroundNotification`, then `applicationDidBecomeActive:` and `UIApplicationDidBecomeActiveNotification` | background, then active |
+| Restart or open another app | the above for going home if the app is in front, then `applicationWillTerminate:` and `UIApplicationWillTerminateNotification` | background |
+
+An app whose Info.plist has `UIApplicationSceneManifest` also gets `UISceneWillDeactivateNotification`, `UISceneDidEnterBackgroundNotification`, `UISceneWillEnterForegroundNotification`, and `UISceneDidActivateNotification` just before each application notification. Ycode doesn't create scene delegates yet, so `sceneWillResignActive:` and the other scene delegate callbacks aren't sent. `UIWindowScene.activationState` follows `applicationState`. Flutter's engine listens for these notifications: an `AppLifecycleListener` sees `inactive`, `hidden`, and `paused` when the app goes home or the device locks, and `hidden`, `inactive`, and `resumed` when it returns.
+
+While the app is in the background, its display links stop, so it draws no frames, but its timers, dispatch queues, and other threads keep running. iOS suspends a backgrounded app after a few seconds; Ycode doesn't. Closing the window stops the app without `applicationWillTerminate:`.
+
+In `simulate`, set `YCODE_LIFECYCLE_AFTER_FIRST_FRAME`, or pass `--lifecycle`, to script these changes: steps separated by semicolons, each `home`, `open`, `lock`, `unlock`, or `terminate`, optionally after a delay such as `2s:` counted in guest time from the first frame. Pass `--home-screenshot <png-path>`, or set `YCODE_HOME_SCREENSHOT`, to save the home screen each time it shows, inside the device as `--screenshot-with-frame` does. The terminal shows a `Lifecycle:` line for each change. A script that ends with the app in the background or terminated ends the run, since the app draws nothing more.
+
+```sh
+./ycode simulate /path/to/Runner.app --lifecycle "home;2s:open;4s:lock;6s:unlock" --home-screenshot home.png
+```
 
 Set `YCODE_PREVIEW_BEZEL` to `off` to start with the screen alone, and `YCODE_PREVIEW_STATUS_BAR` to `off` to start without the status bar.
 
