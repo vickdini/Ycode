@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Run the Flutter fixture tests that the simulator workflow runs, on any host.
+
+Each fixture is found as <fixtures>/<name>/Runner.app, where <name> is the
+release asset name without the flutter- prefix and .zip suffix, such as
+`counter` or `deep-links`. Pass --zips to extract missing fixtures from a
+folder of release zips, and --bundle name=path to use another bundle, such as
+a locally rebuilt one.
+
+Examples:
+    python tests/run_fixtures.py target/release/ycode
+    python tests/run_fixtures.py target/release/ycode --only counter traits
+    python tests/run_fixtures.py target/release/ycode.exe --zips fixtures-zips
+    python tests/run_fixtures.py target/release/ycode --bundle channels=target/fixtures/channels-x27/Runner.app
+"""
+
+import argparse
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+
+DEVICE_PROFILES = (
+    "iphone iphone-se iphone-16 iphone-16-plus iphone-16e iphone-16-pro "
+    "iphone-16-pro-max ipad-pro-11 ipad-air-11 ipad-air-13 ipad-mini ipad-9th-gen"
+).split()
+BOTH_PHONES = ("iphone", "iphone-se")
+
+# (step, fixture, test script, runs); each run is the frames path followed by
+# extra arguments, as in .github/workflows/flutter-simulator.yml.
+STEPS = [
+    ("counter", "counter", "counter", [["frames"], ["frames/iphone-se", "--device-profile", "iphone-se"]]),
+    ("gradients", "gradients", "gradients", [["frames/gradients.ppm"]]),
+    ("bitmaps", "bitmaps", "bitmaps", [["frames/bitmaps.ppm"]]),
+    ("slices", "slices", "slices", [["frames/slices.ppm"]]),
+    ("scroll", "scroll", "scroll", [["frames"]]),
+    ("text", "text", "text", [["frames"]]),
+    ("path_provider", "path-provider", "path_provider", [["frames"]]),
+    ("url_launcher", "url-launcher", "url_launcher", [["frames"]]),
+    ("url_launcher_inapp", "url-launcher-inapp", "url_launcher_inapp", [["frames"], ["frames", "--user-closes"]]),
+    ("deep_links", "deep-links", "deep_links", [["frames"], ["frames/iphone-se", "--device-profile", "iphone-se"]]),
+    ("channels", "channels", "channels", [["frames"]]),
+    ("shared_preferences", "shared-preferences", "shared_preferences", [["frames"]]),
+    ("shared_preferences_async", "shared-preferences-keys", "shared_preferences",
+     [["frames/shared-preferences-async", "--async-preferences"]]),
+    ("secure_storage", "secure-storage", "secure_storage", [["frames/secure-storage"]]),
+    ("rotation", "rotation", "rotation", [["frames"]]),
+    ("device_profile", "device-profile", "device_profile",
+     [["frames/device-profile", "--device-profile", p, "--landscape"] for p in DEVICE_PROFILES]),
+    ("traits", "traits", "traits", [["frames/traits", "--device-profile", p] for p in BOTH_PHONES]),
+    ("permissions", "permissions", "permissions", [["frames/permissions", "--device-profile", p] for p in BOTH_PHONES]),
+    ("location", "location", "location", [["frames/location", "--device-profile", p] for p in BOTH_PHONES]),
+    ("pinch", "pinch", "pinch", [["frames/pinch", "--device-profile", p] for p in BOTH_PHONES]),
+]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("ycode", type=Path, help="the ycode executable")
+    parser.add_argument("--fixtures", type=Path, default=REPO / "target" / "fixtures",
+                        help="folder with <name>/Runner.app bundles (default: target/fixtures)")
+    parser.add_argument("--zips", type=Path, help="folder of flutter-<name>.zip release assets to extract missing fixtures from")
+    parser.add_argument("--work", type=Path, default=REPO / "target" / "fixture-runs",
+                        help="folder for frames and extracted fixtures (default: target/fixture-runs)")
+    parser.add_argument("--bundle", action="append", default=[], metavar="NAME=PATH",
+                        help="use PATH as the bundle for fixture NAME")
+    parser.add_argument("--only", nargs="+", metavar="STEP", help="run only these steps, by step or fixture name")
+    args = parser.parse_args()
+
+    ycode = args.ycode.resolve()
+    work = args.work.resolve()
+    overrides = {}
+    for item in args.bundle:
+        name, _, path = item.partition("=")
+        overrides[name] = Path(path).resolve()
+    known = {name for step in STEPS for name in step[:2]}
+    for name in args.only or []:
+        if name not in known:
+            parser.error(f"unknown step or fixture: {name}")
+
+    results = []
+    for step, fixture, script, runs in STEPS:
+        if args.only and step not in args.only and fixture not in args.only:
+            continue
+        bundle = find_bundle(fixture, overrides, args.fixtures, args.zips, work)
+        if bundle is None:
+            print(f"SKIP {step}: no {fixture} fixture", flush=True)
+            results.append("SKIP")
+            continue
+        for run in runs:
+            frames = work / step / run[0]
+            (frames.parent if frames.suffix else frames).mkdir(parents=True, exist_ok=True)
+            command = [sys.executable, str(REPO / "tests" / f"flutter_{script}.py"), str(ycode), str(bundle), str(frames), *run[1:]]
+            label = " ".join([step, *run[1:]])
+            start = time.monotonic()
+            proc = subprocess.run(command, cwd=REPO, capture_output=True, text=True)
+            output = (proc.stdout + proc.stderr).strip().splitlines()
+            status = "PASS" if proc.returncode == 0 else "FAIL"
+            summary = output[-1][:140] if output else ""
+            print(f"{status} {label} ({time.monotonic() - start:.0f}s): {summary}", flush=True)
+            if proc.returncode:
+                print("\n".join("    " + line for line in output[-25:]), flush=True)
+            results.append(status)
+
+    print(f"{results.count('PASS')} passed, {results.count('FAIL')} failed, {results.count('SKIP')} skipped")
+    return 1 if "FAIL" in results else 0
+
+
+def find_bundle(fixture, overrides, fixtures, zips, work):
+    if fixture in overrides:
+        return overrides[fixture]
+    bundle = fixtures / fixture / "Runner.app"
+    if bundle.is_dir():
+        return bundle.resolve()
+    extracted = work / "fixtures" / fixture
+    if (extracted / "Runner.app").is_dir():
+        return extracted / "Runner.app"
+    if zips is not None and (zips / f"flutter-{fixture}.zip").is_file():
+        with zipfile.ZipFile(zips / f"flutter-{fixture}.zip") as archive:
+            archive.extractall(extracted)
+        return extracted / "Runner.app"
+    return None
+
+
+if __name__ == "__main__":
+    sys.exit(main())

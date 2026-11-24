@@ -58,14 +58,19 @@ python tests\flutter_counter.py target\release\ycode.exe target\fixtures\counter
 python tests\flutter_counter.py target\release\ycode.exe target\fixtures\counter\Runner.app frames --device-profile iphone-se
 ```
 
-`.github/workflows/flutter-simulator.yml` lists every fixture test and its arguments. A local runner that mirrors the workflow is at `C:\Users\Vick\ycode-ci\run_ci.py` on the PC. Move it into the repository as `tests/run_fixtures.py` so both machines share it.
+`tests/run_fixtures.py` runs every fixture test that `.github/workflows/flutter-simulator.yml` runs, with the same arguments. It finds each bundle as `target/fixtures/<name>/Runner.app`, extracts missing ones from a folder of release zips, and skips fixtures it can't find:
+
+```powershell
+python tests\run_fixtures.py target\release\ycode.exe --zips target\fixtures-zips
+python tests\run_fixtures.py target\release\ycode.exe --only counter traits
+```
 
 ## Day-to-day workflow
 
 1. Work on a branch on the PC. Build, run the unit tests and clippy, and run the affected fixture tests on Windows and in WSL.
 2. Push the branch and open a pull request. When GitHub Actions is available, run the Flutter simulator workflow with the fixtures the change touches.
 3. When a change needs a new or rebuilt fixture, ask the Mac session for it with a Remote Control message or a GitHub issue. Name the fixture source in `tests/fixtures/` and the expected result.
-4. The Mac session builds the fixture with `target/fixtures/build-fixtures.sh` or the steps in the README. It checks the fixture on macOS and uploads the zip to the fixture release with `gh release upload … --clobber`. A fixture that changes the expected output of an existing test needs the test change merged at the same time.
+4. The Mac session builds the fixture with `tests/fixtures/build-fixtures.sh <name>` or the steps in the README. It checks the fixture on macOS and uploads the zip to the fixture release with `gh release upload … --clobber`. A fixture that changes the expected output of an existing test needs the test change merged at the same time.
 5. Update `docs/simulator-features.md` in the same change, following its header rules, and record the host and fixture for each verification.
 
 ## Keep the Mac working
@@ -77,7 +82,5 @@ python tests\flutter_counter.py target\release\ycode.exe target\fixtures\counter
 
 ## Move the remaining Mac-only pieces
 
-1. Move `target/fixtures/build-fixtures.sh` into the repository as `tests/fixtures/build-fixtures.sh`, and take the repository path from the script's location instead of a fixed path.
-2. Add `tests/run_fixtures.py`, which runs every fixture test from a folder of bundles, so local runs match the workflow on any host.
-3. Restore GitHub Actions billing, or make the repository public, so every pull request runs the Windows and Linux fixture tests automatically.
-4. Track the checklist item for producing simulator bundles on Windows and Linux. Until it lands, new fixtures come from the Mac.
+1. Restore GitHub Actions billing, or make the repository public, so every pull request runs the Windows and Linux fixture tests automatically.
+2. Track the checklist item for producing simulator bundles on Windows and Linux. Until it lands, new fixtures come from the Mac.

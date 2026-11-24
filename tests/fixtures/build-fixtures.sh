@@ -1,0 +1,195 @@
+#!/bin/zsh
+# Builds Ycode's Flutter regression fixtures into target/fixtures. Needs macOS
+# with Xcode and Flutter. Pass fixture names to build only those, for example
+# `tests/fixtures/build-fixtures.sh traits location`; with no names it builds
+# them all. Keep the repository outside iCloud Drive and other synced folders:
+# their file attributes break code signing.
+set -e
+REPO=${0:A:h:h:h}
+WORK=$REPO/target/fixture-src
+OUT=${YCODE_FIXTURES_OUT:-$REPO/target/fixtures}
+mkdir -p $WORK $OUT
+build() {
+  local name=$1; shift
+  cd $WORK && rm -rf $name && flutter create --platforms=ios --project-name ycode_${name//-/_}_fixture $name >/dev/null
+  cd $WORK/$name
+  "$@"
+  # Xcode 26 and later reject Flutter's default iOS 12 target, so generate the
+  # Xcode project and build it for iOS 15. Ad-hoc signing embeds the
+  # application identifier that the keychain needs.
+  flutter build ios --simulator --debug --config-only >/dev/null
+  xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
+    -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+    -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+    CODE_SIGN_IDENTITY=- >$WORK/$name.xcodebuild.log 2>&1 \
+    || { tail -20 $WORK/$name.xcodebuild.log >&2; return 1; }
+  rm -rf $OUT/$name && mkdir -p $OUT/$name
+  cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $OUT/$name/
+  rm -f $OUT/$name/Runner.app/Frameworks/libswift*.dylib(N)
+  (cd $OUT/$name && ditto -c -k --keepParent Runner.app flutter-$name.zip)
+  echo "built $name"
+}
+counter() { :; }
+path_provider() { cp $REPO/tests/fixtures/flutter_path_provider.dart lib/main.dart; flutter pub add path_provider:2.1.5 path_provider_foundation:2.4.1 >/dev/null; }
+lifetimes() { cp $REPO/tests/fixtures/flutter_swift_lifetimes.dart lib/main.dart; cp $REPO/tests/fixtures/flutter_swift_lifetimes.swift ios/Runner/AppDelegate.swift; }
+url_launcher() { cp $REPO/tests/fixtures/flutter_url_launcher.dart lib/main.dart; flutter pub add url_launcher:6.3.2 url_launcher_ios:6.3.4 >/dev/null; /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" -c "Add :LSApplicationQueriesSchemes:0 string https" -c "Add :LSApplicationQueriesSchemes:1 string tel" ios/Runner/Info.plist; }
+prefs() { cp $REPO/tests/fixtures/flutter_shared_preferences.dart lib/main.dart; flutter pub add shared_preferences:2.5.3 shared_preferences_foundation:2.5.4 >/dev/null; }
+secure_storage() { cp $REPO/tests/fixtures/flutter_secure_storage.dart lib/main.dart; flutter pub add flutter_secure_storage:10.3.4 flutter_secure_storage_darwin:0.3.2 >/dev/null; }
+
+# The settings fixture keeps a custom plugin registrant, so it builds with
+# xcodebuild, outside ~/Desktop, whose iCloud attributes break code signing.
+# Xcode 26 and later require iOS 15, so keep classic dyld info and a single
+# executable that Ycode loads.
+build_traits() {
+  local work=$(mktemp -d /private/tmp/ycode-traits.XXXXXX)
+  cd $work && flutter create --platforms=ios --project-name ycode_traits_fixture traits >/dev/null
+  cd $work/traits
+  cp $REPO/tests/fixtures/flutter_traits.dart lib/main.dart
+  flutter build ios --simulator --debug --config-only >/dev/null
+  cp $REPO/tests/fixtures/flutter_traits.m ios/Runner/GeneratedPluginRegistrant.m
+  echo 'OTHER_LDFLAGS = $(inherited) -Wl,-no_fixup_chains' >> ios/Flutter/Debug.xcconfig
+  xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
+    -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+    -derivedDataPath build/DerivedData ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
+    IPHONEOS_DEPLOYMENT_TARGET=15.0 ENABLE_DEBUG_DYLIB=NO >/dev/null 2>&1
+  cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
+  rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
+  cd $work && ditto -c -k --keepParent Runner.app flutter-traits.zip
+  rm -rf $OUT/traits && mkdir -p $OUT/traits
+  cp -R Runner.app flutter-traits.zip $OUT/traits/
+  echo "built traits"
+}
+
+# The deep links fixture registers a URL scheme and an associated domain, and
+# keeps a custom plugin registrant, so it also builds with xcodebuild outside
+# ~/Desktop.
+build_deep_links() {
+  local work=$(mktemp -d /private/tmp/ycode-deep-links.XXXXXX)
+  cd $work && flutter create --platforms=ios --project-name ycode_deep_links_fixture app >/dev/null
+  cd $work/app
+  cp $REPO/tests/fixtures/flutter_deep_links.dart lib/main.dart
+  cp $REPO/tests/fixtures/flutter_deep_links.swift ios/Runner/AppDelegate.swift
+  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" \
+    -c "Add :CFBundleURLTypes:0 dict" \
+    -c "Add :CFBundleURLTypes:0:CFBundleURLName string com.example.ycodeDeepLinks" \
+    -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" \
+    -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string ycode-deep-links" \
+    -c "Add :LSApplicationQueriesSchemes array" \
+    -c "Add :LSApplicationQueriesSchemes:0 string ycode-deep-links" ios/Runner/Info.plist
+  cat > ios/Runner/Runner.entitlements <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.developer.associated-domains</key>
+	<array>
+		<string>applinks:links.ycode.example</string>
+	</array>
+</dict>
+</plist>
+XML
+  flutter build ios --simulator --debug --config-only >/dev/null
+  cp $REPO/tests/fixtures/flutter_deep_links.m ios/Runner/GeneratedPluginRegistrant.m
+  xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
+    -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+    -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+    'OTHER_LDFLAGS=$(inherited) -Wl,-no_fixup_chains' \
+    CODE_SIGN_ENTITLEMENTS=Runner/Runner.entitlements CODE_SIGN_IDENTITY=- >/dev/null 2>&1
+  cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
+  rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
+  cd $work && ditto -c -k --keepParent Runner.app flutter-deep-links.zip
+  rm -rf $OUT/deep-links && mkdir -p $OUT/deep-links
+  cp -R Runner.app flutter-deep-links.zip $OUT/deep-links/
+  echo "built deep-links"
+}
+
+# The permissions fixture describes every permission it asks for except
+# reminders, claims aps-environment, and keeps a custom plugin registrant, so it
+# also builds with xcodebuild outside ~/Desktop.
+build_permissions() {
+  local work=$(mktemp -d /private/tmp/ycode-permissions.XXXXXX)
+  cd $work && flutter create --platforms=ios --project-name ycode_permissions_fixture app >/dev/null
+  cd $work/app
+  cp $REPO/tests/fixtures/flutter_permissions.dart lib/main.dart
+  cp $REPO/tests/fixtures/flutter_permissions.swift ios/Runner/AppDelegate.swift
+  /usr/libexec/PlistBuddy \
+    -c "Add :NSCameraUsageDescription string 'Ycode checks camera access.'" \
+    -c "Add :NSMicrophoneUsageDescription string 'Ycode checks microphone access.'" \
+    -c "Add :NSPhotoLibraryUsageDescription string 'Ycode checks photo library access.'" \
+    -c "Add :NSLocationWhenInUseUsageDescription string 'Ycode checks location access.'" \
+    -c "Add :NSContactsUsageDescription string 'Ycode checks contacts access.'" \
+    -c "Add :NSCalendarsUsageDescription string 'Ycode checks calendar access.'" \
+    -c "Add :NSCalendarsFullAccessUsageDescription string 'Ycode checks calendar access.'" \
+    ios/Runner/Info.plist
+  cat > ios/Runner/Runner.entitlements <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>aps-environment</key>
+	<string>development</string>
+</dict>
+</plist>
+XML
+  flutter build ios --simulator --debug --config-only >/dev/null
+  cp $REPO/tests/fixtures/flutter_permissions.m ios/Runner/GeneratedPluginRegistrant.m
+  xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
+    -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+    -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+    'OTHER_LDFLAGS=$(inherited) -Wl,-no_fixup_chains' \
+    CODE_SIGN_ENTITLEMENTS=Runner/Runner.entitlements CODE_SIGN_IDENTITY=- >/dev/null 2>&1
+  cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
+  rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
+  cd $work && ditto -c -k --keepParent Runner.app flutter-permissions.zip
+  rm -rf $OUT/permissions && mkdir -p $OUT/permissions
+  cp -R Runner.app flutter-permissions.zip $OUT/permissions/
+  echo "built permissions"
+}
+
+# The location fixture uses geolocator with a native Core Location probe as
+# its plugin registrant, so it builds with xcodebuild outside ~/Desktop. Its
+# frameworks are compiled without Objective-C constant literals, which Ycode
+# doesn't load yet.
+build_location() {
+  local work=$(mktemp -d /private/tmp/ycode-location.XXXXXX)
+  cd $work && flutter create --platforms=ios --project-name ycode_location_fixture app >/dev/null
+  cd $work/app
+  cp $REPO/tests/fixtures/flutter_location.dart lib/main.dart
+  cp $REPO/tests/fixtures/flutter_location.swift ios/Runner/AppDelegate.swift
+  flutter pub add geolocator:14.0.2 geolocator_apple:2.4.3 >/dev/null
+  /usr/libexec/PlistBuddy -c "Add :NSLocationWhenInUseUsageDescription string 'Shows where you are.'" ios/Runner/Info.plist
+  flutter build ios --simulator --debug --config-only >/dev/null
+  cp $REPO/tests/fixtures/flutter_location.m ios/Runner/GeneratedPluginRegistrant.m
+  xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
+    -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+    -derivedDataPath build/DerivedData ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
+    IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+    'OTHER_CFLAGS=$(inherited) -Xclang -clang-vendor-feature=+disableObjCConstantLiterals' >/dev/null 2>&1
+  cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
+  rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
+  cd $work && ditto -c -k --keepParent Runner.app flutter-location.zip
+  rm -rf $OUT/location && mkdir -p $OUT/location
+  cp -R Runner.app flutter-location.zip $OUT/location/
+  echo "built location"
+}
+
+build_fixture() {
+  case $1 in
+    counter) build counter counter ;;
+    path-provider) build path-provider path_provider ;;
+    swift-lifetimes) build swift-lifetimes lifetimes ;;
+    url-launcher) build url-launcher url_launcher ;;
+    shared-preferences) build shared-preferences prefs ;;
+    secure-storage) build secure-storage secure_storage ;;
+    traits) build_traits ;;
+    deep-links) build_deep_links ;;
+    permissions) build_permissions ;;
+    location) build_location ;;
+    *) echo "Unknown fixture: $1" >&2; return 2 ;;
+  esac
+}
+
+all=(counter path-provider swift-lifetimes url-launcher shared-preferences secure-storage traits deep-links permissions location)
+for fixture in ${@:-$all}; do
+  (build_fixture $fixture)
+done
