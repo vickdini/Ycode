@@ -7,6 +7,7 @@ use crate::{
     simulator_canvas::RenderedFrame,
     simulator_device::IOS_VERSION,
     simulator_fixture::counter_fixture,
+    simulator_preview_location::LocationControls,
     simulator_services::{self, ServiceCommand},
     simulator_settings::{Appearance, CONTENT_SIZES, GuestSettings},
     simulator_urls,
@@ -104,6 +105,8 @@ struct AppSimulatorWindow {
     controls_width: f32,
     /// A short message shown at the bottom of the window.
     toast: Option<(Result<String, String>, std::time::Instant)>,
+    /// Features → Location.
+    location: LocationControls,
 }
 
 impl AppSimulatorWindow {
@@ -158,6 +161,7 @@ impl AppSimulatorWindow {
             title_bar_height: 34.0,
             controls_width: CONTROLS_WIDTH,
             toast: None,
+            location: LocationControls::default(),
         }
     }
 
@@ -314,6 +318,11 @@ impl AppSimulatorWindow {
             self.settings = next.clone();
             let _ = self.commands.send(SimulatorCommand::Settings(next));
         }
+    }
+
+    /// The simulated location (Features → Location), in its own module.
+    fn location_controls(&mut self, ui: &mut egui::Ui) {
+        self.location.show(ui, &self.commands, CONTROLS_WIDTH - 24.0);
     }
 
     fn save_screenshot(&mut self) {
@@ -616,6 +625,8 @@ impl AppSimulatorWindow {
         ui.separator();
         ui.label("Settings");
         self.settings_controls(ui);
+        ui.separator();
+        self.location_controls(ui);
         self.service_controls(ui);
         if let Some(status) = &self.screenshot_status {
             ui.separator();

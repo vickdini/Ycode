@@ -22,6 +22,7 @@
 use crate::{
     simulator_container::Container,
     simulator_darwin::SyntheticClass,
+    simulator_location::{self, Authorization, Event, Fix, LocationScript, Locations, Scenario},
     simulator_privacy::{self, Access, Outcome, Privacy, Request, Service},
 };
 use std::{
@@ -83,6 +84,8 @@ pub fn is_service_class(class: SyntheticClass) -> bool {
             | SyntheticClass::AvAudioSession
             | SyntheticClass::PhPhotoLibrary
             | SyntheticClass::ClLocationManager
+            | SyntheticClass::ClLocation
+            | SyntheticClass::NsDate
             | SyntheticClass::CnContactStore
             | SyntheticClass::EkEventStore
             | SyntheticClass::NsError
@@ -147,6 +150,14 @@ pub enum ServiceObject {
     LocationManager {
         delegate: u64,
     },
+    /// A `CLLocation`.
+    Location(LocationValue),
+    /// A `CLLocationSourceInformation`: the position is simulated.
+    LocationSource,
+    /// An `NSDate`, in seconds since 1970.
+    Date {
+        unix: f64,
+    },
     ContactStore,
     EventStore,
     AudioSession,
@@ -171,10 +182,34 @@ impl ServiceObject {
             Self::Notification { .. } => SyntheticClass::UnNotification,
             Self::Response { .. } => SyntheticClass::UnNotificationResponse,
             Self::LocationManager { .. } => SyntheticClass::ClLocationManager,
+            Self::Location(_) => SyntheticClass::ClLocation,
+            Self::LocationSource => SyntheticClass::NsObject,
+            Self::Date { .. } => SyntheticClass::NsDate,
             Self::ContactStore => SyntheticClass::CnContactStore,
             Self::EventStore => SyntheticClass::EkEventStore,
             Self::AudioSession => SyntheticClass::AvAudioSession,
             Self::Error { .. } => SyntheticClass::NsError,
+        }
+    }
+}
+
+/// A `CLLocation`'s properties.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocationValue {
+    pub fix: Fix,
+    pub speed_accuracy: f64,
+    pub course_accuracy: f64,
+    /// Seconds since 1970.
+    pub timestamp: f64,
+}
+
+impl LocationValue {
+    fn new(fix: Fix, timestamp: f64) -> Self {
+        Self {
+            fix,
+            speed_accuracy: if fix.speed >= 0.0 { 0.5 } else { -1.0 },
+            course_accuracy: if fix.course >= 0.0 { 5.0 } else { -1.0 },
+            timestamp,
         }
     }
 }
@@ -269,6 +304,8 @@ pub enum ServiceCommand {
     AnswerPrompt(bool),
     /// Tap a presented notification.
     TapNotification(String),
+    /// Move the simulated device (Features → Location).
+    SetLocation(Scenario),
 }
 
 /// Host events for a run (`--push`, `--tap-notification`, `--privacy`, and
@@ -281,6 +318,8 @@ pub struct ServiceScript {
     pub taps: Vec<String>,
     /// Changes to the stored privacy decisions before the app starts.
     pub privacy: Vec<simulator_privacy::Action>,
+    /// The simulated location at launch and its scripted changes.
+    pub location: LocationScript,
 }
 
 impl ServiceScript {
@@ -316,7 +355,15 @@ impl ServiceScript {
             pushes,
             taps,
             privacy: actions,
+            location: LocationScript::default(),
         })
+    }
+
+    /// Adds the simulated location from `--location` or `YCODE_LOCATION`, and
+    /// `YCODE_LOCATION_AFTER_FIRST_FRAME`.
+    pub fn with_location(mut self, command_line: Option<&str>) -> Result<Self, String> {
+        self.location = LocationScript::new(command_line)?;
+        Ok(self)
     }
 }
 
@@ -422,6 +469,7 @@ pub struct Services {
     host_blocks: BTreeMap<u64, HostBlock>,
     location_managers: Vec<u64>,
     location_status: u64,
+    locations: Locations,
     aps_environment: Option<String>,
     bundle_identifier: String,
     remote_registered: bool,
@@ -463,6 +511,7 @@ impl Services {
             host_blocks: BTreeMap::new(),
             location_managers: Vec::new(),
             location_status,
+            locations: Locations::new(&script.location, preview),
             aps_environment: entitlements
                 .and_then(|entitlements| entitlements.get("aps-environment"))
                 .and_then(plist::Value::as_string)
@@ -480,6 +529,9 @@ impl Services {
     pub fn has_work(&self, now: u64, host_events: bool) -> bool {
         !self.calls.is_empty()
             || self
+                .locations
+                .has_work(now, host_events, self.location_access())
+            || self
                 .pending
                 .iter()
                 .any(|scheduled| scheduled.fire_at <= now)
@@ -488,11 +540,15 @@ impl Services {
     }
 
     /// When the next notification fires.
-    pub fn next_deadline(&self) -> Option<u64> {
+    pub fn next_deadline(&self, now: u64) -> Option<u64> {
         self.pending
             .iter()
             .map(|scheduled| scheduled.fire_at)
             .chain(self.taps.iter().map(|(at, _)| *at))
+            .chain(
+                self.locations
+                    .next_deadline(now, self.location_access()),
+            )
             .min()
     }
 
@@ -505,6 +561,13 @@ impl Services {
         guest: &mut dyn ServicesGuest,
     ) -> Result<Option<Call>, String> {
         self.now = self.now.max(now);
+        if let Some(call) = self.calls.pop_front() {
+            return Ok(Some(call));
+        }
+        let access = self.location_access();
+        for event in self.locations.poll(now, host_events, access) {
+            self.location_event(event, now, guest)?;
+        }
         if let Some(call) = self.calls.pop_front() {
             return Ok(Some(call));
         }
@@ -688,6 +751,7 @@ impl Services {
             ServiceCommand::TapNotification(identifier) => {
                 self.tap(identifier.as_bytes(), guest)?;
             }
+            ServiceCommand::SetLocation(scenario) => self.locations.set(scenario, self.now),
         }
         Ok(())
     }
@@ -1027,6 +1091,11 @@ impl Services {
         let x = &args.x;
         let value = match (class, selector) {
             (_, b"class" | b"self") => return Ok(Some(Reply::Value(x[0]))),
+            (SyntheticClass::NsDate, b"alloc" | b"allocWithZone:" | b"new") => {
+                guest.alloc(ServiceObject::Date {
+                    unix: unix_time(args.now),
+                })?
+            }
             (_, b"alloc" | b"allocWithZone:" | b"new") => match new_instance(class) {
                 Some(object) => guest.alloc(object)?,
                 None => return Ok(None),
@@ -1143,13 +1212,15 @@ impl Services {
                 .access(Service::Location)
                 .status(Service::Location),
             (SyntheticClass::ClLocationManager, b"locationServicesEnabled") => 1,
+            (SyntheticClass::ClLocationManager, b"significantLocationChangeMonitoringAvailable") => 1,
             (
                 SyntheticClass::ClLocationManager,
-                b"significantLocationChangeMonitoringAvailable"
-                | b"headingAvailable"
-                | b"isRangingAvailable"
-                | b"isMonitoringAvailableForClass:",
+                b"headingAvailable" | b"isRangingAvailable" | b"isMonitoringAvailableForClass:",
             ) => 0,
+            (SyntheticClass::NsDate, _) => match date_class_message(selector, args) {
+                Some(unix) => guest.alloc(ServiceObject::Date { unix })?,
+                None => return Ok(None),
+            },
             (SyntheticClass::CnContactStore, b"authorizationStatusForEntityType:") => self
                 .privacy
                 .access(Service::Contacts)
@@ -1187,6 +1258,9 @@ impl Services {
         self.now = self.now.max(args.now);
         let x = &args.x;
         let string = |guest: &mut dyn ServicesGuest, bytes: &[u8]| guest.string(bytes);
+        if let Some(reply) = self.location_instance_message(&object, receiver, selector, args, guest)? {
+            return Ok(Some(reply));
+        }
         let value = match (&object, selector) {
             (_, b"init" | b"self" | b"retain" | b"autorelease") => receiver,
             (_, b"respondsToSelector:") => {
@@ -1463,22 +1537,6 @@ impl Services {
                 )?;
                 0
             }
-            (ServiceObject::LocationManager { .. }, b"location") => 0,
-            (
-                ServiceObject::LocationManager { .. },
-                b"setDesiredAccuracy:"
-                | b"setDistanceFilter:"
-                | b"setActivityType:"
-                | b"setPausesLocationUpdatesAutomatically:"
-                | b"setAllowsBackgroundLocationUpdates:"
-                | b"setShowsBackgroundLocationIndicator:"
-                | b"startUpdatingLocation"
-                | b"stopUpdatingLocation"
-                | b"startUpdatingHeading"
-                | b"stopUpdatingHeading"
-                | b"startMonitoringSignificantLocationChanges"
-                | b"stopMonitoringSignificantLocationChanges",
-            ) => 0,
             (ServiceObject::ContactStore, b"requestAccessForEntityType:completionHandler:") => {
                 let waiter = Waiter::GrantedError {
                     block: x[3],
@@ -1561,6 +1619,14 @@ impl Services {
                     string(guest, description)?
                 }
             }
+            (
+                ServiceObject::Error { .. },
+                b"localizedFailureReason"
+                | b"localizedRecoverySuggestion"
+                | b"localizedRecoveryOptions"
+                | b"helpAnchor"
+                | b"underlyingErrors",
+            ) => 0,
             (ServiceObject::Error { .. }, b"userInfo") => {
                 guest.plist_object(&plist::Value::Dictionary(plist::Dictionary::new()))?
             }
@@ -1675,6 +1741,340 @@ impl Services {
     }
 }
 
+// Simulated location: CLLocationManager updates, CLLocation, and NSDate.
+impl Services {
+    fn location_access(&self) -> Authorization {
+        match self.privacy.access(Service::Location) {
+            Access::NotDetermined => Authorization::NotDetermined,
+            Access::Denied => Authorization::Denied,
+            _ => Authorization::Allowed,
+        }
+    }
+
+    /// Queues the delegate call for a location update or failure.
+    fn location_event(
+        &mut self,
+        event: Event,
+        now: u64,
+        guest: &mut dyn ServicesGuest,
+    ) -> Result<(), String> {
+        match event {
+            Event::Update { manager, fix } => {
+                eprintln!(
+                    "Location update: {:.6},{:.6} ±{} m, speed {:.1} m/s, course {:.0}",
+                    fix.latitude, fix.longitude, fix.horizontal_accuracy, fix.speed, fix.course
+                );
+                let location =
+                    guest.alloc(ServiceObject::Location(LocationValue::new(fix, unix_time(now))))?;
+                let locations = guest.array(vec![location])?;
+                self.calls.push_back(Call::Message {
+                    receiver: DELEGATE_OF | manager,
+                    candidates: vec![(
+                        b"locationManager:didUpdateLocations:",
+                        vec![manager, locations],
+                    )],
+                    on_missing: None,
+                });
+            }
+            Event::Fail { manager, code } => {
+                let reason = if code == simulator_location::ERROR_DENIED {
+                    "denied"
+                } else {
+                    "location unknown"
+                };
+                eprintln!("Location update failed: kCLErrorDomain error {code} ({reason})");
+                let description =
+                    format!("The operation couldn’t be completed. (kCLErrorDomain error {code}.)");
+                let error = Self::error(guest, "kCLErrorDomain", code, &description)?;
+                self.calls.push_back(Call::Message {
+                    receiver: DELEGATE_OF | manager,
+                    candidates: vec![(b"locationManager:didFailWithError:", vec![manager, error])],
+                    on_missing: None,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Messages to location managers, locations, and dates.
+    fn location_instance_message(
+        &mut self,
+        object: &ServiceObject,
+        receiver: u64,
+        selector: &[u8],
+        args: &Args,
+        guest: &mut dyn ServicesGuest,
+    ) -> Result<Option<Reply>, String> {
+        let (x, d, now) = (&args.x, &args.d, args.now);
+        let float = |value: f64| Ok(Some(Reply::Float(value)));
+        let value = match object {
+            ServiceObject::LocationManager { .. } => {
+                let track = |services: &mut Self| {
+                    if !services.location_managers.contains(&receiver) {
+                        services.location_managers.push(receiver);
+                    }
+                };
+                match selector {
+                    b"startUpdatingLocation" | b"requestLocation" => {
+                        track(self);
+                        let one_shot = selector == b"requestLocation";
+                        self.locations.start(receiver, now, one_shot, false);
+                        0
+                    }
+                    b"stopUpdatingLocation" => {
+                        self.locations.stop(receiver, false);
+                        0
+                    }
+                    b"startMonitoringSignificantLocationChanges" => {
+                        track(self);
+                        self.locations.start(receiver, now, false, true);
+                        0
+                    }
+                    b"stopMonitoringSignificantLocationChanges" => {
+                        self.locations.stop(receiver, true);
+                        0
+                    }
+                    b"location" => match self.location_access() {
+                        Authorization::Allowed => match self.locations.current(now) {
+                            Some(fix) => guest.alloc(ServiceObject::Location(LocationValue::new(
+                                fix,
+                                unix_time(now),
+                            )))?,
+                            None => 0,
+                        },
+                        _ => 0,
+                    },
+                    b"desiredAccuracy" => {
+                        return float(self.locations.manager(receiver).desired_accuracy);
+                    }
+                    b"setDesiredAccuracy:" => {
+                        self.locations.manager(receiver).desired_accuracy = d[0];
+                        0
+                    }
+                    b"distanceFilter" => {
+                        return float(self.locations.manager(receiver).distance_filter);
+                    }
+                    b"setDistanceFilter:" => {
+                        self.locations.manager(receiver).distance_filter = d[0];
+                        0
+                    }
+                    // Ycode's apps are always in the foreground, so background
+                    // updates change nothing.
+                    b"allowsBackgroundLocationUpdates" => {
+                        u64::from(self.locations.manager(receiver).background)
+                    }
+                    b"setAllowsBackgroundLocationUpdates:" => {
+                        self.locations.manager(receiver).background = x[2] & 0xff != 0;
+                        0
+                    }
+                    b"pausesLocationUpdatesAutomatically" => {
+                        u64::from(self.locations.manager(receiver).pauses)
+                    }
+                    b"setPausesLocationUpdatesAutomatically:" => {
+                        self.locations.manager(receiver).pauses = x[2] & 0xff != 0;
+                        0
+                    }
+                    b"activityType" => self.locations.manager(receiver).activity_type,
+                    b"setActivityType:" => {
+                        self.locations.manager(receiver).activity_type = x[2];
+                        0
+                    }
+                    b"showsBackgroundLocationIndicator" | b"heading" => 0,
+                    b"setShowsBackgroundLocationIndicator:"
+                    | b"startUpdatingHeading"
+                    | b"stopUpdatingHeading"
+                    | b"setHeadingFilter:"
+                    | b"setHeadingOrientation:"
+                    | b"dismissHeadingCalibrationDisplay" => 0,
+                    _ => return Ok(None),
+                }
+            }
+            ServiceObject::Location(location) => {
+                let fix = location.fix;
+                match selector {
+                    b"init" => {
+                        set_location(guest, receiver, Fix::default(), unix_time(now));
+                        receiver
+                    }
+                    b"initWithLatitude:longitude:" => {
+                        let fix = Fix {
+                            latitude: d[0],
+                            longitude: d[1],
+                            ..Fix::default()
+                        };
+                        set_location(guest, receiver, fix, unix_time(now));
+                        receiver
+                    }
+                    b"initWithCoordinate:altitude:horizontalAccuracy:verticalAccuracy:timestamp:"
+                    | b"initWithCoordinate:altitude:horizontalAccuracy:verticalAccuracy:course:speed:timestamp:" => {
+                        let full = selector.ends_with(b"course:speed:timestamp:");
+                        let fix = Fix {
+                            latitude: d[0],
+                            longitude: d[1],
+                            altitude: d[2],
+                            horizontal_accuracy: d[3],
+                            vertical_accuracy: d[4],
+                            course: if full { d[5] } else { -1.0 },
+                            speed: if full { d[6] } else { -1.0 },
+                        };
+                        let timestamp = match guest.object(x[2]) {
+                            Some(ServiceObject::Date { unix }) => *unix,
+                            _ => unix_time(now),
+                        };
+                        set_location(guest, receiver, fix, timestamp);
+                        receiver
+                    }
+                    b"coordinate" => return Ok(Some(Reply::Pair(fix.latitude, fix.longitude))),
+                    b"altitude" | b"ellipsoidalAltitude" => return float(fix.altitude),
+                    b"horizontalAccuracy" => return float(fix.horizontal_accuracy),
+                    b"verticalAccuracy" => return float(fix.vertical_accuracy),
+                    b"speed" => return float(fix.speed),
+                    b"speedAccuracy" => return float(location.speed_accuracy),
+                    b"course" => return float(fix.course),
+                    b"courseAccuracy" => return float(location.course_accuracy),
+                    b"timestamp" => guest.alloc(ServiceObject::Date {
+                        unix: location.timestamp,
+                    })?,
+                    b"distanceFromLocation:" | b"getDistanceFrom:" => {
+                        let Some(ServiceObject::Location(other)) = guest.object(x[2]) else {
+                            return Err("distanceFromLocation: needs a CLLocation.".into());
+                        };
+                        return float(simulator_location::distance(
+                            fix.latitude,
+                            fix.longitude,
+                            other.fix.latitude,
+                            other.fix.longitude,
+                        ));
+                    }
+                    b"floor" => 0,
+                    b"sourceInformation" => guest.alloc(ServiceObject::LocationSource)?,
+                    b"description" | b"debugDescription" => {
+                        let text = format!(
+                            "<{:+.8},{:+.8}> +/- {:.2}m (speed {:.2} mps / course {:.2}) @ {}",
+                            fix.latitude,
+                            fix.longitude,
+                            fix.horizontal_accuracy,
+                            fix.speed,
+                            fix.course,
+                            date_description(location.timestamp)
+                        );
+                        guest.string(text.as_bytes())?
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            ServiceObject::LocationSource => match selector {
+                b"isSimulatedBySoftware" => 1,
+                b"isProducedByAccessory" => 0,
+                _ => return Ok(None),
+            },
+            ServiceObject::Date { unix } => {
+                let unix = *unix;
+                let set = |guest: &mut dyn ServicesGuest, value: f64| {
+                    if let Some(ServiceObject::Date { unix }) = guest.object_mut(receiver) {
+                        *unix = value;
+                    }
+                    receiver
+                };
+                let other = |guest: &dyn ServicesGuest| match guest.object(x[2]) {
+                    Some(ServiceObject::Date { unix }) => Some(*unix),
+                    _ => None,
+                };
+                match selector {
+                    b"init" => set(guest, unix_time(now)),
+                    b"initWithTimeIntervalSince1970:" => set(guest, d[0]),
+                    b"initWithTimeIntervalSinceNow:" => set(guest, unix_time(now) + d[0]),
+                    b"initWithTimeIntervalSinceReferenceDate:" => {
+                        set(guest, simulator_location::REFERENCE_DATE_UNIX + d[0])
+                    }
+                    b"timeIntervalSince1970" => return float(unix),
+                    b"timeIntervalSinceReferenceDate" => {
+                        return float(unix - simulator_location::REFERENCE_DATE_UNIX);
+                    }
+                    b"timeIntervalSinceNow" => return float(unix - unix_time(now)),
+                    b"timeIntervalSinceDate:" => {
+                        return float(unix - other(guest).unwrap_or(unix));
+                    }
+                    b"dateByAddingTimeInterval:" => {
+                        guest.alloc(ServiceObject::Date { unix: unix + d[0] })?
+                    }
+                    b"compare:" => match other(guest) {
+                        Some(other) if unix < other => u64::MAX,
+                        Some(other) if unix > other => 1,
+                        _ => 0,
+                    },
+                    b"isEqualToDate:" | b"isEqual:" => u64::from(other(guest) == Some(unix)),
+                    b"earlierDate:" | b"laterDate:" => {
+                        let other_is_earlier = other(guest).is_some_and(|other| other < unix);
+                        if other_is_earlier == (selector == b"earlierDate:") {
+                            x[2]
+                        } else {
+                            receiver
+                        }
+                    }
+                    b"hash" => unix as i64 as u64,
+                    b"description" | b"debugDescription" => {
+                        guest.string(date_description(unix).as_bytes())?
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Reply::Value(value)))
+    }
+}
+
+fn set_location(guest: &mut dyn ServicesGuest, receiver: u64, fix: Fix, timestamp: f64) {
+    if let Some(ServiceObject::Location(stored)) = guest.object_mut(receiver) {
+        *stored = LocationValue::new(fix, timestamp);
+    }
+}
+
+/// The Unix time of guest time `now`.
+fn unix_time(now: u64) -> f64 {
+    simulator_location::CLOCK_START_UNIX + now as f64 / 1e9
+}
+
+/// `NSDate`'s class methods that make a date: its Unix time.
+fn date_class_message(selector: &[u8], args: &Args) -> Option<f64> {
+    let now = unix_time(args.now);
+    Some(match selector {
+        b"date" | b"now" => now,
+        b"dateWithTimeIntervalSince1970:" => args.d[0],
+        b"dateWithTimeIntervalSinceNow:" => now + args.d[0],
+        b"dateWithTimeIntervalSinceReferenceDate:" => {
+            simulator_location::REFERENCE_DATE_UNIX + args.d[0]
+        }
+        b"distantPast" => -62_135_769_600.0,
+        b"distantFuture" => 64_092_211_200.0,
+        _ => return None,
+    })
+}
+
+/// `2025-10-09 08:53:20 +0000`, as `-[NSDate description]` prints a date.
+fn date_description(unix: f64) -> String {
+    let seconds = unix.floor() as i64;
+    let days = seconds.div_euclid(86_400);
+    let time = seconds.rem_euclid(86_400);
+    // The civil date (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} +0000",
+        time / 3600,
+        time / 60 % 60,
+        time % 60
+    )
+}
+
 /// A placeholder receiver for the app delegate, resolved when the call is made.
 pub const APP_DELEGATE: u64 = u64::MAX - 1;
 /// A placeholder argument for the shared `UIApplication`.
@@ -1686,6 +2086,8 @@ const DELEGATE_OF: u64 = 1 << 62;
 pub struct Args {
     pub x: [u64; 8],
     pub d0: f64,
+    /// The floating-point argument registers d0 to d7.
+    pub d: [f64; 8],
     pub now: u64,
 }
 
@@ -1694,6 +2096,9 @@ pub struct Args {
 pub enum Reply {
     Value(u64),
     Float(f64),
+    /// A structure of two doubles, such as `CLLocationCoordinate2D`, returned
+    /// in d0 and d1.
+    Pair(f64, f64),
 }
 
 /// The argument register that holds a block the call keeps, which the caller
@@ -1740,6 +2145,12 @@ fn new_instance(class: SyntheticClass) -> Option<ServiceObject> {
             ..Content::default()
         }),
         SyntheticClass::ClLocationManager => ServiceObject::LocationManager { delegate: 0 },
+        SyntheticClass::ClLocation => {
+            ServiceObject::Location(LocationValue::new(Fix::default(), 0.0))
+        }
+        SyntheticClass::NsDate => ServiceObject::Date {
+            unix: simulator_location::CLOCK_START_UNIX,
+        },
         SyntheticClass::CnContactStore => ServiceObject::ContactStore,
         SyntheticClass::EkEventStore => ServiceObject::EventStore,
         _ => return None,
@@ -1796,7 +2207,16 @@ fn responds(object: &ServiceObject, selector: u64, guest: &dyn ServicesGuest) ->
                     | b"accuracyAuthorization"
                     | b"requestWhenInUseAuthorization"
                     | b"requestAlwaysAuthorization"
-            ) | (ServiceObject::AudioSession, b"recordPermission")
+                    | b"requestLocation"
+                    | b"startUpdatingLocation"
+                    | b"stopUpdatingLocation"
+                    | b"startMonitoringSignificantLocationChanges"
+                    | b"stopMonitoringSignificantLocationChanges"
+                    | b"location"
+            ) | (
+                ServiceObject::Location(_),
+                b"coordinate" | b"timestamp" | b"distanceFromLocation:" | b"sourceInformation"
+            ) | (ServiceObject::LocationSource, b"isSimulatedBySoftware") | (ServiceObject::AudioSession, b"recordPermission")
         )
 }
 
@@ -1923,9 +2343,12 @@ mod tests {
     fn args(x: &[u64], d0: f64, now: u64) -> Args {
         let mut registers = [0; 8];
         registers[..x.len()].copy_from_slice(x);
+        let mut d = [0.0; 8];
+        d[0] = d0;
         Args {
             x: registers,
             d0,
+            d,
             now,
         }
     }
@@ -2065,7 +2488,7 @@ mod tests {
                 &mut container,
             )
             .unwrap();
-        assert_eq!(services.next_deadline(), Some(2_000_001_000));
+        assert_eq!(services.next_deadline(0), Some(2_000_001_000));
         assert!(!services.has_work(2_000_000_999, false));
         assert_eq!(services.next_call(1_000, false, &mut guest).unwrap(), None);
         let Some(Call::Message {
@@ -2097,7 +2520,7 @@ mod tests {
                 .unwrap(),
             None
         );
-        assert_eq!(services.next_deadline(), Some(2_500_001_000));
+        assert_eq!(services.next_deadline(0), Some(2_500_001_000));
         let Some(Call::Message { candidates, .. }) = services
             .next_call(2_500_001_000, false, &mut guest)
             .unwrap()

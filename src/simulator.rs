@@ -17,6 +17,7 @@ use crate::{
     simulator_defaults::UserDefaults,
     simulator_chained, simulator_exports, simulator_json,
     simulator_keychain::{self, Keychain, SecurityGuest},
+    simulator_location,
     simulator_nib,
     simulator_presentation::{PresentError, Presentations},
     simulator_rebase,
@@ -350,6 +351,9 @@ pub struct ScriptedLinks {
     pub tap_notifications: Vec<String>,
     /// Changes to stored privacy decisions before launch (`--privacy`).
     pub privacy: Vec<String>,
+    /// The simulated location (`--location`), which overrides
+    /// `YCODE_LOCATION`.
+    pub location: Option<String>,
 }
 
 impl ScriptedLinks {
@@ -381,7 +385,8 @@ pub fn run(
         links.pushes.clone(),
         links.tap_notifications.clone(),
         &links.privacy,
-    )?;
+    )?
+    .with_location(links.location.as_deref())?;
     let executable = bundle_executable(path)?;
     let image = fs::read(&executable)
         .map_err(|error| format!("Could not read {}: {error}", executable.display()))?;
@@ -563,7 +568,7 @@ pub fn run_app_with_channels(
         pending_links: VecDeque::new(),
         settings,
         pending_settings: None,
-        services: ServiceScript::new(Vec::new(), Vec::new(), &[])?,
+        services: ServiceScript::new(Vec::new(), Vec::new(), &[])?.with_location(None)?,
         service_commands: VecDeque::new(),
     };
     let _ = execute_with_io(
@@ -2736,6 +2741,8 @@ fn synthetic_class_name(class: SyntheticClass) -> &'static str {
         SyntheticClass::CnContactStore => "CNContactStore",
         SyntheticClass::EkEventStore => "EKEventStore",
         SyntheticClass::NsError => "NSError",
+        SyntheticClass::NsDate => "NSDate",
+        SyntheticClass::ClLocation => "CLLocation",
     }
 }
 
@@ -4606,6 +4613,11 @@ fn execute_with_io(
         global_bytes.extend_from_slice(&[0; 256]);
         synthetic_globals.insert(symbol, address);
     }
+    for &(symbol, value) in simulator_location::DOUBLE_GLOBALS {
+        let address = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
+        global_bytes.extend_from_slice(&value.to_le_bytes());
+        synthetic_globals.insert(symbol, address);
+    }
     let bg_task_address = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
     global_bytes.extend_from_slice(&0_u64.to_le_bytes());
     synthetic_globals.insert("_UIBackgroundTaskInvalid", bg_task_address);
@@ -4989,7 +5001,7 @@ fn execute_with_io(
                     .chain(
                         (app_launched
                             && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. }))
-                        .then(|| services.next_deadline())
+                        .then(|| services.next_deadline(guest_time_ns))
                         .flatten(),
                     )
                     .chain(dispatcher.next_deadline())
@@ -8570,9 +8582,14 @@ fn execute_with_io(
                                 x[index] = copied.address;
                                 helper = copied.helper.map(|helper| (helper, block, copied.address));
                             }
+                            let mut d = [0.0; 8];
+                            for (value, vector) in d.iter_mut().zip(&vectors) {
+                                *value = f64::from_bits(u64_at(vector, 0)?);
+                            }
                             let args = simulator_services::Args {
                                 x,
-                                d0: f64::from_bits(u64_at(&vectors[0], 0)?),
+                                d0: d[0],
+                                d,
                                 now: guest_time_ns,
                             };
                             let mut host = ServicesHost {
@@ -8613,6 +8630,13 @@ fn execute_with_io(
                                 Some(ServiceReply::Float(value)) => {
                                     vectors[0] = [0; 16];
                                     vectors[0][..8].copy_from_slice(&value.to_le_bytes());
+                                    Some(0)
+                                }
+                                Some(ServiceReply::Pair(first, second)) => {
+                                    for (vector, value) in vectors.iter_mut().zip([first, second]) {
+                                        *vector = [0; 16];
+                                        vector[..8].copy_from_slice(&value.to_le_bytes());
+                                    }
                                     Some(0)
                                 }
                                 None => None,
@@ -11097,6 +11121,12 @@ fn execute_with_io(
                                 }
                                 (SyntheticObjectKind::Array { .. }, b"addObject:") => {
                                     let obj = registers[2];
+                                    // The array keeps a heap block alive, as
+                                    // geolocator's pending completion handlers
+                                    // need. Arrays don't release their items.
+                                    if let Some(count) = block_references.get_mut(&obj) {
+                                        *count += 1;
+                                    }
                                     if let Some(SyntheticObjectKind::Array { items }) =
                                         foundation.objects.get_mut(&receiver).map(|o| &mut o.kind)
                                     {
@@ -14121,6 +14151,12 @@ fn execute_with_io(
                     0
                 }
                 "_CAFrameRateRangeMake" => 0,
+                // The coordinate arrives and returns in d0 and d1.
+                "_CLLocationCoordinate2DMake" => 0,
+                "_CLLocationCoordinate2DIsValid" => u64::from(simulator_location::coordinate_is_valid(
+                    f64::from_bits(u64_at(&vectors[0], 0)?),
+                    f64::from_bits(u64_at(&vectors[1], 0)?),
+                )),
                 "_CFAbsoluteTimeGetCurrent" => {
                     let secs = CF_CLOCK_EPOCH + (guest_time_ns as f64) * 1e-9;
                     vectors[0] = [0; 16];

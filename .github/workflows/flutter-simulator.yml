@@ -75,6 +75,10 @@ on:
         description: Also test privacy permission prompts, local notifications, and injected pushes
         default: false
         type: boolean
+      location:
+        description: Also test simulated locations, routes, and GPX playback with geolocator
+        default: false
+        type: boolean
       benchmark_baseline:
         description: Optional timing-enabled Git ref to benchmark against on both hosts
         type: string
@@ -341,6 +345,23 @@ jobs:
           set -e
           for profile in iphone iphone-se; do
             python tests/flutter_permissions.py target/${{ matrix.target }}/release/${{ matrix.executable }} permissions-fixture/Runner.app frames/permissions --device-profile "$profile"
+          done
+      - name: Download the location fixture
+        if: inputs.location
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_TAG: ${{ inputs.fixture_tag }}
+        shell: bash
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern flutter-location.zip -- "$FIXTURE_TAG"
+          python -m zipfile -e flutter-location.zip location-fixture
+      - name: Deliver simulated locations, routes, and GPX tracks
+        if: inputs.location
+        shell: bash
+        run: |
+          set -e
+          for profile in iphone iphone-se; do
+            python tests/flutter_location.py target/${{ matrix.target }}/release/${{ matrix.executable }} location-fixture/Runner.app frames/location --device-profile "$profile"
           done
       - name: Check out the timing baseline
         if: inputs.benchmark_baseline != ''
