@@ -498,7 +498,7 @@ fn alloc_object(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outc
     Ok(Outcome::Return)
 }
 
-fn allocate(
+pub(super) fn allocate(
     state: &mut SwiftState,
     host: &mut dyn SwiftHost,
     metadata: u64,
@@ -528,7 +528,7 @@ fn allocate(
 /// references remain. Outstanding unowned references keep the memory, and the last
 /// `swift_unownedRelease` frees it. Objects from elsewhere (static objects,
 /// Objective-C allocations) are left alone.
-fn dealloc_object(
+pub(super) fn dealloc_object(
     state: &mut SwiftState,
     host: &mut dyn SwiftHost,
     object: u64,

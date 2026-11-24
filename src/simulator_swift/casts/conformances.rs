@@ -10,6 +10,13 @@
 //! subclass inherits its ancestors' conformances, and are cached per type and
 //! protocol.
 //!
+//! A conditional conformance, such as `Array: P where Element: P`, lists generic
+//! requirements on the conforming type's parameters. A lookup checks each one
+//! against the type's generic arguments and keeps the conformances it found, whose
+//! witness tables `swift_getWitnessTable` stores before the instantiated table, as
+//! the conformance's witnesses expect. The standard library's conformances are host
+//! records (see [`super::stdlib`]) searched after the images' own.
+//!
 //! Opaque existentials of Swift protocols are `Any` with one witness table per
 //! protocol after the type metadata, so they share `Any`'s value witnesses. Values
 //! that do not fit the three-word buffer live in a box from `swift_allocBox`.
@@ -25,6 +32,14 @@ const DIRECT_OBJC_CLASS_NAME: u32 = 2;
 const INDIRECT_OBJC_CLASS: u32 = 3;
 /// Records beyond this many per section mean a corrupt section.
 const MAX_RECORDS: u64 = 1 << 20;
+/// `GenericRequirementFlags`: the kind, and whether the requirement passes a key
+/// argument (a witness table for a protocol requirement).
+const REQUIREMENT_KIND: u32 = 0x1f;
+const REQUIREMENT_PROTOCOL: u32 = 0;
+const REQUIREMENT_HAS_KEY_ARGUMENT: u32 = 0x80;
+/// Generic arguments of struct and enum metadata start after the kind and the
+/// descriptor.
+const VALUE_GENERIC_ARGUMENTS: u64 = 16;
 
 pub(super) const CONFORMS_TO_PROTOCOL: [&str; 3] = [
     "_swift_conformsToProtocol",
@@ -43,14 +58,16 @@ pub struct Records {
     protocols: Vec<u64>,
 }
 
-/// A conformance that a lookup found, and the type its witness table is for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A conformance that a lookup found, the type its witness table is for, and the
+/// conformances that satisfy its conditional requirements, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Conformance {
     pub descriptor: u64,
     pub metadata: u64,
+    pub conditions: Vec<Conformance>,
 }
 
-fn load_records(host: &dyn SwiftHost) -> Result<Records, String> {
+fn load_records(host: &dyn SwiftHost, standard: &[u64]) -> Result<Records, String> {
     let mut records = Records::default();
     for (start, size) in host.swift_sections(b"__swift5_proto") {
         if size / 4 > MAX_RECORDS {
@@ -65,6 +82,9 @@ fn load_records(host: &dyn SwiftHost) -> Result<Records, String> {
             }
         }
     }
+    // The standard library's conformances come after the app's, as a library loaded
+    // later than the app would.
+    records.conformances.extend_from_slice(standard);
     for (start, size) in host.swift_sections(b"__swift5_protos") {
         if size / 4 > MAX_RECORDS {
             return Err(format!(
@@ -94,7 +114,7 @@ fn load_records(host: &dyn SwiftHost) -> Result<Records, String> {
 
 fn records<'a>(casts: &'a mut State, host: &dyn SwiftHost) -> Result<&'a Records, String> {
     if casts.records.is_none() {
-        casts.records = Some(load_records(host)?);
+        casts.records = Some(load_records(host, &casts.standard_conformances)?);
     }
     Ok(casts.records.as_ref().unwrap())
 }
@@ -208,8 +228,8 @@ pub(super) fn find_conformance(
     metadata: u64,
     protocol: u64,
 ) -> Result<Option<Conformance>, String> {
-    if let Some(&found) = casts.conformances.get(&(metadata, protocol)) {
-        return Ok(found);
+    if let Some(found) = casts.conformances.get(&(metadata, protocol)) {
+        return Ok(found.clone());
     }
     let conformances: Vec<u64> = records(casts, host)?
         .conformances
@@ -224,31 +244,126 @@ pub(super) fn find_conformance(
                 if !matches_type(host, record, &candidate)? {
                     continue;
                 }
-                if (read_u32(host, record + 12)? >> 8) & 0xff != 0 {
-                    return Err(format!(
-                        "The conformance of '{}' to protocol {} has conditional requirements, which are unsupported.",
-                        describe(casts, host, metadata),
-                        context_name(host, protocol)?
-                    ));
-                }
-                found = Some(Conformance {
-                    descriptor: record,
-                    metadata: candidate.metadata,
+                // A type has at most one conformance to a protocol, so one whose
+                // conditions fail means the type does not conform.
+                found = conditions(casts, host, record, candidate.metadata)?.map(|conditions| {
+                    Conformance {
+                        descriptor: record,
+                        metadata: candidate.metadata,
+                        conditions,
+                    }
                 });
                 break 'search;
             }
         }
     }
-    casts.conformances.insert((metadata, protocol), found);
+    casts.conformances.insert((metadata, protocol), found.clone());
     Ok(found)
 }
 
+/// Checks the conditional requirements of the conformance at `record` for
+/// `metadata`: the conformances that pass witness tables, or `None` when one is not
+/// met.
+fn conditions(
+    casts: &mut State,
+    host: &dyn SwiftHost,
+    record: u64,
+    metadata: u64,
+) -> Result<Option<Vec<Conformance>>, String> {
+    let flags = read_u32(host, record + 12)?;
+    let count = u64::from((flags >> 8) & 0xff);
+    let mut start = record + 16;
+    if flags & CONFORMANCE_RETROACTIVE != 0 {
+        start += 4;
+    }
+    let mut found = Vec::new();
+    for index in 0..count {
+        let requirement = start + GENERIC_REQUIREMENT_BYTES * index;
+        let requirement_flags = read_u32(host, requirement)?;
+        if requirement_flags & REQUIREMENT_KIND != REQUIREMENT_PROTOCOL {
+            return Err(format!(
+                "The conformance of '{}' has a conditional requirement of kind {}, which is unsupported.",
+                describe(casts, host, metadata),
+                requirement_flags & REQUIREMENT_KIND
+            ));
+        }
+        let parameter = generic_parameter(casts, host, relative(host, requirement + 4)?, metadata)?;
+        // A RelativeIndirectablePointerIntPair: bit 0 marks an indirect pointer and
+        // bit 1 an Objective-C protocol.
+        let raw = read_u32(host, requirement + 8)? as i32;
+        if raw & 2 != 0 {
+            return Err(format!(
+                "The conformance of '{}' requires an Objective-C protocol, which is unsupported.",
+                describe(casts, host, metadata)
+            ));
+        }
+        let target = (requirement + 8).wrapping_add_signed(i64::from(raw & !3));
+        let protocol = if raw & 1 != 0 {
+            host.read_u64(target)?
+        } else {
+            target
+        };
+        match find_conformance(casts, host, parameter, protocol)? {
+            Some(conformance) if requirement_flags & REQUIREMENT_HAS_KEY_ARGUMENT != 0 => {
+                found.push(conformance);
+            }
+            Some(_) => {}
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(found))
+}
+
+/// The metadata a requirement's subject names: a generic parameter of the
+/// conforming type at depth 0 (`x`, `q_`, `q0_`, …), read from its generic
+/// arguments.
+fn generic_parameter(
+    casts: &State,
+    host: &dyn SwiftHost,
+    name: u64,
+    metadata: u64,
+) -> Result<u64, String> {
+    let mut bytes = Vec::new();
+    while bytes.len() < 16 {
+        match host.read(name + bytes.len() as u64, 1) {
+            Some(byte) if byte[0] != 0 => bytes.push(byte[0]),
+            _ => break,
+        }
+    }
+    let index = match bytes.as_slice() {
+        b"x" => 0,
+        [b'q', b'_'] => 1,
+        [b'q', digits @ .., b'_'] if digits.iter().all(u8::is_ascii_digit) => {
+            std::str::from_utf8(digits)
+                .ok()
+                .and_then(|digits| digits.parse::<u64>().ok())
+                .map(|index| index + 2)
+                .ok_or("Swift generic parameter index overflow.")?
+        }
+        other => {
+            return Err(format!(
+                "The conformance of '{}' has a conditional requirement on '{}', which is unsupported.",
+                describe(casts, host, metadata),
+                other.escape_ascii()
+            ));
+        }
+    };
+    if !matches!(kind(host, metadata)?, Kind::Struct | Kind::Enum | Kind::Optional) {
+        return Err(format!(
+            "Conditional conformances of '{}' are only supported for structs and enums.",
+            describe(casts, host, metadata)
+        ));
+    }
+    host.read_u64(metadata + VALUE_GENERIC_ARGUMENTS + 8 * index)
+}
+
 /// Stores the witness table of `conformance` at `slot`: its pattern, or for a
-/// generic table a `swift_getWitnessTable` call that runs with the cast's steps.
+/// generic table a `swift_getWitnessTable` call that runs with the cast's steps,
+/// after the tables of its conditional requirements.
 pub(super) fn store_witness_table(
     casts: &State,
     host: &mut dyn SwiftHost,
-    conformance: Conformance,
+    conformance: &Conformance,
     slot: u64,
     steps: &mut Vec<Step>,
 ) -> Result<(), String> {
@@ -257,9 +372,17 @@ pub(super) fn store_witness_table(
         let pattern = relative(host, conformance.descriptor + 8)?;
         return host.write_u64(slot, pattern);
     }
+    let mut arguments = 0;
+    if !conformance.conditions.is_empty() {
+        // Instantiated tables are cached, so this array lives as long as they do.
+        arguments = host.alloc(8 * conformance.conditions.len())?;
+        for (index, condition) in conformance.conditions.iter().enumerate() {
+            store_witness_table(casts, host, condition, arguments + 8 * index as u64, steps)?;
+        }
+    }
     steps.push(Step::Call {
         target: casts.stub(GET_WITNESS_TABLE)?,
-        args: vec![conformance.descriptor, conformance.metadata, 0],
+        args: vec![conformance.descriptor, conformance.metadata, arguments],
         into: slot,
         store: 1,
     });
@@ -374,8 +497,20 @@ pub(super) fn conforms_to_protocol(
         call.x[0] = 0;
         return Ok(Outcome::Return);
     };
-    [call.x[0], call.x[1], call.x[2]] = [conformance.descriptor, conformance.metadata, 0];
-    get_witness_table(casts, call)
+    witness_table_of(casts, call, &conformance)
+}
+
+/// Returns the witness table of a conformance in x0, instantiating it and the
+/// tables of its conditional requirements as needed.
+pub(super) fn witness_table_of(
+    casts: &mut State,
+    call: &mut SwiftCall<'_>,
+    conformance: &Conformance,
+) -> Result<Outcome, String> {
+    let mut steps = Vec::new();
+    let slot = call.host.alloc(8)?;
+    store_witness_table(casts, call.host, conformance, slot, &mut steps)?;
+    run(casts, call, steps, Finish::Load(slot))
 }
 
 /// `swift_getExistentialTypeMetadata(classConstraint, superclass, count, protocols)`.

@@ -124,15 +124,27 @@ pub fn global_qos(identifier: i64) -> u32 {
 
 /// Code a thread runs for a work item: a block's invoke function with the block in
 /// x0, a `dispatch_*_f` function with its context in x0, or a Swift closure with
-/// its context in x20 and an indirect result in x8.
+/// its context in x20 and an indirect result in x8. `dispatch_apply` iterations
+/// also take their index in x1 (or in x0, for Swift closures).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Work {
     pub pc: u64,
     pub x0: u64,
+    pub x1: Option<u64>,
     pub x8: Option<u64>,
     pub x20: Option<u64>,
     /// A copied block to release after it runs, or 0.
     pub block: u64,
+    /// The QoS the item asked for (`async(qos:)`, `dispatch_block_create_with_qos_class`).
+    pub qos: Option<QosOverride>,
+}
+
+/// A work item's own QoS class. It applies when the queue has none, or with
+/// `.enforceQoS` when it is higher than the queue's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QosOverride {
+    pub qos: u32,
+    pub enforce: bool,
 }
 
 impl Work {
@@ -141,9 +153,11 @@ impl Work {
         Self {
             pc: invoke,
             x0: block,
+            x1: None,
             x8: None,
             x20: None,
             block,
+            qos: None,
         }
     }
 
@@ -152,9 +166,11 @@ impl Work {
         Self {
             pc,
             x0,
+            x1: None,
             x8: None,
             x20: None,
             block: 0,
+            qos: None,
         }
     }
 }
@@ -198,16 +214,27 @@ struct Queue {
     /// Threads running this queue's items, for deadlock checks.
     owners: Vec<usize>,
     order: u64,
+    /// The queue this one's items also run through (`dispatch_set_target_queue`).
+    target: Option<u64>,
+    /// Items of queues that target this one, directly or not, running now.
+    through: usize,
+    /// `dispatch_suspend` calls not yet balanced by `dispatch_resume`.
+    suspended: u32,
+    /// Created inactive and not yet activated.
+    inactive: bool,
 }
 
 impl Queue {
-    /// Whether the item at the head may start now.
-    fn head_ready(&self) -> bool {
-        let Some(head) = self.items.front() else {
+    /// Whether this queue alone would let an item start: it is active and not
+    /// suspended, and a serial queue or a barrier has nothing else running in it or
+    /// through it, while a plain item on a concurrent queue only waits for a
+    /// barrier.
+    fn admits(&self, barrier: bool) -> bool {
+        if self.suspended > 0 || self.inactive {
             return false;
-        };
-        if !self.concurrent || head.barrier {
-            self.running == 0
+        }
+        if !self.concurrent || barrier {
+            self.running + self.through == 0
         } else {
             !self.barrier_running
         }
@@ -281,12 +308,38 @@ struct Group {
     waiters: Vec<usize>,
 }
 
+/// A `DISPATCH_SOURCE_TYPE_TIMER` source. Sources start inactive; the first
+/// `dispatch_resume` (or `dispatch_activate`) starts delivering events.
+#[derive(Debug)]
+struct Source {
+    target: Target,
+    suspended: u32,
+    inactive: bool,
+    cancelled: bool,
+    /// The cancel handler still has to run once the source is active.
+    cancel_pending: bool,
+    /// The next fire time in guest nanoseconds, and the interval after it.
+    next: Option<u64>,
+    interval: Option<u64>,
+    handler: Option<Work>,
+    cancel_handler: Option<Work>,
+    /// Fires since the handler last ran, as `dispatch_source_get_data` reports.
+    data: u64,
+}
+
+impl Source {
+    fn live(&self) -> bool {
+        !self.inactive && self.suspended == 0 && !self.cancelled
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Dispatcher {
     queues: BTreeMap<u64, Queue>,
     /// QoS class → global queue handle.
     globals: BTreeMap<u32, u64>,
     groups: BTreeMap<u64, Group>,
+    sources: BTreeMap<u64, Source>,
     /// `dispatch_after` items waiting for their deadline: (deadline, queue, work).
     delayed: Vec<(u64, u64, Work)>,
     next_order: u64,
@@ -297,6 +350,9 @@ pub struct Dispatcher {
     /// Worker thread ids.
     pub workers: BTreeSet<usize>,
 }
+
+/// Target chains longer than this are treated as cycles.
+const MAX_TARGET_DEPTH: usize = 64;
 
 impl Dispatcher {
     /// Registers a queue the app created.
@@ -313,8 +369,19 @@ impl Dispatcher {
                 items: VecDeque::new(),
                 owners: Vec::new(),
                 order: self.next_order,
+                target: None,
+                through: 0,
+                suspended: 0,
+                inactive: false,
             },
         );
+    }
+
+    /// Makes a new queue inactive until `dispatch_activate`, as
+    /// `DispatchQueue.Attributes.initiallyInactive` does.
+    pub fn set_inactive(&mut self, handle: u64) -> Result<(), String> {
+        self.queue_mut(handle)?.inactive = true;
+        Ok(())
     }
 
     /// The global concurrent queue for a QoS class, made with `allocate` the first
@@ -334,20 +401,119 @@ impl Dispatcher {
         self.queues.contains_key(&handle)
     }
 
+    /// A queue or a source: something `dispatch_suspend` and friends apply to.
+    pub fn is_object(&self, handle: u64) -> bool {
+        self.queues.contains_key(&handle) || self.sources.contains_key(&handle)
+    }
+
     fn queue_mut(&mut self, handle: u64) -> Result<&mut Queue, String> {
         self.queues
             .get_mut(&handle)
             .ok_or_else(|| format!("Unknown dispatch queue {handle:#x}."))
     }
 
-    /// The QoS work on `queue` runs at: the queue's class, or the default class for
-    /// a queue created without one.
-    fn qos(queue: &Queue) -> u32 {
-        if queue.qos == QOS_UNSPECIFIED {
-            QOS_DEFAULT
-        } else {
-            queue.qos
+    /// The queues `handle`'s items run through: its target, that queue's target,
+    /// and so on.
+    fn ancestors(&self, handle: u64) -> Vec<u64> {
+        let mut chain = Vec::new();
+        let mut current = self.queues.get(&handle).and_then(|queue| queue.target);
+        while let Some(queue) = current {
+            if chain.len() >= MAX_TARGET_DEPTH || chain.contains(&queue) {
+                break;
+            }
+            chain.push(queue);
+            current = self.queues.get(&queue).and_then(|queue| queue.target);
         }
+        chain
+    }
+
+    /// `dispatch_set_target_queue`: `target` of `None` is the default (global)
+    /// target. Main-queue targets run on dispatch workers like the default.
+    pub fn set_target(&mut self, handle: u64, target: Option<u64>) -> Result<(), String> {
+        if self.globals.values().any(|&global| global == handle) {
+            return Ok(());
+        }
+        let target = target.filter(|target| self.queues.contains_key(target));
+        if let Some(target) = target
+            && (target == handle || self.ancestors(target).contains(&handle))
+        {
+            return Err(format!(
+                "dispatch_set_target_queue would make queue {handle:#x} target itself."
+            ));
+        }
+        if self.queues.contains_key(&handle) {
+            self.queue_mut(handle)?.target = target;
+        } else if let Some(source) = self.sources.get_mut(&handle) {
+            source.target = target.map_or(Target::Main, Target::Queue);
+        }
+        Ok(())
+    }
+
+    /// The QoS class a queue or its nearest target names, if any.
+    fn specified_qos(&self, handle: u64) -> Option<u32> {
+        std::iter::once(handle)
+            .chain(self.ancestors(handle))
+            .filter_map(|queue| self.queues.get(&queue))
+            .map(|queue| queue.qos)
+            .find(|&qos| qos != QOS_UNSPECIFIED)
+    }
+
+    /// The QoS work on `queue` runs at: the queue's class or its target's, or the
+    /// default class.
+    fn qos(&self, handle: u64) -> u32 {
+        self.specified_qos(handle).unwrap_or(QOS_DEFAULT)
+    }
+
+    /// The QoS an item runs at, given its own QoS if it has one.
+    fn item_qos(&self, handle: u64, work: &Work) -> u32 {
+        let queue = self.specified_qos(handle);
+        match (work.qos, queue) {
+            (Some(item), Some(queue)) if item.enforce => item.qos.max(queue),
+            (Some(item), None) => item.qos,
+            (_, queue) => queue.unwrap_or(QOS_DEFAULT),
+        }
+    }
+
+    /// Whether an item (a barrier or not) at the head of `handle` may start: the
+    /// queue admits it, and so does every queue it targets.
+    fn admits(&self, handle: u64, barrier: bool) -> bool {
+        let Some(queue) = self.queues.get(&handle) else {
+            return false;
+        };
+        queue.admits(barrier)
+            && self
+                .ancestors(handle)
+                .into_iter()
+                .filter_map(|ancestor| self.queues.get(&ancestor))
+                .all(|ancestor| ancestor.admits(false))
+    }
+
+    /// Whether the head item of `handle` may start, and whether it is async.
+    fn head_ready(&self, handle: u64) -> Option<bool> {
+        let head = self.queues.get(&handle)?.items.front()?;
+        self.admits(handle, head.barrier)
+            .then_some(matches!(head.kind, ItemKind::Async { .. }))
+    }
+
+    fn start_item(&mut self, handle: u64, barrier: bool, tid: usize) {
+        for ancestor in self.ancestors(handle) {
+            if let Some(queue) = self.queues.get_mut(&ancestor) {
+                queue.through += 1;
+            }
+        }
+        if let Some(queue) = self.queues.get_mut(&handle) {
+            queue.start(barrier, tid);
+        }
+    }
+
+    fn finish_item(&mut self, handle: u64, tid: usize) -> Result<(), String> {
+        for ancestor in self.ancestors(handle) {
+            if let Some(queue) = self.queues.get_mut(&ancestor) {
+                queue.through = queue.through.saturating_sub(1);
+            }
+        }
+        self.queue_mut(handle)?.finish(tid);
+        Ok(())
     }
 
     /// `dispatch_async` and its group and barrier forms.
@@ -376,8 +542,9 @@ impl Dispatcher {
         Ok(())
     }
 
-    /// Moves `dispatch_after` items whose deadline has passed onto their queues.
-    pub fn promote(&mut self, now: u64) {
+    /// Moves `dispatch_after` items whose deadline has passed onto their queues and
+    /// fires the timers that are due. Main-queue timers come back as effects.
+    pub fn promote(&mut self, now: u64) -> Effects {
         let mut index = 0;
         while index < self.delayed.len() {
             if self.delayed[index].0 <= now {
@@ -393,11 +560,48 @@ impl Dispatcher {
                 index += 1;
             }
         }
+        let mut effects = Effects::default();
+        let due: Vec<u64> = self
+            .sources
+            .iter()
+            .filter(|(_, source)| source.live() && source.next.is_some_and(|next| next <= now))
+            .map(|(&handle, _)| handle)
+            .collect();
+        for handle in due {
+            let source = self.sources.get_mut(&handle).unwrap();
+            let mut next = source.next.unwrap();
+            // Fires missed while the app was busy coalesce into one event.
+            source.next = match source.interval {
+                Some(interval) if interval > 0 => {
+                    while next <= now {
+                        next = next.saturating_add(interval);
+                    }
+                    Some(next)
+                }
+                _ => None,
+            };
+            source.data += 1;
+            if let (Some(work), target) = (source.handler, source.target) {
+                // A handler that cannot be delivered is dropped, as for a
+                // released target.
+                let _ = self.deliver(target, work, &mut effects);
+            }
+        }
+        effects
     }
 
-    /// The earliest `dispatch_after` deadline still waiting.
+    /// The earliest `dispatch_after` deadline or timer fire still waiting.
     pub fn next_deadline(&self) -> Option<u64> {
-        self.delayed.iter().map(|&(deadline, ..)| deadline).min()
+        self.delayed
+            .iter()
+            .map(|&(deadline, ..)| deadline)
+            .chain(
+                self.sources
+                    .values()
+                    .filter(|source| source.live())
+                    .filter_map(|source| source.next),
+            )
+            .min()
     }
 
     /// `dispatch_sync` from thread `tid`, whose call returns to `return_pc`. The
@@ -418,15 +622,10 @@ impl Dispatcher {
                 state.label
             ));
         }
-        let free = state.items.is_empty()
-            && if !state.concurrent || barrier {
-                state.running == 0
-            } else {
-                !state.barrier_running
-            };
+        let free = state.items.is_empty() && self.admits(queue, barrier);
         if free {
-            state.start(barrier, tid);
-            let run_qos = Self::qos(state).max(qos);
+            self.start_item(queue, barrier, tid);
+            let run_qos = self.qos(queue).max(qos);
             self.sync_frames.entry(tid).or_default().push(SyncFrame {
                 queue,
                 return_pc,
@@ -434,7 +633,7 @@ impl Dispatcher {
             });
             return Ok(SyncStart::Run { qos: run_qos });
         }
-        state.items.push_back(Item {
+        self.queue_mut(queue)?.items.push_back(Item {
             work,
             barrier,
             kind: ItemKind::Sync { tid, return_pc },
@@ -449,7 +648,7 @@ impl Dispatcher {
             .get_mut(&tid)
             .and_then(Vec::pop)
             .ok_or("Unexpected dispatch_sync return.")?;
-        self.queue_mut(frame.queue)?.finish(tid);
+        self.finish_item(frame.queue, tid)?;
         Ok(frame)
     }
 
@@ -457,16 +656,15 @@ impl Dispatcher {
     /// queue. `qos_of` gives a thread's current QoS.
     pub fn grants(&mut self, qos_of: impl Fn(usize) -> u32) -> Vec<Grant> {
         let mut grants = Vec::new();
-        for (&handle, queue) in &mut self.queues {
-            while queue.head_ready()
-                && let Some(Item {
-                    kind: ItemKind::Sync { tid, return_pc },
-                    ..
-                }) = queue.items.front()
-            {
-                let (tid, return_pc) = (*tid, *return_pc);
+        let handles: Vec<u64> = self.queues.keys().copied().collect();
+        for handle in handles {
+            while self.head_ready(handle) == Some(false) {
+                let queue = self.queues.get_mut(&handle).unwrap();
                 let item = queue.items.pop_front().unwrap();
-                queue.start(item.barrier, tid);
+                let ItemKind::Sync { tid, return_pc } = item.kind else {
+                    unreachable!()
+                };
+                self.start_item(handle, item.barrier, tid);
                 let qos = qos_of(tid);
                 self.sync_frames.entry(tid).or_default().push(SyncFrame {
                     queue: handle,
@@ -476,7 +674,7 @@ impl Dispatcher {
                 grants.push(Grant {
                     tid,
                     work: item.work,
-                    qos: Self::qos(queue).max(qos),
+                    qos: self.qos(handle).max(qos),
                 });
             }
         }
@@ -486,17 +684,8 @@ impl Dispatcher {
     /// Async items ready to start now.
     pub fn ready(&self) -> usize {
         self.queues
-            .values()
-            .filter(|queue| {
-                queue.head_ready()
-                    && matches!(
-                        queue.items.front(),
-                        Some(Item {
-                            kind: ItemKind::Async { .. },
-                            ..
-                        })
-                    )
-            })
+            .keys()
+            .filter(|&&handle| self.head_ready(handle) == Some(true))
             .count()
     }
 
@@ -506,28 +695,18 @@ impl Dispatcher {
         let handle = self
             .queues
             .iter()
-            .filter(|(_, queue)| {
-                queue.head_ready()
-                    && matches!(
-                        queue.items.front(),
-                        Some(Item {
-                            kind: ItemKind::Async { .. },
-                            ..
-                        })
-                    )
-            })
-            .max_by_key(|(_, queue)| (Self::qos(queue), std::cmp::Reverse(queue.order)))
+            .filter(|&(&handle, _)| self.head_ready(handle) == Some(true))
+            .max_by_key(|&(&handle, queue)| (self.qos(handle), std::cmp::Reverse(queue.order)))
             .map(|(&handle, _)| handle)?;
-        let queue = self.queues.get_mut(&handle)?;
-        let item = queue.items.pop_front()?;
-        queue.start(item.barrier, tid);
+        let item = self.queues.get_mut(&handle)?.items.pop_front()?;
+        self.start_item(handle, item.barrier, tid);
         let ItemKind::Async { group } = item.kind else {
             unreachable!()
         };
         let job = Job {
             queue: handle,
             work: item.work,
-            qos: Self::qos(queue),
+            qos: self.item_qos(handle, &item.work),
             group,
         };
         self.jobs.insert(tid, job);
@@ -540,12 +719,165 @@ impl Dispatcher {
             .jobs
             .remove(&tid)
             .ok_or("Unexpected dispatch work item return.")?;
-        self.queue_mut(job.queue)?.finish(tid);
+        self.finish_item(job.queue, tid)?;
         let effects = match job.group {
             Some(group) => self.group_leave(group)?,
             None => Effects::default(),
         };
         Ok((job, effects))
+    }
+
+    /// `dispatch_suspend` on a queue or a source.
+    pub fn suspend(&mut self, handle: u64) -> Result<(), String> {
+        if let Some(queue) = self.queues.get_mut(&handle) {
+            queue.suspended += 1;
+        } else if let Some(source) = self.sources.get_mut(&handle) {
+            source.suspended += 1;
+        } else {
+            return Err(format!("dispatch_suspend of unknown object {handle:#x}."));
+        }
+        Ok(())
+    }
+
+    /// `dispatch_resume`. Resuming an inactive object activates it, as
+    /// libdispatch allows; resuming more often than suspending stops the app.
+    pub fn resume(&mut self, handle: u64) -> Result<Effects, String> {
+        let (inactive, suspended) = match (self.queues.get(&handle), self.sources.get(&handle)) {
+            (Some(queue), _) => (queue.inactive, queue.suspended),
+            (_, Some(source)) => (source.inactive, source.suspended),
+            _ => return Err(format!("dispatch_resume of unknown object {handle:#x}.")),
+        };
+        if inactive {
+            return self.activate(handle);
+        }
+        if suspended == 0 {
+            return Err(format!(
+                "BUG IN CLIENT OF LIBDISPATCH: Over-resume of dispatch object {handle:#x}."
+            ));
+        }
+        if let Some(queue) = self.queues.get_mut(&handle) {
+            queue.suspended -= 1;
+            return Ok(Effects::default());
+        }
+        self.sources.get_mut(&handle).unwrap().suspended -= 1;
+        self.flush_cancel(handle)
+    }
+
+    /// `dispatch_activate`: starts an inactive queue or source. Active objects are
+    /// left alone.
+    pub fn activate(&mut self, handle: u64) -> Result<Effects, String> {
+        if let Some(queue) = self.queues.get_mut(&handle) {
+            queue.inactive = false;
+            return Ok(Effects::default());
+        }
+        let source = self
+            .sources
+            .get_mut(&handle)
+            .ok_or_else(|| format!("dispatch_activate of unknown object {handle:#x}."))?;
+        source.inactive = false;
+        self.flush_cancel(handle)
+    }
+
+    /// Creates an inactive timer source whose handlers run on `target`.
+    pub fn create_timer(&mut self, handle: u64, target: Target) {
+        let target = match target {
+            Target::Queue(queue) if !self.queues.contains_key(&queue) => Target::Main,
+            target => target,
+        };
+        self.sources.insert(
+            handle,
+            Source {
+                target,
+                suspended: 0,
+                inactive: true,
+                cancelled: false,
+                cancel_pending: false,
+                next: None,
+                interval: None,
+                handler: None,
+                cancel_handler: None,
+                data: 0,
+            },
+        );
+    }
+
+    fn source_mut(&mut self, handle: u64) -> Result<&mut Source, String> {
+        self.sources
+            .get_mut(&handle)
+            .ok_or_else(|| format!("Unknown dispatch source {handle:#x}."))
+    }
+
+    /// `dispatch_source_set_timer`: the first fire time (`None` for never) and the
+    /// interval (`None` for a one-shot timer).
+    pub fn set_timer(
+        &mut self,
+        handle: u64,
+        start: Option<u64>,
+        interval: Option<u64>,
+    ) -> Result<(), String> {
+        let source = self.source_mut(handle)?;
+        source.next = start;
+        source.interval = interval;
+        Ok(())
+    }
+
+    /// Replaces the event handler and returns the old one, to release.
+    pub fn set_event_handler(
+        &mut self,
+        handle: u64,
+        work: Option<Work>,
+    ) -> Result<Option<Work>, String> {
+        let source = self.source_mut(handle)?;
+        Ok(std::mem::replace(&mut source.handler, work))
+    }
+
+    /// Replaces the cancel handler and returns the old one, to release.
+    pub fn set_cancel_handler(
+        &mut self,
+        handle: u64,
+        work: Option<Work>,
+    ) -> Result<Option<Work>, String> {
+        let source = self.source_mut(handle)?;
+        Ok(std::mem::replace(&mut source.cancel_handler, work))
+    }
+
+    /// `dispatch_source_cancel`: no more events; the cancel handler runs on the
+    /// target once the source is active and not suspended.
+    pub fn cancel_source(&mut self, handle: u64) -> Result<Effects, String> {
+        let source = self.source_mut(handle)?;
+        if source.cancelled {
+            return Ok(Effects::default());
+        }
+        source.cancelled = true;
+        source.cancel_pending = true;
+        self.flush_cancel(handle)
+    }
+
+    /// Delivers a cancelled source's cancel handler once it may run.
+    fn flush_cancel(&mut self, handle: u64) -> Result<Effects, String> {
+        let mut effects = Effects::default();
+        let source = self.source_mut(handle)?;
+        if !source.cancel_pending || source.inactive || source.suspended > 0 {
+            return Ok(effects);
+        }
+        source.cancel_pending = false;
+        let target = source.target;
+        if let Some(work) = source.cancel_handler {
+            self.deliver(target, work, &mut effects)?;
+        }
+        Ok(effects)
+    }
+
+    /// `dispatch_source_testcancel`.
+    pub fn source_cancelled(&self, handle: u64) -> bool {
+        self.sources.get(&handle).is_some_and(|source| source.cancelled)
+    }
+
+    /// `dispatch_source_get_data` for a timer: the fires since the last read.
+    pub fn take_source_data(&mut self, handle: u64) -> u64 {
+        self.sources
+            .get_mut(&handle)
+            .map_or(0, |source| std::mem::take(&mut source.data))
     }
 
     pub fn create_group(&mut self, handle: u64) {
@@ -856,5 +1188,127 @@ mod tests {
         assert_eq!(dispatcher.next_deadline(), None);
         assert_eq!(dispatcher.take(10).unwrap().work.pc, 1);
         assert!(dispatcher.submit_after(1, 0x999, work(2)).is_err());
+    }
+
+    #[test]
+    fn inactive_and_suspended_queues_hold_their_items() {
+        let mut dispatcher = dispatcher();
+        dispatcher.set_inactive(SERIAL).unwrap();
+        dispatcher.submit(SERIAL, work(1), false, None).unwrap();
+        assert_eq!(dispatcher.take(10), None, "an inactive queue runs nothing");
+        // Resuming an inactive queue activates it.
+        dispatcher.resume(SERIAL).unwrap();
+        assert_eq!(dispatcher.take(10).unwrap().work.pc, 1);
+        dispatcher.finish_job(10).unwrap();
+        dispatcher.suspend(SERIAL).unwrap();
+        dispatcher.suspend(SERIAL).unwrap();
+        dispatcher.submit(SERIAL, work(2), false, None).unwrap();
+        dispatcher.resume(SERIAL).unwrap();
+        assert_eq!(dispatcher.take(10), None, "still suspended once");
+        assert_eq!(
+            dispatcher.sync(3, SERIAL, work(9), false, 0x10, QOS_DEFAULT).unwrap(),
+            SyncStart::Wait
+        );
+        dispatcher.resume(SERIAL).unwrap();
+        assert_eq!(dispatcher.take(10).unwrap().work.pc, 2);
+        let error = dispatcher.resume(SERIAL).unwrap_err();
+        assert!(error.contains("Over-resume"), "{error}");
+    }
+
+    #[test]
+    fn target_queues_serialize_and_lend_their_qos() {
+        let mut dispatcher = dispatcher();
+        let utility = dispatcher.global(QOS_UTILITY, || 0x300);
+        dispatcher.create_queue(0x400, "child", true, QOS_UNSPECIFIED);
+        dispatcher.create_queue(0x500, "other", false, QOS_UNSPECIFIED);
+        dispatcher.set_target(0x400, Some(SERIAL)).unwrap();
+        dispatcher.set_target(0x500, Some(SERIAL)).unwrap();
+        dispatcher.set_target(SERIAL, Some(utility)).unwrap();
+        assert!(dispatcher.set_target(SERIAL, Some(0x400)).is_err(), "no cycles");
+        dispatcher.submit(0x400, work(1), false, None).unwrap();
+        dispatcher.submit(0x400, work(2), false, None).unwrap();
+        dispatcher.submit(0x500, work(3), false, None).unwrap();
+        // A concurrent queue that targets a serial one runs one item at a time,
+        // at the QoS it inherits.
+        let first = dispatcher.take(10).unwrap();
+        assert_eq!(first.qos, QOS_UTILITY);
+        assert_eq!(dispatcher.take(11), None);
+        dispatcher.finish_job(10).unwrap();
+        dispatcher.take(11).unwrap();
+        dispatcher.finish_job(11).unwrap();
+        // Suspending the target holds every queue that targets it.
+        dispatcher.suspend(SERIAL).unwrap();
+        assert_eq!(dispatcher.take(12), None);
+        dispatcher.resume(SERIAL).unwrap();
+        assert!(dispatcher.take(12).is_some());
+    }
+
+    #[test]
+    fn item_qos_applies_without_a_queue_qos_or_when_enforced() {
+        let mut dispatcher = dispatcher();
+        let raised = Work {
+            qos: Some(QosOverride {
+                qos: QOS_USER_INTERACTIVE,
+                enforce: false,
+            }),
+            ..work(1)
+        };
+        dispatcher.submit(SERIAL, raised, false, None).unwrap();
+        assert_eq!(dispatcher.take(10).unwrap().qos, QOS_USER_INTERACTIVE);
+        let lowered = Work {
+            qos: Some(QosOverride {
+                qos: QOS_BACKGROUND,
+                enforce: false,
+            }),
+            ..work(2)
+        };
+        dispatcher.submit(CONCURRENT, lowered, false, None).unwrap();
+        assert_eq!(dispatcher.take(11).unwrap().qos, QOS_USER_INITIATED);
+        let enforced = Work {
+            qos: Some(QosOverride {
+                qos: QOS_USER_INTERACTIVE,
+                enforce: true,
+            }),
+            ..work(3)
+        };
+        dispatcher.submit(CONCURRENT, enforced, false, None).unwrap();
+        assert_eq!(dispatcher.take(12).unwrap().qos, QOS_USER_INTERACTIVE);
+    }
+
+    #[test]
+    fn timer_sources_fire_repeatedly_until_cancelled() {
+        let mut dispatcher = dispatcher();
+        dispatcher.create_timer(0x600, Target::Queue(SERIAL));
+        dispatcher.create_timer(0x700, Target::Main);
+        dispatcher.set_event_handler(0x600, Some(work(5))).unwrap();
+        dispatcher.set_cancel_handler(0x600, Some(work(6))).unwrap();
+        dispatcher.set_timer(0x600, Some(100), Some(50)).unwrap();
+        dispatcher.set_event_handler(0x700, Some(work(7))).unwrap();
+        dispatcher.set_timer(0x700, Some(120), None).unwrap();
+        // Sources start inactive.
+        assert_eq!(dispatcher.next_deadline(), None);
+        assert_eq!(dispatcher.promote(200), Effects::default());
+        dispatcher.resume(0x600).unwrap();
+        dispatcher.activate(0x700).unwrap();
+        assert_eq!(dispatcher.next_deadline(), Some(100));
+        dispatcher.promote(100);
+        assert_eq!(dispatcher.take(10).unwrap().work.pc, 5);
+        dispatcher.finish_job(10).unwrap();
+        // The main-queue one-shot timer comes back as an effect, once.
+        let effects = dispatcher.promote(150);
+        assert_eq!(effects.main, [work(7)]);
+        assert!(dispatcher.promote(1_000).main.is_empty());
+        assert_eq!(dispatcher.take_source_data(0x600), 2);
+        assert_eq!(dispatcher.take(10).unwrap().work.pc, 5);
+        dispatcher.finish_job(10).unwrap();
+        // Missed fires coalesce; the next fire stays on the interval grid.
+        assert_eq!(dispatcher.next_deadline(), Some(1_050));
+        dispatcher.suspend(0x600).unwrap();
+        dispatcher.cancel_source(0x600).unwrap();
+        assert!(dispatcher.source_cancelled(0x600));
+        assert_eq!(dispatcher.ready(), 0, "the cancel handler waits for resume");
+        dispatcher.resume(0x600).unwrap();
+        assert_eq!(dispatcher.take(10).unwrap().work.pc, 6);
+        assert_eq!(dispatcher.next_deadline(), None);
     }
 }

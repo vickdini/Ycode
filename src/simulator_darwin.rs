@@ -167,10 +167,11 @@ impl SyntheticClass {
             | "_OBJC_CLASS_$_CASpringAnimation"
             | "_OBJC_CLASS_$_NSCharacterSet"
             | "_OBJC_CLASS_$_NSPredicate"
-            // Swift's `DispatchQueue` and `DispatchGroup`; the overlay's entry
-            // points create the queues.
+            // Swift's `DispatchQueue`, `DispatchGroup`, and `DispatchSource`; the
+            // overlay's entry points create the objects.
             | "_OBJC_CLASS_$_OS_dispatch_group"
             | "_OBJC_CLASS_$_OS_dispatch_queue"
+            | "_OBJC_CLASS_$_OS_dispatch_source"
             | "_OBJC_CLASS_$_UIBlurEffect"
             | "_OBJC_CLASS_$_UICommand"
             | "_OBJC_CLASS_$_UIEditMenuConfiguration"

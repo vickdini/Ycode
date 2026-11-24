@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, VecDeque};
 use super::{NumberValue, Outcome, SwiftCall, SwiftData, SwiftHost, SwiftState, abi};
 
 mod conformances;
+mod stdlib;
 mod dictionaries;
 use dictionaries::{
     DICTIONARY_LITERAL, DICTIONARY_STORAGE_DESTROY, DICTIONARY_TO_NSDICTIONARY,
@@ -163,6 +164,7 @@ const SWIFT_RELEASE: &str = "_swift_release";
 const UNKNOWN_RETAIN: &str = "_swift_unknownObjectRetain";
 const UNKNOWN_RELEASE: &str = "_swift_unknownObjectRelease";
 const ARRAY_ACCESSOR: &str = "_$sSaMa";
+const RANGE_ACCESSOR: &str = "_$sSnMa";
 const STRING_FROM_NSSTRING: &str =
     "_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ";
 const INT_FROM_NSNUMBER: &str =
@@ -276,6 +278,13 @@ pub struct State {
     conformances: BTreeMap<(u64, u64), Option<conformances::Conformance>>,
     /// Isa of [`SWIFT_ERROR_HEADER`]-style boxes created for Swift errors.
     pub swift_error_class: u64,
+    /// The standard library's conformance descriptors, searched after the images'.
+    standard_conformances: Vec<u64>,
+    /// Standard library protocols by name, for mangled names such as `s5Error_p`.
+    swift_protocols: BTreeMap<&'static [u8], u64>,
+    hashable_protocol: u64,
+    /// `AnyHashable` metadata.
+    any_hashable: u64,
 }
 
 impl State {
@@ -372,8 +381,11 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         UNEXPECTED_ERROR,
         NEVER_WITNESS,
         conformances::ALLOC_BOX,
+        RANGE_ACCESSOR,
+        conformances::CONFORMS_TO_PROTOCOL[0],
     ]
     .into_iter()
+    .chain(stdlib::stubs())
     .chain(ANY_WITNESSES)
     .chain(OBJECT_WITNESSES)
     .chain(OPTIONAL_WITNESSES)
@@ -449,10 +461,30 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     }
     alias(data, "_$ss5ErrorTL", error + PROTOCOL_HEADER - 8);
 
-    casts.swift_error_class = data.anonymous(16);
+    // The error box "class": heap metadata with the box's destroyer and value
+    // witnesses before the address point. Its heap-object kind gives the boxes
+    // native Swift reference counting.
+    let error_class = data.anonymous(16 + 64);
+    data.set_u64(error_class, casts.stubs[stdlib::ERROR_BOX_DESTROY]);
+    data.set_u64(error_class + 8, object_vwt);
+    data.set_u64(error_class + 16, KIND_HEAP_LOCAL_VARIABLE);
+    casts.swift_error_class = error_class + 16;
     casts.error_protocol = error;
 
     install_never(casts, data, module, error);
+    let swift = data.existing("_$ssMXM").unwrap_or(module);
+    stdlib::install(casts, data, swift);
+}
+
+/// Records the standard library's conformance descriptors once every group has
+/// installed its own: the `…Mc` symbols.
+pub fn finish_install(state: &mut SwiftState, data: &SwiftData) {
+    state.casts.standard_conformances = data
+        .symbols
+        .iter()
+        .filter(|(name, _)| name.ends_with("Mc"))
+        .map(|(_, &address)| address)
+        .collect();
 }
 
 /// Names a data symbol inside another symbol, such as a protocol requirement.
@@ -506,6 +538,9 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             }
         }
     }
+    if let Some(result) = stdlib::call(state, call) {
+        return Some(result);
+    }
     let casts = &mut state.casts;
     Some(match call.name {
         GET_TYPE => {
@@ -528,6 +563,34 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             cast_objc_class(call)
         }
         GET_DYNAMIC_TYPE => get_dynamic_type(casts, call),
+        // (request, elements..., labels, proposed witnesses) for two and three
+        // elements; the general form takes (request, flags with the count in the
+        // low 16 bits, element array, labels, proposed witnesses).
+        "_swift_getTupleTypeMetadata2"
+        | "_swift_getTupleTypeMetadata3"
+        | "_swift_getTupleTypeMetadata" => (|| {
+            let (elements, labels) = match call.name {
+                "_swift_getTupleTypeMetadata2" => (vec![call.x[1], call.x[2]], call.x[3]),
+                "_swift_getTupleTypeMetadata3" => {
+                    (vec![call.x[1], call.x[2], call.x[3]], call.x[4])
+                }
+                _ => {
+                    let count = call.x[1] & 0xffff;
+                    let elements = (0..count)
+                        .map(|index| call.host.read_u64(call.x[2] + 8 * index))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    (elements, call.x[3])
+                }
+            };
+            let labels = if labels == 0 {
+                None
+            } else {
+                Some(call.host.read_c_string(labels)?)
+            };
+            call.x[0] = tuple_metadata(casts, call.host, &elements, labels.as_deref())?;
+            call.x[1] = 0;
+            Ok(Outcome::Return)
+        })(),
         GET_ERROR_VALUE => get_error_value(casts, call),
         ASSERTION_FAILURE => Err(assertion_failure(call)),
         BRIDGE_ANY_OBJECT_TO_ANY => bridge_any_object_to_any(casts, call),
@@ -1190,6 +1253,10 @@ pub(super) enum Finish {
     U32Result,
     /// Caches and returns an instantiated witness table.
     WitnessTable { key: (u64, u64), table: u64 },
+    /// Returns `x0` = the word at `slot`, then frees the slot.
+    Load(u64),
+    /// Returns `x0` and `x1`.
+    Pair(u64, u64),
     /// Returns a new NSArray of the `count` objects stored at `slots`.
     NsArray { slots: u64, count: u64 },
     /// Returns a new NSDictionary of `count` keys stored at `slots`, followed by
@@ -1270,6 +1337,11 @@ fn continue_seq(
             casts.witness_tables.insert(key, table);
             call.x[0] = table;
         }
+        Finish::Load(slot) => {
+            call.x[0] = call.host.read_u64(slot)?;
+            call.host.free(slot)?;
+        }
+        Finish::Pair(first, second) => [call.x[0], call.x[1]] = [first, second],
         Finish::NsArray { slots, count } => {
             let items = (0..count)
                 .map(|index| call.host.read_u64(slots + index * 8))
@@ -1744,6 +1816,30 @@ fn parse_type(
                     params: 1,
                     arguments: Vec::new(),
                 },
+                // Range's accessor finds Bound: Comparable itself.
+                b'n' => Node::Nominal {
+                    accessor: casts.stub(RANGE_ACCESSOR)?,
+                    params: 1,
+                    arguments: Vec::new(),
+                },
+                // Standard protocols, as in `SH_p` for `any Hashable`.
+                protocol @ (b'H' | b'Q' | b'T' | b'l' | b'K' | b'Y') => {
+                    let name: &[u8] = match protocol {
+                        b'H' => b"Hashable",
+                        b'Q' => b"Equatable",
+                        b'T' => b"Sequence",
+                        b'l' => b"Collection",
+                        b'K' => b"BidirectionalCollection",
+                        _ => b"RawRepresentable",
+                    };
+                    let descriptor = stdlib::swift_protocol(casts, name).ok_or_else(|| {
+                        parser.error(&format!(
+                            "names the standard protocol {}, which is not installed",
+                            name.escape_ascii()
+                        ))
+                    })?;
+                    Node::Protocol(descriptor)
+                }
                 b'g' => {
                     let payload = stack
                         .pop()
@@ -1920,8 +2016,8 @@ fn named_protocol(
         return Err(parser.error("has a malformed protocol name"));
     };
     if module == b"Swift" {
-        if name == b"Error" {
-            return Ok(Node::Protocol(casts.error_protocol));
+        if let Some(protocol) = stdlib::swift_protocol(casts, &name) {
+            return Ok(Node::Protocol(protocol));
         }
         return Err(parser.error(&format!(
             "names the unsupported standard protocol {}",
@@ -2178,9 +2274,9 @@ fn class_existential_vwt(
     if let Some(&table) = casts.class_existential_vwts.get(&witness_tables) {
         return Ok(table);
     }
-    if witness_tables > 2 {
+    if witness_tables > 16 {
         return Err(
-            "Swift class existentials with more than two witness tables are unsupported.".into(),
+            "Swift class existentials with more than 16 witness tables are unsupported.".into(),
         );
     }
     let table = host.alloc(VWT_BYTES)?;
@@ -2523,6 +2619,24 @@ fn cast(
         return cast(casts, host, dest, src, payload, target, take, steps);
     }
 
+    // AnyHashable casts as its base, and Hashable values wrap into one.
+    if casts.any_hashable != 0 && source == casts.any_hashable {
+        let (value, metadata, _) = stdlib::open_any_hashable(host, src)?;
+        let mut inner = Vec::new();
+        if !cast(casts, host, dest, value, metadata, target, false, &mut inner)? {
+            return Ok(false);
+        }
+        steps.extend(inner);
+        if take {
+            let destroy = Witnesses::of(host, source)?.function(host, VWT_DESTROY)?;
+            steps.push(Step::call(destroy, vec![src, source]));
+        }
+        return Ok(true);
+    }
+    if casts.any_hashable != 0 && target == casts.any_hashable {
+        return stdlib::store_any_hashable(casts, host, dest, src, source, take, steps);
+    }
+
     if target_kind == Kind::Existential {
         let info = existential(host, target)?;
         if let Existential::Opaque { .. } = info.representation
@@ -2536,10 +2650,28 @@ fn cast(
                 return Ok(false);
             };
             conformances::store_opaque_value(casts, host, dest, src, source, take, steps)?;
-            for (index, conformance) in found.into_iter().enumerate() {
+            for (index, conformance) in found.iter().enumerate() {
                 let slot = dest + BUFFER_BYTES + 8 * (1 + index as u64);
                 conformances::store_witness_table(casts, host, conformance, slot, steps)?;
             }
+            return Ok(true);
+        }
+        if info.representation == Existential::Error {
+            // An NSError is its own error box; other values that conform to Error
+            // go into a new Swift error box.
+            if source_kind.is_class() {
+                let object = host.read_u64(src)?;
+                if object != 0 && inherits_named(host, host.object_class(object)?, b"NSError")? {
+                    move_reference(casts, host, dest, src, take, steps)?;
+                    return Ok(true);
+                }
+            }
+            let protocol = casts.error_protocol;
+            let Some(conformance) = conformances::find_conformance(casts, host, source, protocol)?
+            else {
+                return Ok(false);
+            };
+            stdlib::box_error(casts, host, dest, src, source, &conformance, take, steps)?;
             return Ok(true);
         }
         if info.protocols != 0 || info.superclass {
@@ -2571,7 +2703,7 @@ fn cast(
                 return Ok(false);
             };
             move_reference(casts, host, dest, src, take, steps)?;
-            for (index, conformance) in found.into_iter().enumerate() {
+            for (index, conformance) in found.iter().enumerate() {
                 let slot = dest + 8 * (1 + index as u64);
                 conformances::store_witness_table(casts, host, conformance, slot, steps)?;
             }
@@ -2595,7 +2727,7 @@ fn cast(
                 }
                 Ok(false)
             }
-            Existential::Error => Err("Casting to Error is unsupported.".into()),
+            Existential::Error => unreachable!("Error existentials are cast above."),
         };
     }
 
@@ -5266,6 +5398,148 @@ mod tests {
             .host
             .sections
             .insert(name.to_vec(), vec![(start, 4 * records.len() as u64)]);
+    }
+
+    #[test]
+    fn conditional_standard_library_and_error_conformances() {
+        let mut guest = guest();
+        guest.faked.clear();
+        let module = guest.context(CONTEXT_MODULE, 0, "Fixture", 0);
+        let greeter = guest.context(CONTEXT_PROTOCOL | (1 << 16), module, "Greeter", 0);
+        guest.u32(greeter + 16, 1);
+        guest.u32(greeter + PROTOCOL_HEADER, REQUIREMENT_METHOD | REQUIREMENT_INSTANCE);
+        let small_descriptor = guest.context(CONTEXT_STRUCT, module, "Small", 0);
+        let small_vwt = guest.vwt(8, 7, 0);
+        let small = guest.value_type(KIND_STRUCT, small_vwt, small_descriptor);
+        let plain_descriptor = guest.context(CONTEXT_STRUCT, module, "Plain", 0);
+        let plain_vwt = guest.vwt(8, 7, 0);
+        let plain = guest.value_type(KIND_STRUCT, plain_vwt, plain_descriptor);
+        let greet = GUEST_CODE + 0x100;
+        let small_table = guest.words(&[0, greet]);
+        let small_record = conformance_record(&mut guest, greeter, 0, small_descriptor, small_table, 0);
+        let error_table = guest.words(&[0, 0, 0, 0, 0]);
+        let error_protocol = guest.state.casts.error_protocol;
+        let error_record =
+            conformance_record(&mut guest, error_protocol, 0, small_descriptor, error_table, 0);
+        // `extension Array: Greeter where Element: Greeter`: one conditional
+        // requirement that passes a witness table, then a two-word pattern.
+        let array_descriptor = guest.data("_$sSaMn");
+        let array_pattern = guest.words(&[0, greet + 8]);
+        let record = guest.host.alloc(48).unwrap();
+        guest.relative(record, greeter);
+        guest.relative(record + 4, array_descriptor);
+        guest.relative(record + 8, array_pattern);
+        guest.u32(record + 12, CONFORMANCE_GENERIC_TABLE | (1 << 8));
+        guest.u32(record + 16, 0x80);
+        let parameter = guest.c_string("x");
+        guest.relative(record + 20, parameter);
+        guest.relative(record + 24, greeter);
+        guest.u32(record + 28, 2);
+        section(
+            &mut guest,
+            b"__swift5_proto",
+            &[small_record, error_record, record],
+        );
+        section(&mut guest, b"__swift5_protos", &[greeter]);
+
+        let small_array =
+            super::super::collections::array_metadata(&mut guest.state, &mut guest.host, small)
+                .unwrap();
+        let plain_array =
+            super::super::collections::array_metadata(&mut guest.state, &mut guest.host, plain)
+                .unwrap();
+        let x = guest
+            .run(conformances::CONFORMS_TO_PROTOCOL[0], regs(&[small_array, greeter]), &mut ignore)
+            .unwrap();
+        let table = x[0];
+        assert_eq!(guest.read_words(table, 2), [record, greet + 8]);
+        // The conditional requirement's table sits before the instantiated table.
+        assert_eq!(guest.host.read_u64(table - 8).unwrap(), small_table);
+        let x = guest
+            .run(conformances::CONFORMS_TO_PROTOCOL[0], regs(&[plain_array, greeter]), &mut ignore)
+            .unwrap();
+        assert_eq!(x[0], 0, "[Plain] does not meet the condition");
+
+        // The standard library's conformances: Int is Hashable and
+        // CustomStringConvertible, a struct of the app is neither.
+        let int = guest.data("_$sSiN");
+        let hashable = guest.data("_$sSHMp");
+        let describable = guest.data("_$ss23CustomStringConvertibleMp");
+        for (metadata, protocol, expected) in [
+            (int, hashable, guest.data("_$sSiSHsWP")),
+            (int, describable, guest.data("_$sSis23CustomStringConvertiblesWP")),
+            (plain, hashable, 0),
+        ] {
+            let x = guest
+                .run(conformances::CONFORMS_TO_PROTOCOL[0], regs(&[metadata, protocol]), &mut ignore)
+                .unwrap();
+            assert_eq!(x[0], expected);
+        }
+        // `as? AnyHashable` stores the value, its type, and its Hashable table.
+        let any = guest.data(ANY_SYMBOL) + 8;
+        let any_hashable = guest.data(stdlib::ANY_HASHABLE_METADATA);
+        let src = guest.any(42, int);
+        let dest = guest.words(&[0; 5]);
+        let x = guest
+            .run(DYNAMIC_CAST, regs(&[dest, src, any, any_hashable, 0]), &mut ignore)
+            .unwrap();
+        assert_eq!(x[0], 1);
+        assert_eq!(
+            guest.read_words(dest, 5),
+            [42, 0, 0, int, guest.data("_$sSiSHsWP")]
+        );
+        // The dispatch thunk of `description` calls the witness in the table.
+        let value = guest.words(&[42]);
+        let mut registers = regs(&[int, guest.data("_$sSis23CustomStringConvertiblesWP")]);
+        registers[20] = value;
+        let x = guest
+            .run("_$ss23CustomStringConvertibleP11descriptionSSvgTj", registers, &mut ignore)
+            .unwrap();
+        assert_eq!(abi::read_string(&guest.host, [x[0], x[1]]).unwrap(), b"42");
+
+        // A value that conforms to Error casts to `any Error` in a new error box.
+        let error = existential_metadata(
+            &mut guest.state.casts,
+            &mut guest.host,
+            &[error_protocol],
+            None,
+            false,
+        )
+        .unwrap();
+        let src = guest.any(7, small);
+        let dest = guest.words(&[0]);
+        let x = guest
+            .run(DYNAMIC_CAST, regs(&[dest, src, any, error, 0]), &mut ignore)
+            .unwrap();
+        assert_eq!(x[0], 1);
+        let boxed = guest.host.read_u64(dest).unwrap();
+        assert_eq!(
+            guest.host.read_u64(boxed).unwrap(),
+            guest.state.casts.swift_error_class
+        );
+        assert_eq!(guest.read_words(boxed + SWIFT_ERROR_TYPE, 2), [small, error_table]);
+        assert_eq!(guest.host.read_u64(boxed + SWIFT_ERROR_HEADER).unwrap(), 7);
+        // Casting the box back out finds the value.
+        let back = guest.words(&[0]);
+        let x = guest
+            .run(DYNAMIC_CAST, regs(&[back, dest, error, small, 0]), &mut ignore)
+            .unwrap();
+        assert_eq!((x[0], guest.host.read_u64(back).unwrap()), (1, 7));
+        // swift_allocError makes the same box and returns the value's address.
+        let x = guest
+            .run(stdlib::ALLOC_ERROR, regs(&[small, error_table, 0, 0]), &mut ignore)
+            .unwrap();
+        assert_eq!(x[1], x[0] + SWIFT_ERROR_HEADER);
+
+        // A class-bound composition of three Swift protocols holds three tables.
+        let protocols: Vec<u64> = (0..3)
+            .map(|index| guest.context(CONTEXT_PROTOCOL, module, &format!("P{index}"), 0))
+            .collect();
+        let three =
+            existential_metadata(&mut guest.state.casts, &mut guest.host, &protocols, None, true)
+                .unwrap();
+        let vwt = guest.host.read_u64(three - 8).unwrap();
+        assert_eq!(guest.host.read_u64(vwt + VWT_SIZE).unwrap(), 32);
     }
 
     #[test]

@@ -26,7 +26,9 @@ use crate::{
     simulator_swift::{
         NumberValue, SWIFT_CONTINUATION_RETURN, SWIFT_DATA_BASE, SwiftCall, SwiftHost, SwiftState,
     },
-    simulator_dispatch::{self, Dispatcher, Effects, MAX_WORKERS, SyncStart, Target, Work},
+    simulator_dispatch::{
+        self, Dispatcher, Effects, MAX_WORKERS, QosOverride, SyncStart, Target, Work,
+    },
     simulator_threads::{
         Flags, GuestThread, MAX_GUEST_THREADS, QsortFrame, RunLoopRecord, SyncState,
         THREAD_STACK_SIZE, THREAD_STACK_STRIDE, TIME_SLICE_STEPS, ThreadState,
@@ -3799,6 +3801,8 @@ struct DispatchRequest {
     group: Option<u64>,
     /// `dispatch_group_notify`: run once `group` is empty.
     notify: bool,
+    /// The item's own QoS, from the Swift overlay's `async(qos:)`.
+    qos: Option<QosOverride>,
 }
 
 /// An item on the main queue, which the main thread's run loop drains.
@@ -3823,6 +3827,10 @@ fn submit_dispatch(
     threads: &mut [GuestThread],
     now: u64,
 ) -> Result<(), String> {
+    let work = Work {
+        qos: request.qos,
+        ..work
+    };
     let on_main = request.queue == main_queue || !dispatcher.is_queue(request.queue);
     let effects = if request.notify {
         let group = request
@@ -3979,6 +3987,9 @@ fn run_dispatch(dispatcher: &mut Dispatcher, threads: &mut Vec<GuestThread>) {
 /// Loads a work item's arguments and return address.
 fn set_work_registers(registers: &mut [u64; 32], work: Work, return_pc: u64) {
     registers[0] = work.x0;
+    if let Some(x1) = work.x1 {
+        registers[1] = x1;
+    }
     if let Some(x8) = work.x8 {
         registers[8] = x8;
     }
@@ -4364,11 +4375,13 @@ fn execute_with_io(
         global_bytes.extend_from_slice(&address.to_le_bytes());
         synthetic_globals.insert(symbol, slot);
     }
-    // Block ISA symbols denote distinct opaque runtime class objects.
+    // Block ISA symbols denote distinct opaque runtime class objects, as do
+    // dispatch source types.
     for symbol in [
         "__NSConcreteStackBlock",
         "__NSConcreteGlobalBlock",
         "__NSConcreteMallocBlock",
+        "__dispatch_source_type_timer",
     ] {
         let address = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
         global_bytes.extend_from_slice(&[0; 256]);
@@ -4641,7 +4654,8 @@ fn execute_with_io(
             {
                 threads[0].state = ThreadState::Runnable;
             }
-            dispatcher.promote(guest_time_ns);
+            let effects = dispatcher.promote(guest_time_ns);
+            apply_dispatch_effects(effects, &mut dispatch_queue, &mut threads, guest_time_ns);
             wake_dispatch_timeouts(&mut threads, &mut dispatcher, guest_time_ns);
             run_dispatch(&mut dispatcher, &mut threads);
             if let Some(io) = interactive.as_deref_mut() {
@@ -4730,7 +4744,8 @@ fn execute_with_io(
                 {
                     threads[0].state = ThreadState::Runnable;
                 }
-                dispatcher.promote(guest_time_ns);
+                let effects = dispatcher.promote(guest_time_ns);
+                apply_dispatch_effects(effects, &mut dispatch_queue, &mut threads, guest_time_ns);
                 wake_dispatch_timeouts(&mut threads, &mut dispatcher, guest_time_ns);
                 run_dispatch(&mut dispatcher, &mut threads);
                 next_tid = SyncState::next_runnable(&threads, current_tid);
@@ -13019,6 +13034,10 @@ fn execute_with_io(
                         }
                         if let Some(object) = foundation.objects.get(&value) {
                             object.kind.class().address(GUEST_SYNTHETIC_CLASS_BASE)
+                        } else if (GUEST_SEMAPHORE_BASE..GUEST_HEAP_BASE).contains(&value) {
+                            // Dispatch queue, group, and source handles, as the
+                            // `OS_dispatch_source` protocol extensions ask for Self.
+                            SyntheticClass::NsObject.address(GUEST_SYNTHETIC_CLASS_BASE)
                         } else {
                             guest_bytes_at(value, readable_regions(&text, &threads, &heap, &data))
                                 .and_then(|bytes| u64_at(bytes, 0).ok())
@@ -16203,6 +16222,15 @@ fn execute_with_io(
                         (label, registers[0] & 2 != 0, registers[1] as u32)
                     };
                     dispatcher.create_queue(handle, &label, concurrent, qos);
+                    // The overlay's attributes (initiallyInactive is 4) and target.
+                    if name != "_dispatch_queue_create" {
+                        if registers[0] & 4 != 0 {
+                            dispatcher.set_inactive(handle)?;
+                        }
+                        let target = Some(registers[3])
+                            .filter(|&queue| queue != 0 && queue != synthetic_globals["__dispatch_main_q"]);
+                        dispatcher.set_target(handle, target)?;
+                    }
                     handle
                 }
                 "_dispatch_group_create" => {
@@ -16242,17 +16270,188 @@ fn execute_with_io(
                     }
                 }
                 "_qos_class_self" => u64::from(threads[current_tid].qos),
-                "_dispatch_async_f" => {
+                "_dispatch_suspend" => {
+                    if dispatcher.is_object(registers[0]) {
+                        dispatcher.suspend(registers[0])?;
+                    }
+                    0
+                }
+                "_dispatch_resume" | "_dispatch_activate" => {
+                    let object = registers[0];
+                    if dispatcher.is_object(object) {
+                        let effects = if name == "_dispatch_resume" {
+                            dispatcher.resume(object)?
+                        } else {
+                            dispatcher.activate(object)?
+                        };
+                        apply_dispatch_effects(
+                            effects,
+                            &mut dispatch_queue,
+                            &mut threads,
+                            guest_time_ns,
+                        );
+                    }
+                    0
+                }
+                // A main-queue target leaves the queue on dispatch workers.
+                "_dispatch_set_target_queue" => {
+                    let target = Some(registers[1])
+                        .filter(|&queue| queue != synthetic_globals["__dispatch_main_q"]);
+                    if dispatcher.is_object(registers[0]) {
+                        dispatcher.set_target(registers[0], target)?;
+                    }
+                    0
+                }
+                // Timer sources only; the Swift overlay passes its queue alone.
+                "_dispatch_source_create" | "$ycode_dispatch_timer_create" => {
+                    let queue = if name == "_dispatch_source_create" {
+                        let kind = registers[0];
+                        if kind != synthetic_globals["__dispatch_source_type_timer"]
+                            && !pointer_imports
+                                .get(&kind)
+                                .is_some_and(|symbol| symbol == "__dispatch_source_type_timer")
+                        {
+                            return Err(format!(
+                                "Dispatch sources of type {} are unsupported; only timers are.",
+                                pointer_imports.get(&kind).map_or("unknown", String::as_str)
+                            ));
+                        }
+                        registers[3]
+                    } else {
+                        registers[0]
+                    };
+                    let target = if dispatcher.is_queue(queue) {
+                        Target::Queue(queue)
+                    } else if queue == 0 {
+                        Target::Queue(dispatcher.global(simulator_dispatch::QOS_DEFAULT, || {
+                            sync.next_semaphore += 1;
+                            GUEST_SEMAPHORE_BASE + sync.next_semaphore * 8
+                        }))
+                    } else {
+                        Target::Main
+                    };
+                    sync.next_semaphore += 1;
+                    let handle = GUEST_SEMAPHORE_BASE + sync.next_semaphore * 8;
+                    dispatcher.create_timer(handle, target);
+                    handle
+                }
+                // (source, start, interval, leeway): a start of FOREVER never
+                // fires, and an interval of FOREVER fires once.
+                "_dispatch_source_set_timer" => {
+                    let start = simulator_dispatch::deadline(registers[1], guest_time_ns);
+                    let interval = (registers[2] != simulator_dispatch::TIME_FOREVER)
+                        .then_some(registers[2]);
+                    dispatcher.set_timer(registers[0], start, interval)?;
+                    0
+                }
+                // The handler block must be a heap or global block; the Swift
+                // overlay copies it first. The source keeps it.
+                "_dispatch_source_set_event_handler" | "_dispatch_source_set_cancel_handler" => {
+                    let block = registers[1];
+                    let work = if block == 0 {
+                        None
+                    } else {
+                        let bytes = guest_bytes_at(
+                            block,
+                            readable_regions(&text, &threads, &heap, &data),
+                        )
+                        .ok_or("Unmapped dispatch source handler block.")?;
+                        if u64_at(bytes, 0)? == synthetic_globals["__NSConcreteStackBlock"] {
+                            return Err(
+                                "Dispatch source handlers must be copied blocks in the simulator."
+                                    .into(),
+                            );
+                        }
+                        if let Some(count) = block_references.get_mut(&block) {
+                            *count = count
+                                .checked_add(1)
+                                .ok_or("Guest block reference count overflow.")?;
+                        }
+                        Some(Work::borrowed(u64_at(bytes, 16)?, block))
+                    };
+                    let old = if name == "_dispatch_source_set_event_handler" {
+                        dispatcher.set_event_handler(registers[0], work)?
+                    } else {
+                        dispatcher.set_cancel_handler(registers[0], work)?
+                    };
+                    // The replaced handler's block leaks, as a source's handler may
+                    // still be queued.
+                    let _ = old;
+                    0
+                }
+                "_dispatch_source_cancel" => {
+                    let effects = dispatcher.cancel_source(registers[0])?;
+                    apply_dispatch_effects(effects, &mut dispatch_queue, &mut threads, guest_time_ns);
+                    0
+                }
+                "_dispatch_source_testcancel" => {
+                    u64::from(dispatcher.source_cancelled(registers[0]))
+                }
+                "_dispatch_source_get_data" => dispatcher.take_source_data(registers[0]),
+                // (iterations, queue, function, base, convention): every iteration
+                // goes to the queue (a global queue at the caller's QoS when it is
+                // not a dispatcher queue) and the caller waits for all of them. A
+                // Swift closure takes the index in x0 and its context in x20; C
+                // functions and block invokes take the base and then the index.
+                "$ycode_dispatch_apply" => {
+                    let iterations = registers[0];
+                    if iterations > 1 << 20 {
+                        return Err("dispatch_apply iteration count exceeds the budget.".into());
+                    }
+                    let queue = if dispatcher.is_queue(registers[1]) {
+                        registers[1]
+                    } else {
+                        let qos = match threads[current_tid].qos {
+                            simulator_dispatch::QOS_UNSPECIFIED => simulator_dispatch::QOS_DEFAULT,
+                            qos => qos,
+                        };
+                        dispatcher.global(qos, || {
+                            sync.next_semaphore += 1;
+                            GUEST_SEMAPHORE_BASE + sync.next_semaphore * 8
+                        })
+                    };
+                    sync.next_semaphore += 1;
+                    let group = GUEST_SEMAPHORE_BASE + sync.next_semaphore * 8;
+                    dispatcher.create_group(group);
+                    let (function, base, swift) = (registers[2], registers[3], registers[4] == 0);
+                    for index in 0..iterations {
+                        let work = Work {
+                            pc: function,
+                            x0: if swift { index } else { base },
+                            x1: (!swift).then_some(index),
+                            x8: None,
+                            x20: swift.then_some(base),
+                            block: 0,
+                            qos: None,
+                        };
+                        dispatcher.submit(queue, work, false, Some(group))?;
+                    }
+                    if dispatcher.group_wait(group, current_tid) {
+                        0
+                    } else {
+                        threads[current_tid].state = ThreadState::BlockedOnGroup {
+                            group,
+                            return_pc: registers[30],
+                            deadline: None,
+                        };
+                        yield_to_next_thread!();
+                        continue;
+                    }
+                }
+                "_dispatch_async_f" | "_dispatch_group_async_f" => {
+                    let grouped = name == "_dispatch_group_async_f";
+                    let at = usize::from(grouped);
                     let request = DispatchRequest {
-                        queue: registers[0],
+                        queue: registers[at],
                         deadline: 0,
                         barrier: false,
-                        group: None,
+                        group: grouped.then_some(registers[0]),
                         notify: false,
+                        qos: None,
                     };
                     submit_dispatch(
                         request,
-                        Work::borrowed(registers[2], registers[1]),
+                        Work::borrowed(registers[at + 2], registers[at + 1]),
                         synthetic_globals["__dispatch_main_q"],
                         &mut dispatcher,
                         &mut dispatch_queue,
@@ -16286,9 +16485,11 @@ fn execute_with_io(
                         _ => Work {
                             pc: registers[1],
                             x0: 0,
+                            x1: None,
                             x8: (registers[3] != 0).then_some(registers[3]),
                             x20: Some(registers[2]),
                             block: 0,
+                            qos: None,
                         },
                     };
                     let barrier = name.contains("barrier");
@@ -16351,7 +16552,8 @@ fn execute_with_io(
                 | "_dispatch_group_async"
                 | "_dispatch_group_notify"
                 | "_dispatch_barrier_async"
-                | "$ycode_dispatch_group_barrier_async" => {
+                | "$ycode_dispatch_group_barrier_async"
+                | "$ycode_dispatch_async_qos" => {
                     let (request, block) = match name.as_str() {
                         "_dispatch_after" => (
                             DispatchRequest {
@@ -16360,6 +16562,7 @@ fn execute_with_io(
                                 barrier: false,
                                 group: None,
                                 notify: false,
+                                qos: None,
                             },
                             registers[2],
                         ),
@@ -16372,8 +16575,26 @@ fn execute_with_io(
                                 barrier: name.contains("barrier"),
                                 group: Some(registers[0]),
                                 notify: name == "_dispatch_group_notify",
+                                qos: None,
                             },
                             registers[2],
+                        ),
+                        // (queue, block, group or 0, barrier, qos_class_t with the
+                        // enforce flag in bit 32), from the Swift overlay's
+                        // async(group:qos:flags:execute:).
+                        "$ycode_dispatch_async_qos" => (
+                            DispatchRequest {
+                                queue: registers[0],
+                                deadline: 0,
+                                barrier: registers[3] != 0,
+                                group: (registers[2] != 0).then_some(registers[2]),
+                                notify: false,
+                                qos: Some(QosOverride {
+                                    qos: registers[4] as u32,
+                                    enforce: registers[4] >> 32 != 0,
+                                }),
+                            },
+                            registers[1],
                         ),
                         _ => (
                             DispatchRequest {
@@ -16382,6 +16603,7 @@ fn execute_with_io(
                                 barrier: name == "_dispatch_barrier_async",
                                 group: None,
                                 notify: false,
+                                qos: None,
                             },
                             registers[1],
                         ),
