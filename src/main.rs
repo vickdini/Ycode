@@ -15,6 +15,8 @@ mod simulator_fixture;
 mod simulator_fonts;
 mod simulator_json;
 mod simulator_keychain;
+mod simulator_home;
+mod simulator_lifecycle;
 mod simulator_location;
 mod simulator_neon;
 mod simulator_nib;
@@ -22,6 +24,7 @@ mod simulator_objc;
 mod simulator_presentation;
 mod simulator_privacy;
 mod simulator_preview;
+mod simulator_preview_home;
 mod simulator_preview_location;
 mod simulator_rebase;
 mod simulator_services;
@@ -39,7 +42,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o> [--screenshot <png-path>]\n        [--screenshot-with-frame <png-path>] [--launch-url <url>] [--open-url <url>]...\n        [--push <apns-json>]... [--tap-notification <identifier>]...\n        [--privacy <grant|revoke|reset services>]...\n        [--location <none|lat,lon[,alt[,accuracy]]|apple|city-run|city-bicycle-ride|freeway-drive|file.gpx[@m/s]>]\n    ycode preview [app-bundle]\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
+const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o> [--screenshot <png-path>]\n        [--screenshot-with-frame <png-path>] [--launch-url <url>] [--open-url <url>]...\n        [--push <apns-json>]... [--tap-notification <identifier>]...\n        [--privacy <grant|revoke|reset services>]...\n        [--location <none|lat,lon[,alt[,accuracy]]|apple|city-run|city-bicycle-ride|freeway-drive|file.gpx[@m/s]>]\n        [--lifecycle <[seconds s:]home|open|lock|unlock|terminate;...>] [--home-screenshot <png-path>]\n    ycode preview [app-bundle]\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
     .NET MAUI: pass the app's .csproj to check support.\n\n    Set YCODE_XCROSS to the path of an xcross executable to override PATH.";
 
 fn main() -> ExitCode {
@@ -114,6 +117,15 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 Some("--location") if links.location.is_none() => {
                     let spec = value("--location requires none, a coordinate, a route, or a GPX file.")?;
                     links.location = Some(spec.to_string_lossy().into_owned());
+                }
+                Some("--lifecycle") if links.lifecycle.is_none() => {
+                    let spec = value("--lifecycle requires events such as \"home;2s:open\".")?;
+                    links.lifecycle = Some(spec.to_string_lossy().into_owned());
+                }
+                Some("--home-screenshot") if links.home_screenshot.is_none() => {
+                    links.home_screenshot = Some(PathBuf::from(value(
+                        "--home-screenshot requires an output path.",
+                    )?));
                 }
                 Some("--privacy") => {
                     let actions = value("--privacy requires actions such as \"reset all\".")?;

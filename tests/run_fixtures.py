@@ -54,6 +54,7 @@ STEPS = [
     ("permissions", "permissions", "permissions", [["frames/permissions", "--device-profile", p] for p in BOTH_PHONES]),
     ("location", "location", "location", [["frames/location", "--device-profile", p] for p in BOTH_PHONES]),
     ("pinch", "pinch", "pinch", [["frames/pinch", "--device-profile", p] for p in BOTH_PHONES]),
+    ("lifecycle", "lifecycle", "lifecycle", [["frames/lifecycle", "--device-profile", p] for p in BOTH_PHONES]),
 ]
 
 

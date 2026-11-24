@@ -173,6 +173,33 @@ build_location() {
   echo "built location"
 }
 
+# The lifecycle fixture records the app delegate callbacks and lifecycle
+# notifications with an Objective-C app delegate and plugin registrant, so it
+# replaces the registrant after Flutter generates the Xcode project. It builds
+# normally with Xcode 27.2 (chained fixups, constant literals) outside
+# ~/Desktop.
+build_lifecycle() {
+  local work=$(mktemp -d /private/tmp/ycode-lifecycle.XXXXXX)
+  cd $work && flutter create --platforms=ios --project-name ycode_lifecycle_fixture app >/dev/null
+  cd $work/app
+  cp $REPO/tests/fixtures/flutter_lifecycle.dart lib/main.dart
+  cp $REPO/tests/fixtures/flutter_lifecycle.swift ios/Runner/AppDelegate.swift
+  /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Lifecycle" ios/Runner/Info.plist
+  flutter build ios --simulator --debug --config-only >/dev/null
+  cp $REPO/tests/fixtures/flutter_lifecycle.m ios/Runner/GeneratedPluginRegistrant.m
+  xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
+    -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+    -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+    CODE_SIGNING_ALLOWED=NO >/dev/null 2>&1
+  cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
+  rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
+  cd $work && ditto -c -k --keepParent Runner.app flutter-lifecycle.zip
+  rm -rf $OUT/lifecycle && mkdir -p $OUT/lifecycle
+  cp -R Runner.app flutter-lifecycle.zip $OUT/lifecycle/
+  rm -rf $work
+  echo "built lifecycle"
+}
+
 build_fixture() {
   case $1 in
     counter) build counter counter ;;
@@ -185,11 +212,12 @@ build_fixture() {
     deep-links) build_deep_links ;;
     permissions) build_permissions ;;
     location) build_location ;;
+    lifecycle) build_lifecycle ;;
     *) echo "Unknown fixture: $1" >&2; return 2 ;;
   esac
 }
 
-all=(counter path-provider swift-lifetimes url-launcher shared-preferences secure-storage traits deep-links permissions location)
+all=(counter path-provider swift-lifetimes url-launcher shared-preferences secure-storage traits deep-links permissions location lifecycle)
 for fixture in ${@:-$all}; do
   (build_fixture $fixture)
 done

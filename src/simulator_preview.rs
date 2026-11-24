@@ -7,6 +7,8 @@ use crate::{
     simulator_canvas::RenderedFrame,
     simulator_device::IOS_VERSION,
     simulator_fixture::counter_fixture,
+    simulator_lifecycle::{LifecycleEvent, Screen},
+    simulator_preview_home::{Show, Springboard},
     simulator_preview_location::LocationControls,
     simulator_services::{self, ServiceCommand},
     simulator_settings::{Appearance, CONTENT_SIZES, GuestSettings},
@@ -119,6 +121,10 @@ struct AppSimulatorWindow {
     pan_offset: Option<(f64, f64)>,
     /// Features → Location.
     location: LocationControls,
+    /// The home screen, lock screen, and launch zoom.
+    springboard: Springboard,
+    /// When a restart that asked the app to terminate stops waiting for it.
+    terminate_by: Option<std::time::Instant>,
 }
 
 impl AppSimulatorWindow {
@@ -134,6 +140,7 @@ impl AppSimulatorWindow {
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
         let worker_path = app_path.clone();
+        let app_path_for_home = app_path.clone();
         let worker_settings = settings.clone();
         thread::spawn(move || {
             let result = run_app_with_channels(
@@ -179,6 +186,8 @@ impl AppSimulatorWindow {
             pinch_center: None,
             pan_offset: None,
             location: LocationControls::default(),
+            springboard: Springboard::new(&app_path_for_home, device_profile),
+            terminate_by: None,
         }
     }
 
@@ -187,10 +196,33 @@ impl AppSimulatorWindow {
         while let Ok(frame) = self.frames.try_recv() {
             latest = Some(frame);
         }
+        let new_frame = latest.is_some();
         if let Some(frame) = latest {
             if self.requested_orientation == Some(DeviceOrientation::from_frame(&frame)) {
                 self.requested_orientation = None;
             }
+            self.latest_frame = Some(frame);
+            ctx.request_repaint();
+        }
+        // The app's frame, or the home screen, lock screen, or launch zoom
+        // in its place.
+        let shown = if self.latest_frame.is_some() {
+            let orientation = self.orientation();
+            self.springboard.display(
+                self.latest_frame.as_ref(),
+                orientation,
+                new_frame,
+                simulator_services::display().badge,
+            )
+        } else {
+            Show::Keep
+        };
+        let upload = match &shown {
+            Show::App => self.latest_frame.as_ref(),
+            Show::Frame(frame) => Some(frame),
+            Show::Keep => None,
+        };
+        if let Some(frame) = upload {
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [frame.width as usize, frame.height as usize],
                 &frame.pixels,
@@ -205,8 +237,17 @@ impl AppSimulatorWindow {
                     ));
                 }
             }
-            self.latest_frame = Some(frame);
             ctx.request_repaint();
+        }
+        if self.springboard.animating() {
+            ctx.request_repaint();
+        }
+        if self.restart_profile.is_some()
+            && !self.finished
+            && self.terminate_by.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            // The app didn't finish terminating in time.
+            self.cancelled.store(true, Ordering::Relaxed);
         }
         if let Some(url) = simulator_urls::take_opened().pop() {
             self.show_toast(Ok(format!("Opened URL: {url}")));
@@ -277,9 +318,20 @@ impl AppSimulatorWindow {
         }
     }
 
+    /// Quits the app, letting it hear `applicationWillTerminate:` for up to
+    /// a second, and starts it again (or the next app) on `device_profile`.
     fn restart(&mut self, device_profile: DeviceProfile) {
         self.restart_profile = Some(device_profile);
-        self.cancelled.store(true, Ordering::Relaxed);
+        if self.running()
+            && self
+                .commands
+                .send(SimulatorCommand::Lifecycle(LifecycleEvent::Terminate))
+                .is_ok()
+        {
+            self.terminate_by = Some(std::time::Instant::now() + Duration::from_secs(1));
+        } else {
+            self.cancelled.store(true, Ordering::Relaxed);
+        }
     }
 
     /// The permission prompt the app is waiting on, the latest notification
@@ -386,7 +438,7 @@ impl AppSimulatorWindow {
     }
 
     fn save_screenshot(&mut self) {
-        let Some(frame) = &self.latest_frame else {
+        let Some(frame) = self.springboard.current().or(self.latest_frame.as_ref()) else {
             return;
         };
         let Some(path) = rfd::FileDialog::new()
@@ -576,18 +628,32 @@ impl AppSimulatorWindow {
         self.toast = Some((message, std::time::Instant::now()));
     }
 
-    /// Home has nothing to go to until Ycode has a home screen.
-    fn press_home(&mut self) {
-        let message = "Home: Ycode has no home screen yet, so the app stays in front.";
-        eprintln!("{message}");
-        self.show_toast(Ok(message.to_owned()));
+    /// Sends a lifecycle event to the app and switches what the screen
+    /// shows: Home goes to the home screen or wakes a locked device, and Lock
+    /// locks or unlocks it.
+    fn lifecycle_event(&mut self, event: LifecycleEvent) {
+        if !self.running() {
+            return;
+        }
+        let event = match (event, self.springboard.screen()) {
+            (LifecycleEvent::Lock, Screen::Locked { .. }) => LifecycleEvent::Unlock,
+            (event, _) => event,
+        };
+        if let Some(message) = self.springboard.event(event) {
+            let _ = self.commands.send(SimulatorCommand::Lifecycle(event));
+            self.show_toast(Ok(message.to_owned()));
+        }
     }
 
-    /// The Lock button has nothing to lock until Ycode has a lock screen.
+    fn press_home(&mut self) {
+        if self.springboard.screen() == Screen::Home {
+            self.show_toast(Ok("Home: the home screen is already showing.".to_owned()));
+        }
+        self.lifecycle_event(LifecycleEvent::Home);
+    }
+
     fn press_lock(&mut self) {
-        let message = "Lock: Ycode has no lock screen yet, so the app stays active.";
-        eprintln!("{message}");
-        self.show_toast(Ok(message.to_owned()));
+        self.lifecycle_event(LifecycleEvent::Lock);
     }
 
     /// Runs a menu command or keyboard shortcut.
@@ -839,7 +905,7 @@ impl AppSimulatorWindow {
             }
             if ui
                 .button(RichText::new("🏠").size(15.0))
-                .on_hover_text(hint(ui, "Home (not available yet: Ycode has no home screen)", MenuAction::Home))
+                .on_hover_text(hint(ui, "Home", MenuAction::Home))
                 .clicked()
             {
                 self.perform(MenuAction::Home);
@@ -1062,8 +1128,9 @@ impl AppSimulatorWindow {
     fn chrome_texture(&mut self, ui: &egui::Ui, layout: &FrameLayout, canvas: egui::Rect) -> Option<egui::TextureId> {
         let px_per_pt = canvas.width() / layout.size.x * ui.ctx().pixels_per_point();
         let style = LayerStyle {
-            system_ui: self.show_system_ui && self.texture.is_some(),
+            system_ui: self.show_system_ui && self.texture.is_some() && self.springboard.system_ui(),
             background: ui.visuals().panel_fill.to_array(),
+            light_content: self.springboard.light_status_bar(),
         };
         let key = ChromeKey {
             layout: *layout,
@@ -1098,8 +1165,23 @@ impl AppSimulatorWindow {
     /// app's screen in window points; one logical point is
     /// `screen.width() / logical width` window points. Returns whether it
     /// takes the pointer, so touches don't reach the app.
-    fn paint_over_screen(&mut self, _ui: &mut egui::Ui, _screen: egui::Rect) -> bool {
-        false
+    fn paint_over_screen(&mut self, ui: &mut egui::Ui, screen: egui::Rect) -> bool {
+        if self.springboard.shows_app() {
+            return false;
+        }
+        // The home screen and lock screen take the pointer: a click on the
+        // app's icon opens it.
+        let response = ui.interact(screen, ui.id().with("ios-home-screen"), Sense::click());
+        let orientation = self.orientation();
+        if response.clicked_by(egui::PointerButton::Primary)
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            let point = screen_point_to_logical(screen, pos, orientation.logical_size(self.device_profile));
+            if let Some(event) = self.springboard.tap(point, orientation) {
+                self.lifecycle_event(event);
+            }
+        }
+        true
     }
 
     /// Two translucent circles where the fingers of an Option-key gesture

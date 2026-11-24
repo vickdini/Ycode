@@ -89,6 +89,7 @@ pub fn is_service_class(class: SyntheticClass) -> bool {
             | SyntheticClass::CnContactStore
             | SyntheticClass::EkEventStore
             | SyntheticClass::NsError
+            | SyntheticClass::NsNotification
     )
 }
 
@@ -166,6 +167,11 @@ pub enum ServiceObject {
         code: i64,
         description: Vec<u8>,
     },
+    /// An `NSNotification` that UIKit posts, such as a lifecycle change.
+    AppNotification {
+        name: Vec<u8>,
+        object: u64,
+    },
 }
 
 impl ServiceObject {
@@ -189,6 +195,7 @@ impl ServiceObject {
             Self::EventStore => SyntheticClass::EkEventStore,
             Self::AudioSession => SyntheticClass::AvAudioSession,
             Self::Error { .. } => SyntheticClass::NsError,
+            Self::AppNotification { .. } => SyntheticClass::NsNotification,
         }
     }
 }
@@ -1273,6 +1280,9 @@ impl Services {
                 b"copy" | b"copyWithZone:" | b"mutableCopy" | b"mutableCopyWithZone:",
             ) => guest.alloc(ServiceObject::Content(content.clone()))?,
             (_, b"copy" | b"copyWithZone:") => receiver,
+            (ServiceObject::AppNotification { name, .. }, b"name") => guest.string(name)?,
+            (ServiceObject::AppNotification { object, .. }, b"object") => *object,
+            (ServiceObject::AppNotification { .. }, b"userInfo") => 0,
             (ServiceObject::NotificationCenter, b"delegate") => self.delegate,
             (ServiceObject::NotificationCenter, b"setDelegate:") => {
                 self.delegate = x[2];
@@ -2216,7 +2226,8 @@ fn responds(object: &ServiceObject, selector: u64, guest: &dyn ServicesGuest) ->
             ) | (
                 ServiceObject::Location(_),
                 b"coordinate" | b"timestamp" | b"distanceFromLocation:" | b"sourceInformation"
-            ) | (ServiceObject::LocationSource, b"isSimulatedBySoftware") | (ServiceObject::AudioSession, b"recordPermission")
+            ) | (ServiceObject::AppNotification { .. }, b"name" | b"object" | b"userInfo")
+              | (ServiceObject::LocationSource, b"isSimulatedBySoftware") | (ServiceObject::AudioSession, b"recordPermission")
         )
 }
 
