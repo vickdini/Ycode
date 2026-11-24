@@ -147,9 +147,7 @@ XML
 }
 
 # The location fixture uses geolocator with a native Core Location probe as
-# its plugin registrant, so it builds with xcodebuild outside ~/Desktop. Its
-# frameworks are compiled without Objective-C constant literals, which Ycode
-# doesn't load yet.
+# its plugin registrant, so it builds with xcodebuild.
 build_location() {
   local work=$(mktemp -d /private/tmp/ycode-location.XXXXXX)
   cd $work && flutter create --platforms=ios --project-name ycode_location_fixture app >/dev/null
@@ -163,8 +161,7 @@ build_location() {
   xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
     -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
     -derivedDataPath build/DerivedData ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
-    IPHONEOS_DEPLOYMENT_TARGET=15.0 \
-    'OTHER_CFLAGS=$(inherited) -Xclang -clang-vendor-feature=+disableObjCConstantLiterals' >/dev/null 2>&1
+    IPHONEOS_DEPLOYMENT_TARGET=15.0 >/dev/null 2>&1
   cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
   rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
   cd $work && ditto -c -k --keepParent Runner.app flutter-location.zip
