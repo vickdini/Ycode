@@ -129,7 +129,12 @@ pub struct State {
     /// buffers). It is a plain Swift heap object whose destroy entry frees the
     /// allocation; nothing inspects these buffers' class.
     heap_metadata: u64,
+    /// The `isEqual:` selector that `NSObject ==` sends.
+    sel_is_equal: u64,
 }
+
+/// `static NSObject.== (NSObject, NSObject) -> Bool` from the ObjectiveC overlay.
+const NSOBJECT_EQUALS: &str = "_$sSo8NSObjectC10ObjectiveCE2eeoiySbAB_ABtFZ";
 
 pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     let module = data.anonymous(12);
@@ -252,11 +257,33 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     data.set_u64(heap, destroy);
     data.set_u64(heap + 16, KIND_HEAP_LOCAL_VARIABLE);
     state.foundation.heap_metadata = heap + 16;
+    state.foundation.sel_is_equal = data.c_string(b"isEqual:");
+}
+
+/// Returns the low byte of an Objective-C `BOOL` result as a Swift `Bool`.
+fn returned_bool(_: &mut SwiftState, call: &mut SwiftCall<'_>, _: &[u64]) -> Result<Outcome, String> {
+    call.x[0] = u64::from(call.x[0] & 0xff != 0);
+    Ok(Outcome::Return)
 }
 
 pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<Outcome, String>> {
     if let Some(index) = DATA_WITNESSES.iter().position(|name| *name == call.name) {
         return Some(data_witness(state, call, index));
+    }
+    if call.name == NSOBJECT_EQUALS {
+        // x0 and x1 the operands: identical objects are equal, otherwise the left
+        // one answers `isEqual:`.
+        if call.x[0] == call.x[1] {
+            call.x[0] = 1;
+            return Some(Ok(Outcome::Return));
+        }
+        return Some(Ok(Outcome::Call {
+            target: state.strings.msg_send,
+            args: vec![call.x[0], state.foundation.sel_is_equal, call.x[1]],
+            context: None,
+            resume: returned_bool,
+            data: Vec::new(),
+        }));
     }
     let result = match call.name {
         "_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF" => string_to_nsstring(call),

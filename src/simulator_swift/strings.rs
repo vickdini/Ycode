@@ -35,6 +35,13 @@ const APPEND_DESCRIBABLE: &str =
 const APPEND_STREAMABLE: &str = "_$ss26DefaultStringInterpolationV06appendC0yyxs06CustomB11ConvertibleRzs20TextOutputStreamableRzlF";
 const TYPE_NAME: &str = "_$ss9_typeName_9qualifiedSSypXp_SbtF";
 const HAS_PREFIX: &str = "_$sSS9hasPrefixySbSSF";
+/// `Sequence.starts(with:) where Element: Equatable`, which Swift 6.2 clients call for
+/// `String.starts(with:)`, with the witness tables it passes for String.
+const STARTS_WITH: &str = "_$sSTsSQ7ElementRpzrlE6starts4withSbqd___tSTRd__AAQyd__ABRSlF";
+const STRING_SEQUENCE_WITNESS: &str = "_$sSSSTsWP";
+const CHARACTER_EQUATABLE_WITNESS: &str = "_$sSJSQsWP";
+/// Fills the slots of those tables: the host never calls through them.
+const UNSUPPORTED_WITNESS: &str = "_ycode$sSSSTsWP.unsupported";
 // `static String.== (String, String) -> Bool`, `+`, `isEmpty`, and `Bool(_: String)`,
 // which flutter_secure_storage uses on its method channel arguments.
 const EQUALS: &str = "_$sSS2eeoiySbSS_SStFZ";
@@ -170,7 +177,7 @@ pub struct State {
     bool_metadata: u64,
     double_metadata: u64,
     string_description: u64,
-    msg_send: u64,
+    pub(super) msg_send: u64,
     sel_description: u64,
     sel_utf8_string: u64,
 }
@@ -387,6 +394,21 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         sel_description: data.c_string(b"description"),
         sel_utf8_string: data.c_string(b"UTF8String"),
     };
+
+    // `starts(with:)` compares Strings itself, so these tables only identify the types.
+    let unsupported = data.stub(UNSUPPORTED_WITNESS);
+    for (symbol, slots) in [
+        (
+            STRING_SEQUENCE_WITNESS,
+            super::collections::SEQUENCE_WITNESS_SLOTS,
+        ),
+        (CHARACTER_EQUATABLE_WITNESS, 1),
+    ] {
+        let table = data.symbol(symbol, 8 * (slots as usize + 1));
+        for slot in 1..=slots {
+            data.set_u64(table + 8 * slot, unsupported);
+        }
+    }
 }
 
 /// Reserves struct metadata (kind, descriptor, one-entry field offset vector) with
@@ -557,6 +579,10 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         }),
         INT_HASH_INTO => int_hash_into(call),
         HAS_PREFIX => has_prefix(call),
+        STARTS_WITH => starts_with(strings, call),
+        UNSUPPORTED_WITNESS => {
+            Err("String's Sequence and Character's Equatable witnesses are unsupported.".into())
+        }
         EQUALS | CONCATENATE | IS_EMPTY | BOOL_FROM_STRING => string_operator(call),
         // Witnesses take `self` by address in x20.
         STRING_HASH_VALUE | STRING_RAW_HASH => load_string(call.host, call.x[20]).map(|bytes| {
@@ -774,6 +800,19 @@ fn restore_receiver(
 fn has_prefix(call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
     let prefix = abi::read_string(call.host, [call.x[0], call.x[1]])?;
     let text = abi::read_string(call.host, [call.x[2], call.x[3]])?;
+    call.x[0] = u64::from(text.starts_with(&prefix));
+    Ok(Outcome::Return)
+}
+
+/// `Sequence.starts(with:)` where both sequences are Strings: x20 the receiver and x0
+/// the prefix by address, x1 and x2 their types, then the witness tables. Compares
+/// UTF-8 bytes, as `hasPrefix` does.
+fn starts_with(strings: &State, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    if call.x[1] != strings.string_metadata || call.x[2] != strings.string_metadata {
+        return Err("Sequence.starts(with:) is supported only for Strings.".into());
+    }
+    let text = load_string(call.host, call.x[20])?;
+    let prefix = load_string(call.host, call.x[0])?;
     call.x[0] = u64::from(text.starts_with(&prefix));
     Ok(Outcome::Return)
 }

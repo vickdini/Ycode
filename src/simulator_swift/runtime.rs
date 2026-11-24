@@ -237,6 +237,19 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
     let [a, b] = [call.x[0], call.x[1]];
     Some(match name {
         "_swift_allocObject" => alloc_object(state, call),
+        // (size, alignment mask): the guest heap aligns to 16 bytes.
+        "_swift_slowAlloc" if b < 16 || b == u64::MAX => {
+            usize::try_from(a)
+                .map_err(|_| "swift_slowAlloc size overflow.".to_owned())
+                .and_then(|size| call.host.alloc(size))
+                .map(|address| {
+                    call.x[0] = address;
+                    Outcome::Return
+                })
+        }
+        "_swift_slowDealloc" => call.host.free(a).map(|()| Outcome::Return),
+        // `UnsafeMutableBufferPointer(start:count:)`: (start, count, Element).
+        "_$sSr5start5countSryxGSpyxGSg_SitcfC" => Ok(Outcome::Return),
         "_swift_retain" | "_swift_nonatomic_retain" => {
             retain(call.host, a).map(|()| Outcome::Return)
         }

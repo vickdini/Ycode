@@ -344,17 +344,10 @@ static YcodePermissionsProbe *probe;
   return [super application:application didFinishLaunchingWithOptions:launchOptions];
 }
 
-// FlutterAppDelegate forwards background pushes to plugins through
-// forwardingTargetForSelector:, which compares selector pointers. Ycode doesn't
-// unique selectors across images yet, so the app delegate hands them to the
-// probe itself, as many apps do.
-- (void)application:(UIApplication *)application
-    didReceiveRemoteNotification:(NSDictionary *)userInfo
-          fetchCompletionHandler:(void (^)(UIBackgroundFetchResult))completionHandler {
-  [probe application:application
-      didReceiveRemoteNotification:userInfo
-            fetchCompletionHandler:completionHandler];
-}
+// Background pushes reach the probe through FlutterAppDelegate, which forwards
+// application:didReceiveRemoteNotification:fetchCompletionHandler: to plugins
+// that registered as application delegates. It recognizes the selector by
+// comparing pointers, so this checks that selectors are unique across images.
 
 @end
 

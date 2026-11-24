@@ -17,7 +17,7 @@ use crate::{
     simulator_defaults::UserDefaults,
     simulator_chained, simulator_exports, simulator_json,
     simulator_keychain::{self, Keychain, SecurityGuest},
-    simulator_nib,
+    simulator_nib, simulator_objc,
     simulator_presentation::{PresentError, Presentations},
     simulator_rebase,
     simulator_services::{
@@ -2558,8 +2558,8 @@ macro_rules! present_or_dismiss_controller {
                 controller,
                 argument,
             } => {
-                let selector = intern_nsstring(selector, &mut $object_strings, &mut $data)?
-                    + simulator_strings::UTF8_BIAS;
+                let selector =
+                    guest_selector(selector, &mut $foundation, &mut $object_strings, &mut $data)?;
                 $registers[0] = delegate;
                 $registers[1] = selector;
                 $registers[2] = controller;
@@ -2789,6 +2789,67 @@ fn objc_class_is_swift(class_bytes: &[u8]) -> Result<bool, String> {
         != 0)
 }
 
+/// Constant literal objects of loaded images that Foundation has yet to register.
+type ConstantLiterals = Vec<(simulator_objc::ConstantLiteral, u64)>;
+
+/// The canonical selector for each name (see `simulator_objc`).
+type Selectors = std::collections::HashMap<Vec<u8>, u64>;
+
+/// Registers the constant literal objects of newly loaded images as synthetic
+/// Foundation objects at their own addresses: numbers first, then arrays, then
+/// dictionaries, whose keys may be literals themselves.
+fn register_constant_literals(
+    literals: &mut ConstantLiterals,
+    foundation: &mut FoundationState,
+    object_strings: &BTreeMap<u64, Vec<u8>>,
+    pointer_imports: &BTreeMap<u64, String>,
+    text: &[(u64, Cow<'_, [u8]>)],
+    data: &[MappedData],
+) -> Result<(), String> {
+    let mut literals = std::mem::take(literals);
+    literals.sort_unstable();
+    let empty_heap = GuestHeap::new(GUEST_HEAP_BASE, 0);
+    let memory = |address| guest_bytes_at(address, readable_regions(text, &[], &empty_heap, data));
+    for (kind, address) in literals {
+        let object = simulator_objc::literal_object(
+            kind,
+            address,
+            |address| memory(address).and_then(|bytes| u64_at(bytes, 0).ok()),
+            |address| {
+                read_guest_string(address, readable_regions(text, &[], &empty_heap, data))
+                    .ok()
+                    .map(<[u8]>::to_vec)
+            },
+            |key| dict_key_bytes(key, object_strings, pointer_imports, foundation, memory),
+        )?;
+        foundation.objects.insert(
+            address,
+            simulator_darwin::SyntheticObject {
+                kind: object,
+                immortal: true,
+                refcount: 1,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// The selector the loaded images use for `name`, or a new interned one, as
+/// `sel_registerName` returns.
+fn guest_selector(
+    name: &[u8],
+    foundation: &mut FoundationState,
+    object_strings: &mut BTreeMap<u64, Vec<u8>>,
+    data: &mut Vec<MappedData>,
+) -> Result<u64, String> {
+    if let Some(&selector) = foundation.selectors.get(name) {
+        return Ok(selector);
+    }
+    let selector = intern_nsstring(name, object_strings, data)? + simulator_strings::UTF8_BIAS;
+    foundation.selectors.insert(name.to_vec(), selector);
+    Ok(selector)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn register_image_classes(
     image: &Executable<'_>,
@@ -2799,6 +2860,8 @@ fn register_image_classes(
     classes: &mut BTreeMap<u64, GuestClass>,
     synthetic_categories: &mut BTreeMap<SyntheticClass, (Vec<u64>, Vec<u64>)>,
     bundle_dir: Option<&Path>,
+    selectors: &mut Selectors,
+    literals: &mut ConstantLiterals,
 ) -> Result<(), String> {
     let relocate = |address: u64| {
         address
@@ -2816,6 +2879,8 @@ fn register_image_classes(
             .ok_or_else(|| format!("Invalid Objective-C pointer at guest address {address:#x}."))
     };
     let mut swift_class_fixups = Vec::new();
+    // Method lists whose selector names this image's fixups unique.
+    let mut method_lists = Vec::new();
     for segment in &image.data {
         let sections = table(segment.command, 72, u32_at(segment.command, 64)?, 80)?;
         for section in sections.as_chunks::<80>().0 {
@@ -2865,6 +2930,14 @@ fn register_image_classes(
                             class_data,
                             (bits & !OBJC_CLASS_SWIFT_LEGACY) | OBJC_CLASS_SWIFT_STABLE,
                         ));
+                    }
+                }
+                for record in [read_only, metaclass_read_only] {
+                    if record != 0
+                        && let Ok(list) = read_pointer(record.wrapping_add(32))
+                        && list != 0
+                    {
+                        method_lists.push(list);
                     }
                 }
                 let name_address = read_pointer(
@@ -2929,6 +3002,7 @@ fn register_image_classes(
                         .checked_add(24)
                         .ok_or("Objective-C category address overflow.")?,
                 )?;
+                method_lists.extend([inst_methods, class_methods].into_iter().filter(|&list| list != 0));
                 if let Some(symbol) = pointer_imports.get(&cls_slot) {
                     if let Some(synth) = SyntheticClass::from_symbol(symbol) {
                         let entry = synthetic_categories.entry(synth).or_default();
@@ -2953,10 +3027,50 @@ fn register_image_classes(
             }
         }
     }
-    for (slot, bits) in swift_class_fixups {
+    // Selector references and constant literal objects.
+    let mut selector_slots = Vec::new();
+    for segment in &image.data {
+        let sections = table(segment.command, 72, u32_at(segment.command, 64)?, 80)?;
+        for section in sections.as_chunks::<80>().0 {
+            let name = &section[..16];
+            let literal = simulator_objc::ConstantLiteral::from_section(name);
+            if name != b"__objc_selrefs\0\0" && literal.is_none() {
+                continue;
+            }
+            let start = u64_at(section, 32)?;
+            let size = u64_at(section, 40)?;
+            if guest_offset(start, segment.address, segment.size, size as usize).is_none() {
+                return Err("Invalid Objective-C section size or location.".into());
+            }
+            let start = relocate(start)?;
+            let (literal, stride) = literal.map_or((None, 8), |(kind, stride)| (Some(kind), stride));
+            for address in (start..start + size).step_by(stride as usize) {
+                match literal {
+                    Some(kind) => literals.push((kind, address)),
+                    None => selector_slots.push(address),
+                }
+            }
+        }
+    }
+    selector_slots.extend(
+        method_lists
+            .iter()
+            .flat_map(|&list| simulator_objc::method_name_slots(list, |address| read_pointer(address).ok())),
+    );
+    let selector_fixups = simulator_objc::unique_selectors(
+        selector_slots,
+        selectors,
+        |address| read_pointer(address).ok(),
+        |address| {
+            read_guest_string(address, readable_regions(text, &[], &empty_heap, data))
+                .ok()
+                .map(<[u8]>::to_vec)
+        },
+    )?;
+    for (slot, bits) in swift_class_fixups.into_iter().chain(selector_fixups) {
         // This is an image load fixup, so it can update a guest read-only segment.
         mapped_data_slice_mut(data, slot, 8)
-            .ok_or("Swift class fixup location is outside mapped data.")?
+            .ok_or("Objective-C load fixup location is outside mapped data.")?
             .copy_from_slice(&bits.to_le_bytes());
     }
     Ok(())
@@ -3304,6 +3418,8 @@ fn load_library_tree(
     synthetic_categories: &mut BTreeMap<SyntheticClass, (Vec<u64>, Vec<u64>)>,
     binding_libraries: &mut BTreeMap<u64, PathBuf>,
     flutter_hooks: &mut FlutterHooks,
+    selectors: &mut Selectors,
+    literals: &mut ConstantLiterals,
 ) -> Result<Vec<u64>, String> {
     let mut pending = initial;
     let mut init_funcs = Vec::new();
@@ -3451,6 +3567,8 @@ fn load_library_tree(
             classes,
             synthetic_categories,
             path.parent(),
+            selectors,
+            literals,
         )?;
         init_funcs.extend(collect_mod_init_funcs(&library, base, text, data)?);
         let mut search_paths = library.rpaths.clone();
@@ -4554,6 +4672,8 @@ fn execute_with_io(
     let app_bundle_dir = executable
         .and_then(|p| fs::canonicalize(p).ok())
         .and_then(|p| p.parent().map(Path::to_path_buf));
+    let mut selectors = Selectors::new();
+    let mut constant_literals = ConstantLiterals::new();
     register_image_classes(
         image,
         image.text_base,
@@ -4563,6 +4683,8 @@ fn execute_with_io(
         &mut classes,
         &mut synthetic_categories,
         app_bundle_dir.as_deref(),
+        &mut selectors,
+        &mut constant_literals,
     )?;
     // The app's own NSUserDefaults domain.
     let bundle_identifier = app_bundle_dir
@@ -4667,6 +4789,7 @@ fn execute_with_io(
     global_bytes.extend_from_slice(&[0_u8; 64]);
     synthetic_globals.insert("__dispatch_main_q", dispatch_main_q_address);
     let mut foundation = FoundationState::new(GUEST_SYNTHETIC_OBJECT_BASE);
+    foundation.selectors = selectors;
     let empty_array_obj =
         foundation.alloc(SyntheticObjectKind::Array { items: Vec::new() }, true)?;
     let empty_array_slot = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
@@ -4830,8 +4953,18 @@ fn execute_with_io(
             &mut synthetic_categories,
             &mut binding_libraries,
             &mut flutter_hooks,
+            &mut foundation.selectors,
+            &mut constant_literals,
         )?);
     }
+    register_constant_literals(
+        &mut constant_literals,
+        &mut foundation,
+        &object_strings,
+        &pointer_imports,
+        &text,
+        &data,
+    )?;
     startup_inits.extend(collect_mod_init_funcs(
         image,
         image.text_base,
@@ -7000,8 +7133,12 @@ fn execute_with_io(
                             // to its plugins.
                             registers[0] = receiver;
                             registers[1] = forward_selector;
-                            registers[2] = intern_nsstring(name, &mut object_strings, &mut data)?
-                                + simulator_strings::UTF8_BIAS;
+                            registers[2] = guest_selector(
+                                name,
+                                &mut foundation,
+                                &mut object_strings,
+                                &mut data,
+                            )?;
                             registers[30] = SERVICE_FORWARD_RETURN;
                             service_forward = Some((name, args, on_missing));
                             pc = forward;
@@ -7780,6 +7917,16 @@ fn execute_with_io(
                             &mut synthetic_categories,
                             &mut binding_libraries,
                             &mut flutter_hooks,
+                            &mut foundation.selectors,
+                            &mut constant_literals,
+                        )?;
+                        register_constant_literals(
+                            &mut constant_literals,
+                            &mut foundation,
+                            &object_strings,
+                            &pointer_imports,
+                            &text,
+                            &data,
                         )?;
                         bind_swift_data_imports(&swift, &pointer_imports, &mut data);
                         bind_addend_imports(
@@ -8527,8 +8674,8 @@ fn execute_with_io(
                         // `[[class alloc] init]` / `[class new]`: send init in place,
                         // returning to the caller.
                         registers[0] = address;
-                        registers[1] = intern_nsstring(b"init", &mut object_strings, &mut data)?
-                            + simulator_strings::UTF8_BIAS;
+                        registers[1] =
+                            guest_selector(b"init", &mut foundation, &mut object_strings, &mut data)?;
                         pc = imports
                             .iter()
                             .find_map(|(&address, name)| (name == "_objc_msgSend").then_some(address))
@@ -10935,7 +11082,45 @@ fn execute_with_io(
                                     items.len() as u64
                                 }
                                 (SyntheticObjectKind::MutableSet { items }, b"containsObject:") => {
-                                    u64::from(items.contains(&registers[2]))
+                                    let memory = |address| {
+                                        guest_bytes_at(
+                                            address,
+                                            readable_regions(&text, &threads, &heap, &data),
+                                        )
+                                    };
+                                    u64::from(items.iter().any(|&item| {
+                                        cf_equal(&foundation, item, registers[2], |address| {
+                                            read_nsstring(
+                                                address,
+                                                &object_strings,
+                                                &pointer_imports,
+                                                memory,
+                                            )
+                                        })
+                                    }))
+                                }
+                                (
+                                    SyntheticObjectKind::MutableSet { .. },
+                                    b"initWithArray:" | b"addObjectsFromArray:",
+                                ) => {
+                                    let added = match foundation
+                                        .objects
+                                        .get(&registers[2])
+                                        .map(|o| &o.kind)
+                                    {
+                                        Some(SyntheticObjectKind::Array { items }) => items.clone(),
+                                        _ => Vec::new(),
+                                    };
+                                    if let Some(SyntheticObjectKind::MutableSet { items }) =
+                                        foundation.objects.get_mut(&receiver).map(|o| &mut o.kind)
+                                    {
+                                        for item in added {
+                                            if !items.contains(&item) {
+                                                items.push(item);
+                                            }
+                                        }
+                                    }
+                                    if selector == b"initWithArray:" { receiver } else { 0 }
                                 }
                                 (SyntheticObjectKind::MutableSet { items }, b"anyObject") => {
                                     items.first().copied().unwrap_or(0)
@@ -11944,6 +12129,18 @@ fn execute_with_io(
                                             .copy_from_slice(&enum_mutation_guard_addr.to_le_bytes());
                                         batch as u64
                                     }
+                                }
+                                // A constant literal lives in the image, outside the
+                                // synthetic objects, and is immutable: copying it
+                                // returns it.
+                                (
+                                    SyntheticObjectKind::Array { .. }
+                                    | SyntheticObjectKind::MutableDictionary { .. },
+                                    b"copy" | b"copyWithZone:",
+                                ) if !(GUEST_SYNTHETIC_OBJECT_BASE..GUEST_SEMAPHORE_BASE)
+                                    .contains(&receiver) =>
+                                {
+                                    receiver
                                 }
                                 (
                                     SyntheticObjectKind::Array { items },
@@ -13677,8 +13874,8 @@ fn execute_with_io(
                             _ => b"isKindOfClass:",
                         };
                         registers[2] = registers[1];
-                        registers[1] = intern_nsstring(message, &mut object_strings, &mut data)?
-                            + simulator_strings::UTF8_BIAS;
+                        registers[1] =
+                            guest_selector(message, &mut foundation, &mut object_strings, &mut data)?;
                         pc = imports
                             .iter()
                             .find_map(|(&address, name)| (name == "_objc_msgSend").then_some(address))
@@ -14397,6 +14594,41 @@ fn execute_with_io(
                         foundation.objects.get(&registers[0]).map(|o| &o.kind) =>
                 {
                     entries.len() as u64
+                }
+                // A toll-free bridged NSDictionary, such as a constant literal.
+                "_CFDictionaryGetValue" | "_CFDictionaryGetValueIfPresent"
+                    if matches!(
+                        foundation.objects.get(&registers[0]).map(|o| &o.kind),
+                        Some(SyntheticObjectKind::MutableDictionary { .. })
+                    ) =>
+                {
+                    let key = dict_key_bytes(
+                        registers[1],
+                        &object_strings,
+                        &pointer_imports,
+                        &foundation,
+                        |address| {
+                            guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                        },
+                    );
+                    let Some(SyntheticObjectKind::MutableDictionary { entries }) =
+                        foundation.objects.get(&registers[0]).map(|o| &o.kind)
+                    else {
+                        unreachable!();
+                    };
+                    let value = entries.get(&key).copied();
+                    if name == "_CFDictionaryGetValue" {
+                        value.unwrap_or(0)
+                    } else if let Some(value) = value {
+                        if registers[2] != 0 {
+                            writable_slice(registers[2], 8, &mut threads, &mut heap, &mut data)
+                                .ok_or("Unwritable CFDictionaryGetValueIfPresent result.")?
+                                .copy_from_slice(&value.to_le_bytes());
+                        }
+                        1
+                    } else {
+                        0
+                    }
                 }
                 "_CFDictionaryAddValue"
                 | "_CFDictionarySetValue"
@@ -17963,7 +18195,7 @@ fn execute_with_io(
                     }
                     total as u64
                 }
-                "_malloc" => {
+                "_malloc" | "__Znwm" | "__Znam" => {
                     let size =
                         usize::try_from(registers[0]).map_err(|_| "Guest malloc size overflow.")?;
                     heap.alloc(size, 16, false)?
@@ -17983,7 +18215,7 @@ fn execute_with_io(
                         .map_err(|_| "Guest realloc size overflow.")?;
                     heap.realloc(registers[0], size)?
                 }
-                "_free" => {
+                "_free" | "__ZdlPv" | "__ZdaPv" => {
                     heap.free(registers[0])?;
                     0
                 }
@@ -19574,8 +19806,8 @@ fn execute_with_io(
             };
             // objc_alloc_init allocates as objc_alloc does, then sends -init.
             if alloc_init && registers[0] != 0 {
-                registers[1] = intern_nsstring(b"init", &mut object_strings, &mut data)?
-                    + simulator_strings::UTF8_BIAS;
+                registers[1] =
+                    guest_selector(b"init", &mut foundation, &mut object_strings, &mut data)?;
                 pc = imports
                     .iter()
                     .find_map(|(&address, import)| (import == "_objc_msgSend").then_some(address))
@@ -24122,6 +24354,8 @@ mod tests {
             &mut classes,
             &mut synthetic_categories,
             None,
+            &mut Selectors::new(),
+            &mut ConstantLiterals::new(),
         )
         .unwrap();
         assert_eq!(classes[&(base + 0x1010)].name, b"Fixture");

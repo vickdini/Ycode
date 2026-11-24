@@ -148,7 +148,11 @@ const GET_DYNAMIC_TYPE: &str = "_swift_getDynamicType";
 const GET_ERROR_VALUE: &str = "_swift_getErrorValue";
 const ASSERTION_FAILURE: &str =
     "_$ss17_assertionFailure__4file4line5flagss5NeverOs12StaticStringV_A2HSus6UInt32VtF";
+/// `_fatalErrorMessage(_:_:file:line:flags:)`, which takes the same arguments.
+const FATAL_ERROR_MESSAGE: &str =
+    "_$ss18_fatalErrorMessage__4file4line5flagss5NeverOs12StaticStringV_A2HSus6UInt32VtF";
 const BRIDGE_ANY_OBJECT_TO_ANY: &str = "_$ss018_bridgeAnyObjectToB0yypyXlSgF";
+const FORCE_BRIDGE_FROM_OBJC: &str = "_$ss26_forceBridgeFromObjectiveCyxyXl_xmtlF";
 const BRIDGE_ANYTHING_TO_OBJC: &str = "_$ss27_bridgeAnythingToObjectiveCyyXlxlF";
 const OPTIONAL_ACCESSOR: &str = "_$sSqMa";
 const WILL_THROW: &str = "_swift_willThrow";
@@ -347,7 +351,9 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         GET_DYNAMIC_TYPE,
         GET_ERROR_VALUE,
         ASSERTION_FAILURE,
+        FATAL_ERROR_MESSAGE,
         BRIDGE_ANY_OBJECT_TO_ANY,
+        FORCE_BRIDGE_FROM_OBJC,
         BRIDGE_ANYTHING_TO_OBJC,
         OPTIONAL_ACCESSOR,
         ERROR_DOMAIN,
@@ -592,8 +598,9 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             Ok(Outcome::Return)
         })(),
         GET_ERROR_VALUE => get_error_value(casts, call),
-        ASSERTION_FAILURE => Err(assertion_failure(call)),
+        ASSERTION_FAILURE | FATAL_ERROR_MESSAGE => Err(assertion_failure(call)),
         BRIDGE_ANY_OBJECT_TO_ANY => bridge_any_object_to_any(casts, call),
+        FORCE_BRIDGE_FROM_OBJC => force_bridge_from_objc(casts, call),
         BRIDGE_ANYTHING_TO_OBJC => bridge_anything(casts, call),
         ARRAY_TO_NSARRAY => bridge_array(casts, call),
         DICTIONARY_LITERAL => dictionaries::literal(casts, call),
@@ -3101,6 +3108,27 @@ fn assertion_failure(call: &mut SwiftCall<'_>) -> String {
 }
 
 // Bridging.
+
+/// `_forceBridgeFromObjectiveC(_:_:)`: x0 the object (borrowed), x1 the target
+/// metatype, x2 the target type, x8 the result. Casts the object as `AnyObject` to
+/// the target, as `as!` does. The `AnyObject` source cell stays allocated, since the
+/// cast's steps may read it after this returns.
+fn force_bridge_from_objc(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [object, target, dest] = [call.x[0], call.x[2], call.x[8]];
+    let source = casts.any_object;
+    let cell = call.host.alloc(8)?;
+    call.host.write_u64(cell, object)?;
+    let mut steps = Vec::new();
+    if !cast(casts, call.host, dest, cell, source, target, false, &mut steps)? {
+        let actual = object_type(casts, call.host, object).unwrap_or(source);
+        return Err(format!(
+            "Could not cast value of type '{}' ({actual:#x}) to '{}' ({target:#x}).",
+            describe(casts, call.host, actual),
+            describe(casts, call.host, target)
+        ));
+    }
+    run(casts, call, steps, Finish::Value(0))
+}
 
 fn bridge_any_object_to_any(
     casts: &mut State,
