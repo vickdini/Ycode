@@ -71,6 +71,10 @@ on:
         description: Also check appearance, text size, accessibility, locale, and time zone settings
         default: false
         type: boolean
+      permissions:
+        description: Also test privacy permission prompts, local notifications, and injected pushes
+        default: false
+        type: boolean
       benchmark_baseline:
         description: Optional timing-enabled Git ref to benchmark against on both hosts
         type: string
@@ -320,6 +324,23 @@ jobs:
           set -e
           for profile in iphone iphone-se; do
             python tests/flutter_traits.py target/${{ matrix.target }}/release/${{ matrix.executable }} traits-fixture/Runner.app frames/traits --device-profile "$profile"
+          done
+      - name: Download the permissions fixture
+        if: inputs.permissions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_TAG: ${{ inputs.fixture_tag }}
+        shell: bash
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern flutter-permissions.zip -- "$FIXTURE_TAG"
+          python -m zipfile -e flutter-permissions.zip permissions-fixture
+      - name: Answer permission prompts and deliver notifications
+        if: inputs.permissions
+        shell: bash
+        run: |
+          set -e
+          for profile in iphone iphone-se; do
+            python tests/flutter_permissions.py target/${{ matrix.target }}/release/${{ matrix.executable }} permissions-fixture/Runner.app frames/permissions --device-profile "$profile"
           done
       - name: Check out the timing baseline
         if: inputs.benchmark_baseline != ''

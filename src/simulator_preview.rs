@@ -5,6 +5,7 @@ use crate::{
     },
     simulator_canvas::RenderedFrame,
     simulator_fixture::counter_fixture,
+    simulator_services::{self, ServiceCommand},
     simulator_settings::{Appearance, CONTENT_SIZES, GuestSettings},
     simulator_urls,
 };
@@ -194,6 +195,55 @@ impl AppSimulatorWindow {
     fn restart(&mut self, device_profile: DeviceProfile) {
         self.restart_profile = Some(device_profile);
         self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    /// The permission prompt the app is waiting on, the latest notification
+    /// banner, and the app icon badge.
+    fn service_controls(&mut self, ui: &mut egui::Ui) {
+        if self.finished {
+            return;
+        }
+        let display = simulator_services::display();
+        if let Some(prompt) = &display.prompt {
+            ui.group(|ui| {
+                ui.label(RichText::new(&prompt.title).strong());
+                if !prompt.message.is_empty() {
+                    ui.small(&prompt.message);
+                }
+                ui.horizontal(|ui| {
+                    for (label, allow) in [("Don't Allow", false), ("Allow", true)] {
+                        if ui.button(label).clicked() {
+                            let _ = self.commands.send(SimulatorCommand::Service(
+                                ServiceCommand::AnswerPrompt(allow),
+                            ));
+                        }
+                    }
+                });
+            });
+        }
+        if let Some(banner) = display.banners.last() {
+            ui.horizontal(|ui| {
+                let text = if banner.body.is_empty() {
+                    banner.title.clone()
+                } else {
+                    format!("{}: {}", banner.title, banner.body)
+                };
+                ui.add(egui::Label::new(RichText::new(format!("Notification: {text}")).small()).truncate());
+                if ui
+                    .small_button("Open")
+                    .on_hover_text("Tap the notification, as the user would.")
+                    .clicked()
+                {
+                    let _ = self.commands.send(SimulatorCommand::Service(
+                        ServiceCommand::TapNotification(banner.identifier.clone()),
+                    ));
+                }
+            });
+        }
+        if display.badge != 0 {
+            ui.small(format!("App icon badge: {}", display.badge));
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
 
     fn orientation(&self) -> DeviceOrientation {
@@ -567,6 +617,7 @@ impl eframe::App for AppSimulatorWindow {
                 ui.add(egui::Label::new(RichText::new(format!("Opened URL: {url}")).small()).truncate())
                     .on_hover_text("Ycode has no browser, so the app stays in front.");
             }
+            self.service_controls(ui);
             if let Some(status) = &self.screenshot_status {
                 match status {
                     Ok(message) => ui.small(message),

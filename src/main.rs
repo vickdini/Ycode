@@ -16,8 +16,10 @@ mod simulator_keychain;
 mod simulator_neon;
 mod simulator_nib;
 mod simulator_presentation;
+mod simulator_privacy;
 mod simulator_preview;
 mod simulator_rebase;
+mod simulator_services;
 mod simulator_settings;
 mod simulator_strings;
 mod simulator_swift;
@@ -32,7 +34,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o> [--screenshot <png-path>]\n        [--launch-url <url>] [--open-url <url>]...\n    ycode preview [app-bundle]\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
+const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o> [--screenshot <png-path>]\n        [--launch-url <url>] [--open-url <url>]... [--push <apns-json>]...\n        [--tap-notification <identifier>]... [--privacy <grant|revoke|reset services>]...\n    ycode preview [app-bundle]\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
     .NET MAUI: pass the app's .csproj to check support.\n\n    Set YCODE_XCROSS to the path of an xcross executable to override PATH.";
 
 fn main() -> ExitCode {
@@ -86,6 +88,21 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 Some("--open-url") => {
                     let url = value("--open-url requires a URL.")?;
                     links.open.push_back(url.to_string_lossy().into_owned());
+                }
+                Some("--push") => {
+                    links
+                        .pushes
+                        .push(PathBuf::from(value("--push requires an APNs payload file.")?));
+                }
+                Some("--tap-notification") => {
+                    let id = value("--tap-notification requires a notification identifier.")?;
+                    links
+                        .tap_notifications
+                        .push(id.to_string_lossy().into_owned());
+                }
+                Some("--privacy") => {
+                    let actions = value("--privacy requires actions such as \"reset all\".")?;
+                    links.privacy.push(actions.to_string_lossy().into_owned());
                 }
                 _ => return Err(USAGE.into()),
             }

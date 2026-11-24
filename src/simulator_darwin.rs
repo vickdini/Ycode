@@ -84,6 +84,22 @@ pub enum SyntheticClass {
     /// Universal links arrive as browsing-web user activities.
     NsUserActivity = 64,
     NsTimeZone = 65,
+    // Privacy permissions and notifications (simulator_services.rs).
+    UnUserNotificationCenter = 66,
+    UnNotificationSettings = 67,
+    UnNotificationContent = 68,
+    UnNotificationSound = 69,
+    UnTimeIntervalNotificationTrigger = 70,
+    UnNotificationRequest = 71,
+    UnNotification = 72,
+    UnNotificationResponse = 73,
+    AvCaptureDevice = 74,
+    AvAudioSession = 75,
+    PhPhotoLibrary = 76,
+    ClLocationManager = 77,
+    CnContactStore = 78,
+    EkEventStore = 79,
+    NsError = 80,
 }
 
 impl SyntheticClass {
@@ -144,6 +160,22 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_UINavigationController" => Some(Self::UiNavigationController),
             "_OBJC_CLASS_$_UITabBarController" => Some(Self::UiTabBarController),
             "_OBJC_CLASS_$_UIStatusBarManager" => Some(Self::UiStatusBarManager),
+            "_OBJC_CLASS_$_UNUserNotificationCenter" => Some(Self::UnUserNotificationCenter),
+            "_OBJC_CLASS_$_UNNotificationSettings" => Some(Self::UnNotificationSettings),
+            "_OBJC_CLASS_$_UNNotificationContent" => Some(Self::UnNotificationContent),
+            "_OBJC_CLASS_$_UNNotificationSound" => Some(Self::UnNotificationSound),
+            "_OBJC_CLASS_$_UNTimeIntervalNotificationTrigger" => Some(Self::UnTimeIntervalNotificationTrigger),
+            "_OBJC_CLASS_$_UNNotificationRequest" => Some(Self::UnNotificationRequest),
+            "_OBJC_CLASS_$_UNNotification" => Some(Self::UnNotification),
+            "_OBJC_CLASS_$_UNNotificationResponse" => Some(Self::UnNotificationResponse),
+            "_OBJC_CLASS_$_AVCaptureDevice" => Some(Self::AvCaptureDevice),
+            "_OBJC_CLASS_$_AVAudioSession" => Some(Self::AvAudioSession),
+            "_OBJC_CLASS_$_PHPhotoLibrary" => Some(Self::PhPhotoLibrary),
+            "_OBJC_CLASS_$_CLLocationManager" => Some(Self::ClLocationManager),
+            "_OBJC_CLASS_$_CNContactStore" => Some(Self::CnContactStore),
+            "_OBJC_CLASS_$_EKEventStore" => Some(Self::EkEventStore),
+            "_OBJC_CLASS_$_NSError" => Some(Self::NsError),
+            "_OBJC_CLASS_$_UNMutableNotificationContent" => Some(Self::UnNotificationContent),
             "_OBJC_CLASS_$_NSUserActivity" => Some(Self::NsUserActivity),
             "_OBJC_CLASS_$_NSTimeZone" => Some(Self::NsTimeZone),
             "_OBJC_CLASS_$_UIFont" => Some(Self::CtFont),
@@ -261,6 +293,21 @@ impl SyntheticClass {
             55 => Some(Self::UiStatusBarManager),
             64 => Some(Self::NsUserActivity),
             65 => Some(Self::NsTimeZone),
+            66 => Some(Self::UnUserNotificationCenter),
+            67 => Some(Self::UnNotificationSettings),
+            68 => Some(Self::UnNotificationContent),
+            69 => Some(Self::UnNotificationSound),
+            70 => Some(Self::UnTimeIntervalNotificationTrigger),
+            71 => Some(Self::UnNotificationRequest),
+            72 => Some(Self::UnNotification),
+            73 => Some(Self::UnNotificationResponse),
+            74 => Some(Self::AvCaptureDevice),
+            75 => Some(Self::AvAudioSession),
+            76 => Some(Self::PhPhotoLibrary),
+            77 => Some(Self::ClLocationManager),
+            78 => Some(Self::CnContactStore),
+            79 => Some(Self::EkEventStore),
+            80 => Some(Self::NsError),
             _ => None,
         }
     }
@@ -424,6 +471,8 @@ pub enum SyntheticObjectKind {
     },
     /// A time zone by IANA name, or the device's time zone when `None`.
     TimeZone { name: Option<String> },
+    /// Notifications and privacy-protected services.
+    Service(crate::simulator_services::ServiceObject),
 }
 
 impl SyntheticObjectKind {
@@ -484,6 +533,7 @@ impl SyntheticObjectKind {
             Self::UserDefaults { .. } => SyntheticClass::NsUserDefaults,
             Self::TimeZone { .. } => SyntheticClass::NsTimeZone,
             Self::Pasteboard { .. } => SyntheticClass::UiPasteboard,
+            Self::Service(object) => object.class(),
         }
     }
 }
