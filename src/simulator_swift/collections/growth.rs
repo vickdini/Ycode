@@ -48,7 +48,10 @@ fn allocate_buffer(
     let buffer = abi::alloc_object(host, state.collections.layout.storage_metadata, size)?;
     host.write_u64(buffer + abi::ARRAY_COUNT_OFFSET, 0)?;
     let verbatim = u64::from(is_class_metadata(host, element)?);
-    host.write_u64(buffer + abi::ARRAY_CAPACITY_OFFSET, (capacity << 1) | verbatim)?;
+    host.write_u64(
+        buffer + abi::ARRAY_CAPACITY_OFFSET,
+        (capacity << 1) | verbatim,
+    )?;
     Ok(buffer)
 }
 
@@ -259,9 +262,15 @@ mod tests {
         x[0] = element;
         x[1] = metadata;
         x[20] = array;
-        run_guest(&mut state, &mut host, APPEND, &mut x, &mut |target, x, _| {
-            released.push((target, x[0]));
-        })
+        run_guest(
+            &mut state,
+            &mut host,
+            APPEND,
+            &mut x,
+            &mut |target, x, _| {
+                released.push((target, x[0]));
+            },
+        )
         .unwrap();
         let copy = host.read_u64(array).unwrap();
         assert_ne!(copy, buffer, "a shared buffer is copied");
@@ -287,8 +296,18 @@ mod tests {
         let mut x = [0; 32];
         x[0] = 4;
         x[1] = int;
-        run_guest(&mut state, &mut host, ALLOCATE_BUFFER, &mut x, &mut |_, _, _| {}).unwrap();
-        assert_eq!(host.read_u64(x[0] + abi::ARRAY_CAPACITY_OFFSET).unwrap() >> 1, 4);
+        run_guest(
+            &mut state,
+            &mut host,
+            ALLOCATE_BUFFER,
+            &mut x,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(
+            host.read_u64(x[0] + abi::ARRAY_CAPACITY_OFFSET).unwrap() >> 1,
+            4
+        );
         assert_eq!(host.read_u64(x[0] + abi::ARRAY_COUNT_OFFSET).unwrap(), 0);
     }
 }

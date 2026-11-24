@@ -57,7 +57,10 @@ const HASH_VALUE_SLOT: u64 = 2;
 /// Swift protocols that mangled names spell by name in the `Swift` module.
 const SWIFT_PROTOCOLS: [(&[u8], &str); 9] = [
     (b"Error", ERROR_PROTOCOL),
-    (b"CustomStringConvertible", "_$ss23CustomStringConvertibleMp"),
+    (
+        b"CustomStringConvertible",
+        "_$ss23CustomStringConvertibleMp",
+    ),
     (b"TextOutputStreamable", "_$ss20TextOutputStreamableMp"),
     (b"Equatable", "_$sSQMp"),
     (b"Hashable", HASHABLE_PROTOCOL),
@@ -108,7 +111,11 @@ pub(super) fn install(casts: &mut State, data: &mut SwiftData, module: u64) {
     data.set_u32(vwt + VWT_EXTRA_INHABITANTS, POINTER_EXTRA_INHABITANTS);
     let prefix = data.anonymous(16);
     let metadata = data.symbol(ANY_HASHABLE_METADATA, 24);
-    assert_eq!(metadata, prefix + 16, "AnyHashable metadata prefix is not adjacent.");
+    assert_eq!(
+        metadata,
+        prefix + 16,
+        "AnyHashable metadata prefix is not adjacent."
+    );
     data.set_u64(metadata - 8, vwt);
     data.set_u64(metadata, KIND_STRUCT);
     data.set_u64(metadata + 8, descriptor);
@@ -120,7 +127,10 @@ pub(super) fn swift_protocol(casts: &State, name: &[u8]) -> Option<u64> {
     casts.swift_protocols.get(name).copied()
 }
 
-pub(super) fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<Outcome, String>> {
+pub(super) fn call(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+) -> Option<Result<Outcome, String>> {
     if let Some(&(_, register, slot)) = THUNKS.iter().find(|(name, ..)| *name == call.name) {
         return Some(jump_to_witness(call, register, slot));
     }
@@ -160,14 +170,22 @@ fn returned(_: &mut SwiftState, _: &mut SwiftCall<'_>, _: &[u64]) -> Result<Outc
 
 /// Returns the witness's results with the caller's x20, which the witness call
 /// replaced with its `self`.
-fn restore_x20(_: &mut SwiftState, call: &mut SwiftCall<'_>, data: &[u64]) -> Result<Outcome, String> {
+fn restore_x20(
+    _: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+    data: &[u64],
+) -> Result<Outcome, String> {
     call.x[20] = data[0];
     Ok(Outcome::Return)
 }
 
 /// A dispatch thunk: calls the witness in `slot` of the table in `register` with
 /// the caller's arguments, and returns its results unchanged.
-fn jump_to_witness(call: &mut SwiftCall<'_>, register: usize, slot: u64) -> Result<Outcome, String> {
+fn jump_to_witness(
+    call: &mut SwiftCall<'_>,
+    register: usize,
+    slot: u64,
+) -> Result<Outcome, String> {
     let table = call.x[register];
     if table == 0 {
         return Err(format!("{} received a null witness table.", call.name));
@@ -182,7 +200,10 @@ fn jump_to_witness(call: &mut SwiftCall<'_>, register: usize, slot: u64) -> Resu
 }
 
 /// The base of an `AnyHashable` container: its value's address, type, and table.
-pub(super) fn open_any_hashable(host: &dyn SwiftHost, container: u64) -> Result<(u64, u64, u64), String> {
+pub(super) fn open_any_hashable(
+    host: &dyn SwiftHost,
+    container: u64,
+) -> Result<(u64, u64, u64), String> {
     let metadata = host.read_u64(container + BUFFER_BYTES)?;
     let table = host.read_u64(container + BUFFER_BYTES + 8)?;
     if metadata == 0 || table == 0 {
@@ -229,7 +250,9 @@ fn any_hashable_init(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outc
     if metadata == casts.any_hashable {
         transfer(call.host, dest, value, metadata, true, &mut steps)?;
     } else {
-        conformances::store_opaque_value(casts, call.host, dest, value, metadata, true, &mut steps)?;
+        conformances::store_opaque_value(
+            casts, call.host, dest, value, metadata, true, &mut steps,
+        )?;
         call.host.write_u64(dest + BUFFER_BYTES + 8, table)?;
     }
     run(casts, call, steps, Finish::Value(dest))
@@ -286,14 +309,16 @@ fn alloc_error(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outco
     let (object, payload) = error_box(&state.casts, call.host, metadata, table)?;
     let mut steps = Vec::new();
     if value != 0 {
-        transfer(call.host, payload, value, metadata, take & 1 != 0, &mut steps)?;
+        transfer(
+            call.host,
+            payload,
+            value,
+            metadata,
+            take & 1 != 0,
+            &mut steps,
+        )?;
     }
-    run(
-        &mut state.casts,
-        call,
-        steps,
-        Finish::Pair(object, payload),
-    )
+    run(&mut state.casts, call, steps, Finish::Pair(object, payload))
 }
 
 /// Boxes the value at `src`, whose type conforms to `Error`, as the `any Error` at

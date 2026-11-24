@@ -26,6 +26,7 @@ use super::{Outcome, SwiftCall, SwiftData, SwiftHost, SwiftState, abi};
 mod builtin;
 mod growth;
 mod ranges;
+pub(super) use ranges::POD_WITNESSES;
 
 const ALLOCATE_UNINITIALIZED: &str = "_$ss27_allocateUninitializedArrayySayxG_BptBwlF";
 const ARRAY_ACCESSOR: &str = "_$sSaMa";

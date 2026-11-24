@@ -18,7 +18,7 @@ const RANGE_SIZE: u64 = 16;
 const ITERATOR_SIZE: u64 = 24;
 
 /// Value witnesses of plain data whose size the metadata's table records.
-pub(super) const POD_WITNESSES: [&str; 8] = [
+pub(in super::super) const POD_WITNESSES: [&str; 8] = [
     "_ycode_pod.initializeBufferWithCopyOfBuffer",
     "_ycode_pod.destroy",
     "_ycode_pod.initializeWithCopy",
@@ -97,7 +97,10 @@ fn pod_value_witnesses(data: &mut SwiftData, size: u64) -> u64 {
 
 /// `Range<Bound>` metadata accessor: x0 request, x1 Bound metadata (then the
 /// `Bound: Comparable` table, which the host does not need). Supports Int.
-pub(super) fn accessor(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+pub(super) fn accessor(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+) -> Result<Outcome, String> {
     let bound = call.x[1];
     if Some(bound) != state.data_symbol("_$sSiN") {
         return Err("Swift Range is only supported with Int bounds.".into());
@@ -128,7 +131,11 @@ pub(super) fn range_metadata(
 }
 
 /// Whether `metadata` is `Range<Bound>` from [`range_metadata`].
-pub(super) fn is_range(layout: &Layout, host: &dyn SwiftHost, metadata: u64) -> Result<bool, String> {
+pub(super) fn is_range(
+    layout: &Layout,
+    host: &dyn SwiftHost,
+    metadata: u64,
+) -> Result<bool, String> {
     Ok(host.read_u64(metadata)? == STRUCT_METADATA_KIND
         && host.read_u64(metadata + 8)? == layout.range_descriptor)
 }
@@ -208,7 +215,13 @@ pub(super) fn pod_witness(call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
         _ => {
             let [value, which_case, empty_cases] =
                 [call.x[0], call.x[1] & 0xffff_ffff, call.x[2] & 0xffff_ffff];
-            store_single_payload_tag(call.host, value, which_case as u32, empty_cases as u32, &layout)?;
+            store_single_payload_tag(
+                call.host,
+                value,
+                which_case as u32,
+                empty_cases as u32,
+                &layout,
+            )?;
             return Ok(Outcome::Return);
         }
     }
@@ -262,22 +275,41 @@ mod tests {
         let int = state.data_symbol("_$sSiN").unwrap();
         let mut x = [0; 32];
         x[1] = int;
-        run_guest(&mut state, &mut host, RANGE_ACCESSOR, &mut x, &mut |_, _, _| {}).unwrap();
+        run_guest(
+            &mut state,
+            &mut host,
+            RANGE_ACCESSOR,
+            &mut x,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
         let range_type = x[0];
         assert_eq!(host.read_u64(range_type + 16).unwrap(), int);
         // The conformance has no generic table, so the pattern comes back as is.
         let conformance = state.data_symbol(RANGE_COLLECTION).unwrap();
         let mut x = [0; 32];
         [x[0], x[1]] = [conformance, range_type];
-        run_guest(&mut state, &mut host, "_swift_getWitnessTable", &mut x, &mut |_, _, _| {})
-            .unwrap();
+        run_guest(
+            &mut state,
+            &mut host,
+            "_swift_getWitnessTable",
+            &mut x,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
         let table = x[0];
         assert_eq!(host.read_u64(table).unwrap(), conformance);
 
         let mut x = [0; 32];
         x[1] = range_type;
-        run_guest(&mut state, &mut host, INDEXING_ITERATOR_ACCESSOR, &mut x, &mut |_, _, _| {})
-            .unwrap();
+        run_guest(
+            &mut state,
+            &mut host,
+            INDEXING_ITERATOR_ACCESSOR,
+            &mut x,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
         let iterator_type = x[0];
         assert_eq!(TypeLayout::read(&host, iterator_type).unwrap().size, 24);
 
@@ -287,15 +319,27 @@ mod tests {
         let iterator = host.alloc(24).unwrap();
         let mut x = [0; 32];
         [x[0], x[1], x[8], x[20]] = [range_type, table, iterator, range];
-        run_guest(&mut state, &mut host, MAKE_INDEXING_ITERATOR, &mut x, &mut |_, _, _| {})
-            .unwrap();
+        run_guest(
+            &mut state,
+            &mut host,
+            MAKE_INDEXING_ITERATOR,
+            &mut x,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
         let next = host.alloc(16).unwrap();
         let mut seen = Vec::new();
         loop {
             let mut x = [0; 32];
             [x[0], x[8], x[20]] = [iterator_type, next, iterator];
-            run_guest(&mut state, &mut host, INDEXING_ITERATOR_NEXT, &mut x, &mut |_, _, _| {})
-                .unwrap();
+            run_guest(
+                &mut state,
+                &mut host,
+                INDEXING_ITERATOR_NEXT,
+                &mut x,
+                &mut |_, _, _| {},
+            )
+            .unwrap();
             if host.read(next + 8, 1).unwrap()[0] == 1 {
                 break;
             }
@@ -314,10 +358,24 @@ mod tests {
         assert_eq!(host.read_u64(copy + 8).unwrap(), 5);
         let mut x = [0; 32];
         [x[0], x[1], x[2], x[3]] = [copy, 1, 1, range_type];
-        run_guest(&mut state, &mut host, POD_WITNESSES[7], &mut x, &mut |_, _, _| {}).unwrap();
+        run_guest(
+            &mut state,
+            &mut host,
+            POD_WITNESSES[7],
+            &mut x,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
         let mut x = [0; 32];
         [x[0], x[1], x[2]] = [copy, 1, range_type];
-        run_guest(&mut state, &mut host, POD_WITNESSES[6], &mut x, &mut |_, _, _| {}).unwrap();
+        run_guest(
+            &mut state,
+            &mut host,
+            POD_WITNESSES[6],
+            &mut x,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
         assert_eq!(x[0], 1);
     }
 }

@@ -23,15 +23,27 @@ const RETURN: u64 = 1;
 const VWT_NON_POD: u32 = 0x1_0000;
 
 /// `appendInterpolation<T>(_:)`: x0 the value, x1 T, x20 the interpolation.
-pub(super) fn append_any(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+pub(super) fn append_any(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+) -> Result<Outcome, String> {
     let [value, metadata] = [call.x[0], call.x[1]];
     start(state, call, value, metadata, [APPEND, call.x[20], 0, 0])
 }
 
 /// `String(describing:)`: x0 the value it consumes, x1 its type.
-pub(super) fn describing(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+pub(super) fn describing(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+) -> Result<Outcome, String> {
     let [value, metadata] = [call.x[0], call.x[1]];
-    start(state, call, value, metadata, [RETURN, call.x[20], value, metadata])
+    start(
+        state,
+        call,
+        value,
+        metadata,
+        [RETURN, call.x[20], value, metadata],
+    )
 }
 
 /// The Error existential case of [`describe`]: the box's value is described by
@@ -80,7 +92,8 @@ fn unwrap_error(
             break;
         }
         let inner = host.read_u64(object + SWIFT_ERROR_TYPE)?;
-        let align_mask = u64::from(read_u32(host, host.read_u64(inner - 8)? + VWT_FLAGS_OFFSET)? & 0xff);
+        let align_mask =
+            u64::from(read_u32(host, host.read_u64(inner - 8)? + VWT_FLAGS_OFFSET)? & 0xff);
         value = object + ((SWIFT_ERROR_HEADER + align_mask) & !align_mask);
         metadata = inner;
     }
@@ -256,12 +269,17 @@ mod tests {
             let mut x = [0; 32];
             [x[0], x[1], x[20]] = [value, metadata, 0x77];
             run_guest(&mut state, &mut host, DESCRIBING, &mut x, &mut |_, _, _| {}).unwrap();
-            assert_eq!(abi::read_string(&host, [x[0], x[1]]).unwrap(), expected.as_bytes());
+            assert_eq!(
+                abi::read_string(&host, [x[0], x[1]]).unwrap(),
+                expected.as_bytes()
+            );
             assert_eq!(x[20], 0x77, "x20 is preserved");
         }
 
         // Bool's CustomStringConvertible witness, as interpolation calls it.
-        let table = state.data_symbol("_$sSbs23CustomStringConvertiblesWP").unwrap();
+        let table = state
+            .data_symbol("_$sSbs23CustomStringConvertiblesWP")
+            .unwrap();
         let target = host.alloc(16).unwrap();
         let [low, high] = abi::make_string(&mut host, b"ready=").unwrap();
         host.write_u64(target, low).unwrap();
@@ -269,12 +287,19 @@ mod tests {
         host.write(value, &[1]).unwrap();
         let mut x = [0; 32];
         [x[0], x[1], x[2], x[20]] = [value, boolean, table, target];
-        run_guest(&mut state, &mut host, APPEND_DESCRIBABLE, &mut x, &mut |_, _, _| {}).unwrap();
+        run_guest(
+            &mut state,
+            &mut host,
+            APPEND_DESCRIBABLE,
+            &mut x,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
         assert_eq!(load_string(&host, target).unwrap(), b"ready=true");
 
         // [Int] has the host's CustomStringConvertible conformance.
-        let array = super::super::super::collections::array_metadata(&mut state, &mut host, int)
-            .unwrap();
+        let array =
+            super::super::super::collections::array_metadata(&mut state, &mut host, int).unwrap();
         let storage = super::super::super::collections::native_storage_metadata(&state);
         let mut elements = 1_i64.to_le_bytes().to_vec();
         elements.extend_from_slice(&2_i64.to_le_bytes());

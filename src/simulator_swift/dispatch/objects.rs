@@ -40,7 +40,8 @@ pub(super) const SOURCE_CANCEL: &str = "_$sSo18OS_dispatch_sourceP8DispatchE6can
 pub(super) const SOURCE_RESUME: &str = "_$sSo18OS_dispatch_sourceP8DispatchE6resumeyyF";
 pub(super) const SOURCE_SUSPEND: &str = "_$sSo18OS_dispatch_sourceP8DispatchE7suspendyyF";
 pub(super) const SOURCE_ACTIVATE: &str = "_$sSo18OS_dispatch_sourceP8DispatchE8activateyyF";
-pub(super) const SOURCE_IS_CANCELLED: &str = "_$sSo18OS_dispatch_sourceP8DispatchE11isCancelledSbvg";
+pub(super) const SOURCE_IS_CANCELLED: &str =
+    "_$sSo18OS_dispatch_sourceP8DispatchE11isCancelledSbvg";
 pub(super) const SCHEDULE_INTERVAL: &str = "_$sSo24OS_dispatch_source_timerP8DispatchE8schedule8deadline9repeating6leewayyAC0E4TimeV_AC0eJ8IntervalOAKtF";
 pub(super) const SCHEDULE_SECONDS: &str = "_$sSo24OS_dispatch_source_timerP8DispatchE8schedule8deadline9repeating6leewayyAC0E4TimeV_SdAC0eJ8IntervalOtF";
 pub(super) const TIMER_FLAGS_ACCESSOR: &str = "_$sSo18OS_dispatch_sourceC8DispatchE10TimerFlagsVMa";
@@ -170,7 +171,12 @@ pub(super) fn perform(
     }
     let imports = &state.dispatch.imports;
     // Notifications go out once the block ran (or was skipped).
-    for (queue, notification) in state.dispatch.notifications.remove(&item).unwrap_or_default() {
+    for (queue, notification) in state
+        .dispatch
+        .notifications
+        .remove(&item)
+        .unwrap_or_default()
+    {
         calls.push((imports[DISPATCH_ASYNC], [queue, notification, 0]));
         calls.push((imports[BLOCK_RELEASE], [notification, 0, 0]));
     }
@@ -182,7 +188,10 @@ pub(super) fn perform(
     Ok(sequence(call, calls, 0))
 }
 
-pub(super) fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<Outcome, String>> {
+pub(super) fn call(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+) -> Option<Result<Outcome, String>> {
     let stub = |name: &str| state.dispatch.imports[name];
     Some(match call.name {
         // The item in x0, from dispatch_group_async_f or the main queue.
@@ -193,7 +202,8 @@ pub(super) fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<R
         WORK_ITEM_CANCEL => (|| {
             let item = call.x[20];
             let flags = flags(call, item)?;
-            call.host.write_u64(item + WORK_ITEM_FLAGS, flags | CANCELLED)?;
+            call.host
+                .write_u64(item + WORK_ITEM_FLAGS, flags | CANCELLED)?;
             Ok(Outcome::Return)
         })(),
         WORK_ITEM_IS_CANCELLED => flags(call, call.x[20]).map(|flags| {
@@ -267,10 +277,30 @@ pub(super) fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<R
                 data: vec![setter, source],
             })
         }
-        SOURCE_CANCEL => Ok(forward(stub("_dispatch_source_cancel"), vec![call.x[20]], returned, 0)),
-        SOURCE_RESUME => Ok(forward(stub("_dispatch_resume"), vec![call.x[20]], returned, 0)),
-        SOURCE_SUSPEND => Ok(forward(stub("_dispatch_suspend"), vec![call.x[20]], returned, 0)),
-        SOURCE_ACTIVATE => Ok(forward(stub("_dispatch_activate"), vec![call.x[20]], returned, 0)),
+        SOURCE_CANCEL => Ok(forward(
+            stub("_dispatch_source_cancel"),
+            vec![call.x[20]],
+            returned,
+            0,
+        )),
+        SOURCE_RESUME => Ok(forward(
+            stub("_dispatch_resume"),
+            vec![call.x[20]],
+            returned,
+            0,
+        )),
+        SOURCE_SUSPEND => Ok(forward(
+            stub("_dispatch_suspend"),
+            vec![call.x[20]],
+            returned,
+            0,
+        )),
+        SOURCE_ACTIVATE => Ok(forward(
+            stub("_dispatch_activate"),
+            vec![call.x[20]],
+            returned,
+            0,
+        )),
         SOURCE_IS_CANCELLED => Ok(forward(
             stub("_dispatch_source_testcancel"),
             vec![call.x[20]],
@@ -285,7 +315,11 @@ pub(super) fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<R
         SCHEDULE_INTERVAL => (|| {
             let deadline = call.host.read_u64(call.x[0])?;
             let interval = interval_nanoseconds(call.host, call.x[1])?;
-            let interval = if interval == i64::MAX { FOREVER } else { interval.max(0) as u64 };
+            let interval = if interval == i64::MAX {
+                FOREVER
+            } else {
+                interval.max(0) as u64
+            };
             let leeway = interval_nanoseconds(call.host, call.x[2])?.max(0) as u64;
             Ok(forward(
                 stub("_dispatch_source_set_timer"),
@@ -299,7 +333,11 @@ pub(super) fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<R
             let deadline = call.host.read_u64(call.x[0])?;
             let seconds = f64::from_le_bytes(call.v[0][..8].try_into().unwrap());
             let interval = clamp_nanoseconds(seconds * NSEC_PER_SEC);
-            let interval = if interval == i64::MAX { FOREVER } else { interval.max(0) as u64 };
+            let interval = if interval == i64::MAX {
+                FOREVER
+            } else {
+                interval.max(0) as u64
+            };
             let leeway = interval_nanoseconds(call.host, call.x[1])?.max(0) as u64;
             Ok(forward(
                 stub("_dispatch_source_set_timer"),
@@ -314,4 +352,88 @@ pub(super) fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<R
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::SwiftHost;
+    use super::super::super::test_support::*;
+    use super::*;
+
+    const INVOKE: u64 = 0x9000;
+
+    fn work_item(state: &SwiftState, host: &mut TestHost) -> u64 {
+        let block = host.alloc(32).unwrap();
+        host.write_u64(block + 16, INVOKE).unwrap();
+        let item =
+            abi::alloc_object(host, state.dispatch.work_item_metadata, WORK_ITEM_SIZE).unwrap();
+        host.write_u64(item + WORK_ITEM_BLOCK, block).unwrap();
+        host.write_u64(item + WORK_ITEM_GROUP, 0x88).unwrap();
+        item
+    }
+
+    fn run_on(state: &mut SwiftState, host: &mut TestHost, name: &str, item: u64) -> (u64, usize) {
+        let mut runs = 0;
+        let mut x = [0; 32];
+        x[20] = item;
+        run_guest(state, host, name, &mut x, &mut |target, _, _| {
+            assert_eq!(target, INVOKE);
+            runs += 1;
+        })
+        .unwrap();
+        (x[0], runs)
+    }
+
+    #[test]
+    fn work_items_cancel_perform_and_refuse_a_second_run_after_wait() {
+        let (mut state, data) = SwiftState::install().unwrap();
+        let mut host = TestHost::new(data);
+        let item = work_item(&state, &mut host);
+        assert_eq!(
+            run_on(&mut state, &mut host, WORK_ITEM_IS_CANCELLED, item).0,
+            0
+        );
+        assert_eq!(run_on(&mut state, &mut host, WORK_ITEM_PERFORM, item).1, 1);
+        // A cancelled item no longer runs.
+        run_on(&mut state, &mut host, WORK_ITEM_CANCEL, item);
+        assert_eq!(
+            run_on(&mut state, &mut host, WORK_ITEM_IS_CANCELLED, item).0,
+            1
+        );
+        assert_eq!(run_on(&mut state, &mut host, WORK_ITEM_PERFORM, item).1, 0);
+
+        // Once waited on, an item that already ran may not run again.
+        let waited = work_item(&state, &mut host);
+        run_on(&mut state, &mut host, WORK_ITEM_PERFORM, waited);
+        // `wait()` marks the item before it waits in dispatch_group_wait.
+        let mut x = [0; 32];
+        x[20] = waited;
+        let mut v = [[0; 16]; 32];
+        let wait = state.call(&mut SwiftCall {
+            name: WORK_ITEM_WAIT,
+            x: &mut x,
+            v: &mut v,
+            sp: 0,
+            tid: 0,
+            host: &mut host,
+        });
+        assert_eq!(
+            wait.unwrap().unwrap(),
+            state.dispatch.imports[DISPATCH_GROUP_WAIT]
+        );
+        let mut x = [0; 32];
+        x[20] = waited;
+        let error = run_guest(
+            &mut state,
+            &mut host,
+            WORK_ITEM_PERFORM,
+            &mut x,
+            &mut |_, _, _| {},
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("run more than once and waited for"),
+            "{error}"
+        );
+    }
 }

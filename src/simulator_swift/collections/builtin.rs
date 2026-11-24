@@ -46,7 +46,11 @@ pub(super) fn install(data: &mut SwiftData, module: u64, equatable: u64) -> u64 
     data.set_u32(descriptor + 24, 2);
     let prefix = data.anonymous(16);
     let metadata = data.symbol(UINT32_METADATA, 24);
-    assert_eq!(metadata, prefix + 16, "UInt32 metadata prefix is not adjacent.");
+    assert_eq!(
+        metadata,
+        prefix + 16,
+        "UInt32 metadata prefix is not adjacent."
+    );
     data.set_u64(metadata - 8, uint32_vwt);
     data.set_u64(metadata, STRUCT_METADATA_KIND);
     data.set_u64(metadata + 8, descriptor);
@@ -87,13 +91,26 @@ mod tests {
         host.write(values, &[0x11, 0, 0, 0, 0x11, 0, 0, 0]).unwrap();
         let mut x = [0; 32];
         [x[0], x[1]] = [values, values + 4];
-        run_guest(&mut state, &mut host, UINT32_EQUALS, &mut x, &mut |_, _, _| {}).unwrap();
+        run_guest(
+            &mut state,
+            &mut host,
+            UINT32_EQUALS,
+            &mut x,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
         assert_eq!(x[0], 1);
         let copy = host.alloc(16).unwrap();
         let mut x = [0; 32];
         [x[0], x[1], x[2]] = [copy, values, metadata];
-        run_guest(&mut state, &mut host, ranges::POD_WITNESSES[2], &mut x, &mut |_, _, _| {})
-            .unwrap();
+        run_guest(
+            &mut state,
+            &mut host,
+            ranges::POD_WITNESSES[2],
+            &mut x,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
         assert_eq!(host.read(copy, 8).unwrap(), [0x11, 0, 0, 0, 0, 0, 0, 0]);
     }
 }
