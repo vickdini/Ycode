@@ -7,6 +7,7 @@ use crate::{
     simulator_canvas::RenderedFrame,
     simulator_device::IOS_VERSION,
     simulator_fixture::counter_fixture,
+    simulator_preview_location::LocationControls,
     simulator_services::{self, ServiceCommand},
     simulator_settings::{Appearance, CONTENT_SIZES, GuestSettings},
     simulator_urls,
@@ -116,6 +117,8 @@ struct AppSimulatorWindow {
     /// While Shift and Option are held: the pointer's offset from
     /// `pinch_center`, so both indicators move together.
     pan_offset: Option<(f64, f64)>,
+    /// Features → Location.
+    location: LocationControls,
 }
 
 impl AppSimulatorWindow {
@@ -175,6 +178,7 @@ impl AppSimulatorWindow {
             last_pair: None,
             pinch_center: None,
             pan_offset: None,
+            location: LocationControls::default(),
         }
     }
 
@@ -374,6 +378,11 @@ impl AppSimulatorWindow {
             ui.checkbox(&mut next.reduce_motion, "Reduce motion");
         });
         self.apply_settings(next);
+    }
+
+    /// The simulated location (Features → Location), in its own module.
+    fn location_controls(&mut self, ui: &mut egui::Ui) {
+        self.location.show(ui, &self.commands, CONTROLS_WIDTH - 24.0);
     }
 
     fn save_screenshot(&mut self) {
@@ -742,13 +751,10 @@ impl AppSimulatorWindow {
         ui.menu_button("Location", |ui| self.location_menu(ui));
     }
 
-    /// Features ▸ Location: the simulated device's location. Ycode has no
-    /// location fixes yet, so it offers only None; Core Location support adds
-    /// its choices here.
+    /// Features ▸ Location: the simulated device's location, with the same
+    /// choices as the controls panel.
     fn location_menu(&mut self, ui: &mut egui::Ui) {
-        ui.add_enabled_ui(false, |ui| {
-            let _ = ui.radio(true, "None");
-        });
+        self.location.show(ui, &self.commands, 220.0);
     }
 
     /// Sends changed settings to the running app.
@@ -980,6 +986,8 @@ impl AppSimulatorWindow {
         ui.separator();
         ui.label("Settings");
         self.settings_controls(ui);
+        ui.separator();
+        self.location_controls(ui);
         self.service_controls(ui);
         if let Some(status) = &self.screenshot_status {
             ui.separator();

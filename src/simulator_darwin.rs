@@ -100,6 +100,9 @@ pub enum SyntheticClass {
     CnContactStore = 78,
     EkEventStore = 79,
     NsError = 80,
+    // Simulated location (simulator_location.rs, simulator_services.rs).
+    NsDate = 81,
+    ClLocation = 82,
 }
 
 impl SyntheticClass {
@@ -175,6 +178,8 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_CNContactStore" => Some(Self::CnContactStore),
             "_OBJC_CLASS_$_EKEventStore" => Some(Self::EkEventStore),
             "_OBJC_CLASS_$_NSError" => Some(Self::NsError),
+            "_OBJC_CLASS_$_NSDate" => Some(Self::NsDate),
+            "_OBJC_CLASS_$_CLLocation" => Some(Self::ClLocation),
             "_OBJC_CLASS_$_UNMutableNotificationContent" => Some(Self::UnNotificationContent),
             "_OBJC_CLASS_$_NSUserActivity" => Some(Self::NsUserActivity),
             "_OBJC_CLASS_$_NSTimeZone" => Some(Self::NsTimeZone),
@@ -309,6 +314,8 @@ impl SyntheticClass {
             78 => Some(Self::CnContactStore),
             79 => Some(Self::EkEventStore),
             80 => Some(Self::NsError),
+            81 => Some(Self::NsDate),
+            82 => Some(Self::ClLocation),
             _ => None,
         }
     }

@@ -15,11 +15,13 @@ mod simulator_fixture;
 mod simulator_fonts;
 mod simulator_json;
 mod simulator_keychain;
+mod simulator_location;
 mod simulator_neon;
 mod simulator_nib;
 mod simulator_presentation;
 mod simulator_privacy;
 mod simulator_preview;
+mod simulator_preview_location;
 mod simulator_rebase;
 mod simulator_services;
 mod simulator_settings;
@@ -36,7 +38,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o> [--screenshot <png-path>]\n        [--screenshot-with-frame <png-path>] [--launch-url <url>] [--open-url <url>]...\n        [--push <apns-json>]... [--tap-notification <identifier>]...\n        [--privacy <grant|revoke|reset services>]...\n    ycode preview [app-bundle]\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
+const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o> [--screenshot <png-path>]\n        [--screenshot-with-frame <png-path>] [--launch-url <url>] [--open-url <url>]...\n        [--push <apns-json>]... [--tap-notification <identifier>]...\n        [--privacy <grant|revoke|reset services>]...\n        [--location <none|lat,lon[,alt[,accuracy]]|apple|city-run|city-bicycle-ride|freeway-drive|file.gpx[@m/s]>]\n    ycode preview [app-bundle]\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
     .NET MAUI: pass the app's .csproj to check support.\n\n    Set YCODE_XCROSS to the path of an xcross executable to override PATH.";
 
 fn main() -> ExitCode {
@@ -107,6 +109,10 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                     links
                         .tap_notifications
                         .push(id.to_string_lossy().into_owned());
+                }
+                Some("--location") if links.location.is_none() => {
+                    let spec = value("--location requires none, a coordinate, a route, or a GPX file.")?;
+                    links.location = Some(spec.to_string_lossy().into_owned());
                 }
                 Some("--privacy") => {
                     let actions = value("--privacy requires actions such as \"reset all\".")?;
