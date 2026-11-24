@@ -88,7 +88,7 @@ def check(path, profile, expected, what):
 
 
 def run(args, extra, frames, first=None, final=None):
-    env = {key: value for key, value in os.environ.items() if not key.startswith("YCODE_")}
+    env = {key: value for key, value in os.environ.items() if not key.startswith("YCODE_") or key == "YCODE_JIT"}
     env.update(YCODE_DEVICE_PROFILE=args.device_profile, YCODE_TARGET_FRAMES=str(frames))
     env.update(extra)
     if first:

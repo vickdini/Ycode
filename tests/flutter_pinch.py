@@ -55,7 +55,7 @@ def main():
         path.unlink(missing_ok=True)
     # The fingers start 2 × 20√2 points apart and end 2 × 60√2 apart: 3×.
     pinch = ";".join(f"{cx + d},{cy + d}" for d in (20, 30, 40, 50, 60))
-    env = {key: value for key, value in os.environ.items() if not key.startswith("YCODE_")}
+    env = {key: value for key, value in os.environ.items() if not key.startswith("YCODE_") or key == "YCODE_JIT"}
     env.update(
         YCODE_DEVICE_PROFILE=args.device_profile,
         YCODE_PINCH=pinch,

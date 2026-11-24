@@ -41,6 +41,8 @@ use crate::{
 };
 #[path = "simulator_fastpath.rs"]
 mod fastpath;
+#[path = "jit/mod.rs"]
+mod jit;
 
 use std::{
     borrow::Cow,
@@ -1448,7 +1450,67 @@ struct MappedData {
     address: u64,
     writable: bool,
     executable: bool,
-    bytes: Vec<u8>,
+    bytes: SegmentBytes,
+}
+
+/// Counts every creation, removal, and resize of a data segment's bytes, so
+/// the translator knows when host addresses of guest pages may have moved.
+static SEGMENT_LAYOUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn segment_layout() -> u64 {
+    SEGMENT_LAYOUT.load(Ordering::Relaxed)
+}
+
+/// The bytes of a mapped data segment. They can be read and written in place
+/// freely; anything that may move or resize them bumps [`SEGMENT_LAYOUT`].
+struct SegmentBytes(Vec<u8>);
+
+impl SegmentBytes {
+    fn changed() {
+        SEGMENT_LAYOUT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn truncate(&mut self, len: usize) {
+        Self::changed();
+        self.0.truncate(len);
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        Self::changed();
+        self.0.extend_from_slice(bytes);
+    }
+
+    fn push(&mut self, byte: u8) {
+        Self::changed();
+        self.0.push(byte);
+    }
+}
+
+impl From<Vec<u8>> for SegmentBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::changed();
+        Self(bytes)
+    }
+}
+
+impl Drop for SegmentBytes {
+    fn drop(&mut self) {
+        Self::changed();
+    }
+}
+
+impl std::ops::Deref for SegmentBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SegmentBytes {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
 }
 
 impl MappedData {
@@ -1459,7 +1521,7 @@ impl MappedData {
             address,
             writable: segment.writable,
             executable: false,
-            bytes,
+            bytes: bytes.into(),
         }
     }
 }
@@ -1699,7 +1761,7 @@ fn readable_regions<'a>(
         .chain([(heap.base(), heap.bytes())])
         .chain(
             data.iter()
-                .map(|segment| (segment.address, segment.bytes.as_slice())),
+                .map(|segment| (segment.address, &*segment.bytes)),
         )
 }
 
@@ -3428,7 +3490,7 @@ impl GuestObjects {
             address,
             writable: true,
             executable: false,
-            bytes,
+            bytes: bytes.into(),
         })
     }
 }
@@ -3708,7 +3770,7 @@ fn allocate_nsstring(
         address,
         writable: mutable,
         executable: false,
-        bytes,
+        bytes: bytes.into(),
     });
     Ok(address)
 }
@@ -4713,7 +4775,7 @@ fn execute_with_io(
         address: GUEST_ARGV,
         writable: false,
         executable: false,
-        bytes: argv,
+        bytes: argv.into(),
     });
     let mut home_strings = GUEST_HOME_PATH.to_vec();
     home_strings.resize((GUEST_TMPDIR - GUEST_HOME) as usize, 0);
@@ -4722,13 +4784,13 @@ fn execute_with_io(
         address: GUEST_HOME,
         writable: false,
         executable: false,
-        bytes: home_strings,
+        bytes: home_strings.into(),
     });
     data.push(MappedData {
         address: GUEST_DEFAULT_RUNE_LOCALE,
         writable: false,
         executable: false,
-        bytes: simulator_darwin::default_rune_locale(),
+        bytes: simulator_darwin::default_rune_locale().into(),
     });
     let mut text = vec![(image.text_base, Cow::Borrowed(image.text))];
     let mut libraries: Vec<Library> = Vec::new();
@@ -4946,7 +5008,7 @@ fn execute_with_io(
         address: GUEST_SYNTHETIC_GLOBAL_BASE,
         writable: false,
         executable: false,
-        bytes: global_bytes,
+        bytes: global_bytes.into(),
     });
     let info_plist = executable
         .and_then(Path::parent)
@@ -5092,7 +5154,7 @@ fn execute_with_io(
         address: SWIFT_DATA_BASE,
         writable: true,
         executable: false,
-        bytes: swift_data,
+        bytes: swift_data.into(),
     });
     for (address, name) in swift.stubs() {
         imports.insert(address, name.to_owned());
@@ -5342,6 +5404,7 @@ fn execute_with_io(
         .filter(|_| flutter_hooks.is_ready())
         .unwrap_or(u64::MAX);
     let mut fast_stop_pc = u64::MAX;
+    let mut translator = jit::Jit::from_env();
     let mut next_step = 0;
     while next_step < step_limit {
         let step = next_step;
@@ -8096,6 +8159,9 @@ fn execute_with_io(
                             PageBloom::rebuild_imports(&imports, &pointer_imports);
                         import_bloom = new_call_bloom;
                         pointer_import_bloom = new_ptr_bloom;
+                        if let Some(translator) = translator.as_mut() {
+                            translator.flush();
+                        }
                         let lib_base = libraries
                             .iter()
                             .find(|lib| lib.path == requested_path)
@@ -16954,7 +17020,7 @@ fn execute_with_io(
                             address,
                             writable: true,
                             executable: false,
-                            bytes,
+                            bytes: bytes.into(),
                         });
                         0
                     }
@@ -19795,7 +19861,7 @@ fn execute_with_io(
                                         address: seg.address,
                                         writable: seg.writable,
                                         executable: seg.executable,
-                                        bytes: seg.bytes[..keep].to_vec(),
+                                        bytes: seg.bytes[..keep].to_vec().into(),
                                     });
                                 }
                                 if seg_end > end {
@@ -19806,7 +19872,7 @@ fn execute_with_io(
                                         address: end,
                                         writable: seg.writable,
                                         executable: seg.executable,
-                                        bytes: seg.bytes[skip..].to_vec(),
+                                        bytes: seg.bytes[skip..].to_vec().into(),
                                     });
                                 }
                             }
@@ -19841,7 +19907,7 @@ fn execute_with_io(
                         address: addr,
                         writable: (prot & 2) != 0,
                         executable: (prot & 4) != 0,
-                        bytes,
+                        bytes: bytes.into(),
                     });
                     coalesce_mapped_data(&mut data);
                     addr
@@ -19872,7 +19938,7 @@ fn execute_with_io(
                                         address: seg.address,
                                         writable: seg.writable,
                                         executable: seg.executable,
-                                        bytes: seg.bytes[..keep].to_vec(),
+                                        bytes: seg.bytes[..keep].to_vec().into(),
                                     });
                                 }
                                 if seg_end > end {
@@ -19883,7 +19949,7 @@ fn execute_with_io(
                                         address: end,
                                         writable: seg.writable,
                                         executable: seg.executable,
-                                        bytes: seg.bytes[skip..].to_vec(),
+                                        bytes: seg.bytes[skip..].to_vec().into(),
                                     });
                                 }
                             }
@@ -19916,7 +19982,7 @@ fn execute_with_io(
                                         address: seg.address,
                                         writable: seg.writable,
                                         executable: seg.executable,
-                                        bytes: seg.bytes[..keep].to_vec(),
+                                        bytes: seg.bytes[..keep].to_vec().into(),
                                     });
                                 }
                                 let off = (mid_start - seg.address) as usize;
@@ -19925,7 +19991,7 @@ fn execute_with_io(
                                     address: mid_start,
                                     writable: new_w,
                                     executable: new_x,
-                                    bytes: seg.bytes[off..off + mid_len].to_vec(),
+                                    bytes: seg.bytes[off..off + mid_len].to_vec().into(),
                                 });
                                 if mid_end < seg_end {
                                     let skip = (mid_end - seg.address) as usize;
@@ -19933,7 +19999,7 @@ fn execute_with_io(
                                         address: mid_end,
                                         writable: seg.writable,
                                         executable: seg.executable,
-                                        bytes: seg.bytes[skip..].to_vec(),
+                                        bytes: seg.bytes[skip..].to_vec().into(),
                                     });
                                 }
                             }
@@ -20014,28 +20080,47 @@ fn execute_with_io(
             if threads.len() > 1 {
                 budget = budget.min(TIME_SLICE_STEPS.saturating_sub(slice_steps) + 1);
             }
-            let executed = fastpath::run(
-                budget,
-                [platform_version_pc, image_decode_pc, frame_submit_pc],
-                &mut pc,
-                &mut sp,
-                &mut registers,
-                &mut flags,
-                &mut opcode_cache,
-                &mut last_fetch,
-                &import_bloom,
-                &mut fastpath::Memory {
-                    current_tid,
-                    read_hints: &mut last_data_read,
-                    write_hints: &mut last_data_write,
-                    text: &text,
-                    threads: &mut threads,
-                    heap: &mut heap,
-                    data: &mut data,
-                    pointer_import_bloom: &pointer_import_bloom,
-                    pointer_imports: &pointer_imports,
-                },
-            )?;
+            let mut memory = fastpath::Memory {
+                current_tid,
+                read_hints: &mut last_data_read,
+                write_hints: &mut last_data_write,
+                text: &text,
+                threads: &mut threads,
+                heap: &mut heap,
+                data: &mut data,
+                pointer_import_bloom: &pointer_import_bloom,
+                pointer_imports: &pointer_imports,
+            };
+            let stops = [platform_version_pc, image_decode_pc, frame_submit_pc];
+            let executed = if let Some(translator) = translator.as_mut() {
+                jit::run(
+                    translator,
+                    budget,
+                    stops,
+                    &mut pc,
+                    &mut sp,
+                    &mut registers,
+                    &mut flags,
+                    &mut vectors,
+                    &mut opcode_cache,
+                    &mut last_fetch,
+                    &import_bloom,
+                    &mut memory,
+                )?
+            } else {
+                fastpath::run(
+                    budget,
+                    stops,
+                    &mut pc,
+                    &mut sp,
+                    &mut registers,
+                    &mut flags,
+                    &mut opcode_cache,
+                    &mut last_fetch,
+                    &import_bloom,
+                    &mut memory,
+                )?
+            };
             if executed > 0 {
                 // The fast loop stopped before an instruction that it would
                 // stop at again, so the next iteration runs it here.
@@ -22155,40 +22240,7 @@ fn execute_with_io(
             }
             // Advanced SIMD integer MOVI, MVNI, ORR, and BIC with modified immediates.
             Opcode::SimdMoveImmediate => {
-                let immediate =
-                    u64::from(((instruction >> 16) & 7) << 5 | ((instruction >> 5) & 31));
-                let mode = (instruction >> 12) & 15;
-                let invert = instruction & (1 << 29) != 0;
-                let width = if instruction & (1 << 30) != 0 { 16 } else { 8 };
-                let expanded = match mode {
-                    0..=7 => (immediate << (mode / 2 * 8)) * 0x0000_0001_0000_0001,
-                    8..=11 => (immediate << ((mode - 8) / 2 * 8)) * 0x0001_0001_0001_0001,
-                    12 | 13 => {
-                        let shift = (mode - 11) * 8;
-                        ((immediate << shift) | ((1 << shift) - 1)) * 0x0000_0001_0000_0001
-                    }
-                    14 if invert => u64::from_le_bytes(std::array::from_fn(|index| {
-                        if immediate & (1 << index) != 0 {
-                            0xff
-                        } else {
-                            0
-                        }
-                    })),
-                    _ => u64::from_le_bytes([immediate as u8; 8]),
-                };
-                let vector = &mut vectors[destination];
-                let combine = mode < 12 && mode & 1 != 0;
-                for lane in vector[..width].as_chunks_mut::<8>().0 {
-                    let previous = u64::from_le_bytes(*lane);
-                    let result = match (combine, invert && mode != 14) {
-                        (true, true) => previous & !expanded,
-                        (true, false) => previous | expanded,
-                        (false, true) => !expanded,
-                        (false, false) => expanded,
-                    };
-                    *lane = result.to_le_bytes();
-                }
-                vector[width..].fill(0);
+                simd_move_immediate(instruction, &mut vectors[destination]);
             }
             // Advanced SIMD floating-point FMOV (modified immediate: 2S, 4S, 2D).
             Opcode::SimdFloatMoveImmediate => {
@@ -23033,6 +23085,42 @@ fn execute_with_io(
     Err(format!(
         "Simulator instruction budget exhausted after {step_limit} steps. Guest threads: {state}."
     ))
+}
+
+/// MOVI, MVNI, and the vector ORR and BIC immediate forms.
+fn simd_move_immediate(instruction: u32, vector: &mut [u8; 16]) {
+    let immediate = u64::from(((instruction >> 16) & 7) << 5 | ((instruction >> 5) & 31));
+    let mode = (instruction >> 12) & 15;
+    let invert = instruction & (1 << 29) != 0;
+    let width = if instruction & (1 << 30) != 0 { 16 } else { 8 };
+    let expanded = match mode {
+        0..=7 => (immediate << (mode / 2 * 8)) * 0x0000_0001_0000_0001,
+        8..=11 => (immediate << ((mode - 8) / 2 * 8)) * 0x0001_0001_0001_0001,
+        12 | 13 => {
+            let shift = (mode - 11) * 8;
+            ((immediate << shift) | ((1 << shift) - 1)) * 0x0000_0001_0000_0001
+        }
+        14 if invert => u64::from_le_bytes(std::array::from_fn(|index| {
+            if immediate & (1 << index) != 0 {
+                0xff
+            } else {
+                0
+            }
+        })),
+        _ => u64::from_le_bytes([immediate as u8; 8]),
+    };
+    let combine = mode < 12 && mode & 1 != 0;
+    for lane in vector[..width].as_chunks_mut::<8>().0 {
+        let previous = u64::from_le_bytes(*lane);
+        let result = match (combine, invert && mode != 14) {
+            (true, true) => previous & !expanded,
+            (true, false) => previous | expanded,
+            (false, true) => !expanded,
+            (false, false) => expanded,
+        };
+        *lane = result.to_le_bytes();
+    }
+    vector[width..].fill(0);
 }
 
 fn decode_bitmask(n: u32, imms: u32, immr: u32, wide: bool) -> Option<u64> {
@@ -24095,7 +24183,7 @@ mod tests {
             address: base + 0x1000,
             writable: false,
             executable: false,
-            bytes,
+            bytes: bytes.into(),
         }];
         let mut classes = BTreeMap::new();
         let mut synthetic_categories = BTreeMap::new();

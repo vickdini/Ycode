@@ -8,6 +8,7 @@ pub const THREAD_STACK_STRIDE: u64 = 4 * 1024 * 1024;
 pub const TIME_SLICE_STEPS: u64 = 4_000;
 
 #[derive(Clone, Default)]
+#[repr(C)]
 pub struct Flags {
     pub negative: bool,
     pub zero: bool,
