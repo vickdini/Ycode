@@ -266,6 +266,34 @@ xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug
 
 Copy `build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app`, prepare it as for the counter, and zip it with `Runner.app` at the top level as `flutter-deep-links.zip`. Run `python tests/flutter_deep_links.py /path/to/ycode /path/to/Runner.app frames`. The Objective-C app delegate registers the probe, which receives the launch options, `application:openURL:options:`, and `application:continueUserActivity:restorationHandler:` through `FlutterAppDelegate`, as plugins do. The test runs the app twice. The first run launches it with `--launch-url ycode-deep-links://launch/1`, then opens `ycode-deep-links://mid/2` and the universal link `https://links.ycode.example/universal/3` with `--open-url`. The second run launches it with the universal link `https://links.ycode.example/universal/launch` through `YCODE_LAUNCH_URL`. Each time the app also checks and opens its own scheme, tries to open its own universal link with `UIApplicationOpenURLOptionUniversalLinksOnly`, and presents two stacked view controllers, checking `presentedViewController` and `presentingViewController` as it dismisses them in three ways. Dart collects the probe's events and the links Flutter's router pushes, and shows a green `Deep links OK` panel when every expected event arrived, red for an unexpected one, and grey while waiting. The test checks the panel and the link lines that Ycode prints. The CI fixture asset is `flutter-deep-links.zip`.
 
+For privacy permissions and notifications, build a template copy with [flutter_permissions.dart](tests/fixtures/flutter_permissions.dart) as its `lib/main.dart`, [flutter_permissions.swift](tests/fixtures/flutter_permissions.swift) as its `ios/Runner/AppDelegate.swift`, and the native probe [flutter_permissions.m](tests/fixtures/flutter_permissions.m) as its plugin registrant. The Info.plist describes every permission the probe asks for except reminders, and the entitlements grant `aps-environment` for remote notifications. Build it like the deep links fixture:
+
+```sh
+flutter create --platforms=ios --project-name ycode_permissions_fixture app
+cd app
+cp /path/to/Ycode/tests/fixtures/flutter_permissions.dart lib/main.dart
+cp /path/to/Ycode/tests/fixtures/flutter_permissions.swift ios/Runner/AppDelegate.swift
+/usr/libexec/PlistBuddy \
+  -c "Add :NSCameraUsageDescription string 'Ycode checks camera access.'" \
+  -c "Add :NSMicrophoneUsageDescription string 'Ycode checks microphone access.'" \
+  -c "Add :NSPhotoLibraryUsageDescription string 'Ycode checks photo library access.'" \
+  -c "Add :NSLocationWhenInUseUsageDescription string 'Ycode checks location access.'" \
+  -c "Add :NSContactsUsageDescription string 'Ycode checks contacts access.'" \
+  -c "Add :NSCalendarsUsageDescription string 'Ycode checks calendar access.'" \
+  -c "Add :NSCalendarsFullAccessUsageDescription string 'Ycode checks calendar access.'" \
+  ios/Runner/Info.plist
+/usr/libexec/PlistBuddy -c "Add :aps-environment string development" ios/Runner/Runner.entitlements
+flutter build ios --simulator --debug --config-only
+cp /path/to/Ycode/tests/fixtures/flutter_permissions.m ios/Runner/GeneratedPluginRegistrant.m
+xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
+  -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+  -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+  'OTHER_LDFLAGS=$(inherited) -Wl,-no_fixup_chains' \
+  CODE_SIGN_ENTITLEMENTS=Runner/Runner.entitlements CODE_SIGN_IDENTITY=-
+```
+
+Copy `build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app`, prepare it as for the counter, and zip it with `Runner.app` at the top level as `flutter-permissions.zip`. Run `python tests/flutter_permissions.py /path/to/ycode /path/to/Runner.app frames`. After the first frame, the probe asks for each permission in turn from the previous one's completion handler or, for location, delegate callback, schedules a notification for one second later and another for an hour later, removes the second, and registers for remote notifications. Its delegate presents the notification as a banner with its badge, and reports the delivered notifications and a tapped notification's response. Dart draws each report as a row of grey cells. The test runs the app five times: the simulated user allows everything and taps the notification; a second launch with the same `YCODE_APP_CONTAINER` and `YCODE_PERMISSIONS=default=deny` still sees the stored answers, asks nothing, and receives an APNs payload through `--push`; a fresh container with `default=deny` sees every request denied and scheduling fail with `UNErrorDomain` code 1; `--privacy "reset all"` makes the app ask again; and a tap asks for reminders, which stops the app with iOS's missing usage description message. The CI fixture asset is `flutter-permissions.zip`.
+
 For the `shared_preferences` plugin, build a template copy with [flutter_shared_preferences.dart](tests/fixtures/flutter_shared_preferences.dart) as its `lib/main.dart` and pinned plugin versions:
 
 ```sh

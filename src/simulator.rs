@@ -20,6 +20,10 @@ use crate::{
     simulator_nib,
     simulator_presentation::{PresentError, Presentations},
     simulator_rebase,
+    simulator_services::{
+        self, Call as ServiceCall, Reply as ServiceReply, ServiceCommand, ServiceObject,
+        ServiceScript, Services, ServicesGuest,
+    },
     simulator_settings::{self, GuestSettings},
     simulator_strings,
     simulator_urls::{self, AppLink, OpenedIn, UrlSchemes},
@@ -126,6 +130,10 @@ const DISPATCH_WORKER_LOOP: u64 = u64::MAX - 21;
 const DISPATCH_WORKER_RETURN: u64 = u64::MAX - 22;
 /// A `dispatch_sync` item that ran on the calling thread returns here.
 const DISPATCH_SYNC_RETURN: u64 = u64::MAX - 23;
+/// A completion handler from the notification and privacy services returns here.
+const SERVICE_CALL_RETURN: u64 = u64::MAX - 40;
+/// `forwardingTargetForSelector:` returns here for a service delegate message.
+const SERVICE_FORWARD_RETURN: u64 = u64::MAX - 41;
 const DL_OP_TRAP_COUNT: u64 = 54;
 const DL_OP_TRAP_BASE: u64 = u64::MAX - 512;
 const DL_PATH_TRAP_COUNT: u64 = 12;
@@ -181,6 +189,8 @@ pub enum SimulatorCommand {
     /// Replace the device's appearance, accessibility, language, region, and
     /// time zone settings while the app runs.
     Settings(GuestSettings),
+    /// Answer a permission prompt or tap a notification banner.
+    Service(ServiceCommand),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -257,6 +267,9 @@ struct InteractiveIo<'a> {
     pending_links: VecDeque<String>,
     settings: GuestSettings,
     pending_settings: Option<GuestSettings>,
+    /// Pushes and notification taps for a headless run.
+    services: ServiceScript,
+    service_commands: VecDeque<ServiceCommand>,
 }
 
 impl InteractiveIo<'_> {
@@ -273,6 +286,7 @@ impl InteractiveIo<'_> {
                     self.pending_orientation = Some(orientation);
                 }
                 Ok(SimulatorCommand::OpenUrl(url)) => self.pending_links.push_back(url),
+                Ok(SimulatorCommand::Service(command)) => self.service_commands.push_back(command),
                 Ok(SimulatorCommand::Settings(settings)) => {
                     self.pending_settings = Some(settings);
                 }
@@ -330,6 +344,12 @@ pub struct ScriptedLinks {
     pub launch: Option<String>,
     /// Opens these URLs after the first frame (`--open-url` or `YCODE_OPEN_URL`).
     pub open: VecDeque<String>,
+    /// APNs payload files to deliver after the first frame (`--push`).
+    pub pushes: Vec<PathBuf>,
+    /// Notifications the user taps once they appear (`--tap-notification`).
+    pub tap_notifications: Vec<String>,
+    /// Changes to stored privacy decisions before launch (`--privacy`).
+    pub privacy: Vec<String>,
 }
 
 impl ScriptedLinks {
@@ -357,6 +377,11 @@ pub fn run(
     links: ScriptedLinks,
 ) -> Result<ExitCode, String> {
     let timing = std::env::var_os("YCODE_TIMINGS").map(|_| std::time::Instant::now());
+    let service_script = ServiceScript::new(
+        links.pushes.clone(),
+        links.tap_notifications.clone(),
+        &links.privacy,
+    )?;
     let executable = bundle_executable(path)?;
     let image = fs::read(&executable)
         .map_err(|error| format!("Could not read {}: {error}", executable.display()))?;
@@ -463,6 +488,8 @@ pub fn run(
             pending_links: links.open,
             settings: initial_settings,
             pending_settings: scripted_settings.clone(),
+            services: service_script,
+            service_commands: VecDeque::new(),
         };
         execute_with_io(
             &loaded,
@@ -536,6 +563,8 @@ pub fn run_app_with_channels(
         pending_links: VecDeque::new(),
         settings,
         pending_settings: None,
+        services: ServiceScript::new(Vec::new(), Vec::new(), &[])?,
+        service_commands: VecDeque::new(),
     };
     let _ = execute_with_io(
         &loaded,
@@ -584,6 +613,8 @@ pub fn run_app_capture_frames(
             pending_links: VecDeque::new(),
             settings: GuestSettings::default(),
             pending_settings: None,
+            services: ServiceScript::default(),
+            service_commands: VecDeque::new(),
         };
         let _ = execute_with_io(
             &loaded,
@@ -1900,6 +1931,123 @@ impl SecurityGuest for SwiftGuest<'_, '_> {
     }
 }
 
+/// The import name of the host function behind the completion handlers that
+/// the notification services pass to the app.
+const SERVICES_BLOCK_STUB: &str = "$ycode_services_block";
+
+/// The guest side of [`simulator_services`]: Foundation objects, and global
+/// blocks whose invoke function is the services' host stub.
+struct ServicesHost<'a, 'b> {
+    guest: SwiftGuest<'a, 'b>,
+    global_block_isa: u64,
+    stub: u64,
+}
+
+impl ServicesGuest for ServicesHost<'_, '_> {
+    fn string(&mut self, bytes: &[u8]) -> Result<u64, String> {
+        self.guest.make_nsstring(bytes)
+    }
+
+    fn string_bytes(&self, object: u64) -> Option<Vec<u8>> {
+        if object == 0 || !self.guest.is_string(object) {
+            return None;
+        }
+        self.guest.nsstring_bytes(object).ok()
+    }
+
+    fn selector_name(&self, selector: u64) -> Option<Vec<u8>> {
+        let guest = &self.guest;
+        read_guest_string(
+            selector,
+            readable_regions(guest.text, guest.threads, guest.heap, guest.data),
+        )
+        .ok()
+        .map(<[u8]>::to_vec)
+    }
+
+    fn number(&mut self, value: i64) -> Result<u64, String> {
+        self.guest.make_nsnumber(NumberValue::Int(value))
+    }
+
+    fn number_value(&self, object: u64) -> Option<i64> {
+        match self.guest.foundation.objects.get(&object).map(|object| &object.kind)? {
+            SyntheticObjectKind::NumberInt(value) => Some(*value),
+            SyntheticObjectKind::NumberBool(value) => Some(i64::from(*value)),
+            SyntheticObjectKind::NumberFloat(value) => Some(*value as i64),
+            _ => None,
+        }
+    }
+
+    fn array(&mut self, items: Vec<u64>) -> Result<u64, String> {
+        self.guest
+            .foundation
+            .alloc(SyntheticObjectKind::Array { items }, false)
+    }
+
+    fn array_items(&self, object: u64) -> Option<Vec<u64>> {
+        match self.guest.foundation.objects.get(&object).map(|object| &object.kind)? {
+            SyntheticObjectKind::Array { items } | SyntheticObjectKind::MutableSet { items } => {
+                Some(items.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn plist(&self, object: u64) -> Option<plist::Value> {
+        self.guest.plist_value(object, 0).ok()
+    }
+
+    fn plist_object(&mut self, value: &plist::Value) -> Result<u64, String> {
+        self.guest.plist_object(value)
+    }
+
+    fn data(&mut self, bytes: &[u8]) -> Result<u64, String> {
+        self.guest.make_nsdata(bytes)
+    }
+
+    fn alloc(&mut self, object: ServiceObject) -> Result<u64, String> {
+        self.guest
+            .foundation
+            .alloc(SyntheticObjectKind::Service(object), true)
+    }
+
+    fn object(&self, address: u64) -> Option<&ServiceObject> {
+        match self.guest.foundation.objects.get(&address).map(|object| &object.kind) {
+            Some(SyntheticObjectKind::Service(object)) => Some(object),
+            _ => None,
+        }
+    }
+
+    fn object_mut(&mut self, address: u64) -> Option<&mut ServiceObject> {
+        match self
+            .guest
+            .foundation
+            .objects
+            .get_mut(&address)
+            .map(|object| &mut object.kind)
+        {
+            Some(SyntheticObjectKind::Service(object)) => Some(object),
+            _ => None,
+        }
+    }
+
+    fn host_block(&mut self) -> Result<u64, String> {
+        // A global block literal followed by its descriptor.
+        const BLOCK_IS_GLOBAL: u32 = 1 << 28;
+        let block = self.guest.alloc(48)?;
+        let mut bytes = Vec::with_capacity(48);
+        bytes.extend_from_slice(&self.global_block_isa.to_le_bytes());
+        bytes.extend_from_slice(&BLOCK_IS_GLOBAL.to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&self.stub.to_le_bytes());
+        bytes.extend_from_slice(&(block + 32).to_le_bytes());
+        bytes.extend_from_slice(&0_u64.to_le_bytes());
+        bytes.extend_from_slice(&32_u64.to_le_bytes());
+        self.guest.write(block, &bytes)?;
+        Ok(block)
+    }
+}
+
 /// The entitlements a simulator build of the executable at `path` embeds.
 fn app_entitlements(path: Option<&Path>) -> Option<plist::Dictionary> {
     let image = fs::read(path?).ok()?;
@@ -2573,6 +2721,21 @@ fn synthetic_class_name(class: SyntheticClass) -> &'static str {
         SyntheticClass::UiTabBarController => "UITabBarController",
         SyntheticClass::UiStatusBarManager => "UIStatusBarManager",
         SyntheticClass::NsUserActivity => "NSUserActivity",
+        SyntheticClass::UnUserNotificationCenter => "UNUserNotificationCenter",
+        SyntheticClass::UnNotificationSettings => "UNNotificationSettings",
+        SyntheticClass::UnNotificationContent => "UNNotificationContent",
+        SyntheticClass::UnNotificationSound => "UNNotificationSound",
+        SyntheticClass::UnTimeIntervalNotificationTrigger => "UNTimeIntervalNotificationTrigger",
+        SyntheticClass::UnNotificationRequest => "UNNotificationRequest",
+        SyntheticClass::UnNotification => "UNNotification",
+        SyntheticClass::UnNotificationResponse => "UNNotificationResponse",
+        SyntheticClass::AvCaptureDevice => "AVCaptureDevice",
+        SyntheticClass::AvAudioSession => "AVAudioSession",
+        SyntheticClass::PhPhotoLibrary => "PHPhotoLibrary",
+        SyntheticClass::ClLocationManager => "CLLocationManager",
+        SyntheticClass::CnContactStore => "CNContactStore",
+        SyntheticClass::EkEventStore => "EKEventStore",
+        SyntheticClass::NsError => "NSError",
     }
 }
 
@@ -4409,6 +4572,7 @@ fn execute_with_io(
     for &(symbol, text_bytes) in SYNTHETIC_STRING_GLOBALS
         .iter()
         .chain(simulator_keychain::SECURITY_STRING_GLOBALS)
+        .chain(simulator_services::SERVICE_STRING_GLOBALS)
     {
         let string_address = intern_nsstring(text_bytes, &mut object_strings, &mut data)?;
         let cell_address = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
@@ -4588,6 +4752,24 @@ fn execute_with_io(
     let mut user_defaults = UserDefaults::default();
     // Created at the first Security call, from the app's entitlements.
     let mut keychain: Option<Keychain> = None;
+    // Notifications and privacy permissions, with the decisions kept in the
+    // container.
+    let mut services = Services::new(
+        info_plist.as_ref(),
+        app_entitlements(executable).as_ref(),
+        &bundle_identifier,
+        interactive.as_ref().is_some_and(|io| io.commands.is_some()),
+        interactive
+            .as_deref_mut()
+            .map(|io| std::mem::take(&mut io.services))
+            .unwrap_or_default(),
+        &mut vfs.container,
+    )?;
+    // Completion handlers the services copied, while they run.
+    let mut service_blocks = Vec::<u64>::new();
+    // A delegate message waiting for its receiver's forwarding target: the
+    // selector, its arguments, and what to print when nothing implements it.
+    let mut service_forward: Option<(&'static [u8], Vec<u64>, Option<String>)> = None;
     let mut next_mmap_addr = GUEST_MMAP_BASE;
     let mut total_mmap_bytes: usize = 0;
     let mut thread_errno_addrs: BTreeMap<usize, u64> = BTreeMap::new();
@@ -4686,6 +4868,8 @@ fn execute_with_io(
     for (address, name) in swift.stubs() {
         imports.insert(address, name.to_owned());
     }
+    let services_stub = heap.alloc(16, 16, true)?;
+    imports.insert(services_stub, SERVICES_BLOCK_STUB.to_owned());
     bind_swift_data_imports(&swift, &pointer_imports, &mut data);
     bind_addend_imports(
         &swift,
@@ -4748,6 +4932,20 @@ fn execute_with_io(
             {
                 threads[0].state = ThreadState::Runnable;
             }
+            if app_launched
+                && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
+                && (services.has_work(
+                        guest_time_ns,
+                        rendered_frame_count >= 1
+                            && !waiting_for_orientation_frame
+                            && active_touch.is_none(),
+                    )
+                    || interactive
+                        .as_deref()
+                        .is_some_and(|io| !io.service_commands.is_empty()))
+            {
+                threads[0].state = ThreadState::Runnable;
+            }
             let mut next_tid = SyncState::next_runnable(&threads, current_tid);
             if next_tid.is_none()
                 && let Some(io) = interactive.as_deref_mut()
@@ -4765,6 +4963,7 @@ fn execute_with_io(
                     && (io.pending_orientation.is_some()
                         || !io.pending_links.is_empty()
                         || io.pending_settings.is_some()
+                        || (app_launched && !io.service_commands.is_empty())
                         || !io.pending_taps.is_empty()
                         || (!io.pending_text.is_empty() && first_responder.is_some()))
                 {
@@ -4787,6 +4986,12 @@ fn execute_with_io(
                             .then(|| dispatch_queue.iter().map(|item| item.deadline).min())
                             .flatten(),
                     )
+                    .chain(
+                        (app_launched
+                            && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. }))
+                        .then(|| services.next_deadline())
+                        .flatten(),
+                    )
                     .chain(dispatcher.next_deadline())
                     .min()
             {
@@ -4801,9 +5006,16 @@ fn execute_with_io(
                 wake_kqueue_waiters(&mut threads, &vfs, guest_time_ns);
                 wake_run_loop_deadlines(&mut threads, &sync, &foundation, guest_time_ns);
                 if matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
-                    && dispatch_queue
+                    && (dispatch_queue
                         .iter()
                         .any(|item| item.deadline <= guest_time_ns)
+                        || (app_launched
+                            && services.has_work(
+                        guest_time_ns,
+                        rendered_frame_count >= 1
+                            && !waiting_for_orientation_frame
+                            && active_touch.is_none(),
+                    )))
                 {
                     threads[0].state = ThreadState::Runnable;
                 }
@@ -6086,6 +6298,47 @@ fn execute_with_io(
             release_dispatched_block!(item.work.block, MAIN_EVENT_LOOP_RETURN);
             continue;
         }
+        if pc == SERVICE_FORWARD_RETURN {
+            let (name, args, on_missing) = service_forward
+                .take()
+                .ok_or("Unexpected forwarding target return.")?;
+            let target = registers[0];
+            let memory =
+                |address| guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data));
+            let parent_lookup = |class| {
+                guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+            };
+            let method = match objects.live.get(&target) {
+                Some(&(class, _)) => {
+                    inherited_guest_method(class, name, &classes, memory, parent_lookup)?
+                }
+                None => None,
+            };
+            pc = MAIN_EVENT_LOOP_RETURN;
+            if let Some((selector, method)) = method {
+                let app = foundation.singleton(
+                    |s| &mut s.shared_application,
+                    SyntheticObjectKind::Application,
+                )?;
+                registers[0] = target;
+                registers[1] = selector;
+                for (slot, &value) in args.iter().enumerate() {
+                    registers[2 + slot] = services.argument(value, app_delegate, app);
+                }
+                registers[30] = MAIN_EVENT_LOOP_RETURN;
+                pc = method;
+            } else if let Some(line) = on_missing {
+                eprintln!("{line}");
+            }
+            continue;
+        }
+        if pc == SERVICE_CALL_RETURN {
+            let block = service_blocks
+                .pop()
+                .ok_or("Unexpected service completion handler return.")?;
+            release_dispatched_block!(block, MAIN_EVENT_LOOP_RETURN);
+            continue;
+        }
         if pc == DISPATCH_WORKER_LOOP {
             if let Some(job) = dispatcher.take(current_tid) {
                 threads[current_tid].qos = job.qos;
@@ -6615,6 +6868,133 @@ fn execute_with_io(
                     timer_callout_arguments(timer, *info, *target_selector);
                 registers[30] = MAIN_EVENT_LOOP_RETURN;
                 pc = *callout;
+            } else if current_tid == 0
+                && app_launched
+                && let Some(call) = {
+                    // Host events wait until the app has drawn and no touch is
+                    // in progress.
+                    let host_events = rendered_frame_count >= 1
+                        && !waiting_for_orientation_frame
+                        && active_touch.is_none();
+                    let mut host = ServicesHost {
+                        guest: SwiftGuest {
+                            text: &text,
+                            threads: &mut threads,
+                            heap: &mut heap,
+                            data: &mut data,
+                            object_strings: &mut object_strings,
+                            pointer_imports: &pointer_imports,
+                            classes: &classes,
+                            foundation: &mut foundation,
+                        },
+                        global_block_isa: synthetic_globals["__NSConcreteGlobalBlock"],
+                        stub: services_stub,
+                    };
+                    if let Some(io) = interactive.as_deref_mut() {
+                        while let Some(command) = io.service_commands.pop_front() {
+                            services.command(command, &mut host, &mut vfs.container)?;
+                        }
+                    }
+                    services.next_call(guest_time_ns, host_events, &mut host)?
+                }
+            {
+                // A completion handler or delegate callback from the
+                // notification and privacy services.
+                match call {
+                    ServiceCall::Block { block, args } => {
+                        let invoke = guest_bytes_at(
+                            block,
+                            readable_regions(&text, &threads, &heap, &data),
+                        )
+                        .map(|bytes| u64_at(bytes, 16))
+                        .ok_or("Unmapped service completion handler.")??;
+                        registers[0] = block;
+                        registers[1..4].copy_from_slice(&args);
+                        registers[30] = SERVICE_CALL_RETURN;
+                        service_blocks.push(block);
+                        pc = invoke;
+                    }
+                    ServiceCall::Message {
+                        receiver,
+                        candidates,
+                        on_missing,
+                    } => {
+                        let app = foundation.singleton(
+                            |s| &mut s.shared_application,
+                            SyntheticObjectKind::Application,
+                        )?;
+                        let receiver = {
+                            let host = ServicesHost {
+                                guest: SwiftGuest {
+                                    text: &text,
+                                    threads: &mut threads,
+                                    heap: &mut heap,
+                                    data: &mut data,
+                                    object_strings: &mut object_strings,
+                                    pointer_imports: &pointer_imports,
+                                    classes: &classes,
+                                    foundation: &mut foundation,
+                                },
+                                global_block_isa: synthetic_globals["__NSConcreteGlobalBlock"],
+                                stub: services_stub,
+                            };
+                            services.receiver(receiver, app_delegate, app, &host)
+                        };
+                        let memory = |address| {
+                            guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                        };
+                        let parent_lookup = |class| {
+                            guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+                        };
+                        let mut found = None;
+                        let mut forwarder = None;
+                        if let Some(&(class, _)) = objects.live.get(&receiver) {
+                            forwarder = inherited_guest_method(
+                                class,
+                                b"forwardingTargetForSelector:",
+                                &classes,
+                                memory,
+                                parent_lookup,
+                            )?;
+                            for (name, args) in &candidates {
+                                if let Some(method) = inherited_guest_method(
+                                    class,
+                                    name,
+                                    &classes,
+                                    memory,
+                                    parent_lookup,
+                                )? {
+                                    found = Some((method, args));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(((selector, method), args)) = found {
+                            registers[0] = receiver;
+                            registers[1] = selector;
+                            for (slot, &value) in args.iter().enumerate() {
+                                registers[2 + slot] = services.argument(value, app_delegate, app);
+                            }
+                            registers[30] = MAIN_EVENT_LOOP_RETURN;
+                            pc = method;
+                        } else if let Some((forward_selector, forward)) = forwarder
+                            && let Some((name, args)) = candidates.into_iter().next()
+                        {
+                            // UIKit asks the receiver where to send a message it
+                            // doesn't implement, as FlutterAppDelegate forwards
+                            // to its plugins.
+                            registers[0] = receiver;
+                            registers[1] = forward_selector;
+                            registers[2] = intern_nsstring(name, &mut object_strings, &mut data)?
+                                + simulator_strings::UTF8_BIAS;
+                            registers[30] = SERVICE_FORWARD_RETURN;
+                            service_forward = Some((name, args, on_missing));
+                            pc = forward;
+                        } else if let Some(line) = on_missing {
+                            eprintln!("{line}");
+                        }
+                    }
+                }
             } else if app_launched
                 && let Some(link) = app_links.pop_front().or_else(|| {
                     let io = interactive.as_deref_mut()?;
@@ -7928,12 +8308,42 @@ fn execute_with_io(
                 | "_objc_setProperty_atomic"
                 | "_objc_setProperty_atomic_copy" => {
                     let slot = registers[0].wrapping_add(registers[3]);
-                    let new_value = registers[2];
+                    let mut new_value = registers[2];
                     let old_value =
                         guest_bytes_at(slot, readable_regions(&text, &threads, &heap, &data))
                             .and_then(|bytes| u64_at(bytes, 0).ok())
                             .ok_or_else(|| format!("{name} reads unmapped slot at {slot:#x}."))?;
-                    if new_value != 0 {
+                    // A copy property moves a stack block to the heap, as
+                    // `-[NSBlock copy]` does.
+                    let mut block_helper = None;
+                    if name.ends_with("_copy") && new_value != 0 {
+                        let memory = |address| {
+                            guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                        };
+                        let bytes = memory(new_value)
+                            .map(|bytes| bytes[..bytes.len().min(4096)].to_vec())
+                            .unwrap_or_default();
+                        if bytes.len() >= 32
+                            && u64_at(&bytes, 0)? == synthetic_globals["__NSConcreteStackBlock"]
+                        {
+                            let descriptor = memory(u64_at(&bytes, 24)?)
+                                .and_then(|bytes| bytes.get(..32))
+                                .map(<[u8]>::to_vec);
+                            let copied = copy_guest_block(
+                                new_value,
+                                &bytes,
+                                descriptor.as_deref(),
+                                &synthetic_globals,
+                                &mut heap,
+                                &mut block_references,
+                            )?;
+                            block_helper = copied.helper.map(|helper| (helper, new_value));
+                            new_value = copied.address;
+                        }
+                    }
+                    if new_value != 0 && block_references.contains_key(&new_value) {
+                        // The copy holds the property's reference.
+                    } else if new_value != 0 {
                         if let Some((_, count)) = objects.live.get_mut(&new_value) {
                             *count = count.saturating_add(1);
                         } else {
@@ -7953,6 +8363,17 @@ fn execute_with_io(
                         } else {
                             release_foundation_object(old_value, &mut foundation, &mut heap)?;
                         }
+                    }
+                    if let Some((helper, original)) = block_helper {
+                        block_helpers
+                            .entry(current_tid)
+                            .or_default()
+                            .push((registers[30], BlockHelperResult::Value(0)));
+                        registers[0] = new_value;
+                        registers[1] = original;
+                        registers[30] = BLOCK_HELPER_RETURN;
+                        pc = helper;
+                        continue;
                     }
                     0
                 }
@@ -8037,11 +8458,15 @@ fn execute_with_io(
                                 },
                                 false,
                             )?,
-                            _ => {
-                                return Err(format!(
-                                    "Unsupported {name} on synthetic class {synth:?}."
-                                ));
-                            }
+                            _ => match simulator_services::alloc_instance(synth) {
+                                Some(object) => foundation
+                                    .alloc(SyntheticObjectKind::Service(object), true)?,
+                                None => {
+                                    return Err(format!(
+                                        "Unsupported {name} on synthetic class {synth:?}."
+                                    ));
+                                }
+                            },
                         }
                     } else {
                         let memory = |address| {
@@ -8103,7 +8528,133 @@ fn execute_with_io(
                         0
                     } else {
                         let selector = guest_string(registers[1])?.to_vec();
-                        if let Some(synth_class) =
+                        // Notifications and privacy-protected services.
+                        let service_class =
+                            SyntheticClass::from_address(receiver, GUEST_SYNTHETIC_CLASS_BASE);
+                        let service_kind = foundation.objects.get(&receiver).map(|object| match object.kind {
+                            SyntheticObjectKind::Service(_) => 1,
+                            SyntheticObjectKind::Application => 2,
+                            _ => 0,
+                        });
+                        let service_reply = if service_class
+                            .is_some_and(simulator_services::is_service_class)
+                            || service_kind == Some(1)
+                            || (service_kind == Some(2)
+                                && simulator_services::is_application_selector(&selector))
+                        {
+                            let mut x = [0_u64; 8];
+                            x.copy_from_slice(&registers[..8]);
+                            let mut helper = None;
+                            if let Some(index) = simulator_services::block_argument(&selector)
+                                && x[index] != 0
+                            {
+                                // The services keep the completion handler.
+                                let block = x[index];
+                                let memory = |address| {
+                                    guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                                };
+                                let bytes = memory(block)
+                                    .map(|bytes| bytes[..bytes.len().min(4096)].to_vec())
+                                    .ok_or("Unmapped completion handler.")?;
+                                let descriptor = memory(u64_at(&bytes, 24)?)
+                                    .and_then(|bytes| bytes.get(..32))
+                                    .map(<[u8]>::to_vec);
+                                let copied = copy_guest_block(
+                                    block,
+                                    &bytes,
+                                    descriptor.as_deref(),
+                                    &synthetic_globals,
+                                    &mut heap,
+                                    &mut block_references,
+                                )?;
+                                x[index] = copied.address;
+                                helper = copied.helper.map(|helper| (helper, block, copied.address));
+                            }
+                            let args = simulator_services::Args {
+                                x,
+                                d0: f64::from_bits(u64_at(&vectors[0], 0)?),
+                                now: guest_time_ns,
+                            };
+                            let mut host = ServicesHost {
+                                guest: SwiftGuest {
+                                    text: &text,
+                                    threads: &mut threads,
+                                    heap: &mut heap,
+                                    data: &mut data,
+                                    object_strings: &mut object_strings,
+                                    pointer_imports: &pointer_imports,
+                                    classes: &classes,
+                                    foundation: &mut foundation,
+                                },
+                                global_block_isa: synthetic_globals["__NSConcreteGlobalBlock"],
+                                stub: services_stub,
+                            };
+                            let reply = match (service_class, service_kind) {
+                                (Some(class), _) => services.class_message(
+                                    class,
+                                    &selector,
+                                    &args,
+                                    &mut host,
+                                    &mut vfs.container,
+                                )?,
+                                (_, Some(2)) => {
+                                    services.application_message(&selector, &args, &mut host)?
+                                }
+                                _ => services.instance_message(
+                                    receiver,
+                                    &selector,
+                                    &args,
+                                    &mut host,
+                                    &mut vfs.container,
+                                )?,
+                            };
+                            let value = match reply {
+                                Some(ServiceReply::Value(value)) => Some(value),
+                                Some(ServiceReply::Float(value)) => {
+                                    vectors[0] = [0; 16];
+                                    vectors[0][..8].copy_from_slice(&value.to_le_bytes());
+                                    Some(0)
+                                }
+                                None => None,
+                            };
+                            if let Some(value) = value
+                                && let Some((helper, original, copy)) = helper
+                            {
+                                block_helpers
+                                    .entry(current_tid)
+                                    .or_default()
+                                    .push((registers[30], BlockHelperResult::Value(value)));
+                                registers[0] = copy;
+                                registers[1] = original;
+                                registers[30] = BLOCK_HELPER_RETURN;
+                                pc = helper;
+                                continue;
+                            }
+                            value
+                        } else {
+                            None
+                        };
+                        // The services borrowed guest memory mutably; read it
+                        // afresh from here on.
+                        let guest_string = |address| {
+                            read_guest_string(address, readable_regions(&text, &threads, &heap, &data))
+                        };
+                        let parent_class = |class: u64| -> Result<Option<u64>, String> {
+                            let slot = class
+                                .checked_add(8)
+                                .ok_or("Objective-C superclass address overflow.")?;
+                            if let Some(symbol) = pointer_imports.get(&slot) {
+                                return bound_export(slot, symbol, &binding_libraries, &libraries);
+                            }
+                            let bytes =
+                                guest_bytes_at(slot, readable_regions(&text, &threads, &heap, &data))
+                                    .ok_or("Unmapped Objective-C superclass field.")?;
+                            let value = u64_at(bytes, 0)?;
+                            Ok((value != 0).then_some(value))
+                        };
+                        if let Some(value) = service_reply {
+                            value
+                        } else if let Some(synth_class) =
                             SyntheticClass::from_address(receiver, GUEST_SYNTHETIC_CLASS_BASE)
                         {
                             match (synth_class, selector.as_slice()) {
@@ -13098,6 +13649,44 @@ fn execute_with_io(
                     }
                     // Known class objects have identity semantics for this lookup.
                     value
+                }
+                // `[object respondsToSelector:selector]`, `[object class]`, and
+                // `[object isKindOfClass:class]` as the compiler's fast paths.
+                "_objc_opt_respondsToSelector" | "_objc_opt_class" | "_objc_opt_isKindOfClass" => {
+                    if registers[0] == 0 {
+                        0
+                    } else {
+                        let message: &[u8] = match name.as_str() {
+                            "_objc_opt_respondsToSelector" => b"respondsToSelector:",
+                            "_objc_opt_class" => b"class",
+                            _ => b"isKindOfClass:",
+                        };
+                        registers[2] = registers[1];
+                        registers[1] = intern_nsstring(message, &mut object_strings, &mut data)?
+                            + simulator_strings::UTF8_BIAS;
+                        pc = imports
+                            .iter()
+                            .find_map(|(&address, name)| (name == "_objc_msgSend").then_some(address))
+                            .ok_or("The app has no objc_msgSend.")?;
+                        continue;
+                    }
+                }
+                SERVICES_BLOCK_STUB => {
+                    let mut host = ServicesHost {
+                        guest: SwiftGuest {
+                            text: &text,
+                            threads: &mut threads,
+                            heap: &mut heap,
+                            data: &mut data,
+                            object_strings: &mut object_strings,
+                            pointer_imports: &pointer_imports,
+                            classes: &classes,
+                            foundation: &mut foundation,
+                        },
+                        global_block_isa: synthetic_globals["__NSConcreteGlobalBlock"],
+                        stub: services_stub,
+                    };
+                    services.host_block_invoked(registers[0], registers[1], &mut host)?
                 }
                 "_swift_getObjCClassMetadata" | "_swift_getObjectType" => {
                     let value = registers[0];
@@ -22425,6 +23014,8 @@ mod tests {
             pending_links: VecDeque::new(),
             settings: GuestSettings::default(),
             pending_settings: None,
+            services: ServiceScript::default(),
+            service_commands: VecDeque::new(),
         };
         assert_eq!(
             execute_with_io(
@@ -22469,6 +23060,8 @@ mod tests {
             pending_links: VecDeque::new(),
             settings: GuestSettings::default(),
             pending_settings: None,
+            services: ServiceScript::default(),
+            service_commands: VecDeque::new(),
         };
         let error = execute_with_io(&image, [0, 0], |_, _| Ok(0), None, 100_000, Some(&mut io))
             .unwrap_err();
