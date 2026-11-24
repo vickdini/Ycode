@@ -1,0 +1,790 @@
+//! Translates hot guest ARM64 basic blocks to host code with Cranelift.
+//!
+//! The translator replaces the fast loop in `simulator_fastpath.rs` when
+//! `YCODE_JIT=1`. It runs the same instructions with the same results: a
+//! block holds only instructions the fast loop covers, and it leaves an
+//! instruction to the interpreter, before changing any state, wherever the
+//! fast loop would. The dispatcher below is the fast loop with one addition:
+//! at a block head it runs the translated block when the remaining step
+//! budget covers the whole block. Threads therefore switch, and cancellation
+//! checks run, at the same guest instruction counts as without translation.
+//!
+//! Blocks never cross a 4 KiB page, never contain a sentinel return address
+//! or a host hook address, and end at the first branch. The dispatcher checks
+//! the block's first address exactly as the fast loop does, which covers the
+//! import filter for the whole page. Image text never changes. A block from
+//! an executable mapping, such as code the Dart VM compiles, keeps a copy of
+//! its instruction words and runs only while guest memory still holds them,
+//! so rewritten or unmapped code falls back to the interpreter.
+//!
+//! Guest memory accesses look up a small host-pointer table of 4 KiB pages
+//! inline. On a miss the block leaves the instruction to the dispatcher,
+//! which runs it as the fast loop does and caches the page if it can. See
+//! [`MemCache`] for when entries stay valid. Blocks continue directly into
+//! the next translated block through tail calls while the step budget allows.
+
+mod code_buffer;
+#[cfg(test)]
+mod tests;
+mod translate;
+
+use super::fastpath::{self, Cpu, Memory};
+use super::{HOST_RETURN, MappedData, PageBloom, SENTINEL_PC_MIN, guest_offset};
+use crate::simulator_arm64::{Opcode, OpcodeCache};
+use crate::simulator_threads::Flags;
+use code_buffer::CodeBuffer;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+/// Enters a translated block, given its address, from Rust. Blocks take the
+/// guest state and the memory context and return how many guest instructions
+/// ran, including in the blocks they continued into.
+type Trampoline = unsafe extern "C" fn(usize, *mut Cpu, *mut Ctx) -> u64;
+
+const TLB_BITS: u32 = 10;
+const TLB_ENTRIES: usize = 1 << TLB_BITS;
+const CACHE_BITS: u32 = 16;
+const COUNTER_BITS: u32 = 14;
+const CODE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+/// An invalid tag; guest page numbers stay below 2^52.
+const NO_PAGE: u64 = u64::MAX;
+
+/// One host-pointer table entry: guest page number and the value to add to a
+/// guest address in that page to get its host address.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct TlbEntry {
+    pub tag: u64,
+    pub addend: u64,
+}
+
+/// A guest stack or the heap, whose host buffer a host-pointer table entry
+/// points into. Data segments and image text are tracked as a whole instead.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegionKind {
+    Stack(usize),
+    Heap,
+}
+
+#[derive(Clone, Copy)]
+struct Region {
+    kind: RegionKind,
+    base: u64,
+    host: usize,
+    /// For a stack, its length; for the heap, the end of the highest cached
+    /// page relative to `base`.
+    len: usize,
+}
+
+/// Host-pointer tables for guest pages. The dispatcher fills an entry after
+/// it runs a load or store, from the same lookups the fast loop uses, only
+/// for pages that lie entirely in one region and hold no pointer import (nor
+/// does the page before, since an import check covers the 7 bytes below an
+/// access), and
+/// never for the stack guard page. The fast loop would therefore answer any
+/// access in a cached page from the same bytes.
+///
+/// Guest memory only changes shape between dispatcher runs, in imports such
+/// as `malloc`, `mmap`, or `mprotect`. Each run first checks that the cached
+/// pages are still where they were: no data segment was created, removed, or
+/// resized (`segment_layout`), no image text was added, every stack an entry
+/// points into kept its buffer, and the heap kept its buffer and did not
+/// shrink below a cached page. Otherwise it clears the tables.
+pub(super) struct MemCache {
+    read: Box<[TlbEntry]>,
+    write: Box<[TlbEntry]>,
+    /// Pages that could not be cached, so the dispatcher does not look them
+    /// up again until the tables clear.
+    refused_read: Box<[u64]>,
+    refused_write: Box<[u64]>,
+    regions: Vec<Region>,
+    layout: u64,
+    text_len: usize,
+    thread_count: usize,
+    misses: u64,
+    flushes: u64,
+    /// Slow paths on pages that cannot be cached: import or guard pages, and
+    /// pages not inside one region.
+    uncacheable: [u64; 2],
+}
+
+impl MemCache {
+    fn new() -> Self {
+        let empty = TlbEntry {
+            tag: NO_PAGE,
+            addend: 0,
+        };
+        Self {
+            read: vec![empty; TLB_ENTRIES].into_boxed_slice(),
+            write: vec![empty; TLB_ENTRIES].into_boxed_slice(),
+            refused_read: vec![NO_PAGE; TLB_ENTRIES].into_boxed_slice(),
+            refused_write: vec![NO_PAGE; TLB_ENTRIES].into_boxed_slice(),
+            regions: Vec::new(),
+            layout: u64::MAX,
+            text_len: usize::MAX,
+            thread_count: usize::MAX,
+            misses: 0,
+            flushes: 0,
+            uncacheable: [0; 2],
+        }
+    }
+
+    fn clear(&mut self) {
+        for entry in self.read.iter_mut().chain(self.write.iter_mut()) {
+            entry.tag = NO_PAGE;
+        }
+        self.refused_read.fill(NO_PAGE);
+        self.refused_write.fill(NO_PAGE);
+        self.regions.clear();
+        self.flushes += 1;
+    }
+
+    /// Clears the tables unless every cached page is still where it was.
+    fn validate(&mut self, memory: &Memory<'_, '_>) {
+        let layout = super::segment_layout();
+        let valid = self.layout == layout
+            && self.text_len == memory.text.len()
+            && self.thread_count == memory.threads.len()
+            && self.regions.iter().all(|region| match region.kind {
+                RegionKind::Stack(tid) => memory.threads.get(tid).is_some_and(|thread| {
+                    thread.stack_base == region.base
+                        && thread.stack.as_ptr() as usize == region.host
+                        && thread.stack.len() == region.len
+                }),
+                RegionKind::Heap => {
+                    let bytes = memory.heap.bytes();
+                    memory.heap.base() == region.base
+                        && bytes.as_ptr() as usize == region.host
+                        && bytes.len() >= region.len
+                }
+            });
+        if !valid {
+            self.clear();
+            self.layout = layout;
+            self.text_len = memory.text.len();
+            self.thread_count = memory.threads.len();
+        }
+    }
+
+    fn note_region(&mut self, region: Region) {
+        if let Some(existing) = self.regions.iter_mut().find(|r| r.kind == region.kind) {
+            existing.len = existing.len.max(region.len);
+        } else {
+            self.regions.push(region);
+        }
+    }
+
+    /// Caches the page holding `address` if the fast loop would answer every
+    /// access in it from one region's bytes.
+    fn fill(&mut self, memory: &Memory<'_, '_>, address: u64, write: bool) {
+        let page = address & !0xfff;
+        let slot = (page >> 12) as usize & (TLB_ENTRIES - 1);
+        let (table, refused) = if write {
+            (&self.write, &mut self.refused_write)
+        } else {
+            (&self.read, &mut self.refused_read)
+        };
+        if table[slot].tag == page >> 12 || refused[slot] == page >> 12 {
+            return;
+        }
+        // Remember a page that cannot be cached until the tables clear.
+        refused[slot] = page >> 12;
+        self.misses += 1;
+        let Some(end) = page.checked_add(0x1000) else {
+            return;
+        };
+        if memory.pointer_import_bloom.may_contain(page)
+            || memory
+                .pointer_import_bloom
+                .may_contain(page.wrapping_sub(1))
+            || (page..end).contains(&super::STACK_GUARD_ADDRESS)
+        {
+            self.uncacheable[0] += 1;
+            return;
+        }
+        let Some((region, host)) = page_region(memory, page, end, write) else {
+            self.uncacheable[1] += 1;
+            return;
+        };
+        let entry = TlbEntry {
+            tag: page >> 12,
+            addend: (host as u64).wrapping_sub(page),
+        };
+        if write {
+            self.refused_write[slot] = NO_PAGE;
+        } else {
+            self.refused_read[slot] = NO_PAGE;
+        }
+        if write {
+            self.write[slot] = entry;
+        } else {
+            self.read[slot] = entry;
+        }
+        if let Some(region) = region {
+            self.note_region(region);
+        }
+    }
+}
+
+/// Finds the bytes the fast loop would read (or write) every byte of
+/// `page..end` from, and returns the host address of `page` and, for a stack
+/// or the heap, the region to check later.
+fn page_region(
+    memory: &Memory<'_, '_>,
+    page: u64,
+    end: u64,
+    write: bool,
+) -> Option<(Option<Region>, usize)> {
+    // Regions in the fast loop's lookup order. The first one that touches the
+    // page must hold all of it.
+    let overlaps = |base: u64, len: usize| page < base.saturating_add(len as u64) && base < end;
+    let host = |base: u64, bytes: &[u8]| {
+        (page >= base && end <= base.saturating_add(bytes.len() as u64))
+            .then(|| bytes.as_ptr() as usize + (page - base) as usize)
+    };
+    let stack = |tid: usize, thread: &super::GuestThread| {
+        let host = host(thread.stack_base, &thread.stack)?;
+        let region = Region {
+            kind: RegionKind::Stack(tid),
+            base: thread.stack_base,
+            host: thread.stack.as_ptr() as usize,
+            len: thread.stack.len(),
+        };
+        Some((Some(region), host))
+    };
+    let current = &memory.threads[memory.current_tid];
+    if overlaps(current.stack_base, current.stack.len()) {
+        return stack(memory.current_tid, current);
+    }
+    let heap = memory.heap.bytes();
+    if overlaps(memory.heap.base(), heap.len()) {
+        let host = host(memory.heap.base(), heap)?;
+        let region = Region {
+            kind: RegionKind::Heap,
+            base: memory.heap.base(),
+            host: heap.as_ptr() as usize,
+            len: (end - memory.heap.base()) as usize,
+        };
+        return Some((Some(region), host));
+    }
+    // Data segments never overlap, so the one the fast loop last used for
+    // this 64 KiB window decides if it touches the page.
+    let hint = memory.read_hints.0[(page >> 16) as usize & (super::SEGMENT_HINTS - 1)];
+    let hinted = memory.data.get(hint as usize).into_iter();
+    for segment in hinted.chain(memory.data.iter()) {
+        if overlaps(segment.address, segment.bytes.len()) {
+            if write && !segment.writable {
+                // The fast loop skips it and finds nothing else here.
+                return None;
+            }
+            return Some((None, host(segment.address, &segment.bytes)?));
+        }
+    }
+    for (tid, thread) in memory.threads.iter().enumerate() {
+        if tid != memory.current_tid && overlaps(thread.stack_base, thread.stack.len()) {
+            return stack(tid, thread);
+        }
+    }
+    if write {
+        return None;
+    }
+    for (base, bytes) in memory.text.iter() {
+        if overlaps(*base, bytes.len()) {
+            return Some((None, host(*base, bytes)?));
+        }
+    }
+    None
+}
+
+/// State the dispatcher shares with translated blocks, which address the
+/// fields directly.
+#[repr(C)]
+pub(super) struct Ctx {
+    /// How many guest instructions the blocks may run in total.
+    pub budget: u64,
+}
+
+/// A dispatcher lookup table entry, which translated blocks also read to
+/// continue into the next block.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct CacheSlot {
+    pub pc: u64,
+    pub func: usize,
+    pub len: u32,
+    pub guarded: u8,
+}
+
+/// An empty entry for slot `index`. Its address belongs to another slot, so
+/// no lookup ever matches it.
+fn empty_slot(index: usize) -> CacheSlot {
+    CacheSlot {
+        pc: ((index ^ 1) as u64) << 2,
+        func: 0,
+        len: 0,
+        guarded: 0,
+    }
+}
+
+fn empty_cache() -> Box<[CacheSlot]> {
+    (0..1 << CACHE_BITS).map(empty_slot).collect()
+}
+
+pub(super) const CACHE_MASK: i64 = (1 << CACHE_BITS) - 1;
+
+struct Block {
+    func: usize,
+    len: u32,
+    /// The instruction words of a block from an executable mapping, which
+    /// must still be in guest memory for the block to run.
+    words: Option<Box<[u32]>>,
+}
+
+#[derive(Default)]
+struct Stats {
+    blocks: u64,
+    translated_instructions: u64,
+    compile_time: Duration,
+    block_runs: u64,
+    block_instructions: u64,
+    interpreted: u64,
+    guard_failures: u64,
+    flushes: u64,
+    guarded_runs: u64,
+}
+
+pub(super) struct Jit {
+    translator: translate::Translator,
+    code: CodeBuffer,
+    trampoline: Trampoline,
+    _entry: CodeBuffer,
+    blocks: HashMap<u64, Block>,
+    /// Block heads whose first instruction cannot be translated.
+    rejected: HashSet<u64>,
+    cache: Box<[CacheSlot]>,
+    counters: Box<[(u64, u32)]>,
+    threshold: u32,
+    stops: [u64; 3],
+    mem: Box<MemCache>,
+    stats: Stats,
+    report: bool,
+}
+
+impl Jit {
+    /// Creates the translator when `YCODE_JIT=1`.
+    pub(super) fn from_env() -> Option<Self> {
+        if std::env::var_os("YCODE_JIT").is_none_or(|value| value != "1") {
+            return None;
+        }
+        let threshold = std::env::var("YCODE_JIT_THRESHOLD")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(50);
+        let jit = Self::new(threshold);
+        if jit.is_none() {
+            eprintln!("Ycode could not start the ARM64 translator; interpreting instead.");
+        }
+        jit.map(|mut jit| {
+            jit.report = std::env::var_os("YCODE_JIT_STATS").is_some();
+            jit
+        })
+    }
+
+    pub(super) fn new(threshold: u32) -> Option<Self> {
+        let mem = Box::new(MemCache::new());
+        let cache = empty_cache();
+        let mut translator = translate::Translator::new(
+            mem.read.as_ptr() as u64,
+            mem.write.as_ptr() as u64,
+            cache.as_ptr() as u64,
+        )?;
+        // The trampoline lives in its own buffer, which flushes never reset.
+        let mut entry = CodeBuffer::new(4096)?;
+        let trampoline = entry.append(&translator.compile_trampoline()?)?;
+        Some(Self {
+            translator,
+            code: CodeBuffer::new(CODE_BUFFER_BYTES)?,
+            trampoline: unsafe { std::mem::transmute::<*const u8, Trampoline>(trampoline) },
+            _entry: entry,
+            blocks: HashMap::new(),
+            rejected: HashSet::new(),
+            cache,
+            counters: vec![(u64::MAX, 0); 1 << COUNTER_BITS].into_boxed_slice(),
+            threshold: threshold.max(1),
+            stops: [u64::MAX; 3],
+            mem,
+            stats: Stats::default(),
+            report: false,
+        })
+    }
+
+    /// Discards every translation and cached page, for example when the
+    /// import filters change.
+    pub(super) fn flush(&mut self) {
+        self.blocks.clear();
+        self.rejected.clear();
+        for (index, slot) in self.cache.iter_mut().enumerate() {
+            *slot = empty_slot(index);
+        }
+        self.counters.fill((u64::MAX, 0));
+        self.code.reset();
+        self.mem.clear();
+        self.stats.flushes += 1;
+    }
+
+    #[inline(always)]
+    fn slot(&self, pc: u64) -> &CacheSlot {
+        &self.cache[(pc >> 2) as usize & ((1 << CACHE_BITS) - 1)]
+    }
+
+    /// Counts one more arrival at a block head and reports whether it is hot.
+    #[inline(always)]
+    fn hot(&mut self, pc: u64) -> bool {
+        let counter = &mut self.counters[(pc >> 2) as usize & ((1 << COUNTER_BITS) - 1)];
+        if counter.0 != pc {
+            *counter = (pc, 0);
+        }
+        counter.1 += 1;
+        counter.1 >= self.threshold
+    }
+
+    /// Installs the translation for `pc`, translating it first if needed.
+    fn install(
+        &mut self,
+        pc: u64,
+        text: &[(u64, std::borrow::Cow<'_, [u8]>)],
+        data: &[MappedData],
+    ) {
+        if self.rejected.contains(&pc) {
+            return;
+        }
+        if !self.blocks.contains_key(&pc) {
+            let start = Instant::now();
+            let Some(translated) = self.translate(pc, text, data) else {
+                self.rejected.insert(pc);
+                return;
+            };
+            self.stats.compile_time += start.elapsed();
+            self.blocks.insert(pc, translated);
+        }
+        let block = &self.blocks[&pc];
+        self.cache[(pc >> 2) as usize & ((1 << CACHE_BITS) - 1)] = CacheSlot {
+            pc,
+            func: block.func,
+            len: block.len,
+            guarded: u8::from(block.words.is_some()),
+        };
+    }
+
+    fn translate(
+        &mut self,
+        pc: u64,
+        text: &[(u64, std::borrow::Cow<'_, [u8]>)],
+        data: &[MappedData],
+    ) -> Option<Block> {
+        let mut last_fetch = (true, 0);
+        let mut from_text = true;
+        let instructions = translate::scan(pc, self.stops, |address| {
+            let word = fastpath::fetch(address, &mut last_fetch, text, data)?;
+            if address == pc {
+                from_text = last_fetch.0;
+            } else if last_fetch.0 != from_text {
+                return None;
+            }
+            Some(word)
+        });
+        if instructions.is_empty() {
+            return None;
+        }
+        let code = self.translator.compile(&instructions)?;
+        let func = match self.code.append(&code) {
+            Some(func) => func,
+            None => {
+                // The buffer is full: start over with only this block.
+                self.flush();
+                self.code.append(&code)?
+            }
+        };
+        self.stats.blocks += 1;
+        self.stats.translated_instructions += instructions.len() as u64;
+        Some(Block {
+            func: func as usize,
+            len: instructions.len() as u32,
+            words: (!from_text).then(|| instructions.iter().map(|insn| insn.word).collect()),
+        })
+    }
+
+    /// Whether guest memory still holds a block's instructions where the
+    /// fast loop would fetch them.
+    fn guard_holds(
+        &self,
+        pc: u64,
+        last_fetch: &mut (bool, usize),
+        memory: &Memory<'_, '_>,
+    ) -> bool {
+        let Some(words) = self
+            .blocks
+            .get(&pc)
+            .and_then(|block| block.words.as_deref())
+        else {
+            return false;
+        };
+        if fastpath::fetch(pc, last_fetch, memory.text, memory.data).is_none() || last_fetch.0 {
+            return false;
+        }
+        let segment = &memory.data[last_fetch.1];
+        let Some(offset) = guest_offset(pc, segment.address, segment.bytes.len(), words.len() * 4)
+        else {
+            return false;
+        };
+        segment.bytes[offset..offset + words.len() * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(words)
+            .all(|(bytes, word)| u32::from_le_bytes(*bytes) == *word)
+    }
+
+    fn evict(&mut self, pc: u64) {
+        self.blocks.remove(&pc);
+        let index = (pc >> 2) as usize & ((1 << CACHE_BITS) - 1);
+        if self.cache[index].pc == pc {
+            self.cache[index] = empty_slot(index);
+        }
+        self.stats.guard_failures += 1;
+    }
+}
+
+impl Drop for Jit {
+    fn drop(&mut self) {
+        if self.report {
+            let stats = &self.stats;
+            let total = stats.block_instructions + stats.interpreted;
+            eprintln!(
+                "Ycode JIT: {} blocks ({} instructions, {:.1} ms to compile, {} KiB of code), \
+                 {} block runs, {} of {} instructions in blocks ({:.1}%), {} guard failures, \
+                 {} flushes, {} pages looked up, {} page table flushes",
+                stats.blocks,
+                stats.translated_instructions,
+                stats.compile_time.as_secs_f64() * 1000.0,
+                self.code.used() / 1024,
+                stats.block_runs,
+                stats.block_instructions,
+                total,
+                stats.block_instructions as f64 * 100.0 / total.max(1) as f64,
+                stats.guard_failures,
+                stats.flushes,
+                self.mem.misses,
+                self.mem.flushes,
+            );
+            eprintln!(
+                "Ycode JIT: pages not cached because of imports or the stack guard {}, \
+                 because they span regions {}",
+                self.mem.uncacheable[0], self.mem.uncacheable[1]
+            );
+            eprintln!("{}", cranelift_codegen::timing::take_current());
+        }
+    }
+}
+
+/// Runs a 64-bit load that the fast loop leaves to the full loop because it
+/// reads a pointer import or the stack guard, when the full loop's answer is
+/// fixed: a callable import reads as its own address, `___stack_chk_guard`
+/// as the guard's address, and the guard as its value. Returns `None`, before
+/// changing any state, for every other case.
+fn special_load(word: u32, cpu: &mut Cpu, memory: &Memory<'_, '_>) -> Option<()> {
+    let op = translate::load_store_fields(word);
+    if !op.load
+        || (op.base == 31 && !cpu.sp.is_multiple_of(16))
+        || (op.writeback && op.base != 31 && op.base == op.rt)
+    {
+        return None;
+    }
+    let base = if op.base == 31 {
+        cpu.sp
+    } else {
+        cpu.x[op.base]
+    };
+    let (address, updated) = op.address(base, &cpu.x);
+    let value = if memory.pointer_import_bloom.may_contain(address)
+        && let Some(name) = memory.pointer_imports.get(&address)
+    {
+        if op.width != 8 {
+            return None;
+        }
+        if super::is_callable_pointer(name) {
+            address
+        } else if name == "___stack_chk_guard" {
+            super::STACK_GUARD_ADDRESS
+        } else {
+            return None;
+        }
+    } else if address == super::STACK_GUARD_ADDRESS {
+        super::STACK_GUARD_VALUE
+    } else {
+        return None;
+    };
+    if op.rt != 31 {
+        cpu.x[op.rt] = value;
+    }
+    if op.writeback {
+        if op.base == 31 {
+            cpu.sp = updated;
+        } else {
+            cpu.x[op.base] = updated;
+        }
+    }
+    Some(())
+}
+
+/// The fast loop of `simulator_fastpath.rs` with translated blocks: runs at
+/// most `budget` guest instructions from `pc` and returns how many ran,
+/// stopping exactly where the fast loop would.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(super) fn run(
+    jit: &mut Jit,
+    budget: u64,
+    stops: [u64; 3],
+    pc: &mut u64,
+    sp: &mut u64,
+    registers: &mut [u64; 32],
+    flags: &mut Flags,
+    opcode_cache: &mut OpcodeCache,
+    last_fetch: &mut (bool, usize),
+    import_bloom: &PageBloom,
+    memory: &mut Memory<'_, '_>,
+) -> Result<u64, String> {
+    if stops != jit.stops {
+        jit.flush();
+        jit.stops = stops;
+    }
+    jit.mem.validate(memory);
+    let mut cpu = Cpu {
+        x: *registers,
+        sp: *sp,
+        pc: *pc,
+        flags: flags.clone(),
+    };
+    let text = memory.text;
+    let mut code: &[u8] = &[];
+    let mut code_base = 0;
+    let mut cleared_page = u64::MAX;
+    let mut executed = 0;
+    // Whether the current address starts a block: the first address, a
+    // branch target, or the address after a block.
+    let mut head = true;
+    while executed < budget {
+        let current_pc = cpu.pc;
+        if current_pc >= SENTINEL_PC_MIN || stops.contains(&current_pc) {
+            break;
+        }
+        if current_pc >> 12 != cleared_page {
+            if import_bloom.may_contain(current_pc) {
+                break;
+            }
+            cleared_page = current_pc >> 12;
+        }
+        let slot = *jit.slot(current_pc);
+        if slot.pc == current_pc {
+            if u64::from(slot.len) <= budget - executed
+                && (slot.guarded == 0 || {
+                    jit.stats.guarded_runs += 1;
+                    let holds = jit.guard_holds(current_pc, last_fetch, memory);
+                    if !holds {
+                        jit.evict(current_pc);
+                    }
+                    holds
+                })
+            {
+                let mut ctx = Ctx {
+                    budget: budget - executed,
+                };
+                let ran = unsafe { (jit.trampoline)(slot.func, &mut cpu, &mut ctx) };
+                jit.stats.block_runs += 1;
+                jit.stats.block_instructions += ran;
+                executed += ran;
+                if ran > 0 {
+                    head = true;
+                    continue;
+                }
+            }
+        } else if head && jit.hot(current_pc) {
+            head = false;
+            jit.install(current_pc, text, memory.data);
+            continue;
+        }
+        let instruction = match guest_offset(current_pc, code_base, code.len(), 4) {
+            Some(offset) if offset.is_multiple_of(4) => {
+                u32::from_le_bytes(code[offset..offset + 4].try_into().unwrap())
+            }
+            _ => {
+                let Some(word) = fastpath::fetch(current_pc, last_fetch, text, memory.data) else {
+                    break;
+                };
+                if last_fetch.0 {
+                    let (base, bytes) = &text[last_fetch.1];
+                    code_base = *base;
+                    code = bytes;
+                }
+                word
+            }
+        };
+        let opcode = opcode_cache.decode(current_pc, instruction);
+        let next = if fastpath::is_register_op(opcode) {
+            let mut next = current_pc + 4;
+            fastpath::execute_register_op(
+                opcode,
+                instruction,
+                current_pc,
+                &mut cpu.x,
+                &mut cpu.sp,
+                &mut next,
+                &mut cpu.flags,
+            )?;
+            Some(next)
+        } else {
+            match opcode {
+                Opcode::Return => {
+                    let target = cpu.x[((instruction >> 5) & 31) as usize];
+                    (target != HOST_RETURN).then_some(target)
+                }
+                _ => {
+                    let access = translate::access(opcode, instruction, &cpu.x, cpu.sp);
+                    let done = match opcode {
+                        Opcode::LoadStore => cpu.load_store(instruction, memory),
+                        Opcode::LoadStorePair => cpu.load_store_pair(instruction, memory),
+                        Opcode::StoreByte => cpu.store_byte(instruction, memory),
+                        Opcode::LoadByte => cpu.load_byte(instruction, memory),
+                        _ => translate::interpret_extra(opcode, instruction, &mut cpu, memory),
+                    };
+                    let done = done.or_else(|| {
+                        (opcode == Opcode::LoadStore)
+                            .then(|| special_load(instruction, &mut cpu, memory))
+                            .flatten()
+                    });
+                    // Cache the page, so translated blocks access it inline.
+                    if done.is_some()
+                        && let Some((address, size, write)) = access
+                        && (address & 0xfff) + u64::from(size) <= 0x1000
+                    {
+                        jit.mem.fill(memory, address, write);
+                    }
+                    done.map(|()| current_pc + 4)
+                }
+            }
+        };
+        let Some(next) = next else {
+            break;
+        };
+        head = next != current_pc + 4;
+        cpu.pc = next;
+        executed += 1;
+        jit.stats.interpreted += 1;
+    }
+    *registers = cpu.x;
+    *sp = cpu.sp;
+    *pc = cpu.pc;
+    *flags = cpu.flags;
+    Ok(executed)
+}

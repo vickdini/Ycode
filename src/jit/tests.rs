@@ -1,0 +1,662 @@
+//! Differential tests: random blocks of covered instructions run in the fast
+//! loop and as translated code from the same state, which must agree on
+//! every register, flag, the program counter, the instruction count, and
+//! every byte of guest memory.
+
+use super::super::fastpath::{self, Cpu, Memory};
+use super::super::{GuestHeap, GuestThread, HOST_RETURN, MappedData, PageBloom, SegmentHints};
+use super::translate::{self, Insn};
+use super::{Ctx, Jit};
+use crate::simulator_arm64::{Opcode, OpcodeCache, decode};
+use crate::simulator_threads::Flags;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+const TEXT: u64 = 0x1_0000_0000;
+const STACK_TOP: u64 = 0x7000_0000_0000;
+const STACK_SIZE: usize = 256 * 1024;
+const HEAP: u64 = 0x6000_0000;
+const DATA: u64 = 0x2000_0000_0000;
+const DATA_SIZE: usize = 64 * 1024;
+/// A pointer import slot in the data segment, which loads and stores leave to
+/// the full loop.
+const IMPORT: u64 = DATA + 0x2000;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    fn chance(&mut self, percent: u64) -> bool {
+        self.below(100) < percent
+    }
+}
+
+/// Guest memory for one test: a stack, a heap, a writable data segment with
+/// one pointer import, and image text.
+#[derive(Clone)]
+struct World {
+    text: Vec<u8>,
+    stack: Vec<u8>,
+    heap: Vec<u8>,
+    data: Vec<u8>,
+}
+
+struct Parts {
+    text: Vec<(u64, Cow<'static, [u8]>)>,
+    threads: Vec<GuestThread>,
+    heap: GuestHeap,
+    data: Vec<MappedData>,
+    bloom: PageBloom,
+    imports: BTreeMap<u64, String>,
+    read_hints: SegmentHints,
+    write_hints: SegmentHints,
+}
+
+impl World {
+    fn new(rng: &mut Rng, code: &[u32]) -> Self {
+        let mut fill = |len: usize| (0..len).map(|_| rng.next() as u8).collect::<Vec<u8>>();
+        let stack = fill(STACK_SIZE);
+        let heap = fill(64 * 1024);
+        let data = fill(DATA_SIZE);
+        Self {
+            text: code.iter().flat_map(|word| word.to_le_bytes()).collect(),
+            stack,
+            heap,
+            data,
+        }
+    }
+
+    /// The memory `parts` holds now, with the same text.
+    fn from_parts(world: &Self, parts: &Parts) -> Self {
+        let (stack, heap, data) = parts.snapshot();
+        Self {
+            text: world.text.clone(),
+            stack,
+            heap,
+            data,
+        }
+    }
+
+    fn parts(&self) -> Parts {
+        let mut thread = GuestThread::new(0, 0, STACK_TOP, STACK_SIZE, TEXT, HOST_RETURN, &[]);
+        thread.stack.copy_from_slice(&self.stack);
+        let mut heap = GuestHeap::new(HEAP, 1 << 20);
+        let block = heap.alloc(self.heap.len(), 16, true).unwrap();
+        assert_eq!(block, HEAP);
+        heap.bytes_mut()[..self.heap.len()].copy_from_slice(&self.heap);
+        let mut bloom = PageBloom::default();
+        bloom.mark(IMPORT);
+        Parts {
+            text: vec![(TEXT, Cow::Owned(self.text.clone()))],
+            threads: vec![thread],
+            heap,
+            data: vec![MappedData {
+                address: DATA,
+                writable: true,
+                executable: false,
+                bytes: self.data.clone().into(),
+            }],
+            bloom,
+            imports: BTreeMap::from([(IMPORT, "_import".to_owned())]),
+            read_hints: SegmentHints::new(),
+            write_hints: SegmentHints::new(),
+        }
+    }
+}
+
+impl Parts {
+    fn memory(&mut self) -> Memory<'_, 'static> {
+        Memory {
+            current_tid: 0,
+            read_hints: &mut self.read_hints,
+            write_hints: &mut self.write_hints,
+            text: &self.text,
+            threads: &mut self.threads,
+            heap: &mut self.heap,
+            data: &mut self.data,
+            pointer_import_bloom: &self.bloom,
+            pointer_imports: &self.imports,
+        }
+    }
+
+    fn snapshot(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        (
+            self.threads[0].stack.clone(),
+            self.heap.bytes().to_vec(),
+            self.data[0].bytes.to_vec(),
+        )
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+struct State {
+    x: [u64; 32],
+    sp: u64,
+    pc: u64,
+    flags: [bool; 4],
+}
+
+impl State {
+    fn random(rng: &mut Rng) -> Self {
+        let mut x = [0; 32];
+        for value in &mut x {
+            *value = random_value(rng);
+        }
+        let stack_middle = STACK_TOP - STACK_SIZE as u64 / 2;
+        let sp = if rng.chance(90) {
+            stack_middle + (rng.below(0x400) * 16)
+        } else {
+            stack_middle + rng.below(0x4000)
+        };
+        Self {
+            x,
+            sp,
+            pc: TEXT,
+            flags: [
+                rng.chance(50),
+                rng.chance(50),
+                rng.chance(50),
+                rng.chance(50),
+            ],
+        }
+    }
+
+    fn cpu(&self) -> Cpu {
+        Cpu {
+            x: self.x,
+            sp: self.sp,
+            pc: self.pc,
+            flags: Flags {
+                negative: self.flags[0],
+                zero: self.flags[1],
+                carry: self.flags[2],
+                overflow: self.flags[3],
+            },
+        }
+    }
+
+    fn from_cpu(cpu: &Cpu) -> Self {
+        Self {
+            x: cpu.x,
+            sp: cpu.sp,
+            pc: cpu.pc,
+            flags: [
+                cpu.flags.negative,
+                cpu.flags.zero,
+                cpu.flags.carry,
+                cpu.flags.overflow,
+            ],
+        }
+    }
+}
+
+/// Register values that make memory accesses land in mapped memory most of
+/// the time, with small and arbitrary integers for arithmetic.
+fn random_value(rng: &mut Rng) -> u64 {
+    match rng.below(10) {
+        0..=2 => STACK_TOP - STACK_SIZE as u64 / 2 + rng.below(0x8000) * 8 - 0x2_0000,
+        3 => HEAP + 0x8000 + rng.below(0x800) * 8,
+        4 => DATA + rng.below(DATA_SIZE as u64 / 8) * 8,
+        5 => IMPORT - 64 + rng.below(16) * 8,
+        6 => rng.below(64),
+        7 => (rng.below(2048) as i64 - 1024) as u64,
+        _ => {
+            let value = rng.next();
+            match rng.below(4) {
+                0 => value & 0xffff_ffff,
+                1 => value | 0x8000_0000_0000_0000,
+                2 => value & 0x8000_0000_ffff_ffff,
+                _ => value,
+            }
+        }
+    }
+}
+
+/// Encoding patterns per instruction class: fixed bits and their values.
+const PATTERNS: &[(Opcode, u32, u32)] = &[
+    (Opcode::AddSubImmediate, 0x1f80_0000, 0x1100_0000),
+    (Opcode::LogicalImmediate, 0x1f80_0000, 0x1200_0000),
+    (Opcode::LogicalShiftedRegister, 0x1f00_0000, 0x0a00_0000),
+    (Opcode::DataProcessing1Source, 0x5fff_e000, 0x5ac0_0000),
+    (Opcode::DataProcessing2Source, 0x5fe0_0000, 0x1ac0_0000),
+    (Opcode::DataProcessing3Source, 0x1f00_0000, 0x1b00_0000),
+    (Opcode::ConditionalCompare, 0x3fe0_0410, 0x3a40_0000),
+    (Opcode::ExtractRegister, 0x7fa0_0000, 0x1380_0000),
+    (Opcode::MoveWide, 0x1f80_0000, 0x1280_0000),
+    (Opcode::ConditionalSelect, 0x3fe0_0800, 0x1a80_0000),
+    (Opcode::Address, 0x1f00_0000, 0x1000_0000),
+    (Opcode::Bitfield, 0x7f80_0000, 0x1300_0000),
+    (Opcode::Bitfield, 0x7f80_0000, 0x3300_0000),
+    (Opcode::Bitfield, 0x7f80_0000, 0x5300_0000),
+    (Opcode::AddSubExtendedRegister, 0x1fe0_0000, 0x0b20_0000),
+    (Opcode::AddSubShiftedRegister, 0x1f20_0000, 0x0b00_0000),
+    (Opcode::HintOrBarrier, 0xffff_ffff, 0xd503_201f),
+    (Opcode::LoadStore, 0xbf80_0000, 0xb900_0000),
+    (Opcode::LoadStore, 0xbfa0_0c00, 0xb800_0000),
+    (Opcode::LoadStore, 0xbfa0_0400, 0xb800_0400),
+    (Opcode::LoadStore, 0xbfa0_0c00, 0xb820_0800),
+    (Opcode::LoadStore, 0xbfff_fc00, 0xb8bf_c000),
+    (Opcode::LoadStore, 0xbfff_fc00, 0x889f_fc00),
+    (Opcode::LoadStore, 0xbfff_fc00, 0x88df_fc00),
+    (Opcode::LoadStorePair, 0x7e00_0000, 0x2800_0000),
+    (Opcode::LoadStorePair, 0x7e00_0000, 0x2800_0000),
+    (Opcode::StoreByte, 0xffc0_0000, 0x3900_0000),
+    (Opcode::StoreByte, 0xffe0_0c00, 0x3800_0000),
+    (Opcode::StoreByte, 0xffe0_0400, 0x3800_0400),
+    (Opcode::StoreByte, 0xffe0_0c00, 0x3820_0800),
+    (Opcode::StoreByte, 0xffff_fc00, 0x089f_fc00),
+    (Opcode::LoadByte, 0xffff_fc00, 0x38bf_c000),
+    (Opcode::LoadByte, 0xffff_fc00, 0x08df_fc00),
+    (Opcode::LoadByte, 0xff00_0000, 0x3900_0000),
+    (Opcode::LoadByte, 0xff20_0000, 0x3800_0000),
+    (Opcode::LoadByte, 0xffe0_0c00, 0x3860_0800),
+];
+
+/// Loads and stores the full loop runs, which the dispatcher and translator
+/// also cover.
+const EXTRAS: &[(Opcode, u32, u32)] = &[
+    (Opcode::LoadStoreHalfword, 0xff00_0000, 0x7900_0000),
+    (Opcode::LoadStoreHalfword, 0xff20_0000, 0x7800_0000),
+    (Opcode::LoadStoreHalfword, 0xff20_0000, 0x7820_0000),
+    (
+        Opcode::LoadStoreHalfword,
+        0xbfff_fc00,
+        0x089f_fc00 | 0x4000_0000,
+    ),
+    (Opcode::LoadStoreHalfword, 0xffff_fc00, 0x78bf_c000),
+    (Opcode::LoadSignedWord, 0xffc0_0000, 0xb980_0000),
+    (Opcode::LoadSignedWord, 0xffe0_0000, 0xb880_0000),
+    (Opcode::LoadSignedWord, 0xffe0_0c00, 0xb8a0_0800),
+    (Opcode::LoadStoreRcpc, 0x3f20_0c00, 0x1900_0000),
+];
+
+const BRANCHES: &[(Opcode, u32, u32)] = &[
+    (Opcode::BranchConditional, 0xff00_0010, 0x5400_0000),
+    (Opcode::CompareBranch, 0x7e00_0000, 0x3400_0000),
+    (Opcode::TestBitBranch, 0x7e00_0000, 0x3600_0000),
+    (Opcode::BranchImmediate, 0x7c00_0000, 0x1400_0000),
+    (Opcode::BranchRegister, 0xffdf_fc1f, 0xd61f_0000),
+    (Opcode::Return, 0xffff_fc1f, 0xd65f_0000),
+];
+
+fn random_instruction(rng: &mut Rng, patterns: &[(Opcode, u32, u32)]) -> u32 {
+    loop {
+        let (opcode, mask, value) = patterns[rng.below(patterns.len() as u64) as usize];
+        let mut word = (rng.next() as u32 & !mask) | value;
+        // Favor small immediates in memory instructions so addresses stay
+        // in mapped memory, and registers that hold pointers.
+        if matches!(
+            opcode,
+            Opcode::LoadStore | Opcode::LoadStorePair | Opcode::StoreByte | Opcode::LoadByte
+        ) && rng.chance(70)
+        {
+            word &= !(0x7f << 15) | (0x7 << 15);
+        }
+        if decode(word) == opcode && translate::supported(opcode, word) {
+            return word;
+        }
+    }
+}
+
+/// Runs the block at `TEXT` with a budget of `budget` in the fast loop, or,
+/// with `extras`, in the dispatcher without translation, which adds the
+/// loads and stores it runs itself.
+fn run_reference(parts: &mut Parts, state: &State, budget: u64, extras: bool) -> (u64, State) {
+    let mut pc = state.pc;
+    let mut sp = state.sp;
+    let mut x = state.x;
+    let mut cpu_flags = state.cpu().flags;
+    let mut opcode_cache = OpcodeCache::new();
+    let mut last_fetch = (true, 0);
+    let import_bloom = PageBloom::default();
+    if extras {
+        let mut interpreter = Jit::new(u32::MAX).unwrap();
+        let executed = super::run(
+            &mut interpreter,
+            budget,
+            [u64::MAX; 3],
+            &mut pc,
+            &mut sp,
+            &mut x,
+            &mut cpu_flags,
+            &mut opcode_cache,
+            &mut last_fetch,
+            &import_bloom,
+            &mut parts.memory(),
+        )
+        .unwrap();
+        let cpu = Cpu {
+            x,
+            sp,
+            pc,
+            flags: cpu_flags,
+        };
+        return (executed, State::from_cpu(&cpu));
+    }
+    let executed = fastpath::run(
+        budget,
+        [u64::MAX; 3],
+        &mut pc,
+        &mut sp,
+        &mut x,
+        &mut cpu_flags,
+        &mut opcode_cache,
+        &mut last_fetch,
+        &import_bloom,
+        &mut parts.memory(),
+    )
+    .unwrap();
+    let cpu = Cpu {
+        x,
+        sp,
+        pc,
+        flags: cpu_flags,
+    };
+    (executed, State::from_cpu(&cpu))
+}
+
+/// Runs a translated block once. With `cached`, every page of guest memory
+/// that can be is in the host-pointer tables first.
+fn run_translated(
+    jit: &mut Jit,
+    block: &[Insn],
+    parts: &mut Parts,
+    state: &State,
+    cached: bool,
+) -> (u64, State) {
+    let code = jit.translator.compile(block).expect("block compiles");
+    let func = jit.code.append(&code).expect("code buffer space");
+    let mut cpu = state.cpu();
+    let memory = parts.memory();
+    jit.mem.validate(&memory);
+    if cached {
+        let regions = [
+            (STACK_TOP - STACK_SIZE as u64, STACK_SIZE),
+            (HEAP, 64 * 1024),
+            (DATA, DATA_SIZE),
+            (TEXT, 4096),
+        ];
+        for (base, len) in regions {
+            for page in (base..base + len as u64).step_by(4096) {
+                jit.mem.fill(&memory, page, false);
+                jit.mem.fill(&memory, page, true);
+            }
+        }
+    }
+    let mut ctx = Ctx {
+        budget: block.len() as u64,
+    };
+    let ran = unsafe { (jit.trampoline)(func as usize, &mut cpu, &mut ctx) };
+    (ran, State::from_cpu(&cpu))
+}
+
+fn scan(world: &World) -> Vec<Insn> {
+    translate::scan(TEXT, [u64::MAX; 3], |address| {
+        let offset = usize::try_from(address - TEXT).ok()?;
+        let bytes = world.text.get(offset..offset + 4)?;
+        Some(u32::from_le_bytes(bytes.try_into().unwrap()))
+    })
+}
+
+fn disassemble(block: &[Insn]) -> String {
+    block
+        .iter()
+        .map(|insn| format!("{:#x}: {:08x} {:?}", insn.pc, insn.word, insn.opcode))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Runs `cases` random blocks of up to `length` instructions twice each, so
+/// the second run takes the inline memory paths the first one cached.
+fn differential(seed: u64, cases: usize, length: u64, with_branch: bool, extras: bool) {
+    let mut rng = Rng(seed);
+    let mut jit = Jit::new(1).expect("translator starts");
+    let mut complete = 0;
+    for case in 0..cases {
+        let count = 1 + rng.below(length);
+        let mut code: Vec<u32> = (0..count)
+            .map(|_| {
+                if extras && rng.chance(25) {
+                    random_instruction(&mut rng, EXTRAS)
+                } else {
+                    random_instruction(&mut rng, PATTERNS)
+                }
+            })
+            .collect();
+        if with_branch {
+            code.push(random_instruction(&mut rng, BRANCHES));
+        }
+        let world = World::new(&mut rng, &code);
+        let block = scan(&world);
+        assert_eq!(
+            block.len(),
+            code.len(),
+            "every generated instruction is covered"
+        );
+        let mut state = State::random(&mut rng);
+        if rng.chance(30) {
+            // Return to the host now and then.
+            let target = (code.last().unwrap() >> 5) & 31;
+            state.x[target as usize] = HOST_RETURN;
+        }
+        let mut reference = world.parts();
+        let mut translated = world.parts();
+        if std::env::var_os("YCODE_JIT_TEST_TRACE").is_some() {
+            eprintln!("case {case}\n{}\n{state:x?}", disassemble(&block));
+        }
+        for round in 0..2 {
+            // How far the interpreter gets from here, on a copy of memory.
+            let start = World::from_parts(&world, &translated);
+            let (full_count, _) =
+                run_reference(&mut start.parts(), &state, block.len() as u64, extras);
+            let (actual_count, actual) =
+                run_translated(&mut jit, &block, &mut translated, &state, round == 1);
+            // The block must run exactly the interpreter's first instructions.
+            let (expected_count, expected) =
+                run_reference(&mut reference, &state, actual_count, extras);
+            let context = || {
+                format!(
+                    "case {case} round {round}\n{}\nstart {state:x?}",
+                    disassemble(&block)
+                )
+            };
+            assert!(actual_count <= full_count, "ran too far\n{}", context());
+            assert_eq!(
+                actual_count,
+                expected_count,
+                "instruction count\n{}",
+                context()
+            );
+            assert_eq!(actual, expected, "registers\n{}", context());
+            assert!(
+                reference.snapshot() == translated.snapshot(),
+                "memory\n{}",
+                context()
+            );
+            if round == 1 && actual_count == full_count {
+                complete += 1;
+            }
+            // Run the same block again from the state where it ended, now
+            // with the memory pages cached.
+            state = State { pc: TEXT, ..actual };
+        }
+        if jit.code.used() > 32 * 1024 * 1024 {
+            jit.flush();
+        }
+    }
+    // With every page cached, blocks run as far as the interpreter except
+    // where they reach the import page or a misaligned stack pointer.
+    assert!(
+        complete * 10 >= cases * 7,
+        "only {complete} of {cases} cached blocks ran as far as the interpreter"
+    );
+}
+
+#[test]
+fn random_register_blocks_match_the_fast_loop() {
+    differential(0x9e37_79b9_7f4a_7c15, 3000, 12, true, false);
+}
+
+#[test]
+fn random_long_blocks_match_the_fast_loop() {
+    differential(0x2545_f491_4f6c_dd1d, 600, 60, false, false);
+}
+
+#[test]
+fn random_blocks_with_halfword_and_rcpc_accesses_match_the_interpreter() {
+    differential(0x5851_f42d_4c95_7f2d, 2000, 16, true, true);
+}
+
+#[test]
+fn every_covered_class_translates() {
+    let mut rng = Rng(7);
+    let mut jit = Jit::new(1).unwrap();
+    for &(opcode, mask, value) in PATTERNS.iter().chain(BRANCHES).chain(EXTRAS) {
+        for _ in 0..200 {
+            let word = (rng.next() as u32 & !mask) | value;
+            if decode(word) != opcode || !translate::supported(opcode, word) {
+                continue;
+            }
+            let block = [Insn {
+                pc: TEXT,
+                word,
+                opcode,
+            }];
+            assert!(
+                jit.translator.compile(&block).is_some(),
+                "{word:08x} {opcode:?} compiles"
+            );
+        }
+    }
+}
+
+/// A small program of random blocks that branch to each other, run with the
+/// dispatcher and with the fast loop for many budgets.
+#[test]
+fn dispatcher_matches_the_fast_loop_across_budgets() {
+    let mut rng = Rng(0xdead_beef_1234_5678);
+    for program in 0..40 {
+        let blocks = 8;
+        let mut starts = Vec::new();
+        let mut code = Vec::new();
+        for _ in 0..blocks {
+            starts.push(code.len());
+            let count = 1 + rng.below(10);
+            for _ in 0..count {
+                code.push(random_instruction(&mut rng, PATTERNS));
+            }
+            code.push(0); // patched below
+        }
+        // Each block ends in a conditional branch or CBZ to a random block,
+        // falling through to the next one.
+        for block in 0..blocks {
+            let end = if block + 1 < blocks {
+                starts[block + 1] - 1
+            } else {
+                code.len() - 1
+            };
+            let target = starts[rng.below(blocks as u64) as usize];
+            let displacement = ((target as i64 - end as i64) & 0x7ffff) as u32;
+            code[end] = if rng.chance(50) {
+                0x5400_0000 | displacement << 5 | rng.below(15) as u32
+            } else {
+                0xb400_0000 | displacement << 5 | rng.below(31) as u32 | (rng.below(2) as u32) << 24
+            };
+        }
+        // Wrap around from the last block.
+        let last = code.len() - 1;
+        if decode(code[last]) == Opcode::BranchConditional {
+            code[last] = (code[last] & !0xf) | 14;
+        } else {
+            code[last] = 0x1400_0000 | ((0_i64 - last as i64) as u32 & 0x03ff_ffff);
+        }
+        let world = World::new(&mut rng, &code);
+        let state = State::random(&mut rng);
+        for &budget in &[1, 2, 3, 7, 50, 400, 4096] {
+            let mut reference = world.parts();
+            let (expected_count, expected) = run_reference(&mut reference, &state, budget, false);
+            let mut translated = world.parts();
+            let mut jit = Jit::new(1 + rng.below(3) as u32).unwrap();
+            // Several calls, as the main loop makes after each stop.
+            let mut actual = state.clone();
+            let mut total = 0;
+            let mut calls = 0;
+            while total < expected_count && calls < 64 {
+                let mut cpu = actual.cpu();
+                let mut opcode_cache = OpcodeCache::new();
+                let mut last_fetch = (true, 0);
+                let import_bloom = PageBloom::default();
+                let ran = super::run(
+                    &mut jit,
+                    expected_count - total,
+                    [u64::MAX; 3],
+                    &mut cpu.pc,
+                    &mut cpu.sp,
+                    &mut cpu.x,
+                    &mut cpu.flags,
+                    &mut opcode_cache,
+                    &mut last_fetch,
+                    &import_bloom,
+                    &mut translated.memory(),
+                )
+                .unwrap();
+                actual = State::from_cpu(&cpu);
+                total += ran;
+                calls += 1;
+                if ran == 0 {
+                    break;
+                }
+            }
+            if calls == 1 {
+                assert_eq!(total, expected_count, "program {program} budget {budget}");
+                assert_eq!(actual, expected, "program {program} budget {budget}");
+                assert!(reference.snapshot() == translated.snapshot());
+            } else {
+                // The fast loop stopped early in one call; compare the state
+                // where both stopped with the reference run to that count.
+                let mut again = world.parts();
+                let (count, state_then) = run_reference(&mut again, &state, total, false);
+                assert_eq!(count, total, "program {program} budget {budget}");
+                assert_eq!(actual, state_then, "program {program} budget {budget}");
+                assert!(again.snapshot() == translated.snapshot());
+            }
+        }
+    }
+}
+
+/// Prints the host code for a typical block; run with `--ignored --nocapture`.
+#[test]
+#[ignore]
+fn show_typical_block() {
+    let mut jit = Jit::new(1).unwrap();
+    // ldr x0, [x1, #8]; add x0, x0, #1; str x0, [x1, #8]; cmp x0, #5; b.ne -16
+    let words = [
+        0xf940_0420_u32,
+        0x9100_0400,
+        0xf900_0420,
+        0xf100_141f,
+        0x54ff_ff81,
+    ];
+    let block: Vec<Insn> = words
+        .iter()
+        .enumerate()
+        .map(|(index, &word)| Insn {
+            pc: TEXT + index as u64 * 4,
+            word,
+            opcode: decode(word),
+        })
+        .collect();
+    jit.translator.disassemble = true;
+    let code = jit.translator.compile(&block).unwrap();
+    println!("{} bytes\n{}", code.len(), jit.translator.last_disassembly);
+}

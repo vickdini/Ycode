@@ -123,7 +123,7 @@ impl OpcodeCache {
 }
 
 #[inline(never)]
-fn decode(instruction: u32) -> Opcode {
+pub(crate) fn decode(instruction: u32) -> Opcode {
     use Opcode::*;
 
     match instruction {

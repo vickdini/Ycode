@@ -112,7 +112,7 @@ def run(args, name, scenario):
     png = args.frames.resolve() / f"deep-links-{name}.png"
     for frame in (final, png):
         frame.unlink(missing_ok=True)
-    env = {key: value for key, value in os.environ.items() if not key.startswith("YCODE_")}
+    env = {key: value for key, value in os.environ.items() if not key.startswith("YCODE_") or key == "YCODE_JIT"}
     env.update(
         YCODE_DEVICE_PROFILE=args.device_profile,
         YCODE_TARGET_FRAMES=str(args.target_frames),

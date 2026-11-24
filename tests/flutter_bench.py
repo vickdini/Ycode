@@ -13,7 +13,7 @@ FRAME = re.compile(r"^Ycode timing frame=(\d+) elapsed_ms=(\d+)$", re.MULTILINE)
 
 def measure(ycode, bundle, tap):
     env = {
-        key: value for key, value in os.environ.items() if not key.startswith("YCODE_")
+        key: value for key, value in os.environ.items() if not key.startswith("YCODE_") or key == "YCODE_JIT"
     }
     env.update(YCODE_TIMINGS="1", YCODE_TAP=tap, YCODE_TARGET_FRAMES="2")
     run = subprocess.run(

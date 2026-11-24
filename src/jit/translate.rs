@@ -1,0 +1,1771 @@
+//! Guest ARM64 to Cranelift IR for the instructions the fast loop covers.
+//!
+//! Each function here mirrors a handler in `simulator_fastpath.rs` line by
+//! line: the same register-31 conventions (zero, the stack pointer, or the
+//! raw `x[31]` slot), the same 32-bit masking, the same flag formulas, and
+//! the same conditions for leaving an instruction to the interpreter. The
+//! differential tests in `tests.rs` run both on random instructions.
+
+use super::super::{HOST_RETURN, SENTINEL_PC_MIN, decode_bitmask};
+use super::{CACHE_MASK, CacheSlot, Ctx, TLB_ENTRIES};
+use crate::simulator_arm64::{Opcode, decode};
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::types::{I8, I16, I32, I64};
+use cranelift_codegen::ir::{
+    AbiParam, Block, Function, InstBuilder, MemFlagsData, SigRef, Signature, Type, UserFuncName,
+    Value,
+};
+use cranelift_codegen::isa::{CallConv, OwnedTargetIsa, TargetFrontendConfig};
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_codegen::{Context, control::ControlPlane};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use std::mem::offset_of;
+
+/// The longest block, in instructions.
+pub(super) const MAX_BLOCK: usize = 64;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Insn {
+    pub pc: u64,
+    pub word: u32,
+    pub opcode: Opcode,
+}
+
+/// Collects the block starting at `pc`: instructions the translator covers,
+/// up to and including the first branch, within one 4 KiB page, and stopping
+/// before a sentinel or hook address.
+pub(super) fn scan(
+    pc: u64,
+    stops: [u64; 3],
+    mut fetch: impl FnMut(u64) -> Option<u32>,
+) -> Vec<Insn> {
+    let mut block = Vec::new();
+    let mut address = pc;
+    while block.len() < MAX_BLOCK {
+        if !block.is_empty()
+            && (address & 0xfff == 0 || address >= SENTINEL_PC_MIN || stops.contains(&address))
+        {
+            break;
+        }
+        if address >= SENTINEL_PC_MIN || stops.contains(&address) {
+            break;
+        }
+        let Some(word) = fetch(address) else {
+            break;
+        };
+        let opcode = decode(word);
+        if !supported(opcode, word) {
+            break;
+        }
+        block.push(Insn {
+            pc: address,
+            word,
+            opcode,
+        });
+        if ends_block(opcode) {
+            break;
+        }
+        address += 4;
+    }
+    block
+}
+
+fn ends_block(opcode: Opcode) -> bool {
+    use Opcode::*;
+    matches!(
+        opcode,
+        BranchConditional
+            | CompareBranch
+            | BranchImmediate
+            | BranchRegister
+            | TestBitBranch
+            | Return
+    )
+}
+
+/// Whether the translator covers this instruction: the fast loop runs it
+/// without an error and without a fixed reason to leave it to the full loop.
+pub(super) fn supported(opcode: Opcode, insn: u32) -> bool {
+    use Opcode::*;
+    let wide = insn >> 31 == 1;
+    match opcode {
+        AddSubImmediate | BranchConditional | CompareBranch | BranchImmediate | HintOrBarrier
+        | ConditionalCompare | BranchRegister | ConditionalSelect | TestBitBranch | Address
+        | Return | StoreByte | LoadByte | LoadStoreHalfword | LoadSignedWord | LoadStoreRcpc => {
+            true
+        }
+        LogicalImmediate => decode_bitmask(
+            (insn >> 22) & 1,
+            (insn >> 10) & 0x3f,
+            (insn >> 16) & 0x3f,
+            wide,
+        )
+        .is_some(),
+        LogicalShiftedRegister => wide || (insn >> 10) & 63 < 32,
+        DataProcessing1Source => matches!(
+            ((insn >> 10) & 0x3f, wide),
+            (0..=2, _) | (3, true) | (4 | 5, _)
+        ),
+        DataProcessing2Source => matches!((insn >> 10) & 0x3f, 2 | 3 | 8..=11),
+        DataProcessing3Source => matches!(
+            (wide, (insn >> 21) & 7, (insn >> 15) & 1),
+            (true, 0 | 1 | 5, _) | (false, 0, _) | (true, 2 | 6, 0)
+        ),
+        ExtractRegister => {
+            let n = (insn >> 22) & 1 != 0;
+            n == wide && (wide || (insn >> 10) & 63 < 32)
+        }
+        MoveWide => {
+            let shift = ((insn >> 21) & 3) * 16;
+            !(!wide && shift >= 32) && (insn & 31 == 31 || (insn >> 29) & 3 != 1)
+        }
+        Bitfield => {
+            let width = if wide { 64 } else { 32 };
+            (insn >> 10) & 63 < width
+                && (insn >> 16) & 63 < width
+                && ((insn >> 22) & 1 != 0) == wide
+        }
+        AddSubExtendedRegister => (insn >> 10) & 7 <= 4,
+        AddSubShiftedRegister => (wide || (insn >> 10) & 63 < 32) && (insn >> 22) & 3 != 3,
+        LoadStore => {
+            let op = MemOp::load_store(insn);
+            !(op.writeback && op.base != 31 && op.base == op.rt)
+        }
+        LoadStorePair => {
+            let op = MemOp::pair(insn);
+            !((op.load && op.rt == op.rt2)
+                || (op.mode != 2 && op.base != 31 && (op.rt == op.base || op.rt2 == op.base)))
+        }
+        _ => false,
+    }
+}
+
+/// The address, size, and direction of the memory access a covered load or
+/// store makes from the given registers, for caching its page.
+pub(super) fn access(
+    opcode: Opcode,
+    word: u32,
+    x: &[u64; 32],
+    sp: u64,
+) -> Option<(u64, u32, bool)> {
+    let op = match opcode {
+        Opcode::LoadStore => MemOp::load_store(word),
+        Opcode::LoadStorePair => MemOp::pair(word),
+        Opcode::StoreByte => MemOp::byte(word, false),
+        Opcode::LoadByte => MemOp::byte(word, true),
+        _ => extra(opcode, word)?.0,
+    };
+    let (address, _) = op.address(if op.base == 31 { sp } else { x[op.base] }, x);
+    let size = if opcode == Opcode::LoadStorePair {
+        op.width * 2
+    } else {
+        op.width
+    };
+    Some((address, size, !op.load))
+}
+
+/// The fields of a 32- or 64-bit LDR or STR, for the dispatcher.
+pub(super) fn load_store_fields(word: u32) -> MemOp {
+    MemOp::load_store(word)
+}
+
+/// How a load widens the bytes it reads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Extend {
+    Zero,
+    /// Sign-extends to 64 bits.
+    Sign64,
+    /// Sign-extends to 32 bits, then zero-extends.
+    Sign32,
+}
+
+/// The loads and stores the full loop runs and the translator mirrors: LDRH,
+/// STRH, LDRSH, LDRSW, and the RCpc forms (LDAPUR, STLUR, and their sizes).
+fn extra(opcode: Opcode, word: u32) -> Option<(MemOp, Extend)> {
+    match opcode {
+        Opcode::LoadStoreHalfword => Some(MemOp::halfword(word)),
+        Opcode::LoadSignedWord => Some(MemOp::signed_word(word)),
+        Opcode::LoadStoreRcpc => Some(MemOp::rcpc(word)),
+        _ => None,
+    }
+}
+
+/// Runs one of the [`extra`] loads and stores as the full loop does, or
+/// returns `None`, before changing any state, where the full loop would
+/// report an error, so the full loop runs it and reports that error.
+pub(super) fn interpret_extra(
+    opcode: Opcode,
+    word: u32,
+    cpu: &mut super::Cpu,
+    memory: &mut super::Memory<'_, '_>,
+) -> Option<()> {
+    let (op, extend) = extra(opcode, word)?;
+    if op.base == 31 && !cpu.sp.is_multiple_of(16) {
+        return None;
+    }
+    let (address, updated) = op.address(
+        if op.base == 31 {
+            cpu.sp
+        } else {
+            cpu.x[op.base]
+        },
+        &cpu.x,
+    );
+    let width = op.width as usize;
+    if op.load {
+        let raw = memory.read(address, width)?;
+        if op.rt != 31 {
+            cpu.x[op.rt] = extend_value(raw, op.width, extend);
+        }
+    } else {
+        if memory.has_import(
+            address.saturating_sub(7),
+            address.saturating_add(width as u64 - 1),
+        ) {
+            return None;
+        }
+        let value = if op.rt == 31 { 0 } else { cpu.x[op.rt] };
+        super::super::store_word(memory.write(address, width)?, value);
+    }
+    if op.writeback {
+        if op.base == 31 {
+            cpu.sp = updated;
+        } else {
+            cpu.x[op.base] = updated;
+        }
+    }
+    Some(())
+}
+
+fn extend_value(raw: u64, width: u32, extend: Extend) -> u64 {
+    let bits = width * 8;
+    let signed = ((raw << (64 - bits)) as i64) >> (64 - bits);
+    match extend {
+        Extend::Zero => raw,
+        Extend::Sign64 => signed as u64,
+        Extend::Sign32 => u64::from(signed as u32),
+    }
+}
+
+/// How a load or store forms its address.
+#[derive(Clone, Copy)]
+enum Offset {
+    Immediate(i64),
+    /// An extended index register, multiplied by `scale`.
+    Register {
+        rm: usize,
+        option: u32,
+        scale: u64,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MemOp {
+    pub rt: usize,
+    rt2: usize,
+    pub base: usize,
+    pub width: u32,
+    pub load: bool,
+    offset: Offset,
+    mode: u32,
+    pub writeback: bool,
+}
+
+impl MemOp {
+    /// The access address and the written-back base, from register values.
+    pub(super) fn address(&self, base: u64, x: &[u64; 32]) -> (u64, u64) {
+        let displacement = match self.offset {
+            Offset::Immediate(value) => value as u64,
+            Offset::Register { rm, option, scale } => {
+                let index = if rm == 31 { 0 } else { x[rm] };
+                super::super::extend_register(index, option).wrapping_mul(scale)
+            }
+        };
+        let updated = base.wrapping_add(displacement);
+        (if self.mode == 1 { base } else { updated }, updated)
+    }
+
+    /// The fields `Cpu::load_store` reads.
+    fn load_store(insn: u32) -> Self {
+        let width = if insn & (1 << 30) != 0 { 8 } else { 4 };
+        let acquire = insn & 0xbfff_fc00 == 0xb8bf_c000;
+        let ordered = matches!(insn & 0xbfff_fc00, 0x889f_fc00 | 0x88df_fc00);
+        let register_offset = !acquire && !ordered && insn & 0xbfa0_0c00 == 0xb820_0800;
+        let offset = if acquire || ordered {
+            Offset::Immediate(0)
+        } else if register_offset {
+            Offset::Register {
+                rm: ((insn >> 16) & 31) as usize,
+                option: (insn >> 13) & 7,
+                scale: if insn & (1 << 12) == 0 {
+                    1
+                } else {
+                    width as u64
+                },
+            }
+        } else if insn & (1 << 24) != 0 {
+            Offset::Immediate(i64::from((insn >> 10) & 0xfff) * i64::from(width))
+        } else {
+            let immediate = ((insn >> 12) & 0x1ff) as i16;
+            Offset::Immediate(i64::from(immediate << 7 >> 7))
+        };
+        let scaled = insn & (1 << 24) != 0;
+        let mode = if scaled || register_offset || acquire || ordered {
+            0
+        } else {
+            (insn >> 10) & 3
+        };
+        Self {
+            rt: (insn & 31) as usize,
+            rt2: 31,
+            base: ((insn >> 5) & 31) as usize,
+            width,
+            load: acquire || insn & (1 << 22) != 0,
+            offset,
+            mode,
+            writeback: mode & 1 != 0,
+        }
+    }
+
+    /// The fields `Cpu::load_store_pair` reads.
+    fn pair(insn: u32) -> Self {
+        let width = if insn >> 31 == 1 { 8 } else { 4 };
+        let mode = (insn >> 23) & 3;
+        let immediate = ((insn >> 15) & 0x7f) as i8;
+        Self {
+            rt: (insn & 31) as usize,
+            rt2: ((insn >> 10) & 31) as usize,
+            base: ((insn >> 5) & 31) as usize,
+            width,
+            load: insn & (1 << 22) != 0,
+            offset: Offset::Immediate(i64::from(immediate << 1 >> 1) * i64::from(width)),
+            mode,
+            writeback: mode & 1 != 0,
+        }
+    }
+
+    /// The fields the full loop's halfword handler reads.
+    fn halfword(insn: u32) -> (Self, Extend) {
+        let acquire = insn & 0xffff_fc00 == 0x78bf_c000;
+        let ordered = matches!(insn & 0xffff_fc00, 0x489f_fc00 | 0x48df_fc00);
+        let register_offset =
+            !acquire && !ordered && insn & (1 << 24) == 0 && insn & (1 << 21) != 0;
+        let (offset, mode) = if acquire || ordered {
+            (Offset::Immediate(0), 0)
+        } else if register_offset {
+            (
+                Offset::Register {
+                    rm: ((insn >> 16) & 31) as usize,
+                    option: (insn >> 13) & 7,
+                    scale: if insn & (1 << 12) != 0 { 2 } else { 1 },
+                },
+                0,
+            )
+        } else if insn & (1 << 24) != 0 {
+            (Offset::Immediate(i64::from((insn >> 10) & 0xfff) * 2), 0)
+        } else {
+            let immediate = ((insn >> 12) & 0x1ff) as i16;
+            (
+                Offset::Immediate(i64::from(immediate << 7 >> 7)),
+                (insn >> 10) & 3,
+            )
+        };
+        let opc = if acquire {
+            1
+        } else if ordered {
+            u32::from(insn & (1 << 22) != 0)
+        } else {
+            (insn >> 22) & 3
+        };
+        let extend = match opc {
+            2 => Extend::Sign64,
+            3 => Extend::Sign32,
+            _ => Extend::Zero,
+        };
+        (
+            Self {
+                rt: (insn & 31) as usize,
+                rt2: 31,
+                base: ((insn >> 5) & 31) as usize,
+                width: 2,
+                load: opc != 0,
+                offset,
+                mode,
+                writeback: mode & 1 != 0,
+            },
+            extend,
+        )
+    }
+
+    /// The fields the full loop's LDRSW handler reads.
+    fn signed_word(insn: u32) -> (Self, Extend) {
+        let register_offset = insn & (1 << 24) == 0 && insn & (1 << 21) != 0;
+        let (offset, mode) = if register_offset {
+            (
+                Offset::Register {
+                    rm: ((insn >> 16) & 31) as usize,
+                    option: (insn >> 13) & 7,
+                    scale: if insn & (1 << 12) != 0 { 4 } else { 1 },
+                },
+                0,
+            )
+        } else if insn & (1 << 24) != 0 {
+            (Offset::Immediate(i64::from((insn >> 10) & 0xfff) * 4), 0)
+        } else {
+            let immediate = ((insn >> 12) & 0x1ff) as i16;
+            (
+                Offset::Immediate(i64::from(immediate << 7 >> 7)),
+                (insn >> 10) & 3,
+            )
+        };
+        (
+            Self {
+                rt: (insn & 31) as usize,
+                rt2: 31,
+                base: ((insn >> 5) & 31) as usize,
+                width: 4,
+                load: true,
+                offset,
+                mode,
+                writeback: mode & 1 != 0,
+            },
+            Extend::Sign64,
+        )
+    }
+
+    /// The fields the full loop's RCpc handler reads.
+    fn rcpc(insn: u32) -> (Self, Extend) {
+        let width = 1 << ((insn >> 30) & 3);
+        let opc = (insn >> 22) & 3;
+        let immediate = ((insn >> 12) & 0x1ff) as i16;
+        let extend = match (opc, width) {
+            (2, 1 | 2 | 4) => Extend::Sign64,
+            (3, 1 | 2) => Extend::Sign32,
+            _ => Extend::Zero,
+        };
+        (
+            Self {
+                rt: (insn & 31) as usize,
+                rt2: 31,
+                base: ((insn >> 5) & 31) as usize,
+                width,
+                load: opc != 0,
+                offset: Offset::Immediate(i64::from(immediate << 7 >> 7)),
+                mode: 0,
+                writeback: false,
+            },
+            extend,
+        )
+    }
+
+    /// The fields `Cpu::store_byte` and `Cpu::load_byte` read.
+    fn byte(insn: u32, load: bool) -> Self {
+        let special = if load {
+            matches!(insn & 0xffff_fc00, 0x38bf_c000 | 0x08df_fc00)
+        } else {
+            insn & 0xffff_fc00 == 0x089f_fc00
+        };
+        let register_offset = !special && insn & (1 << 24) == 0 && insn & (1 << 21) != 0;
+        let (offset, mode) = if special {
+            (Offset::Immediate(0), 0)
+        } else if register_offset {
+            (
+                Offset::Register {
+                    rm: ((insn >> 16) & 31) as usize,
+                    option: (insn >> 13) & 7,
+                    scale: 1,
+                },
+                0,
+            )
+        } else if insn & (1 << 24) != 0 {
+            (Offset::Immediate(i64::from((insn >> 10) & 0xfff)), 0)
+        } else {
+            let immediate = ((insn >> 12) & 0x1ff) as i16;
+            (
+                Offset::Immediate(i64::from(immediate << 7 >> 7)),
+                (insn >> 10) & 3,
+            )
+        };
+        Self {
+            rt: (insn & 31) as usize,
+            rt2: 31,
+            base: ((insn >> 5) & 31) as usize,
+            width: 1,
+            load,
+            offset,
+            mode,
+            writeback: mode & 1 != 0,
+        }
+    }
+}
+
+const SP: usize = 32;
+const X_OFFSET: i32 = offset_of!(super::Cpu, x) as i32;
+const SP_OFFSET: i32 = offset_of!(super::Cpu, sp) as i32;
+const PC_OFFSET: i32 = offset_of!(super::Cpu, pc) as i32;
+const FLAGS_OFFSET: i32 = offset_of!(super::Cpu, flags) as i32;
+const BUDGET_OFFSET: i32 = offset_of!(Ctx, budget) as i32;
+
+fn register_offset(index: usize) -> i32 {
+    if index == SP {
+        SP_OFFSET
+    } else {
+        X_OFFSET + index as i32 * 8
+    }
+}
+
+/// Where an exit sets the guest program counter from.
+#[derive(Clone, Copy)]
+enum Target {
+    Constant(u64),
+    Dynamic(Value),
+}
+
+/// A way out of the block. Registers and flags are already in memory.
+struct Exit {
+    block: Block,
+    pc: Target,
+    count: u64,
+    /// Whether the exit may continue straight into the next translated block.
+    chain: bool,
+}
+
+pub(super) struct Translator {
+    isa: OwnedTargetIsa,
+    context: Context,
+    builder: FunctionBuilderContext,
+    read_tlb: i64,
+    write_tlb: i64,
+    cache: i64,
+    /// Keeps the host disassembly of the last block, for tests.
+    #[cfg(test)]
+    pub disassemble: bool,
+    #[cfg(test)]
+    pub last_disassembly: String,
+}
+
+impl Translator {
+    pub(super) fn new(read_tlb: u64, write_tlb: u64, cache: u64) -> Option<Self> {
+        let mut flags = settings::builder();
+        let opt = std::env::var("YCODE_JIT_OPT").unwrap_or_else(|_| "none".to_owned());
+        flags.set("opt_level", &opt).ok()?;
+        if let Ok(regalloc) = std::env::var("YCODE_JIT_REGALLOC") {
+            flags.set("regalloc_algorithm", &regalloc).ok()?;
+        }
+        flags
+            .set(
+                "enable_verifier",
+                if cfg!(debug_assertions) {
+                    "true"
+                } else {
+                    "false"
+                },
+            )
+            .ok()?;
+        let isa = cranelift_native::builder()
+            .ok()?
+            .finish(settings::Flags::new(flags))
+            .ok()?;
+        Some(Self {
+            isa,
+            context: Context::new(),
+            builder: FunctionBuilderContext::new(),
+            read_tlb: read_tlb as i64,
+            write_tlb: write_tlb as i64,
+            cache: cache as i64,
+            #[cfg(test)]
+            disassemble: false,
+            #[cfg(test)]
+            last_disassembly: String::new(),
+        })
+    }
+
+    /// Compiles the entry from Rust: `(block, cpu, ctx)` calls the block,
+    /// which uses the tail-call convention so blocks can jump to each other.
+    pub(super) fn compile_trampoline(&mut self) -> Option<Vec<u8>> {
+        let mut signature = Signature::new(self.isa.default_call_conv());
+        signature.params.extend([AbiParam::new(I64); 3]);
+        signature.returns.push(AbiParam::new(I64));
+        self.context.clear();
+        self.context.func = Function::with_name_signature(UserFuncName::user(0, 1), signature);
+        let mut b = FunctionBuilder::new(&mut self.context.func, &mut self.builder);
+        let block_signature = b.import_signature(block_signature());
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let [func, cpu, ctx] = b.block_params(entry).try_into().ok()?;
+        let zero = b.ins().iconst(I64, 0);
+        let call = b
+            .ins()
+            .call_indirect(block_signature, func, &[cpu, ctx, zero]);
+        let result = b.inst_results(call)[0];
+        b.ins().return_(&[result]);
+        b.seal_all_blocks();
+        b.finalize(self.isa.frontend_config());
+        let code = self
+            .context
+            .compile(&*self.isa, &mut ControlPlane::default())
+            .ok()?;
+        code.buffer
+            .relocs()
+            .is_empty()
+            .then(|| code.code_buffer().to_vec())
+    }
+
+    /// Compiles a block to position-independent host code.
+    pub(super) fn compile(&mut self, block: &[Insn]) -> Option<Vec<u8>> {
+        debug_assert_eq!(self.isa.pointer_type(), I64);
+        self.context.clear();
+        self.context.func =
+            Function::with_name_signature(UserFuncName::user(0, 0), block_signature());
+        let mut b = FunctionBuilder::new(&mut self.context.func, &mut self.builder);
+        let block_sig = b.import_signature(block_signature());
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let cpu = b.block_params(entry)[0];
+        let ctx = b.block_params(entry)[1];
+        let executed = b.block_params(entry)[2];
+        let mut emit = Emit {
+            b,
+            cpu,
+            ctx,
+            executed,
+            cache: self.cache,
+            regs: [None; 33],
+            flags: [None; 4],
+            exits: Vec::new(),
+            exit_before: None,
+            read_tlb: self.read_tlb,
+            write_tlb: self.write_tlb,
+            block_sig,
+            frontend: self.isa.frontend_config(),
+        };
+        let mut ended = false;
+        for (index, insn) in block.iter().enumerate() {
+            emit.exit_before = None;
+            if emit.instruction(index, insn).is_none() {
+                // Start the next function from a clean builder.
+                drop(emit);
+                self.builder = FunctionBuilderContext::new();
+                return None;
+            }
+            ended = ends_block(insn.opcode);
+        }
+        if !ended {
+            let last = block.last()?;
+            emit.leave(Target::Constant(last.pc + 4), block.len() as u64);
+        }
+        emit.finish();
+        #[cfg(test)]
+        let clif = self.context.func.display().to_string();
+        #[cfg(test)]
+        self.context.set_disasm(self.disassemble);
+        let code = self
+            .context
+            .compile(&*self.isa, &mut ControlPlane::default())
+            .ok()?;
+        // Helpers are called through constant addresses, so the code has no
+        // relocations and runs wherever it is copied.
+        if !code.buffer.relocs().is_empty() {
+            return None;
+        }
+        #[cfg(test)]
+        if let Some(text) = &code.vcode {
+            self.last_disassembly = format!("{clif}\n{text}");
+        }
+        Some(code.code_buffer().to_vec())
+    }
+}
+
+/// Blocks take the guest state, the memory context, and how many guest
+/// instructions already ran since the dispatcher entered the first block,
+/// and return the new total.
+fn block_signature() -> Signature {
+    let mut signature = Signature::new(CallConv::Tail);
+    signature.params.extend([AbiParam::new(I64); 3]);
+    signature.returns.push(AbiParam::new(I64));
+    signature
+}
+
+struct Emit<'a> {
+    b: FunctionBuilder<'a>,
+    cpu: Value,
+    ctx: Value,
+    executed: Value,
+    /// The address of the dispatcher's block lookup table.
+    cache: i64,
+    /// The current value of each guest register: x0 to x30, the raw `x[31]`
+    /// slot, and the stack pointer.
+    regs: [Option<Value>; 33],
+    /// N, Z, C, and V as 0 or 1.
+    flags: [Option<Value>; 4],
+    exits: Vec<Exit>,
+    /// The exit that leaves the current instruction to the interpreter.
+    exit_before: Option<Block>,
+    read_tlb: i64,
+    write_tlb: i64,
+    block_sig: SigRef,
+    frontend: TargetFrontendConfig,
+}
+
+impl Emit<'_> {
+    fn trusted() -> MemFlagsData {
+        MemFlagsData::trusted()
+    }
+
+    fn reg(&mut self, index: usize) -> Value {
+        if let Some(value) = self.regs[index] {
+            return value;
+        }
+        let value = self
+            .b
+            .ins()
+            .load(I64, Self::trusted(), self.cpu, register_offset(index));
+        self.regs[index] = Some(value);
+        value
+    }
+
+    /// `registers[index]`, including the raw slot 31.
+    fn x(&mut self, index: usize) -> Value {
+        self.reg(index)
+    }
+
+    /// Register `index`, or zero for register 31.
+    fn xz(&mut self, index: usize) -> Value {
+        if index == 31 {
+            self.b.ins().iconst(I64, 0)
+        } else {
+            self.reg(index)
+        }
+    }
+
+    fn sp(&mut self) -> Value {
+        self.reg(SP)
+    }
+
+    /// Sets a register. Guest state is written through to memory at once, so
+    /// exits only set the program counter and no value has to stay live
+    /// until the end of the block.
+    fn set(&mut self, index: usize, value: Value) {
+        self.regs[index] = Some(value);
+        self.b
+            .ins()
+            .store(Self::trusted(), value, self.cpu, register_offset(index));
+    }
+
+    fn flag(&mut self, index: usize) -> Value {
+        if let Some(value) = self.flags[index] {
+            return value;
+        }
+        let value = self
+            .b
+            .ins()
+            .load(I8, Self::trusted(), self.cpu, FLAGS_OFFSET + index as i32);
+        self.flags[index] = Some(value);
+        value
+    }
+
+    fn set_flags(&mut self, flags: [Value; 4]) {
+        self.flags = flags.map(Some);
+        for (index, value) in flags.into_iter().enumerate() {
+            self.b.ins().store(
+                Self::trusted(),
+                value,
+                self.cpu,
+                FLAGS_OFFSET + index as i32,
+            );
+        }
+    }
+
+    fn iconst(&mut self, value: u64) -> Value {
+        self.b.ins().iconst(I64, value as i64)
+    }
+
+    fn low32(&mut self, value: Value) -> Value {
+        self.b.ins().ireduce(I32, value)
+    }
+
+    fn zext(&mut self, value: Value) -> Value {
+        self.b.ins().uextend(I64, value)
+    }
+
+    /// `value` as a 64-bit result, keeping only the low 32 bits unless `wide`.
+    fn sized(&mut self, value: Value, wide: bool) -> Value {
+        if wide {
+            value
+        } else {
+            self.b.ins().band_imm_u(value, 0xffff_ffff)
+        }
+    }
+
+    /// Mirrors `Flags::arithmetic`, returning the zero-extended result and
+    /// the N, Z, C, and V flags.
+    fn arithmetic(
+        &mut self,
+        left: Value,
+        right: Value,
+        subtract: bool,
+        wide: bool,
+    ) -> (Value, [Value; 4]) {
+        let (left, right) = if wide {
+            (left, right)
+        } else {
+            (self.low32(left), self.low32(right))
+        };
+        let ins = self.b.ins();
+        let result = if subtract {
+            ins.isub(left, right)
+        } else {
+            ins.iadd(left, right)
+        };
+        let negative = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, result, 0);
+        let zero = self.b.ins().icmp_imm_s(IntCC::Equal, result, 0);
+        let carry = if subtract {
+            self.b
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, left, right)
+        } else {
+            self.b.ins().icmp(IntCC::UnsignedLessThan, result, left)
+        };
+        let operands = self.b.ins().bxor(left, right);
+        let operands = if subtract {
+            operands
+        } else {
+            self.b.ins().bnot(operands)
+        };
+        let changed = self.b.ins().bxor(left, result);
+        let overflow = self.b.ins().band(operands, changed);
+        let overflow = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, overflow, 0);
+        let result = if wide { result } else { self.zext(result) };
+        (result, [negative, zero, carry, overflow])
+    }
+
+    /// Mirrors `Flags::matches`; `None` means always.
+    fn condition(&mut self, condition: u32) -> Option<Value> {
+        let satisfied = match condition >> 1 {
+            0 => self.flag(1),
+            1 => self.flag(2),
+            2 => self.flag(0),
+            3 => self.flag(3),
+            4 => {
+                let carry = self.flag(2);
+                let zero = self.flag(1);
+                let not_zero = self.b.ins().bxor_imm_u(zero, 1);
+                self.b.ins().band(carry, not_zero)
+            }
+            5 => {
+                let negative = self.flag(0);
+                let overflow = self.flag(3);
+                self.b.ins().icmp(IntCC::Equal, negative, overflow)
+            }
+            6 => {
+                let negative = self.flag(0);
+                let overflow = self.flag(3);
+                let zero = self.flag(1);
+                let same = self.b.ins().icmp(IntCC::Equal, negative, overflow);
+                let not_zero = self.b.ins().bxor_imm_u(zero, 1);
+                self.b.ins().band(same, not_zero)
+            }
+            _ => return None,
+        };
+        Some(if condition & 1 != 0 {
+            self.b.ins().bxor_imm_u(satisfied, 1)
+        } else {
+            satisfied
+        })
+    }
+
+    /// Mirrors `extend_register`.
+    fn extend(&mut self, value: Value, option: u32) -> Value {
+        let narrow = |emit: &mut Self, ty: Type| {
+            let narrow = emit.b.ins().ireduce(ty, value);
+            emit.b.ins().sextend(I64, narrow)
+        };
+        match option {
+            0 => self.b.ins().band_imm_u(value, 0xff),
+            1 => self.b.ins().band_imm_u(value, 0xffff),
+            2 => self.b.ins().band_imm_u(value, 0xffff_ffff),
+            4 => narrow(self, I8),
+            5 => narrow(self, I16),
+            6 => narrow(self, I32),
+            _ => value,
+        }
+    }
+
+    fn capture(&mut self, block: Block, pc: Target, count: u64, chain: bool) {
+        self.exits.push(Exit {
+            chain,
+            block,
+            pc,
+            count,
+        });
+    }
+
+    /// The exit that leaves instruction `index` at `pc` to the interpreter,
+    /// with the state from before it. Only valid before the instruction
+    /// changes any register or flag.
+    fn exit_before(&mut self, index: usize, pc: u64) -> Block {
+        if let Some(block) = self.exit_before {
+            return block;
+        }
+        let block = self.b.create_block();
+        self.b.set_cold_block(block);
+        self.capture(block, Target::Constant(pc), index as u64, false);
+        self.exit_before = Some(block);
+        block
+    }
+
+    /// Ends the main path: stores the state, sets the program counter, and
+    /// returns how many instructions ran.
+    fn leave(&mut self, pc: Target, count: u64) {
+        let block = self.b.create_block();
+        self.capture(block, pc, count, true);
+        self.b.ins().jump(block, &[]);
+    }
+
+    /// Ends the main path at a conditional branch, with an exit per target so
+    /// each can continue into its block.
+    fn leave_if(&mut self, taken: Value, target: u64, next: u64, count: u64) {
+        let taken_block = self.b.create_block();
+        let next_block = self.b.create_block();
+        self.capture(taken_block, Target::Constant(target), count, true);
+        self.capture(next_block, Target::Constant(next), count, true);
+        self.b.ins().brif(taken, taken_block, &[], next_block, &[]);
+    }
+
+    /// Continues in the translated block at `pc` when the dispatcher would
+    /// run it next: it is installed, needs no guard, and fits in the budget.
+    /// Otherwise returns `total` to the dispatcher.
+    fn chain(&mut self, pc: Target, total: Value) {
+        const SLOT: i64 = std::mem::size_of::<CacheSlot>() as i64;
+        let slot = match pc {
+            Target::Constant(pc) => self
+                .b
+                .ins()
+                .iconst(I64, self.cache + ((pc >> 2) as i64 & CACHE_MASK) * SLOT),
+            Target::Dynamic(pc) => {
+                let index = self.b.ins().ushr_imm_u(pc, 2);
+                let index = self.b.ins().band_imm_u(index, CACHE_MASK);
+                let offset = self.b.ins().imul_imm_u(index, SLOT);
+                self.b.ins().iadd_imm_s(offset, self.cache)
+            }
+        };
+        let pc = match pc {
+            Target::Constant(pc) => self.b.ins().iconst(I64, pc as i64),
+            Target::Dynamic(pc) => pc,
+        };
+        let check = self.b.create_block();
+        let jump = self.b.create_block();
+        let stop = self.b.create_block();
+        let installed =
+            self.b
+                .ins()
+                .load(I64, Self::trusted(), slot, offset_of!(CacheSlot, pc) as i32);
+        let same = self.b.ins().icmp(IntCC::Equal, installed, pc);
+        self.b.ins().brif(same, check, &[], stop, &[]);
+
+        self.b.switch_to_block(check);
+        let len = self
+            .b
+            .ins()
+            .uload32(Self::trusted(), slot, offset_of!(CacheSlot, len) as i32);
+        let guarded = self.b.ins().uload8(
+            I32,
+            Self::trusted(),
+            slot,
+            offset_of!(CacheSlot, guarded) as i32,
+        );
+        let budget = self
+            .b
+            .ins()
+            .load(I64, Self::trusted(), self.ctx, BUDGET_OFFSET);
+        let needed = self.b.ins().iadd(total, len);
+        let fits = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, needed, budget);
+        let unguarded = self.b.ins().icmp_imm_s(IntCC::Equal, guarded, 0);
+        let go = self.b.ins().band(fits, unguarded);
+        self.b.ins().brif(go, jump, &[], stop, &[]);
+
+        self.b.switch_to_block(jump);
+        let func = self.b.ins().load(
+            I64,
+            Self::trusted(),
+            slot,
+            offset_of!(CacheSlot, func) as i32,
+        );
+        self.b
+            .ins()
+            .return_call_indirect(self.block_sig, func, &[self.cpu, self.ctx, total]);
+
+        self.b.switch_to_block(stop);
+        self.b.ins().return_(&[total]);
+    }
+
+    /// Emits every exit block and finishes the function.
+    fn finish(mut self) {
+        for exit in std::mem::take(&mut self.exits) {
+            self.b.switch_to_block(exit.block);
+            let pc = match exit.pc {
+                Target::Constant(pc) => self.b.ins().iconst(I64, pc as i64),
+                Target::Dynamic(pc) => pc,
+            };
+            self.b.ins().store(Self::trusted(), pc, self.cpu, PC_OFFSET);
+            let total = self.b.ins().iadd_imm_s(self.executed, exit.count as i64);
+            if exit.chain {
+                self.chain(exit.pc, total);
+            } else {
+                self.b.ins().return_(&[total]);
+            }
+        }
+        self.b.seal_all_blocks();
+        self.b.finalize(self.frontend);
+    }
+
+    /// Continues in a new block when `fails` is non-zero, leaving the
+    /// instruction to the interpreter otherwise... inverted: branches to the
+    /// exit when `fails` is non-zero.
+    fn bail_if(&mut self, fails: Value, index: usize, pc: u64) {
+        let exit = self.exit_before(index, pc);
+        let next = self.b.create_block();
+        self.b.ins().brif(fails, exit, &[], next, &[]);
+        self.b.switch_to_block(next);
+    }
+
+    /// Checks the host-pointer table for an access of `size` bytes and
+    /// returns whether it hits and the entry's address.
+    fn lookup(&mut self, address: Value, size: u32, write: bool) -> (Value, Value) {
+        let table = if write { self.write_tlb } else { self.read_tlb };
+        let ins = self.b.ins();
+        let page = ins.ushr_imm_u(address, 12);
+        let slot = self.b.ins().band_imm_u(page, (TLB_ENTRIES - 1) as i64);
+        let offset = self.b.ins().ishl_imm_u(slot, 4);
+        let entry = self.b.ins().iadd_imm_s(offset, table);
+        let tag = self.b.ins().load(I64, Self::trusted(), entry, 0);
+        let same = self.b.ins().icmp(IntCC::Equal, tag, page);
+        let low = self.b.ins().band_imm_u(address, 0xfff);
+        let fits =
+            self.b
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, low, i64::from(4096 - size));
+        let hit = self.b.ins().band(same, fits);
+        (hit, entry)
+    }
+
+    fn host_address(&mut self, address: Value, entry: Value) -> Value {
+        let addend = self.b.ins().load(I64, Self::trusted(), entry, 8);
+        self.b.ins().iadd(address, addend)
+    }
+
+    fn access_type(width: u32) -> Type {
+        match width {
+            1 => I8,
+            2 => I16,
+            4 => I32,
+            _ => I64,
+        }
+    }
+
+    fn guest_flags() -> MemFlagsData {
+        // Guest accesses may be unaligned; the table guarantees the page.
+        MemFlagsData::new().with_notrap()
+    }
+
+    /// The host address of a `size`-byte access in a cached page. Any other
+    /// access leaves the instruction to the interpreter, which also caches
+    /// the page if it can, so the block runs the access inline next time.
+    fn host(&mut self, index: usize, pc: u64, address: Value, size: u32, write: bool) -> Value {
+        let (hit, entry) = self.lookup(address, size, write);
+        let miss = self.b.ins().bxor_imm_u(hit, 1);
+        self.bail_if(miss, index, pc);
+        self.host_address(address, entry)
+    }
+
+    /// Loads `width` bytes, zero-extended.
+    fn load(&mut self, index: usize, pc: u64, address: Value, width: u32) -> Value {
+        let host = self.host(index, pc, address, width, false);
+        let ty = Self::access_type(width);
+        let value = self.b.ins().load(ty, Self::guest_flags(), host, 0);
+        if ty == I64 { value } else { self.zext(value) }
+    }
+
+    fn store(&mut self, index: usize, pc: u64, address: Value, width: u32, value: Value) {
+        let host = self.host(index, pc, address, width, true);
+        self.store_at(host, 0, width, value);
+    }
+
+    fn store_at(&mut self, host: Value, offset: u32, width: u32, value: Value) {
+        let ty = Self::access_type(width);
+        let narrow = if ty == I64 {
+            value
+        } else {
+            self.b.ins().ireduce(ty, value)
+        };
+        self.b
+            .ins()
+            .store(Self::guest_flags(), narrow, host, offset as i32);
+    }
+
+    fn load_pair(&mut self, index: usize, pc: u64, address: Value, width: u32) -> (Value, Value) {
+        let host = self.host(index, pc, address, width * 2, false);
+        let ty = Self::access_type(width);
+        let mut values = [host; 2];
+        for (half, value) in values.iter_mut().enumerate() {
+            let loaded =
+                self.b
+                    .ins()
+                    .load(ty, Self::guest_flags(), host, (half as u32 * width) as i32);
+            *value = if ty == I64 { loaded } else { self.zext(loaded) };
+        }
+        (values[0], values[1])
+    }
+
+    fn store_pair(
+        &mut self,
+        index: usize,
+        pc: u64,
+        address: Value,
+        width: u32,
+        values: [Value; 2],
+    ) {
+        let host = self.host(index, pc, address, width * 2, true);
+        for (half, value) in values.into_iter().enumerate() {
+            self.store_at(host, half as u32 * width, width, value);
+        }
+    }
+
+    /// Mirrors `Cpu::base`: the stack pointer must be 16-byte aligned.
+    fn base(&mut self, index: usize, insn_index: usize, pc: u64) -> Value {
+        if index == 31 {
+            let sp = self.sp();
+            let misaligned = self.b.ins().band_imm_u(sp, 15);
+            self.bail_if(misaligned, insn_index, pc);
+            sp
+        } else {
+            self.x(index)
+        }
+    }
+
+    /// Computes a load or store address and the written-back base.
+    fn address(&mut self, op: &MemOp, index: usize, pc: u64) -> (Value, Value) {
+        let base = self.base(op.base, index, pc);
+        let displacement = match op.offset {
+            Offset::Immediate(value) => self.iconst(value as u64),
+            Offset::Register { rm, option, scale } => {
+                let value = self.xz(rm);
+                let extended = self.extend(value, option);
+                if scale == 1 {
+                    extended
+                } else {
+                    self.b.ins().imul_imm_u(extended, scale as i64)
+                }
+            }
+        };
+        let updated = self.b.ins().iadd(base, displacement);
+        (if op.mode == 1 { base } else { updated }, updated)
+    }
+
+    fn write_back(&mut self, op: &MemOp, updated: Value) {
+        if op.writeback {
+            self.set(if op.base == 31 { SP } else { op.base }, updated);
+        }
+    }
+
+    /// Emits one instruction. Returns `None` for an instruction the
+    /// translator does not cover, which `scan` already excludes.
+    fn instruction(&mut self, index: usize, insn: &Insn) -> Option<()> {
+        let word = insn.word;
+        let pc = insn.pc;
+        let rd = (word & 31) as usize;
+        let rn = ((word >> 5) & 31) as usize;
+        let rm = ((word >> 16) & 31) as usize;
+        let wide = word >> 31 == 1;
+        let next = pc + 4;
+        match insn.opcode {
+            Opcode::AddSubImmediate => {
+                let shift = ((word >> 22) & 1) * 12;
+                let immediate = u64::from((word >> 10) & 0xfff) << shift;
+                let base = if rn == 31 { self.sp() } else { self.x(rn) };
+                let set_flags = word & (1 << 29) != 0;
+                let immediate = self.iconst(immediate);
+                let (value, flags) = self.arithmetic(base, immediate, word & (1 << 30) != 0, wide);
+                if set_flags {
+                    self.set_flags(flags);
+                }
+                if rd != 31 {
+                    self.set(rd, value);
+                } else if !set_flags {
+                    self.set(SP, value);
+                }
+            }
+            Opcode::BranchConditional => {
+                let target = pc.wrapping_add_signed(i64::from(
+                    ((((word >> 5) & 0x7ffff) as i32) << 13 >> 13) * 4,
+                ));
+                match self.condition(word & 15) {
+                    None => self.leave(Target::Constant(target), index as u64 + 1),
+                    Some(taken) => self.leave_if(taken, target, next, index as u64 + 1),
+                }
+            }
+            Opcode::CompareBranch => {
+                let value = self.x(rd);
+                let value = self.sized(value, wide);
+                let zero = self.b.ins().icmp_imm_s(IntCC::Equal, value, 0);
+                let taken = if word & (1 << 24) == 0 {
+                    zero
+                } else {
+                    self.b.ins().bxor_imm_u(zero, 1)
+                };
+                let target = pc.wrapping_add_signed(i64::from(
+                    ((((word >> 5) & 0x7ffff) as i32) << 13 >> 13) * 4,
+                ));
+                self.leave_if(taken, target, next, index as u64 + 1);
+            }
+            Opcode::BranchImmediate => {
+                let displacement = i64::from((word as i32) << 6 >> 4);
+                if wide {
+                    let link = self.iconst(next);
+                    self.set(30, link);
+                }
+                self.leave(
+                    Target::Constant(pc.wrapping_add_signed(displacement)),
+                    index as u64 + 1,
+                );
+            }
+            Opcode::HintOrBarrier => {}
+            Opcode::LogicalImmediate => {
+                let opc = (word >> 29) & 3;
+                let immediate = decode_bitmask(
+                    (word >> 22) & 1,
+                    (word >> 10) & 0x3f,
+                    (word >> 16) & 0x3f,
+                    wide,
+                )?;
+                let lhs = self.xz(rn);
+                let raw = match opc {
+                    0 | 3 => self.b.ins().band_imm_u(lhs, immediate as i64),
+                    1 => self.b.ins().bor_imm_u(lhs, immediate as i64),
+                    _ => self.b.ins().bxor_imm_u(lhs, immediate as i64),
+                };
+                let value = self.sized(raw, wide);
+                if opc == 3 {
+                    self.logical_flags(value, wide);
+                    if rd != 31 {
+                        self.set(rd, value);
+                    }
+                } else if rd != 31 {
+                    self.set(rd, value);
+                } else {
+                    self.set(SP, value);
+                }
+            }
+            Opcode::LogicalShiftedRegister => {
+                let opc = (word >> 29) & 3;
+                let shift_type = (word >> 22) & 3;
+                let invert = word & (1 << 21) != 0;
+                let amount = i64::from((word >> 10) & 63);
+                let rhs = self.xz(rm);
+                let shifted = self.shift(rhs, shift_type, amount, wide);
+                let rhs = if invert {
+                    self.b.ins().bnot(shifted)
+                } else {
+                    shifted
+                };
+                let lhs = self.xz(rn);
+                let raw = match opc {
+                    0 | 3 => self.b.ins().band(lhs, rhs),
+                    1 => self.b.ins().bor(lhs, rhs),
+                    _ => self.b.ins().bxor(lhs, rhs),
+                };
+                let value = self.sized(raw, wide);
+                if opc == 3 {
+                    self.logical_flags(value, wide);
+                }
+                if rd != 31 {
+                    self.set(rd, value);
+                }
+            }
+            Opcode::DataProcessing1Source => {
+                let src = self.xz(rn);
+                let value = match ((word >> 10) & 0x3f, wide) {
+                    (0, true) => self.b.ins().bitrev(src),
+                    (0, false) => {
+                        let low = self.low32(src);
+                        let reversed = self.b.ins().bitrev(low);
+                        self.zext(reversed)
+                    }
+                    (1, wide) => {
+                        let mask = if wide {
+                            0x00ff_00ff_00ff_00ff
+                        } else {
+                            0x00ff_00ff
+                        };
+                        let src = self.sized(src, wide);
+                        let high = self.b.ins().ushr_imm_u(src, 8);
+                        let high = self.b.ins().band_imm_u(high, mask);
+                        let low = self.b.ins().band_imm_u(src, mask);
+                        let low = self.b.ins().ishl_imm_u(low, 8);
+                        self.b.ins().bor(high, low)
+                    }
+                    (2, true) => {
+                        let swapped = self.b.ins().bswap(src);
+                        self.b.ins().rotr_imm_u(swapped, 32)
+                    }
+                    (2, false) => {
+                        let low = self.low32(src);
+                        let swapped = self.b.ins().bswap(low);
+                        self.zext(swapped)
+                    }
+                    (3, true) => self.b.ins().bswap(src),
+                    (4, true) => self.b.ins().clz(src),
+                    (4, false) => {
+                        let low = self.low32(src);
+                        let zeros = self.b.ins().clz(low);
+                        self.zext(zeros)
+                    }
+                    (5, true) => {
+                        let sign = self.b.ins().sshr_imm_u(src, 63);
+                        let flipped = self.b.ins().bxor(src, sign);
+                        let zeros = self.b.ins().clz(flipped);
+                        self.b.ins().iadd_imm_s(zeros, -1)
+                    }
+                    (5, false) => {
+                        let low = self.low32(src);
+                        let sign = self.b.ins().sshr_imm_u(low, 31);
+                        let flipped = self.b.ins().bxor(low, sign);
+                        let zeros = self.b.ins().clz(flipped);
+                        let count = self.b.ins().iadd_imm_s(zeros, -1);
+                        self.zext(count)
+                    }
+                    _ => return None,
+                };
+                if rd != 31 {
+                    self.set(rd, value);
+                }
+            }
+            Opcode::DataProcessing2Source => {
+                let lhs = self.xz(rn);
+                let rhs = self.xz(rm);
+                let opcode = (word >> 10) & 0x3f;
+                let (lhs, rhs) = if wide {
+                    (lhs, rhs)
+                } else {
+                    (self.low32(lhs), self.low32(rhs))
+                };
+                let ty = if wide { I64 } else { I32 };
+                let value = match opcode {
+                    2 | 3 => {
+                        let zero = self.b.ins().icmp_imm_s(IntCC::Equal, rhs, 0);
+                        let one = self.b.ins().iconst(ty, 1);
+                        let nothing = self.b.ins().iconst(ty, 0);
+                        if opcode == 2 {
+                            let divisor = self.b.ins().select(zero, one, rhs);
+                            let quotient = self.b.ins().udiv(lhs, divisor);
+                            self.b.ins().select(zero, nothing, quotient)
+                        } else {
+                            let minus_one = self.b.ins().icmp_imm_s(IntCC::Equal, rhs, -1);
+                            let unsafe_divisor = self.b.ins().bor(zero, minus_one);
+                            let divisor = self.b.ins().select(unsafe_divisor, one, rhs);
+                            let quotient = self.b.ins().sdiv(lhs, divisor);
+                            let negated = self.b.ins().ineg(lhs);
+                            let quotient = self.b.ins().select(minus_one, negated, quotient);
+                            self.b.ins().select(zero, nothing, quotient)
+                        }
+                    }
+                    8..=11 => {
+                        let amount = self.b.ins().band_imm_u(rhs, if wide { 63 } else { 31 });
+                        match opcode {
+                            8 => self.b.ins().ishl(lhs, amount),
+                            9 => self.b.ins().ushr(lhs, amount),
+                            10 => self.b.ins().sshr(lhs, amount),
+                            _ => self.b.ins().rotr(lhs, amount),
+                        }
+                    }
+                    _ => return None,
+                };
+                let value = if wide { value } else { self.zext(value) };
+                if rd != 31 {
+                    self.set(rd, value);
+                }
+            }
+            Opcode::DataProcessing3Source => {
+                let op31 = (word >> 21) & 7;
+                let o0 = (word >> 15) & 1;
+                let ra = ((word >> 10) & 31) as usize;
+                let a = self.xz(rn);
+                let b = self.xz(rm);
+                let value = match (wide, op31, o0) {
+                    (_, 0, _) => {
+                        let c = self.xz(ra);
+                        let product = self.b.ins().imul(a, b);
+                        let value = if o0 == 0 {
+                            self.b.ins().iadd(c, product)
+                        } else {
+                            self.b.ins().isub(c, product)
+                        };
+                        self.sized(value, wide)
+                    }
+                    (true, 1 | 5, _) => {
+                        let c = self.xz(ra);
+                        let (a, b) = (self.low32(a), self.low32(b));
+                        let (a, b) = if op31 == 1 {
+                            (self.b.ins().sextend(I64, a), self.b.ins().sextend(I64, b))
+                        } else {
+                            (self.zext(a), self.zext(b))
+                        };
+                        let product = self.b.ins().imul(a, b);
+                        if o0 == 0 {
+                            self.b.ins().iadd(c, product)
+                        } else {
+                            self.b.ins().isub(c, product)
+                        }
+                    }
+                    (true, 2, 0) => self.b.ins().smulhi(a, b),
+                    (true, 6, 0) => self.b.ins().umulhi(a, b),
+                    _ => return None,
+                };
+                if rd != 31 {
+                    self.set(rd, value);
+                }
+            }
+            Opcode::ConditionalCompare => {
+                let condition = self.condition((word >> 12) & 15);
+                let lhs = self.xz(rn);
+                let rhs = if word & (1 << 11) != 0 {
+                    self.iconst(u64::from((word >> 16) & 31))
+                } else {
+                    self.xz(rm)
+                };
+                let (_, computed) = self.arithmetic(lhs, rhs, word & (1 << 30) != 0, wide);
+                let flags = match condition {
+                    None => computed,
+                    Some(condition) => {
+                        let nzcv = word & 15;
+                        let mut flags = computed;
+                        for (bit, flag) in flags.iter_mut().enumerate() {
+                            let constant =
+                                self.b.ins().iconst(I8, i64::from((nzcv >> (3 - bit)) & 1));
+                            *flag = self.b.ins().select(condition, *flag, constant);
+                        }
+                        flags
+                    }
+                };
+                self.set_flags(flags);
+            }
+            Opcode::ExtractRegister => {
+                let lsb = i64::from((word >> 10) & 63);
+                let high = self.xz(rn);
+                let low = self.xz(rm);
+                let value = if lsb == 0 {
+                    self.sized(low, wide)
+                } else if wide {
+                    let low = self.b.ins().ushr_imm_u(low, lsb);
+                    let high = self.b.ins().ishl_imm_u(high, 64 - lsb);
+                    self.b.ins().bor(low, high)
+                } else {
+                    let (low, high) = (self.low32(low), self.low32(high));
+                    let low = self.b.ins().ushr_imm_u(low, lsb);
+                    let high = self.b.ins().ishl_imm_u(high, 32 - lsb);
+                    let value = self.b.ins().bor(low, high);
+                    self.zext(value)
+                };
+                if rd != 31 {
+                    self.set(rd, value);
+                }
+            }
+            Opcode::MoveWide => {
+                let shift = ((word >> 21) & 3) * 16;
+                if rd != 31 {
+                    let immediate = u64::from((word >> 5) & 0xffff) << shift;
+                    let value = match (word >> 29) & 3 {
+                        0 => self.iconst(!immediate),
+                        2 => self.iconst(immediate),
+                        3 => {
+                            let old = self.x(rd);
+                            let kept = self.b.ins().band_imm_u(old, !(0xffff_i64 << shift));
+                            self.b.ins().bor_imm_u(kept, immediate as i64)
+                        }
+                        _ => return None,
+                    };
+                    let value = self.sized(value, wide);
+                    self.set(rd, value);
+                }
+            }
+            Opcode::BranchRegister => {
+                let target = self.x(rn);
+                if word & (1 << 21) != 0 {
+                    let link = self.iconst(next);
+                    self.set(30, link);
+                }
+                self.leave(Target::Dynamic(target), index as u64 + 1);
+            }
+            Opcode::ConditionalSelect => {
+                if rd != 31 {
+                    let condition = self.condition((word >> 12) & 15);
+                    let chosen = self.x(rn);
+                    let other = self.x(rm);
+                    let other = match ((word >> 29) & 2) | ((word >> 10) & 1) {
+                        0 => other,
+                        1 => self.b.ins().iadd_imm_s(other, 1),
+                        2 => self.b.ins().bnot(other),
+                        _ => self.b.ins().ineg(other),
+                    };
+                    let value = match condition {
+                        None => chosen,
+                        Some(condition) => self.b.ins().select(condition, chosen, other),
+                    };
+                    let value = self.sized(value, wide);
+                    self.set(rd, value);
+                }
+            }
+            Opcode::TestBitBranch => {
+                let bit = ((word >> 19) & 31) | ((word >> 26) & 32);
+                let value = self.x(rd);
+                let tested = self.b.ins().band_imm_u(value, (1_u64 << bit) as i64);
+                let zero = self.b.ins().icmp_imm_s(IntCC::Equal, tested, 0);
+                let taken = if word & (1 << 24) == 0 {
+                    zero
+                } else {
+                    self.b.ins().bxor_imm_u(zero, 1)
+                };
+                let target = pc.wrapping_add_signed(i64::from(
+                    ((((word >> 5) & 0x3fff) as i32) << 18 >> 18) * 4,
+                ));
+                self.leave_if(taken, target, next, index as u64 + 1);
+            }
+            Opcode::Address => {
+                let immediate = ((word >> 5) & 0x7ffff) << 2 | ((word >> 29) & 3);
+                let displacement = i64::from((immediate as i32) << 11 >> 11);
+                if rd != 31 {
+                    let value = if wide {
+                        (pc & !0xfff).wrapping_add_signed(displacement << 12)
+                    } else {
+                        pc.wrapping_add_signed(displacement)
+                    };
+                    let value = self.iconst(value);
+                    self.set(rd, value);
+                }
+            }
+            Opcode::Bitfield => self.bitfield(word, wide),
+            Opcode::AddSubExtendedRegister => {
+                let set_flags = word & (1 << 29) != 0;
+                let option = (word >> 13) & 7;
+                let shift = i64::from((word >> 10) & 7);
+                let lhs = if rn == 31 { self.sp() } else { self.x(rn) };
+                let rhs = self.xz(rm);
+                let rhs = self.extend(rhs, option);
+                let rhs = self.b.ins().ishl_imm_u(rhs, shift);
+                let (value, flags) = self.arithmetic(lhs, rhs, word & (1 << 30) != 0, wide);
+                if set_flags {
+                    self.set_flags(flags);
+                }
+                if rd != 31 {
+                    self.set(rd, value);
+                } else if !set_flags {
+                    self.set(SP, value);
+                }
+            }
+            Opcode::AddSubShiftedRegister => {
+                let amount = i64::from((word >> 10) & 63);
+                let value = self.x(rm);
+                let shifted = self.shift(value, (word >> 22) & 3, amount, wide);
+                let lhs = self.x(rn);
+                let (value, flags) = self.arithmetic(lhs, shifted, word & (1 << 30) != 0, wide);
+                if word & (1 << 29) != 0 {
+                    self.set_flags(flags);
+                }
+                if rd != 31 {
+                    self.set(rd, value);
+                }
+            }
+            Opcode::Return => {
+                let target = self.x(rn);
+                let host = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, target, HOST_RETURN as i64);
+                self.bail_if(host, index, pc);
+                self.leave(Target::Dynamic(target), index as u64 + 1);
+            }
+            Opcode::LoadStore => {
+                let op = MemOp::load_store(word);
+                let (address, updated) = self.address(&op, index, pc);
+                if op.load {
+                    let value = self.load(index, pc, address, op.width);
+                    if op.rt != 31 {
+                        self.set(op.rt, value);
+                    }
+                } else {
+                    let value = self.x(op.rt);
+                    self.store(index, pc, address, op.width, value);
+                }
+                self.write_back(&op, updated);
+            }
+            Opcode::LoadStorePair => {
+                let op = MemOp::pair(word);
+                let (address, updated) = self.address(&op, index, pc);
+                if op.load {
+                    let (first, second) = self.load_pair(index, pc, address, op.width);
+                    if op.rt != 31 {
+                        self.set(op.rt, first);
+                    }
+                    if op.rt2 != 31 {
+                        self.set(op.rt2, second);
+                    }
+                } else {
+                    let values = [self.x(op.rt), self.x(op.rt2)];
+                    self.store_pair(index, pc, address, op.width, values);
+                }
+                self.write_back(&op, updated);
+            }
+            Opcode::StoreByte => {
+                let op = MemOp::byte(word, false);
+                let (address, updated) = self.address(&op, index, pc);
+                let value = self.xz(op.rt);
+                self.store(index, pc, address, 1, value);
+                self.write_back(&op, updated);
+            }
+            Opcode::LoadByte => {
+                let op = MemOp::byte(word, true);
+                let acquire = matches!(word & 0xffff_fc00, 0x38bf_c000 | 0x08df_fc00);
+                let (address, updated) = self.address(&op, index, pc);
+                let value = self.load(index, pc, address, 1);
+                if op.rt != 31 {
+                    let value = match if acquire { 1 } else { (word >> 22) & 3 } {
+                        1 => value,
+                        2 => {
+                            let byte = self.b.ins().ireduce(I8, value);
+                            self.b.ins().sextend(I64, byte)
+                        }
+                        _ => {
+                            let byte = self.b.ins().ireduce(I8, value);
+                            let word = self.b.ins().sextend(I32, byte);
+                            self.zext(word)
+                        }
+                    };
+                    self.set(op.rt, value);
+                }
+                self.write_back(&op, updated);
+            }
+            Opcode::LoadStoreHalfword | Opcode::LoadSignedWord | Opcode::LoadStoreRcpc => {
+                let (op, extend) = extra(insn.opcode, word)?;
+                let (address, updated) = self.address(&op, index, pc);
+                if op.load {
+                    let raw = self.load(index, pc, address, op.width);
+                    if op.rt != 31 {
+                        let value = self.extend_loaded(raw, op.width, extend);
+                        self.set(op.rt, value);
+                    }
+                } else {
+                    let value = self.xz(op.rt);
+                    self.store(index, pc, address, op.width, value);
+                }
+                self.write_back(&op, updated);
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// Mirrors `extend_value` on a zero-extended loaded value.
+    fn extend_loaded(&mut self, raw: Value, width: u32, extend: Extend) -> Value {
+        if extend == Extend::Zero || width == 8 {
+            return raw;
+        }
+        let narrow = self.b.ins().ireduce(Self::access_type(width), raw);
+        match extend {
+            Extend::Sign64 => self.b.ins().sextend(I64, narrow),
+            _ if width == 4 => self.zext(narrow),
+            _ => {
+                let word = self.b.ins().sextend(I32, narrow);
+                self.zext(word)
+            }
+        }
+    }
+
+    fn logical_flags(&mut self, value: Value, wide: bool) {
+        let sign = if wide { 1_u64 << 63 } else { 1 << 31 };
+        let top = self.b.ins().band_imm_u(value, sign as i64);
+        let negative = self.b.ins().icmp_imm_s(IntCC::NotEqual, top, 0);
+        let zero = self.b.ins().icmp_imm_s(IntCC::Equal, value, 0);
+        let clear = self.b.ins().iconst(I8, 0);
+        self.set_flags([negative, zero, clear, clear]);
+    }
+
+    /// The shifted operand of the logical and arithmetic shifted-register
+    /// forms; type 3 rotates.
+    fn shift(&mut self, value: Value, shift_type: u32, amount: i64, wide: bool) -> Value {
+        match (shift_type, wide) {
+            (0, _) => self.b.ins().ishl_imm_u(value, amount),
+            (1, true) => self.b.ins().ushr_imm_u(value, amount),
+            (2, true) => self.b.ins().sshr_imm_u(value, amount),
+            (3, true) => self.b.ins().rotr_imm_u(value, amount),
+            (_, false) => {
+                let low = self.low32(value);
+                let shifted = match shift_type {
+                    1 => self.b.ins().ushr_imm_u(low, amount),
+                    2 => self.b.ins().sshr_imm_u(low, amount),
+                    _ => self.b.ins().rotr_imm_u(low, amount),
+                };
+                self.zext(shifted)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Mirrors the BFM, SBFM, and UBFM handler.
+    fn bitfield(&mut self, word: u32, wide: bool) {
+        let rd = (word & 31) as usize;
+        let rn = ((word >> 5) & 31) as usize;
+        let opc = (word >> 29) & 3;
+        let rotate = (word >> 16) & 63;
+        let end = (word >> 10) & 63;
+        let width = if wide { 64 } else { 32 };
+        let src = self.xz(rn);
+        let value = if opc == 1 {
+            let dst = self.xz(rd);
+            let (field, mask) = if end >= rotate {
+                let bits = end - rotate + 1;
+                let mask = if bits == 64 {
+                    u64::MAX
+                } else {
+                    (1_u64 << bits) - 1
+                };
+                (self.b.ins().ushr_imm_u(src, i64::from(rotate)), mask)
+            } else {
+                let left_shift = width - rotate;
+                (
+                    self.b.ins().ishl_imm_u(src, i64::from(left_shift)),
+                    ((1_u64 << (end + 1)) - 1) << left_shift,
+                )
+            };
+            let kept = self.b.ins().band_imm_u(dst, !mask as i64);
+            let field = self.b.ins().band_imm_u(field, mask as i64);
+            self.b.ins().bor(kept, field)
+        } else {
+            let (field, bits, left_shift) = if end >= rotate {
+                (
+                    self.b.ins().ushr_imm_u(src, i64::from(rotate)),
+                    end - rotate + 1,
+                    0,
+                )
+            } else {
+                (src, end + 1, width - rotate)
+            };
+            let trim = i64::from(64 - bits);
+            let field = self.b.ins().ishl_imm_u(field, trim);
+            let field = if opc == 0 {
+                self.b.ins().sshr_imm_u(field, trim)
+            } else {
+                self.b.ins().ushr_imm_u(field, trim)
+            };
+            self.b.ins().ishl_imm_u(field, i64::from(left_shift))
+        };
+        if rd != 31 {
+            let value = self.sized(value, wide);
+            self.set(rd, value);
+        }
+    }
+}

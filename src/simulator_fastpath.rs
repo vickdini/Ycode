@@ -611,7 +611,7 @@ pub(super) struct Memory<'a, 'b> {
 
 impl Memory<'_, '_> {
     #[inline(always)]
-    fn read(&mut self, address: u64, width: usize) -> Option<u64> {
+    pub(super) fn read(&mut self, address: u64, width: usize) -> Option<u64> {
         let bytes = fast_read_bytes(
             address,
             width,
@@ -626,7 +626,7 @@ impl Memory<'_, '_> {
     }
 
     #[inline(always)]
-    fn write(&mut self, address: u64, width: usize) -> Option<&mut [u8]> {
+    pub(super) fn write(&mut self, address: u64, width: usize) -> Option<&mut [u8]> {
         fast_writable_slice(
             address,
             width,
@@ -640,7 +640,7 @@ impl Memory<'_, '_> {
 
     /// Whether a pointer import slot starts in `lo..=hi`.
     #[inline(always)]
-    fn has_import(&self, lo: u64, hi: u64) -> bool {
+    pub(super) fn has_import(&self, lo: u64, hi: u64) -> bool {
         self.pointer_import_bloom.may_overlap(lo, hi)
             && self.pointer_imports.range(lo..=hi).next().is_some()
     }
@@ -648,7 +648,7 @@ impl Memory<'_, '_> {
     /// Whether a load from `address` reads a pointer import or the stack guard,
     /// which the full loop answers itself.
     #[inline(always)]
-    fn special_load(&self, address: u64) -> bool {
+    pub(super) fn special_load(&self, address: u64) -> bool {
         (self.pointer_import_bloom.may_contain(address)
             && self.pointer_imports.contains_key(&address))
             || address == STACK_GUARD_ADDRESS
@@ -718,12 +718,14 @@ impl Access {
     }
 }
 
-/// Registers and flags while the fast loop runs.
-struct Cpu {
-    x: [u64; 32],
-    sp: u64,
-    pc: u64,
-    flags: Flags,
+/// Registers and flags while the fast loop runs. Translated blocks address
+/// the fields directly, so the layout is fixed.
+#[repr(C)]
+pub(super) struct Cpu {
+    pub x: [u64; 32],
+    pub sp: u64,
+    pub pc: u64,
+    pub flags: Flags,
 }
 
 impl Cpu {
@@ -751,7 +753,11 @@ impl Cpu {
     /// 32- and 64-bit LDR and STR, including LDAR, LDAPR, and STLR. Returns
     /// `None`, before changing any state, when the full loop must run it.
     #[inline(always)]
-    fn load_store(&mut self, instruction: u32, memory: &mut Memory<'_, '_>) -> Option<()> {
+    pub(super) fn load_store(
+        &mut self,
+        instruction: u32,
+        memory: &mut Memory<'_, '_>,
+    ) -> Option<()> {
         let destination = (instruction & 31) as usize;
         let source = ((instruction >> 5) & 31) as usize;
         let base = self.base(source)?;
@@ -810,7 +816,11 @@ impl Cpu {
 
     /// 32- and 64-bit LDP, STP, LDNP, and STNP.
     #[inline(always)]
-    fn load_store_pair(&mut self, instruction: u32, memory: &mut Memory<'_, '_>) -> Option<()> {
+    pub(super) fn load_store_pair(
+        &mut self,
+        instruction: u32,
+        memory: &mut Memory<'_, '_>,
+    ) -> Option<()> {
         let destination = (instruction & 31) as usize;
         let source = ((instruction >> 5) & 31) as usize;
         let width = if instruction >> 31 == 1 { 8 } else { 4 };
@@ -856,7 +866,11 @@ impl Cpu {
 
     /// STRB and STLRB.
     #[inline(always)]
-    fn store_byte(&mut self, instruction: u32, memory: &mut Memory<'_, '_>) -> Option<()> {
+    pub(super) fn store_byte(
+        &mut self,
+        instruction: u32,
+        memory: &mut Memory<'_, '_>,
+    ) -> Option<()> {
         let destination = (instruction & 31) as usize;
         let source = ((instruction >> 5) & 31) as usize;
         let base = self.base(source)?;
@@ -891,7 +905,11 @@ impl Cpu {
 
     /// LDRB, LDRSB, and LDARB.
     #[inline(always)]
-    fn load_byte(&mut self, instruction: u32, memory: &mut Memory<'_, '_>) -> Option<()> {
+    pub(super) fn load_byte(
+        &mut self,
+        instruction: u32,
+        memory: &mut Memory<'_, '_>,
+    ) -> Option<()> {
         let destination = (instruction & 31) as usize;
         let source = ((instruction >> 5) & 31) as usize;
         let base = self.base(source)?;
