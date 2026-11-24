@@ -18,7 +18,8 @@ use crate::{
     simulator_exports, simulator_json,
     simulator_keychain::{self, Keychain, SecurityGuest},
     simulator_nib, simulator_rebase, simulator_strings,
-    simulator_urls::{self, UrlSchemes},
+    simulator_presentation::{PresentError, Presentations},
+    simulator_urls::{self, AppLink, OpenedIn, UrlSchemes},
     simulator_swift::{
         NumberValue, SWIFT_CONTINUATION_RETURN, SWIFT_DATA_BASE, SwiftCall, SwiftHost, SwiftState,
     },
@@ -173,6 +174,8 @@ pub enum SimulatorCommand {
     Touch(TouchEvent),
     Text(TextInputEvent),
     Rotate(DeviceOrientation),
+    /// Open a URL from outside the app, as tapping a link in another app does.
+    OpenUrl(String),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -240,6 +243,10 @@ struct InteractiveIo<'a> {
     pending_taps: VecDeque<TouchEvent>,
     pending_text: VecDeque<TextInputEvent>,
     pending_orientation: Option<DeviceOrientation>,
+    /// A URL that launches the app (`YCODE_LAUNCH_URL`).
+    launch_url: Option<String>,
+    /// URLs to open from outside the app once it has drawn a frame.
+    pending_links: VecDeque<String>,
 }
 
 impl InteractiveIo<'_> {
@@ -255,6 +262,7 @@ impl InteractiveIo<'_> {
                 Ok(SimulatorCommand::Rotate(orientation)) => {
                     self.pending_orientation = Some(orientation);
                 }
+                Ok(SimulatorCommand::OpenUrl(url)) => self.pending_links.push_back(url),
                 Err(mpsc::TryRecvError::Disconnected) => return false,
                 Err(mpsc::TryRecvError::Empty) => return true,
             }
@@ -300,7 +308,38 @@ struct Executable<'a> {
     flutter_hooks: FlutterHooks,
 }
 
-pub fn run(path: &Path, screenshot_png: Option<&Path>) -> Result<ExitCode, String> {
+/// URLs that a headless run delivers to the app.
+#[derive(Debug, Default, PartialEq)]
+pub struct ScriptedLinks {
+    /// Launches the app with this URL (`--launch-url` or `YCODE_LAUNCH_URL`).
+    pub launch: Option<String>,
+    /// Opens these URLs after the first frame (`--open-url` or `YCODE_OPEN_URL`).
+    pub open: VecDeque<String>,
+}
+
+impl ScriptedLinks {
+    /// Adds the URLs in `YCODE_LAUNCH_URL` and in the whitespace-separated
+    /// `YCODE_OPEN_URL` to those from the command line.
+    pub fn with_env(mut self) -> Self {
+        if self.launch.is_none() {
+            self.launch = std::env::var("YCODE_LAUNCH_URL")
+                .ok()
+                .filter(|url| !url.trim().is_empty())
+                .map(|url| url.trim().to_owned());
+        }
+        if let Ok(urls) = std::env::var("YCODE_OPEN_URL") {
+            self.open
+                .extend(urls.split_whitespace().map(str::to_owned));
+        }
+        self
+    }
+}
+
+pub fn run(
+    path: &Path,
+    screenshot_png: Option<&Path>,
+    links: ScriptedLinks,
+) -> Result<ExitCode, String> {
     let timing = std::env::var_os("YCODE_TIMINGS").map(|_| std::time::Instant::now());
     let executable = bundle_executable(path)?;
     let image = fs::read(&executable)
@@ -343,6 +382,8 @@ pub fn run(path: &Path, screenshot_png: Option<&Path>) -> Result<ExitCode, Strin
         target_frames += 1;
     }
     target_frames += u64::from(scripted_orientation.is_some());
+    let scripted_links = !links.open.is_empty();
+    target_frames += u64::from(scripted_links);
     if let Some(override_frames) = std::env::var("YCODE_TARGET_FRAMES")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -380,7 +421,8 @@ pub fn run(path: &Path, screenshot_png: Option<&Path>) -> Result<ExitCode, Strin
                 let done = frame.frame_number >= target_frames
                     && ((drag_spec.is_none()
                         && text_spec.is_none()
-                        && scripted_orientation.is_none())
+                        && scripted_orientation.is_none()
+                        && !scripted_links)
                         || input_complete);
                 rendered = Some(frame);
                 done
@@ -388,6 +430,8 @@ pub fn run(path: &Path, screenshot_png: Option<&Path>) -> Result<ExitCode, Strin
             pending_taps: queued_taps,
             pending_text: queued_text,
             pending_orientation: scripted_orientation,
+            launch_url: links.launch,
+            pending_links: links.open,
         };
         execute_with_io(
             &loaded,
@@ -453,6 +497,8 @@ pub fn run_app_with_channels(
         pending_taps: VecDeque::new(),
         pending_text: VecDeque::new(),
         pending_orientation: None,
+        launch_url: None,
+        pending_links: VecDeque::new(),
     };
     let _ = execute_with_io(
         &loaded,
@@ -497,6 +543,8 @@ pub fn run_app_capture_frames(
             pending_taps,
             pending_text: VecDeque::new(),
             pending_orientation: None,
+            launch_url: None,
+            pending_links: VecDeque::new(),
         };
         let _ = execute_with_io(
             &loaded,
@@ -2109,54 +2157,86 @@ enum ControllerCallback {
     },
 }
 
-/// Presents `controller` or dismisses the presented controller. Ycode shows no
-/// other screens, so presentation finishes at once. Presenting an
-/// `SFSafariViewController` reports its URL; in place of the presentation
-/// completion block, its delegate then hears that the initial load succeeded, or,
-/// when `user_closes` (see [`simulator_urls::user_closes_in_app_browser`]), that
-/// the user finished with it. The delegate is weak: `is_live` tells whether it
-/// still exists.
+/// `presentViewController:animated:completion:` (with `presented` set to the
+/// controller to present) or `dismissViewControllerAnimated:completion:` sent to
+/// `receiver`. Ycode shows no other screens, so a transition finishes at once.
+/// `chain` tracks the presented controllers, which UIKit keeps alive while they
+/// are presented; `root` is the window's root view controller. A presentation
+/// UIKit refuses only logs a warning and skips the completion block, and
+/// presenting an already active controller stops the app, as UIKit's exception
+/// does.
+///
+/// Presenting an `SFSafariViewController` reports its URL; in place of the
+/// presentation completion block, its delegate then hears that the initial load
+/// succeeded, or, when `user_closes` (see
+/// [`simulator_urls::user_closes_in_app_browser`]), that the user finished with
+/// it. The delegate is weak: `is_live` tells whether a guest object still exists.
+#[allow(clippy::too_many_arguments)]
 fn present_or_dismiss(
-    foundation: &FoundationState,
-    controller: u64,
-    presented: bool,
+    foundation: &mut FoundationState,
+    chain: &mut Presentations,
+    root: Option<u64>,
+    receiver: u64,
+    presented: Option<u64>,
     completion: u64,
     user_closes: bool,
     is_live: impl Fn(u64) -> bool,
-) -> ControllerCallback {
-    if let Some(SyntheticObjectKind::SafariViewController { url, delegate }) =
-        foundation.objects.get(&controller).map(|object| &object.kind)
-    {
-        if !presented {
-            simulator_urls::close_in_app(url);
-        } else {
-            simulator_urls::show_in_app(url);
-            let delegate = *delegate;
-            if delegate != 0 && is_live(delegate) {
-                return if user_closes {
-                    simulator_urls::user_closed_in_app(url);
-                    ControllerCallback::Delegate {
-                        delegate,
-                        selector: b"safariViewControllerDidFinish:",
-                        controller,
-                        argument: None,
-                    }
-                } else {
-                    ControllerCallback::Delegate {
-                        delegate,
-                        selector: b"safariViewController:didCompleteInitialLoad:",
-                        controller,
-                        argument: Some(1),
-                    }
-                };
-            }
-        }
-    }
-    if completion == 0 {
+) -> Result<ControllerCallback, String> {
+    let block = if completion == 0 {
         ControllerCallback::None
     } else {
         ControllerCallback::Block(completion)
+    };
+    let Some(controller) = presented else {
+        for dismissed in chain.dismiss(receiver) {
+            if let Some(SyntheticObjectKind::SafariViewController { url, .. }) =
+                foundation.objects.get(&dismissed).map(|object| &object.kind)
+            {
+                simulator_urls::close_in_app(url);
+            }
+            foundation.release(dismissed);
+        }
+        return Ok(block);
+    };
+    match chain.present(receiver, controller, root) {
+        Ok(()) => {}
+        Err(error @ PresentError::AlreadyActive) => {
+            return Err(format!(
+                "{} (presenter {receiver:#x}, controller {controller:#x})",
+                error.message()
+            ));
+        }
+        Err(error) => {
+            eprintln!("Guest UIKit warning: {}", error.message());
+            return Ok(ControllerCallback::None);
+        }
     }
+    foundation.retain(controller);
+    if let Some(SyntheticObjectKind::SafariViewController { url, delegate }) =
+        foundation.objects.get(&controller).map(|object| &object.kind)
+    {
+        simulator_urls::show_in_app(url);
+        let delegate = *delegate;
+        if delegate != 0 && (is_live(delegate) || foundation.objects.contains_key(&delegate)) {
+            return Ok(if user_closes {
+                simulator_urls::user_closed_in_app(url);
+                ControllerCallback::Delegate {
+                    delegate,
+                    selector: b"safariViewControllerDidFinish:",
+                    controller,
+                    argument: None,
+                }
+            } else {
+                ControllerCallback::Delegate {
+                    delegate,
+                    selector: b"safariViewController:didCompleteInitialLoad:",
+                    controller,
+                    argument: Some(1),
+                }
+            });
+        }
+    }
+    Ok(block)
 }
 
 /// Handles `presentViewController:animated:completion:` or
@@ -2164,21 +2244,22 @@ fn present_or_dismiss(
 /// guest registers for what follows and evaluates to the pc to continue at, or
 /// `None` when the call simply returns.
 macro_rules! present_or_dismiss_controller {
-    ($selector:expr, $receiver:expr, $registers:ident, $text:ident, $threads:ident, $heap:ident, $data:ident, $object_strings:ident, $imports:ident, $objects:ident, $foundation:ident) => {{
-        let presented = $selector.starts_with(b"present");
-        let (target, argument) = if presented {
-            ($registers[2], $registers[4])
+    ($selector:expr, $receiver:expr, $registers:ident, $text:ident, $threads:ident, $heap:ident, $data:ident, $object_strings:ident, $imports:ident, $objects:ident, $foundation:ident, $presentations:ident, $root:expr) => {{
+        let (presented, argument) = if $selector.starts_with(b"present") {
+            (Some($registers[2]), $registers[4])
         } else {
-            ($receiver, $registers[3])
+            (None, $registers[3])
         };
         let callback = present_or_dismiss(
-            &$foundation,
-            target,
+            &mut $foundation,
+            &mut $presentations,
+            $root,
+            $receiver,
             presented,
             argument,
             simulator_urls::user_closes_in_app_browser(),
-            |object| $objects.live.contains_key(&object) || $foundation.objects.contains_key(&object),
-        );
+            |object| $objects.live.contains_key(&object),
+        )?;
         match callback {
             ControllerCallback::None => None,
             ControllerCallback::Block(block) => {
@@ -2212,6 +2293,24 @@ macro_rules! present_or_dismiss_controller {
             }
         }
     }};
+}
+
+/// A new `NSUserActivity` of type `NSUserActivityTypeBrowsingWeb` for a universal
+/// link.
+fn browsing_web_activity(url: &str, foundation: &mut FoundationState) -> Result<u64, String> {
+    let webpage_url = foundation.alloc(
+        SyntheticObjectKind::Url {
+            path: url.as_bytes().to_vec(),
+        },
+        false,
+    )?;
+    foundation.alloc(
+        SyntheticObjectKind::UserActivity {
+            activity_type: b"NSUserActivityTypeBrowsingWeb".to_vec(),
+            webpage_url,
+        },
+        false,
+    )
 }
 
 /// The text of a synthetic `NSURL`, or `None` for anything else.
@@ -2340,6 +2439,7 @@ fn synthetic_class_name(class: SyntheticClass) -> &'static str {
         SyntheticClass::UiNavigationController => "UINavigationController",
         SyntheticClass::UiTabBarController => "UITabBarController",
         SyntheticClass::UiStatusBarManager => "UIStatusBarManager",
+        SyntheticClass::NsUserActivity => "NSUserActivity",
     }
 }
 
@@ -2597,6 +2697,54 @@ fn inherited_guest_method<'a>(
         class = superclass;
     }
     Ok(None)
+}
+
+/// Whether the guest class at `class`, or a superclass, adopts the Objective-C
+/// protocol named `wanted`, directly or through the protocols its protocols adopt.
+fn guest_class_conforms<'a>(
+    mut class: u64,
+    wanted: &[u8],
+    classes: &BTreeMap<u64, GuestClass>,
+    memory: impl Fn(u64) -> Option<&'a [u8]>,
+    parent: impl Fn(u64) -> Result<Option<u64>, String>,
+) -> Result<bool, String> {
+    // class_ro_t::baseProtocols and protocol_t::protocols hold protocol_list_t
+    // pointers: a 64-bit count, then that many protocol_t pointers.
+    const RO_BASE_PROTOCOLS: u64 = 0x28;
+    let c_string = |address: u64| -> Option<&'a [u8]> {
+        let bytes = memory(address)?;
+        Some(&bytes[..bytes.iter().position(|&b| b == 0)?])
+    };
+    let word = |address: u64| memory(address).and_then(|bytes| u64_at(bytes, 0).ok());
+    let mut lists = Vec::new();
+    for _ in 0..256 {
+        let Some(record) = classes.get(&class) else {
+            break;
+        };
+        lists.extend(word(record.read_only + RO_BASE_PROTOCOLS).filter(|&list| list != 0));
+        let Some(superclass) = parent(class)? else {
+            break;
+        };
+        class = superclass;
+    }
+    let mut visited = 0;
+    while let Some(list) = lists.pop() {
+        visited += 1;
+        if visited > 1024 {
+            break;
+        }
+        let count = word(list).unwrap_or(0).min(256);
+        for index in 0..count {
+            let Some(protocol) = word(list + 8 + 8 * index).filter(|&p| p != 0) else {
+                continue;
+            };
+            if word(protocol + 8).and_then(c_string) == Some(wanted) {
+                return Ok(true);
+            }
+            lists.extend(word(protocol + 16).filter(|&inherited| inherited != 0));
+        }
+    }
+    Ok(false)
 }
 
 fn guest_superclass<'a>(
@@ -4138,6 +4286,8 @@ fn execute_with_io(
     let empty_array_slot = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
     global_bytes.extend_from_slice(&empty_array_obj.to_le_bytes());
     synthetic_globals.insert("___NSArray0__", empty_array_slot);
+    // Literals such as `@[]` reference the singleton object itself.
+    synthetic_globals.insert("___NSArray0__struct", empty_array_obj);
     let empty_dict_obj = foundation.alloc(
         SyntheticObjectKind::Dictionary {
             entries: plist::Dictionary::new(),
@@ -4147,14 +4297,18 @@ fn execute_with_io(
     let empty_dict_slot = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
     global_bytes.extend_from_slice(&empty_dict_obj.to_le_bytes());
     synthetic_globals.insert("___NSDictionary0__", empty_dict_slot);
+    synthetic_globals.insert("___NSDictionary0__struct", empty_dict_obj);
     let cf_true_obj = foundation.alloc(SyntheticObjectKind::NumberBool(true), true)?;
     let cf_true_slot = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
     global_bytes.extend_from_slice(&cf_true_obj.to_le_bytes());
     synthetic_globals.insert("_kCFBooleanTrue", cf_true_slot);
+    // `@YES` references the CFBoolean itself.
+    synthetic_globals.insert("___kCFBooleanTrue", cf_true_obj);
     let cf_false_obj = foundation.alloc(SyntheticObjectKind::NumberBool(false), true)?;
     let cf_false_slot = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
     global_bytes.extend_from_slice(&cf_false_obj.to_le_bytes());
     synthetic_globals.insert("_kCFBooleanFalse", cf_false_slot);
+    synthetic_globals.insert("___kCFBooleanFalse", cf_false_obj);
     // `[NSNull null]` and `kCFNull` are the same object; Flutter's codec compares them.
     let cf_null_obj = foundation.singleton(|s| &mut s.null, SyntheticObjectKind::Null)?;
     let cf_null_slot = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
@@ -4209,7 +4363,8 @@ fn execute_with_io(
         .map(|dir| dir.join("Info.plist"))
         .and_then(|path| plist::Value::from_file(path).ok())
         .and_then(plist::Value::into_dictionary);
-    let url_schemes = UrlSchemes::from_info_plist(info_plist.as_ref());
+    let url_schemes = UrlSchemes::from_info_plist(info_plist.as_ref())
+        .with_entitlements(app_entitlements(executable).as_ref());
     let mut binding_libraries = BTreeMap::<u64, PathBuf>::new();
     let mut flutter_hooks = image.flutter_hooks;
     let mut flutter_captures: BTreeMap<usize, FlutterFrameCapture> = BTreeMap::new();
@@ -4228,6 +4383,11 @@ fn execute_with_io(
     let mut total_mmap_bytes: usize = 0;
     let mut thread_errno_addrs: BTreeMap<usize, u64> = BTreeMap::new();
     let mut root_view_controller: Option<u64> = None;
+    let mut presentations = Presentations::default();
+    // Links for the app delegate, in order: the launch URL and URLs the app
+    // opened in its own schemes. Host URLs join once the app has drawn a frame.
+    let mut app_links = VecDeque::<AppLink>::new();
+    let mut app_launched = false;
     let mut root_controller_view: u64 = 0;
     let mut first_responder: Option<u64> = None;
     let mut guest_pasteboard: Option<u64> = None;
@@ -4352,11 +4512,20 @@ fn execute_with_io(
                     && first_responder.is_some();
                 if rendered_frame_count >= 1
                     && !waiting_for_orientation_frame
-                    && (has_touch || has_text || io.pending_orientation.is_some())
+                    && (has_touch
+                        || has_text
+                        || io.pending_orientation.is_some()
+                        || !io.pending_links.is_empty())
                     && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
                 {
                     threads[0].state = ThreadState::Runnable;
                 }
+            }
+            if app_launched
+                && !app_links.is_empty()
+                && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
+            {
+                threads[0].state = ThreadState::Runnable;
             }
             let mut next_tid = SyncState::next_runnable(&threads, current_tid);
             if next_tid.is_none()
@@ -4373,6 +4542,7 @@ fn execute_with_io(
                 }
                 if !waiting_for_orientation_frame
                     && (io.pending_orientation.is_some()
+                        || !io.pending_links.is_empty()
                         || !io.pending_taps.is_empty()
                         || (!io.pending_text.is_empty() && first_responder.is_some()))
                 {
@@ -4846,7 +5016,8 @@ fn execute_with_io(
                             frame,
                             io.pending_taps.is_empty()
                                 && io.pending_text.is_empty()
-                                && io.pending_orientation.is_none(),
+                                && io.pending_orientation.is_none()
+                                && io.pending_links.is_empty(),
                         )
                     {
                         return Ok(0);
@@ -5962,10 +6133,67 @@ fn execute_with_io(
                 |s| &mut s.shared_application,
                 SyntheticObjectKind::Application,
             )?;
+            let launch_link = interactive
+                .as_deref_mut()
+                .and_then(|io| io.launch_url.take())
+                .and_then(|url| url_schemes.incoming(&url));
+            let launch_options = match &launch_link {
+                None => 0,
+                Some(AppLink::Url { url, .. }) => {
+                    eprintln!("Launched the app with URL: {url}");
+                    let url = foundation.alloc(
+                        SyntheticObjectKind::Url {
+                            path: url.as_bytes().to_vec(),
+                        },
+                        false,
+                    )?;
+                    foundation.alloc(
+                        SyntheticObjectKind::MutableDictionary {
+                            entries: BTreeMap::from([(
+                                b"UIApplicationLaunchOptionsURLKey".to_vec(),
+                                url,
+                            )]),
+                        },
+                        false,
+                    )?
+                }
+                Some(AppLink::UniversalLink(url)) => {
+                    eprintln!("Launched the app with universal link: {url}");
+                    let activity = browsing_web_activity(url, &mut foundation)?;
+                    let activity_type = intern_nsstring(
+                        b"NSUserActivityTypeBrowsingWeb",
+                        &mut object_strings,
+                        &mut data,
+                    )?;
+                    let details = foundation.alloc(
+                        SyntheticObjectKind::MutableDictionary {
+                            entries: BTreeMap::from([
+                                (
+                                    b"UIApplicationLaunchOptionsUserActivityTypeKey".to_vec(),
+                                    activity_type,
+                                ),
+                                (b"UIApplicationLaunchOptionsUserActivityKey".to_vec(), activity),
+                            ]),
+                        },
+                        false,
+                    )?;
+                    foundation.alloc(
+                        SyntheticObjectKind::MutableDictionary {
+                            entries: BTreeMap::from([(
+                                b"UIApplicationLaunchOptionsUserActivityDictionaryKey".to_vec(),
+                                details,
+                            )]),
+                        },
+                        false,
+                    )?
+                }
+            };
+            // UIKit delivers the launch link itself once launching succeeds.
+            app_links.extend(launch_link);
             registers[0] = app_delegate;
             registers[1] = selector;
             registers[2] = app;
-            registers[3] = 0;
+            registers[3] = launch_options;
             registers[30] = DELEGATE_DID_FINISH_LAUNCHING_RETURN;
             pc = method;
             continue;
@@ -5983,6 +6211,7 @@ fn execute_with_io(
                         .into(),
                 );
             }
+            app_launched = true;
             pc = ROOT_VIEW_LIFECYCLE_RETURN;
         }
         if pc == ROOT_VIEW_LIFECYCLE_RETURN {
@@ -6069,6 +6298,114 @@ fn execute_with_io(
                     timer_callout_arguments(timer, *info, *target_selector);
                 registers[30] = MAIN_EVENT_LOOP_RETURN;
                 pc = *callout;
+            } else if app_launched
+                && let Some(link) = app_links.pop_front().or_else(|| {
+                    let io = interactive.as_deref_mut()?;
+                    if rendered_frame_count < 1
+                        || waiting_for_orientation_frame
+                        || active_touch.is_some()
+                    {
+                        return None;
+                    }
+                    let url = io.pending_links.pop_front()?;
+                    url_schemes.incoming(&url)
+                })
+            {
+                let &(class, _) = objects
+                    .live
+                    .get(&app_delegate)
+                    .ok_or("The guest application delegate no longer exists.")?;
+                let memory = |address| {
+                    guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                };
+                let parent_lookup = |class| {
+                    guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+                };
+                let (url, candidates): (&str, &[&[u8]]) = match &link {
+                    AppLink::Url { url, .. } => (
+                        url,
+                        &[
+                            b"application:openURL:options:",
+                            b"application:openURL:sourceApplication:annotation:",
+                            b"application:handleOpenURL:",
+                        ],
+                    ),
+                    AppLink::UniversalLink(url) => {
+                        (url, &[b"application:continueUserActivity:restorationHandler:"])
+                    }
+                };
+                let mut found = None;
+                for &name in candidates {
+                    if let Some(method) =
+                        inherited_guest_method(class, name, &classes, memory, parent_lookup)?
+                    {
+                        found = Some((name, method));
+                        break;
+                    }
+                }
+                if let Some((name, (selector, method))) = found {
+                    let app = foundation.singleton(
+                        |s| &mut s.shared_application,
+                        SyntheticObjectKind::Application,
+                    )?;
+                    registers[0] = app_delegate;
+                    registers[1] = selector;
+                    registers[2] = app;
+                    match &link {
+                        AppLink::Url { url, from_self } => {
+                            eprintln!("Delivered URL to the app: {url}");
+                            let source = if *from_self {
+                                bundle_identifier.as_bytes()
+                            } else {
+                                b"com.apple.mobilesafari".as_slice()
+                            };
+                            let source = intern_nsstring(source, &mut object_strings, &mut data)?;
+                            registers[3] = foundation.alloc(
+                                SyntheticObjectKind::Url {
+                                    path: url.as_bytes().to_vec(),
+                                },
+                                false,
+                            )?;
+                            if name == b"application:openURL:options:" {
+                                let in_place =
+                                    foundation.alloc(SyntheticObjectKind::NumberBool(false), false)?;
+                                registers[4] = foundation.alloc(
+                                    SyntheticObjectKind::MutableDictionary {
+                                        entries: BTreeMap::from([
+                                            (
+                                                b"UIApplicationOpenURLOptionsSourceApplicationKey"
+                                                    .to_vec(),
+                                                source,
+                                            ),
+                                            (
+                                                b"UIApplicationOpenURLOptionsOpenInPlaceKey"
+                                                    .to_vec(),
+                                                in_place,
+                                            ),
+                                        ]),
+                                    },
+                                    false,
+                                )?;
+                            } else if name == b"application:openURL:sourceApplication:annotation:" {
+                                registers[4] = source;
+                                registers[5] = 0;
+                            }
+                        }
+                        AppLink::UniversalLink(url) => {
+                            eprintln!("Delivered universal link to the app: {url}");
+                            registers[3] = browsing_web_activity(url, &mut foundation)?;
+                            // No restoration handler: Ycode has no responders to restore.
+                            registers[4] = 0;
+                        }
+                    }
+                    registers[30] = MAIN_EVENT_LOOP_RETURN;
+                    pc = method;
+                } else {
+                    eprintln!(
+                        "The app delegate implements no {}; dropped {url}",
+                        String::from_utf8_lossy(candidates[0])
+                    );
+                }
             } else if rendered_frame_count >= 1
                 && !waiting_for_orientation_frame
                 && active_touch.is_none()
@@ -7292,9 +7629,10 @@ fn execute_with_io(
                     }
                     0
                 }
-                "_objc_alloc" | "_objc_allocWithZone" => {
+                "_objc_alloc" | "_objc_allocWithZone" | "_objc_alloc_init" | "_objc_opt_new" => {
                     let class = registers[0];
-                    if let Some(synth) =
+                    let then_init = matches!(name.as_str(), "_objc_alloc_init" | "_objc_opt_new");
+                    let address = if let Some(synth) =
                         SyntheticClass::from_address(class, GUEST_SYNTHETIC_CLASS_BASE)
                     {
                         match synth {
@@ -7363,9 +7701,18 @@ fn execute_with_io(
                             SyntheticClass::NsNetService => {
                                 foundation.alloc(SyntheticObjectKind::PlainObject, false)?
                             }
+                            SyntheticClass::UiViewController => foundation
+                                .alloc(SyntheticObjectKind::ViewController { view: 0 }, false)?,
+                            SyntheticClass::NsUserActivity => foundation.alloc(
+                                SyntheticObjectKind::UserActivity {
+                                    activity_type: Vec::new(),
+                                    webpage_url: 0,
+                                },
+                                false,
+                            )?,
                             _ => {
                                 return Err(format!(
-                                    "Unsupported _objc_alloc on synthetic class {synth:?}."
+                                    "Unsupported {name} on synthetic class {synth:?}."
                                 ));
                             }
                         }
@@ -7393,6 +7740,11 @@ fn execute_with_io(
                         let address = allocation.address;
                         data.push(allocation);
                         if let Some(first_ctor) = ctors.pop() {
+                            if then_init {
+                                return Err(format!(
+                                    "Unsupported {name} on a class with C++ instance variables."
+                                ));
+                            }
                             cxx_frames.push((address, ctors, registers[30]));
                             registers[0] = address;
                             registers[30] = HOST_CONTINUATION_RETURN;
@@ -7400,7 +7752,20 @@ fn execute_with_io(
                             continue;
                         }
                         address
+                    };
+                    if then_init {
+                        // `[[class alloc] init]` / `[class new]`: send init in place,
+                        // returning to the caller.
+                        registers[0] = address;
+                        registers[1] = intern_nsstring(b"init", &mut object_strings, &mut data)?
+                            + simulator_strings::UTF8_BIAS;
+                        pc = imports
+                            .iter()
+                            .find_map(|(&address, name)| (name == "_objc_msgSend").then_some(address))
+                            .ok_or("objc_alloc_init needs objc_msgSend.")?;
+                        continue;
                     }
+                    address
                 }
                 "_objc_msgSend" => {
                     let receiver = registers[0];
@@ -8804,6 +9169,60 @@ fn execute_with_io(
                                     SyntheticObjectKind::Url { .. },
                                     b"setResourceValue:forKey:error:",
                                 ) => 1,
+                                (
+                                    SyntheticObjectKind::UserActivity { activity_type, .. },
+                                    b"activityType",
+                                ) => intern_nsstring(&activity_type, &mut object_strings, &mut data)?,
+                                (
+                                    SyntheticObjectKind::UserActivity { webpage_url, .. },
+                                    b"webpageURL",
+                                ) => webpage_url,
+                                (
+                                    SyntheticObjectKind::UserActivity { .. },
+                                    b"initWithActivityType:",
+                                ) => {
+                                    let name = read_nsstring(
+                                        registers[2],
+                                        &object_strings,
+                                        &pointer_imports,
+                                        |addr| {
+                                            guest_bytes_at(
+                                                addr,
+                                                readable_regions(&text, &threads, &heap, &data),
+                                            )
+                                        },
+                                    )?;
+                                    if let Some(SyntheticObjectKind::UserActivity {
+                                        activity_type,
+                                        ..
+                                    }) = foundation
+                                        .objects
+                                        .get_mut(&receiver)
+                                        .map(|object| &mut object.kind)
+                                    {
+                                        *activity_type = name;
+                                    }
+                                    receiver
+                                }
+                                (SyntheticObjectKind::UserActivity { .. }, b"setWebpageURL:") => {
+                                    let url = registers[2];
+                                    foundation.retain(url);
+                                    if let Some(SyntheticObjectKind::UserActivity {
+                                        webpage_url,
+                                        ..
+                                    }) = foundation
+                                        .objects
+                                        .get_mut(&receiver)
+                                        .map(|object| &mut object.kind)
+                                    {
+                                        *webpage_url = url;
+                                    }
+                                    0
+                                }
+                                (
+                                    SyntheticObjectKind::UserActivity { .. },
+                                    b"userInfo" | b"title" | b"referrerURL" | b"targetContentIdentifier",
+                                ) => 0,
                                 (SyntheticObjectKind::Url { path }, b"absoluteString") => {
                                     intern_nsstring(&path, &mut object_strings, &mut data)?
                                 }
@@ -9261,6 +9680,20 @@ fn execute_with_io(
                                     }
                                 }
                                 (
+                                    SyntheticObjectKind::ViewController { .. },
+                                    b"init" | b"initWithNibName:bundle:",
+                                ) => receiver,
+                                (
+                                    SyntheticObjectKind::SafariViewController { .. }
+                                    | SyntheticObjectKind::ViewController { .. },
+                                    b"presentedViewController",
+                                ) => presentations.presented(receiver),
+                                (
+                                    SyntheticObjectKind::SafariViewController { .. }
+                                    | SyntheticObjectKind::ViewController { .. },
+                                    b"presentingViewController",
+                                ) => presentations.presenting(receiver),
+                                (
                                     SyntheticObjectKind::SafariViewController { .. }
                                     | SyntheticObjectKind::ViewController { .. },
                                     b"presentViewController:animated:completion:"
@@ -9268,7 +9701,7 @@ fn execute_with_io(
                                 ) => {
                                     match present_or_dismiss_controller!(
                                         selector, receiver, registers, text, threads, heap, data, object_strings,
-                                        imports, objects, foundation
+                                        imports, objects, foundation, presentations, root_view_controller
                                     ) {
                                         Some(next) => {
                                             pc = next;
@@ -9291,9 +9724,18 @@ fn execute_with_io(
                                             registers[3],
                                         );
                                     let opened = foundation_url_text(&foundation, registers[2])
-                                        .is_some_and(|url| {
-                                            url_schemes.open(&url, universal_links_only)
-                                        });
+                                        .and_then(|url| {
+                                            let opened = url_schemes.open(&url, universal_links_only);
+                                            if opened == Some(OpenedIn::ThisApp) {
+                                                // UIKit delivers it to the app delegate later.
+                                                app_links.push_back(AppLink::Url {
+                                                    url: String::from_utf8_lossy(&url).into_owned(),
+                                                    from_self: true,
+                                                });
+                                            }
+                                            opened
+                                        })
+                                        .is_some();
                                     let completion = registers[4];
                                     if selector == b"openURL:" || completion == 0 {
                                         u64::from(opened)
@@ -10415,11 +10857,42 @@ fn execute_with_io(
                                 }
                                 (_, b"isEqual:") => u64::from(receiver == registers[2]),
                                 (SyntheticObjectKind::PointerArray { items }, b"allObjects") => {
+                                    let items = items.into_iter().filter(|&item| item != 0).collect();
                                     foundation.alloc(SyntheticObjectKind::Array { items }, false)?
+                                }
+                                (SyntheticObjectKind::PointerArray { items }, b"count") => {
+                                    items.len() as u64
+                                }
+                                (SyntheticObjectKind::PointerArray { items }, b"pointerAtIndex:") => {
+                                    items.get(registers[2] as usize).copied().unwrap_or(0)
+                                }
+                                (
+                                    SyntheticObjectKind::PointerArray { .. },
+                                    b"addPointer:" | b"removePointerAtIndex:" | b"compact",
+                                ) => {
+                                    if let Some(SyntheticObjectKind::PointerArray { items }) = foundation
+                                        .objects
+                                        .get_mut(&receiver)
+                                        .map(|object| &mut object.kind)
+                                    {
+                                        match selector.as_slice() {
+                                            b"addPointer:" => items.push(registers[2]),
+                                            b"compact" => items.retain(|&item| item != 0),
+                                            _ => {
+                                                let index = registers[2] as usize;
+                                                if index >= items.len() {
+                                                    return Err("NSPointerArray index out of range.".into());
+                                                }
+                                                items.remove(index);
+                                            }
+                                        }
+                                    }
+                                    0
                                 }
                                 (
                                     SyntheticObjectKind::Array { items }
-                                    | SyntheticObjectKind::MutableSet { items },
+                                    | SyntheticObjectKind::MutableSet { items }
+                                    | SyntheticObjectKind::PointerArray { items },
                                     b"countByEnumeratingWithState:objects:count:",
                                 ) => {
                                     let state_ptr = registers[2];
@@ -11626,6 +12099,35 @@ fn execute_with_io(
                             match selector.as_slice() {
                                 b"class" => *class,
                                 b"isKindOfClass:" => u64::from(is_kind),
+                                b"conformsToProtocol:" => {
+                                    let name = memory(registers[2])
+                                        .and_then(|bytes| u64_at(bytes, 8).ok())
+                                        .and_then(memory)
+                                        .and_then(|bytes| {
+                                            bytes.iter().position(|&b| b == 0).map(|end| &bytes[..end])
+                                        })
+                                        .ok_or("conformsToProtocol: needs a protocol.")?;
+                                    u64::from(guest_class_conforms(
+                                        *class,
+                                        name,
+                                        &classes,
+                                        memory,
+                                        parent_class,
+                                    )?)
+                                }
+                                b"respondsToSelector:" => {
+                                    let wanted = guest_string(registers[2])?;
+                                    u64::from(
+                                        inherited_guest_method(
+                                            *class,
+                                            wanted,
+                                            &classes,
+                                            memory,
+                                            parent_class,
+                                        )?
+                                        .is_some(),
+                                    )
+                                }
                                 b"isMemberOfClass:" => u64::from(*class == registers[2]),
                                 b"view" | b"viewIfLoaded"
                                     if root_view_controller == Some(receiver) =>
@@ -11886,11 +12388,13 @@ fn execute_with_io(
                                     1
                                 }
                                 b"isFirstResponder" => u64::from(first_responder == Some(receiver)),
+                                b"presentedViewController" => presentations.presented(receiver),
+                                b"presentingViewController" => presentations.presenting(receiver),
                                 b"presentViewController:animated:completion:"
                                 | b"dismissViewControllerAnimated:completion:" => {
                                     match present_or_dismiss_controller!(
                                         selector, receiver, registers, text, threads, heap, data, object_strings,
-                                        imports, objects, foundation
+                                        imports, objects, foundation, presentations, root_view_controller
                                     ) {
                                         Some(next) => {
                                             pc = next;
@@ -11935,13 +12439,24 @@ fn execute_with_io(
                     registers[1] = words[1];
                     words[0]
                 }
-                "_$s5UIKit17UIApplicationMainys5Int32VAD_SpySpys4Int8VGGSgSSSgAJtF" => {
-                    let (address, length) = simulator_strings::utf8_location([registers[4], registers[5]])
-                        .ok_or("Unsupported Swift delegate class name representation in UIApplicationMain.")?;
-                    let label =
+                "_$s5UIKit17UIApplicationMainys5Int32VAD_SpySpys4Int8VGGSgSSSgAJtF"
+                | "_UIApplicationMain" => {
+                    let label = if name == "_UIApplicationMain" {
+                        // The Objective-C function takes the delegate class name as an NSString.
+                        read_nsstring(registers[3], &object_strings, &pointer_imports, |addr| {
+                            guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                        })?
+                    } else {
+                        let (address, length) =
+                            simulator_strings::utf8_location([registers[4], registers[5]]).ok_or(
+                                "Unsupported Swift delegate class name representation in UIApplicationMain.",
+                            )?;
                         guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
                             .and_then(|bytes| bytes.get(..length))
-                            .ok_or("Invalid UIApplicationMain delegate class name.")?;
+                            .ok_or("Invalid UIApplicationMain delegate class name.")?
+                            .to_vec()
+                    };
+                    let label = label.as_slice();
                     if delegate_started {
                         return Err("Recursive UIApplicationMain call.".into());
                     }
@@ -12062,7 +12577,7 @@ fn execute_with_io(
                             // FlutterViewController) forwarding to UIKit.
                             let next = present_or_dismiss_controller!(
                                 selector, receiver, registers, text, threads, heap, data, object_strings,
-                                imports, objects, foundation
+                                imports, objects, foundation, presentations, root_view_controller
                             );
                             pc = next.unwrap_or_else(|| {
                                 registers[0] = 0;
@@ -21386,6 +21901,8 @@ mod tests {
             pending_taps: VecDeque::new(),
             pending_text: VecDeque::new(),
             pending_orientation: None,
+            launch_url: None,
+            pending_links: VecDeque::new(),
         };
         assert_eq!(
             execute_with_io(
@@ -21426,6 +21943,8 @@ mod tests {
             pending_taps: VecDeque::new(),
             pending_text: VecDeque::new(),
             pending_orientation: None,
+            launch_url: None,
+            pending_links: VecDeque::new(),
         };
         let error = execute_with_io(&image, [0, 0], |_, _| Ok(0), None, 100_000, Some(&mut io))
             .unwrap_err();
@@ -23160,6 +23679,10 @@ mod tests {
     #[test]
     fn presenting_a_safari_view_controller_reports_its_url_and_loads() {
         let mut foundation = FoundationState::new(GUEST_SYNTHETIC_OBJECT_BASE);
+        let mut chain = Presentations::default();
+        let root = foundation
+            .alloc(SyntheticObjectKind::ViewController { view: 0 }, false)
+            .unwrap();
         let safari = foundation
             .alloc(
                 SyntheticObjectKind::SafariViewController {
@@ -23173,8 +23696,25 @@ mod tests {
             .alloc(SyntheticObjectKind::ViewController { view: 0 }, false)
             .unwrap();
         let live = |object: u64| object == 0x1234;
+        let mut call = |foundation: &mut FoundationState,
+                        receiver,
+                        presented,
+                        completion,
+                        user_closes| {
+            present_or_dismiss(
+                foundation,
+                &mut chain,
+                Some(root),
+                receiver,
+                presented,
+                completion,
+                user_closes,
+                live,
+            )
+            .unwrap()
+        };
         assert_eq!(
-            present_or_dismiss(&foundation, safari, true, 0x99, false, live),
+            call(&mut foundation, root, Some(safari), 0x99, false),
             ControllerCallback::Delegate {
                 delegate: 0x1234,
                 selector: b"safariViewController:didCompleteInitialLoad:",
@@ -23183,13 +23723,22 @@ mod tests {
             }
         );
         assert_eq!(simulator_urls::take_opened(), ["https://example.com/in-app"]);
+        // The root already presents the browser, so UIKit ignores this.
+        assert_eq!(
+            call(&mut foundation, root, Some(plain), 0x99, false),
+            ControllerCallback::None
+        );
+        // Presenting keeps the browser alive until it is dismissed.
+        foundation.release(safari);
+        assert!(foundation.objects.contains_key(&safari));
         // Dismissing, or presenting anything else, only runs the completion block.
         assert_eq!(
-            present_or_dismiss(&foundation, safari, false, 0x99, false, live),
+            call(&mut foundation, safari, None, 0x99, false),
             ControllerCallback::Block(0x99)
         );
+        assert!(!foundation.objects.contains_key(&safari));
         assert_eq!(
-            present_or_dismiss(&foundation, plain, true, 0, false, live),
+            call(&mut foundation, root, Some(plain), 0, false),
             ControllerCallback::None
         );
         assert_eq!(
@@ -23197,6 +23746,30 @@ mod tests {
                 .and_then(SyntheticClass::superclass),
             Some(SyntheticClass::UiViewController)
         );
+    }
+
+    #[test]
+    fn presenting_an_active_controller_stops_the_app() {
+        let mut foundation = FoundationState::new(GUEST_SYNTHETIC_OBJECT_BASE);
+        let mut chain = Presentations::default();
+        let root = 0x10;
+        let plain = foundation
+            .alloc(SyntheticObjectKind::ViewController { view: 0 }, false)
+            .unwrap();
+        let mut present = |foundation: &mut FoundationState| {
+            present_or_dismiss(
+                foundation,
+                &mut chain,
+                Some(root),
+                root,
+                Some(plain),
+                0,
+                false,
+                |_| true,
+            )
+        };
+        assert_eq!(present(&mut foundation), Ok(ControllerCallback::None));
+        assert!(present(&mut foundation).is_err());
     }
 
     #[test]
@@ -23211,8 +23784,22 @@ mod tests {
                 false,
             )
             .unwrap();
+        let present = |foundation: &mut FoundationState, user_closes, live: bool, completion| {
+            let mut chain = Presentations::default();
+            present_or_dismiss(
+                foundation,
+                &mut chain,
+                None,
+                0x10,
+                Some(safari),
+                completion,
+                user_closes,
+                |_| live,
+            )
+            .unwrap()
+        };
         assert_eq!(
-            present_or_dismiss(&foundation, safari, true, 0x99, true, |_| true),
+            present(&mut foundation, true, true, 0x99),
             ControllerCallback::Delegate {
                 delegate: 0x1234,
                 selector: b"safariViewControllerDidFinish:",
@@ -23223,11 +23810,11 @@ mod tests {
         assert_eq!(simulator_urls::take_opened(), ["https://example.com/closed"]);
         // A released delegate is a nil weak reference: only the completion block runs.
         assert_eq!(
-            present_or_dismiss(&foundation, safari, true, 0x99, false, |_| false),
+            present(&mut foundation, false, false, 0x99),
             ControllerCallback::Block(0x99)
         );
         assert_eq!(
-            present_or_dismiss(&foundation, safari, true, 0, true, |_| false),
+            present(&mut foundation, true, false, 0),
             ControllerCallback::None
         );
     }

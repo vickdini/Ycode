@@ -211,6 +211,32 @@ flutter build ios --simulator --debug
 
 Prepare `Runner.app` as for the counter and zip it with `Runner.app` at the top level as `flutter-url-launcher-inapp.zip`. Run `python tests/flutter_url_launcher_inapp.py /path/to/ycode /path/to/Runner.app frames`, then again with `--user-closes`. The app opens `https://example.com/in-app` in `SFSafariViewController`, closes it with `closeInAppWebView()`, and opens `https://example.com/in-app-2`. By default both pages load, and the app shows `in-app: true`, `closed`, and `again: true`. With `--user-closes`, Ycode runs with `YCODE_IN_APP_BROWSER=close`, so the simulated user closes each browser before its page loads and both lines end in `false`. The test checks the AppBar title, the three result lines and their widths, and the `Guest opened URL in app`, `User closed in-app browser`, and `Guest closed in-app browser` lines that Ycode prints. The CI fixture asset is `flutter-url-launcher-inapp.zip`.
 
+For URL schemes, universal links, and view controller presentation, build a template copy with [flutter_deep_links.dart](tests/fixtures/flutter_deep_links.dart) as its `lib/main.dart`, [flutter_deep_links.swift](tests/fixtures/flutter_deep_links.swift) as its `ios/Runner/AppDelegate.swift`, and the native probe [flutter_deep_links.m](tests/fixtures/flutter_deep_links.m) as its plugin registrant. The app declares the `ycode-deep-links` scheme and claims `links.ycode.example` for universal links. Build outside folders that a file provider syncs, with `xcodebuild` so that Flutter keeps the custom registrant. Xcode 26 and later need an iOS 15 deployment target, and Ycode needs the classic dyld information that `-no_fixup_chains` keeps:
+
+```sh
+flutter create --platforms=ios ycode_deep_links_fixture
+cd ycode_deep_links_fixture
+cp /path/to/Ycode/tests/fixtures/flutter_deep_links.dart lib/main.dart
+cp /path/to/Ycode/tests/fixtures/flutter_deep_links.swift ios/Runner/AppDelegate.swift
+/usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" -c "Add :CFBundleURLTypes:0 dict" \
+  -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" \
+  -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string ycode-deep-links" \
+  -c "Add :LSApplicationQueriesSchemes array" \
+  -c "Add :LSApplicationQueriesSchemes:0 string ycode-deep-links" ios/Runner/Info.plist
+/usr/libexec/PlistBuddy -c "Add :com.apple.developer.associated-domains array" \
+  -c "Add :com.apple.developer.associated-domains:0 string applinks:links.ycode.example" \
+  ios/Runner/Runner.entitlements
+flutter build ios --simulator --debug --config-only
+cp /path/to/Ycode/tests/fixtures/flutter_deep_links.m ios/Runner/GeneratedPluginRegistrant.m
+xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
+  -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+  -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+  'OTHER_LDFLAGS=$(inherited) -Wl,-no_fixup_chains' \
+  CODE_SIGN_ENTITLEMENTS=Runner/Runner.entitlements CODE_SIGN_IDENTITY=-
+```
+
+Copy `build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app`, prepare it as for the counter, and zip it with `Runner.app` at the top level as `flutter-deep-links.zip`. Run `python tests/flutter_deep_links.py /path/to/ycode /path/to/Runner.app frames`. The Objective-C app delegate registers the probe, which receives the launch options, `application:openURL:options:`, and `application:continueUserActivity:restorationHandler:` through `FlutterAppDelegate`, as plugins do. The test runs the app twice. The first run launches it with `--launch-url ycode-deep-links://launch/1`, then opens `ycode-deep-links://mid/2` and the universal link `https://links.ycode.example/universal/3` with `--open-url`. The second run launches it with the universal link `https://links.ycode.example/universal/launch` through `YCODE_LAUNCH_URL`. Each time the app also checks and opens its own scheme, tries to open its own universal link with `UIApplicationOpenURLOptionUniversalLinksOnly`, and presents two stacked view controllers, checking `presentedViewController` and `presentingViewController` as it dismisses them in three ways. Dart collects the probe's events and the links Flutter's router pushes, and shows a green `Deep links OK` panel when every expected event arrived, red for an unexpected one, and grey while waiting. The test checks the panel and the link lines that Ycode prints. The CI fixture asset is `flutter-deep-links.zip`.
+
 For the `shared_preferences` plugin, build a template copy with [flutter_shared_preferences.dart](tests/fixtures/flutter_shared_preferences.dart) as its `lib/main.dart` and pinned plugin versions:
 
 ```sh
