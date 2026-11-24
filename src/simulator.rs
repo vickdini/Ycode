@@ -171,6 +171,29 @@ pub enum TouchEvent {
     Moved { x: f64, y: f64 },
     Ended { x: f64, y: f64 },
     Cancelled { x: f64, y: f64 },
+    /// Two fingers that go down, move, and lift together, as in a pinch.
+    Pair { phase: TouchPhase, points: [(f64, f64); 2] },
+}
+
+/// A touch's `UITouchPhase`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchPhase {
+    Began,
+    Moved,
+    Ended,
+    Cancelled,
+}
+
+impl TouchPhase {
+    /// The `UITouchPhase` value and the responder method that delivers it.
+    fn guest(self) -> (i64, &'static [u8]) {
+        match self {
+            Self::Began => (0, b"touchesBegan:withEvent:"),
+            Self::Moved => (1, b"touchesMoved:withEvent:"),
+            Self::Ended => (3, b"touchesEnded:withEvent:"),
+            Self::Cancelled => (4, b"touchesCancelled:withEvent:"),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -191,6 +214,9 @@ pub enum SimulatorCommand {
     Settings(GuestSettings),
     /// Answer a permission prompt or tap a notification banner.
     Service(ServiceCommand),
+    /// Shake the device: `motionBegan:withEvent:` and `motionEnded:withEvent:`
+    /// with `UIEventSubtypeMotionShake`.
+    Shake,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -270,6 +296,8 @@ struct InteractiveIo<'a> {
     /// Pushes and notification taps for a headless run.
     services: ServiceScript,
     service_commands: VecDeque<ServiceCommand>,
+    /// Shake motion phases to deliver: `true` begins, `false` ends.
+    pending_motion: VecDeque<bool>,
 }
 
 impl InteractiveIo<'_> {
@@ -290,6 +318,7 @@ impl InteractiveIo<'_> {
                 Ok(SimulatorCommand::Settings(settings)) => {
                     self.pending_settings = Some(settings);
                 }
+                Ok(SimulatorCommand::Shake) => self.pending_motion.extend([true, false]),
                 Err(mpsc::TryRecvError::Disconnected) => return false,
                 Err(mpsc::TryRecvError::Empty) => return true,
             }
@@ -317,6 +346,33 @@ fn queue_drag(spec: &str, events: &mut VecDeque<TouchEvent>) -> Result<(), Strin
     }
     let (x, y) = *points.last().unwrap();
     events.push_back(TouchEvent::Ended { x, y });
+    Ok(())
+}
+
+/// Queues a two-finger pinch from `YCODE_PINCH`: the first finger follows
+/// the listed points and the second mirrors it around the screen's center,
+/// as Option-dragging in Apple's simulator does.
+fn queue_pinch(spec: &str, logical_size: [f64; 2], events: &mut VecDeque<TouchEvent>) -> Result<(), String> {
+    let points = spec
+        .split(';')
+        .map(parse_touch_point)
+        .collect::<Option<Vec<_>>>()
+        .filter(|points| points.len() >= 2)
+        .ok_or("YCODE_PINCH needs at least two finite x,y points separated by semicolons.")?;
+    let [width, height] = logical_size;
+    let pair = |(x, y): (f64, f64)| [(x, y), (width - x, height - y)];
+    let last = points.len() - 1;
+    for (index, &point) in points.iter().enumerate() {
+        let phase = match index {
+            0 => TouchPhase::Began,
+            _ if index == last => TouchPhase::Ended,
+            _ => TouchPhase::Moved,
+        };
+        if phase == TouchPhase::Ended {
+            events.push_back(TouchEvent::Pair { phase: TouchPhase::Moved, points: pair(point) });
+        }
+        events.push_back(TouchEvent::Pair { phase, points: pair(point) });
+    }
     Ok(())
 }
 
@@ -390,6 +446,8 @@ pub fn run(
     let mut rendered: Option<RenderedFrame> = None;
     let tap_spec = std::env::var("YCODE_TAP").ok();
     let drag_spec = std::env::var("YCODE_DRAG").ok();
+    let pinch_spec = std::env::var("YCODE_PINCH").ok();
+    let device_profile = DeviceProfile::from_env()?;
     let text_spec = std::env::var("YCODE_TEXT").ok().filter(|s| !s.is_empty());
     let screenshot_path = std::env::var("YCODE_SCREENSHOT_PPM").ok();
     let frame1_screenshot_path = std::env::var("YCODE_SCREENSHOT_FRAME1_PPM").ok();
@@ -429,6 +487,10 @@ pub fn run(
         queue_drag(spec, &mut queued_taps)?;
         target_frames += 1;
     }
+    if let Some(spec) = &pinch_spec {
+        queue_pinch(spec, device_profile.logical_size(), &mut queued_taps)?;
+        target_frames += 1;
+    }
     if let Some(spec) = &text_spec {
         queued_text.push_back(TextInputEvent::Insert(spec.clone()));
         target_frames += 1;
@@ -457,7 +519,7 @@ pub fn run(
         let mut io = InteractiveIo {
             commands: None,
             cancelled: None,
-            device_profile: DeviceProfile::from_env()?,
+            device_profile,
             on_frame: Box::new(|frame, input_complete| {
                 if let Some(started) = timing {
                     println!(
@@ -473,6 +535,7 @@ pub fn run(
                 }
                 let done = frame.frame_number >= target_frames
                     && ((drag_spec.is_none()
+                        && pinch_spec.is_none()
                         && text_spec.is_none()
                         && scripted_orientation.is_none()
                         && !scripted_links
@@ -490,6 +553,7 @@ pub fn run(
             pending_settings: scripted_settings.clone(),
             services: service_script,
             service_commands: VecDeque::new(),
+            pending_motion: VecDeque::new(),
         };
         execute_with_io(
             &loaded,
@@ -565,6 +629,7 @@ pub fn run_app_with_channels(
         pending_settings: None,
         services: ServiceScript::new(Vec::new(), Vec::new(), &[])?,
         service_commands: VecDeque::new(),
+        pending_motion: VecDeque::new(),
     };
     let _ = execute_with_io(
         &loaded,
@@ -615,6 +680,7 @@ pub fn run_app_capture_frames(
             pending_settings: None,
             services: ServiceScript::default(),
             service_commands: VecDeque::new(),
+            pending_motion: VecDeque::new(),
         };
         let _ = execute_with_io(
             &loaded,
@@ -4744,6 +4810,8 @@ fn execute_with_io(
     let mut rendered_frame_count: u64 = 0;
     let mut last_touch_frame: u64 = 0;
     let mut active_touch: Option<u64> = None;
+    // The second finger of a two-finger gesture.
+    let mut second_touch: Option<u64> = None;
     let mut sync = SyncState::default();
     let mut vfs = GuestVfs::new();
     if let Some(dir) = std::env::var_os("YCODE_APP_CONTAINER").filter(|dir| !dir.is_empty()) {
@@ -4917,6 +4985,7 @@ fn execute_with_io(
                     && !waiting_for_orientation_frame
                     && (has_touch
                         || has_text
+                        || !io.pending_motion.is_empty()
                         || io.pending_orientation.is_some()
                         || !io.pending_links.is_empty()
                         || io.pending_settings.is_some()
@@ -4965,6 +5034,7 @@ fn execute_with_io(
                         || io.pending_settings.is_some()
                         || (app_launched && !io.service_commands.is_empty())
                         || !io.pending_taps.is_empty()
+                        || !io.pending_motion.is_empty()
                         || (!io.pending_text.is_empty() && first_responder.is_some()))
                 {
                     threads[0].state = ThreadState::Runnable;
@@ -5462,6 +5532,7 @@ fn execute_with_io(
                             frame,
                             io.pending_taps.is_empty()
                                 && io.pending_text.is_empty()
+                                && io.pending_motion.is_empty()
                                 && io.pending_orientation.is_none()
                                 && io.pending_links.is_empty()
                                 && io.pending_settings.is_none()
@@ -7159,57 +7230,69 @@ fn execute_with_io(
                 && let Some(&(vc_class, _)) = objects.live.get(&vc_address)
             {
                 last_touch_frame = rendered_frame_count;
-                let (selector_name, phase, x, y): (&[u8], i64, f64, f64) = match touch_event {
-                    TouchEvent::Began { x, y } => (b"touchesBegan:withEvent:", 0, x, y),
-                    TouchEvent::Moved { x, y } => (b"touchesMoved:withEvent:", 1, x, y),
-                    TouchEvent::Ended { x, y } => (b"touchesEnded:withEvent:", 3, x, y),
-                    TouchEvent::Cancelled { x, y } => (b"touchesCancelled:withEvent:", 4, x, y),
+                let (touch_phase, points, fingers) = match touch_event {
+                    TouchEvent::Began { x, y } => (TouchPhase::Began, [(x, y); 2], 1),
+                    TouchEvent::Moved { x, y } => (TouchPhase::Moved, [(x, y); 2], 1),
+                    TouchEvent::Ended { x, y } => (TouchPhase::Ended, [(x, y); 2], 1),
+                    TouchEvent::Cancelled { x, y } => (TouchPhase::Cancelled, [(x, y); 2], 1),
+                    TouchEvent::Pair { phase, points } => (phase, points, 2),
                 };
+                let (phase, selector_name) = touch_phase.guest();
+                let (x, y) = points[0];
                 if phase != 0 {
                     // Ensure a short ~1ms separation between touch down and up/move so
                     // we do not cross Dart's 500ms LongPressTooltipTimer threshold.
                     guest_time_ns = guest_time_ns.saturating_add(1_000_000);
                 }
                 let timestamp_s = guest_time_ns as f64 / 1_000_000_000.0;
-                let touch_obj = if phase == 0 || active_touch.is_none() {
-                    let obj = foundation.alloc(
-                        SyntheticObjectKind::Touch {
-                            x,
-                            y,
-                            phase,
-                            timestamp_s,
-                        },
-                        false,
-                    )?;
-                    active_touch = Some(obj);
-                    obj
-                } else {
-                    let obj = active_touch.unwrap();
-                    if let Some(SyntheticObjectKind::Touch {
-                        x: tx,
-                        y: ty,
-                        phase: tp,
-                        timestamp_s: ts,
-                    }) = foundation.objects.get_mut(&obj).map(|o| &mut o.kind)
-                    {
-                        *tx = x;
-                        *ty = y;
-                        *tp = phase;
-                        *ts = timestamp_s;
-                    }
-                    if phase == 3 || phase == 4 {
-                        active_touch = None;
-                    }
-                    obj
-                };
+                // Each finger keeps one UITouch from touch down to lift, as
+                // on a device; Flutter tells pointers apart by the object.
+                let mut touch_objs = Vec::with_capacity(fingers);
+                for (finger, &(x, y)) in points[..fingers].iter().enumerate() {
+                    let slot = if finger == 0 { &mut active_touch } else { &mut second_touch };
+                    let existing = slot.filter(|_| phase != 0);
+                    let obj = if let Some(obj) = existing {
+                        if let Some(SyntheticObjectKind::Touch {
+                            x: tx,
+                            y: ty,
+                            phase: tp,
+                            timestamp_s: ts,
+                        }) = foundation.objects.get_mut(&obj).map(|o| &mut o.kind)
+                        {
+                            *tx = x;
+                            *ty = y;
+                            *tp = phase;
+                            *ts = timestamp_s;
+                        }
+                        obj
+                    } else {
+                        foundation.alloc(
+                            SyntheticObjectKind::Touch {
+                                x,
+                                y,
+                                phase,
+                                timestamp_s,
+                            },
+                            false,
+                        )?
+                    };
+                    *slot = (phase != 3 && phase != 4).then_some(obj);
+                    touch_objs.push(obj);
+                }
                 let touches_set = foundation.alloc(
                     SyntheticObjectKind::MutableSet {
-                        items: vec![touch_obj],
+                        items: touch_objs.clone(),
                     },
                     false,
                 )?;
-                let event_obj =
-                    foundation.alloc(SyntheticObjectKind::Event { timestamp_s }, false)?;
+                let event_obj = foundation.alloc(
+                    SyntheticObjectKind::Event {
+                        timestamp_s,
+                        touches: touch_objs,
+                        shake: false,
+                    },
+                    false,
+                )?;
                 let memory = |address| {
                     guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
                 };
@@ -7244,7 +7327,7 @@ fn execute_with_io(
                     if trace_flutter && trace_budget > 0 {
                         trace_budget -= 1;
                         eprintln!(
-                            "[ycode-trace] TouchEvent phase={phase} x={x} y={y} touch={touch_obj:#x}"
+                            "[ycode-trace] TouchEvent phase={phase} x={x} y={y} fingers={fingers}"
                         );
                     }
                     registers[0] = vc_address;
@@ -7253,6 +7336,59 @@ fn execute_with_io(
                     registers[3] = event_obj;
                     registers[30] = MAIN_EVENT_LOOP_RETURN;
                     pc = method;
+                }
+            } else if rendered_frame_count >= 1
+                && !waiting_for_orientation_frame
+                && active_touch.is_none()
+                && let Some(vc_address) = root_view_controller
+                && let Some(began) = interactive
+                    .as_deref_mut()
+                    .filter(|io| io.pending_taps.is_empty())
+                    .and_then(|io| io.pending_motion.pop_front())
+            {
+                // UIKit sends a shake to the first responder, which passes it
+                // up the responder chain to the view controller.
+                let selector_name: &[u8] =
+                    if began { b"motionBegan:withEvent:" } else { b"motionEnded:withEvent:" };
+                let memory = |address| {
+                    guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                };
+                let parent_lookup = |class| {
+                    guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+                };
+                let mut target = None;
+                for responder in first_responder.into_iter().chain([vc_address]) {
+                    let Some(&(class, _)) = objects.live.get(&responder) else {
+                        continue;
+                    };
+                    if let Some(found) =
+                        inherited_guest_method(class, selector_name, &classes, memory, parent_lookup)?
+                    {
+                        target = Some((responder, found));
+                        break;
+                    }
+                }
+                if let Some((responder, (selector, method))) = target {
+                    if began {
+                        eprintln!("Shake: delivered to the app.");
+                    }
+                    let timestamp_s = guest_time_ns as f64 / 1_000_000_000.0;
+                    let event_obj = foundation.alloc(
+                        SyntheticObjectKind::Event {
+                            timestamp_s,
+                            touches: Vec::new(),
+                            shake: true,
+                        },
+                        false,
+                    )?;
+                    registers[0] = responder;
+                    registers[1] = selector;
+                    registers[2] = 1; // UIEventSubtypeMotionShake
+                    registers[3] = event_obj;
+                    registers[30] = MAIN_EVENT_LOOP_RETURN;
+                    pc = method;
+                } else if began {
+                    eprintln!("Shake: the app doesn't handle motion events.");
                 }
             } else if let Some(responder) = (rendered_frame_count >= 1 && !waiting_for_orientation_frame).then_some(first_responder).flatten()
                 && let Some(&(resp_class, _)) = objects.live.get(&responder)
@@ -11050,14 +11186,22 @@ fn execute_with_io(
                                 (SyntheticObjectKind::Touch { .. }, b"window") => {
                                     foundation.alloc(SyntheticObjectKind::Window, true)?
                                 }
-                                (SyntheticObjectKind::Event { timestamp_s }, b"timestamp") => {
+                                (SyntheticObjectKind::Event { timestamp_s, .. }, b"timestamp") => {
                                     vectors[0][..8].copy_from_slice(&timestamp_s.to_le_bytes());
                                     0
                                 }
+                                // UIEventTypeMotion and UIEventSubtypeMotionShake are both 1.
+                                (SyntheticObjectKind::Event { shake, .. }, b"type" | b"subtype") => {
+                                    u64::from(shake)
+                                }
                                 (
                                     SyntheticObjectKind::Event { .. },
-                                    b"buttonMask" | b"modifierFlags" | b"type" | b"subtype",
+                                    b"buttonMask" | b"modifierFlags",
                                 ) => 0,
+                                (
+                                    SyntheticObjectKind::Event { touches, .. },
+                                    b"allTouches" | b"touchesForView:" | b"touchesForWindow:",
+                                ) => foundation.alloc(SyntheticObjectKind::MutableSet { items: touches }, false)?,
                                 (
                                     SyntheticObjectKind::Event { .. },
                                     b"coalescedTouchesForTouch:",
@@ -23016,6 +23160,7 @@ mod tests {
             pending_settings: None,
             services: ServiceScript::default(),
             service_commands: VecDeque::new(),
+            pending_motion: VecDeque::new(),
         };
         assert_eq!(
             execute_with_io(
@@ -23062,6 +23207,7 @@ mod tests {
             pending_settings: None,
             services: ServiceScript::default(),
             service_commands: VecDeque::new(),
+            pending_motion: VecDeque::new(),
         };
         let error = execute_with_io(&image, [0, 0], |_, _| Ok(0), None, 100_000, Some(&mut io))
             .unwrap_err();

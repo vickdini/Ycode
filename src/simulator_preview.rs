@@ -1,7 +1,7 @@
 use crate::{
     simulator::{
-        DeviceOrientation, DeviceProfile, SimulatorCommand, TextInputEvent, TouchEvent, run_app_with_channels,
-        run_preview_event,
+        DeviceOrientation, DeviceProfile, SimulatorCommand, TextInputEvent, TouchEvent, TouchPhase,
+        run_app_with_channels, run_preview_event,
     },
     simulator_bezel::{self, FrameLayout, LayerStyle, WindowScale},
     simulator_canvas::RenderedFrame,
@@ -11,9 +11,9 @@ use crate::{
     simulator_settings::{Appearance, CONTENT_SIZES, GuestSettings},
     simulator_urls,
 };
-use eframe::egui::{self, Color32, RichText, Sense, Vec2};
+use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, RichText, Sense, Vec2};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::{
         Arc,
@@ -104,6 +104,18 @@ struct AppSimulatorWindow {
     controls_width: f32,
     /// A short message shown at the bottom of the window.
     toast: Option<(Result<String, String>, std::time::Instant)>,
+    /// An app to open in place of this one once the current app stops.
+    next_app: Option<PathBuf>,
+    /// Show the Open URL dialog.
+    url_dialog: bool,
+    /// The two fingers of a pinch in progress, in logical points.
+    last_pair: Option<[(f64, f64); 2]>,
+    /// The point the Option-key touch indicators mirror around, in logical
+    /// points; `None` is the screen's center.
+    pinch_center: Option<(f64, f64)>,
+    /// While Shift and Option are held: the pointer's offset from
+    /// `pinch_center`, so both indicators move together.
+    pan_offset: Option<(f64, f64)>,
 }
 
 impl AppSimulatorWindow {
@@ -155,9 +167,14 @@ impl AppSimulatorWindow {
             chrome: None,
             fitted: None,
             last_factor: 1.0,
-            title_bar_height: 34.0,
+            title_bar_height: TOP_BARS_HEIGHT,
             controls_width: CONTROLS_WIDTH,
             toast: None,
+            next_app: None,
+            url_dialog: false,
+            last_pair: None,
+            pinch_center: None,
+            pan_offset: None,
         }
     }
 
@@ -210,9 +227,49 @@ impl AppSimulatorWindow {
         {
             let show_system_ui = self.show_system_ui;
             let (view, fitted) = (self.view, self.fitted);
-            *self = Self::spawn(self.app_path.clone(), profile, self.settings.clone());
+            let new_app = self.next_app.take();
+            let path = new_app.clone().unwrap_or_else(|| self.app_path.clone());
+            *self = Self::spawn(path, profile, self.settings.clone());
             self.show_system_ui = show_system_ui;
             (self.view, self.fitted) = (view, fitted);
+            if new_app.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.window_title()));
+                self.show_toast(Ok(format!("Opened {}", self.app_name)));
+            }
+        }
+    }
+
+    fn window_title(&self) -> String {
+        format!(
+            "{} — iOS {IOS_VERSION} — {}",
+            self.device_profile.device_name(),
+            self.app_name
+        )
+    }
+
+    /// Opens another app in the window, as File ▸ Open App… or dropping it
+    /// on the window does. The current app stops first.
+    fn open_app(&mut self, path: &Path) {
+        match app_bundle(path) {
+            Ok(bundle) => {
+                self.next_app = Some(bundle);
+                self.restart(self.device_profile);
+            }
+            Err(message) => self.show_toast(Err(message)),
+        }
+    }
+
+    /// File ▸ Open App…: choose an app bundle.
+    fn choose_app(&mut self) {
+        let dialog = rfd::FileDialog::new().set_title("Open App");
+        // macOS shows an app bundle as a file; Windows and Linux show a folder.
+        let picked = if cfg!(target_os = "macos") {
+            dialog.add_filter("iOS app", &["app"]).pick_file()
+        } else {
+            dialog.pick_folder()
+        };
+        if let Some(path) = picked {
+            self.open_app(&path);
         }
     }
 
@@ -283,6 +340,12 @@ impl AppSimulatorWindow {
                 .commands
                 .send(SimulatorCommand::Touch(TouchEvent::Cancelled { x, y }));
         }
+        if let Some(points) = self.last_pair.take() {
+            let _ = self.commands.send(SimulatorCommand::Touch(TouchEvent::Pair {
+                phase: TouchPhase::Cancelled,
+                points,
+            }));
+        }
         let requested = self.orientation().rotated();
         if self.commands.send(SimulatorCommand::Rotate(requested)).is_ok() {
             self.requested_orientation = Some(requested);
@@ -310,10 +373,7 @@ impl AppSimulatorWindow {
             ui.checkbox(&mut next.increase_contrast, "Increase contrast");
             ui.checkbox(&mut next.reduce_motion, "Reduce motion");
         });
-        if next != self.settings {
-            self.settings = next.clone();
-            let _ = self.commands.send(SimulatorCommand::Settings(next));
-        }
+        self.apply_settings(next);
     }
 
     fn save_screenshot(&mut self) {
@@ -352,6 +412,90 @@ fn screen_point_to_logical(
     let x = ((f64::from(pos.x - rect.left()) / w) * width).clamp(0.0, width);
     let y = ((f64::from(pos.y - rect.top()) / h) * height).clamp(0.0, height);
     (x, y)
+}
+
+/// A command with the reference simulator's keyboard shortcut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuAction {
+    SaveScreenshot,
+    Home,
+    Lock,
+    RotateLeft,
+    RotateRight,
+    Shake,
+}
+
+impl MenuAction {
+    /// Most specific first: `consume_shortcut` ignores extra Shift and Alt.
+    const ALL: [Self; 6] = [
+        Self::Home,
+        Self::Shake,
+        Self::SaveScreenshot,
+        Self::Lock,
+        Self::RotateLeft,
+        Self::RotateRight,
+    ];
+
+    /// The shortcut on this host: ⌘ is Ctrl on Windows and Linux.
+    fn shortcut(self) -> KeyboardShortcut {
+        self.shortcut_for(cfg!(target_os = "macos"))
+    }
+
+    /// Apple's simulator: ⌘S, ⇧⌘H, ⌘L, ⌘←, ⌘→, and ⌃⌘Z. Without a separate
+    /// Command key, shake is Ctrl+Shift+Z, because Ctrl+Alt is AltGr on many
+    /// keyboard layouts.
+    fn shortcut_for(self, mac: bool) -> KeyboardShortcut {
+        let command = Modifiers::COMMAND;
+        let (modifiers, key) = match self {
+            Self::SaveScreenshot => (command, Key::S),
+            Self::Home => (command | Modifiers::SHIFT, Key::H),
+            Self::Lock => (command, Key::L),
+            Self::RotateLeft => (command, Key::ArrowLeft),
+            Self::RotateRight => (command, Key::ArrowRight),
+            Self::Shake if mac => (Modifiers::MAC_CMD | Modifiers::CTRL, Key::Z),
+            Self::Shake => (command | Modifiers::SHIFT, Key::Z),
+        };
+        KeyboardShortcut::new(modifiers, key)
+    }
+}
+
+/// The app bundle to open for a dropped or chosen path: an `.app` folder, or
+/// a folder that holds exactly one.
+fn app_bundle(path: &Path) -> Result<PathBuf, String> {
+    let is_app = |path: &Path| {
+        path.is_dir() && path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
+    };
+    if is_app(path) {
+        return Ok(path.to_path_buf());
+    }
+    if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("zip")) {
+        return Err(format!(
+            "{} is a zip archive. Extract it, then open the .app folder inside.",
+            path.display()
+        ));
+    }
+    if path.is_dir() {
+        let apps: Vec<PathBuf> = std::fs::read_dir(path)
+            .map_err(|error| format!("Could not read {}: {error}", path.display()))?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|child| is_app(child))
+            .collect();
+        if let [app] = apps.as_slice() {
+            return Ok(app.clone());
+        }
+    }
+    Err(format!("{} is not an iOS app bundle (.app folder).", path.display()))
+}
+
+/// The two fingers of an Option-key gesture: one under the pointer and one
+/// mirrored around `center`, both kept on the screen, in logical points.
+fn pinch_points(pointer: (f64, f64), center: (f64, f64), logical_size: [f64; 2]) -> [(f64, f64); 2] {
+    let [width, height] = logical_size;
+    let clamp = |(x, y): (f64, f64)| (x.clamp(0.0, width), y.clamp(0.0, height));
+    [
+        clamp(pointer),
+        clamp((2.0 * center.0 - pointer.0, 2.0 * center.1 - pointer.1)),
+    ]
 }
 
 /// How the window shows the device, kept across restarts.
@@ -396,6 +540,10 @@ struct ChromeKey {
 const CONTROLS_WIDTH: f32 = 250.0;
 /// The central panel's margin around the device, in window points.
 const DEVICE_MARGIN: f32 = 8.0;
+/// The menu bar and title bar's height before the first frame measures it.
+const TOP_BARS_HEIGHT: f32 = 58.0;
+/// The Option-key touch indicators' radius, in device points.
+const TOUCH_INDICATOR_RADIUS: f32 = 22.0;
 /// The smallest window the title bar fits in.
 const MIN_WINDOW: Vec2 = Vec2::new(300.0, 300.0);
 
@@ -404,7 +552,7 @@ const MIN_WINDOW: Vec2 = Vec2::new(300.0, 300.0);
 fn initial_window_size(profile: DeviceProfile, view: ViewOptions) -> Vec2 {
     let layout = FrameLayout::new(profile, DeviceOrientation::Portrait, view.bezel);
     let factor = simulator_bezel::fit_factor(layout.size, Vec2::new(1200.0, 820.0)).min(1.0);
-    (layout.size * factor + Vec2::new(2.0 * DEVICE_MARGIN, 2.0 * DEVICE_MARGIN + 34.0)).max(MIN_WINDOW)
+    (layout.size * factor + Vec2::new(2.0 * DEVICE_MARGIN, 2.0 * DEVICE_MARGIN + TOP_BARS_HEIGHT)).max(MIN_WINDOW)
 }
 
 impl AppSimulatorWindow {
@@ -426,11 +574,234 @@ impl AppSimulatorWindow {
         self.show_toast(Ok(message.to_owned()));
     }
 
+    /// The Lock button has nothing to lock until Ycode has a lock screen.
+    fn press_lock(&mut self) {
+        let message = "Lock: Ycode has no lock screen yet, so the app stays active.";
+        eprintln!("{message}");
+        self.show_toast(Ok(message.to_owned()));
+    }
+
+    /// Runs a menu command or keyboard shortcut.
+    fn perform(&mut self, action: MenuAction) {
+        let portrait = self.orientation() == DeviceOrientation::Portrait;
+        match action {
+            MenuAction::SaveScreenshot => {
+                self.save_screenshot();
+                if let Some(status) = self.screenshot_status.clone() {
+                    self.show_toast(status);
+                }
+            }
+            MenuAction::Home => self.press_home(),
+            MenuAction::Lock => self.press_lock(),
+            // One landscape direction: rotating left from portrait turns the
+            // device's top to the left, and rotating right turns it back.
+            MenuAction::RotateLeft | MenuAction::RotateRight if !self.rotation_ready() => {}
+            MenuAction::RotateLeft if portrait => self.rotate(),
+            MenuAction::RotateRight if !portrait => self.rotate(),
+            MenuAction::RotateLeft | MenuAction::RotateRight => self.show_toast(Ok(
+                "Ycode has one landscape direction: rotate left from portrait and right to return.".to_owned(),
+            )),
+            MenuAction::Shake => {
+                if self.running() && self.commands.send(SimulatorCommand::Shake).is_ok() {
+                    self.show_toast(Ok("Shake".to_owned()));
+                }
+            }
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.latest_frame.is_some() && !self.finished && self.restart_profile.is_none()
+    }
+
+    /// A menu item that runs `action` and shows its shortcut.
+    fn action_item(&mut self, ui: &mut egui::Ui, label: &str, action: MenuAction, enabled: bool) {
+        let shortcut = ui.ctx().format_shortcut(&action.shortcut());
+        if ui
+            .add_enabled(enabled, egui::Button::new(label).shortcut_text(shortcut))
+            .clicked()
+        {
+            self.perform(action);
+        }
+    }
+
+    /// The File, Device, Features, and View menus, modeled on Apple's
+    /// simulator.
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| self.file_menu(ui));
+            ui.menu_button("Device", |ui| self.device_menu(ui));
+            ui.menu_button("Features", |ui| self.features_menu(ui));
+            ui.menu_button("View", |ui| {
+                self.view_items(ui);
+                ui.separator();
+                ui.checkbox(&mut self.view.controls, "Show Controls");
+            });
+        });
+    }
+
+    fn file_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Open App…").clicked() {
+            self.choose_app();
+        }
+        ui.separator();
+        self.action_item(ui, "Save Screenshot…", MenuAction::SaveScreenshot, self.latest_frame.is_some());
+        if ui
+            .add_enabled(self.restart_profile.is_none(), egui::Button::new("Restart App"))
+            .clicked()
+        {
+            self.restart(self.device_profile);
+        }
+        ui.separator();
+        if ui.button("Close").clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn device_menu(&mut self, ui: &mut egui::Ui) {
+        ui.add_enabled_ui(self.restart_profile.is_none(), |ui| {
+            ui.menu_button(self.device_profile.device_name(), |ui| {
+                let mut selected = self.device_profile;
+                for profile in DeviceProfile::ALL {
+                    ui.radio_value(&mut selected, profile, profile.label());
+                }
+                if selected != self.device_profile {
+                    self.restart(selected);
+                }
+            });
+        });
+        ui.separator();
+        let ready = self.rotation_ready();
+        let portrait = self.orientation() == DeviceOrientation::Portrait;
+        self.action_item(ui, "Rotate Left", MenuAction::RotateLeft, ready && portrait);
+        self.action_item(ui, "Rotate Right", MenuAction::RotateRight, ready && !portrait);
+        self.action_item(ui, "Shake", MenuAction::Shake, self.running());
+        ui.separator();
+        self.action_item(ui, "Home", MenuAction::Home, true);
+        self.action_item(ui, "Lock", MenuAction::Lock, true);
+        ui.separator();
+        if ui
+            .add_enabled(self.restart_profile.is_none(), egui::Button::new("Restart"))
+            .on_hover_text("Restart the app on this device.")
+            .clicked()
+        {
+            self.restart(self.device_profile);
+        }
+    }
+
+    fn features_menu(&mut self, ui: &mut egui::Ui) {
+        let mut next = self.settings.clone();
+        ui.menu_button("Appearance", |ui| {
+            ui.radio_value(&mut next.appearance, Appearance::Light, "Light");
+            ui.radio_value(&mut next.appearance, Appearance::Dark, "Dark");
+        });
+        ui.menu_button("Text Size", |ui| {
+            for (index, size) in CONTENT_SIZES.iter().enumerate() {
+                ui.radio_value(&mut next.content_size, index, size.1);
+            }
+        });
+        ui.checkbox(&mut next.bold_text, "Bold Text");
+        ui.checkbox(&mut next.increase_contrast, "Increase Contrast");
+        ui.checkbox(&mut next.reduce_motion, "Reduce Motion");
+        self.apply_settings(next);
+        ui.separator();
+        if ui
+            .add_enabled(self.running(), egui::Button::new("Open URL…"))
+            .clicked()
+        {
+            self.url_dialog = true;
+        }
+        ui.separator();
+        let display = simulator_services::display();
+        let prompt = display.prompt.as_ref().filter(|_| !self.finished);
+        ui.add_enabled_ui(prompt.is_some(), |ui| {
+            ui.menu_button("Permission Prompt", |ui| {
+                if let Some(prompt) = prompt {
+                    ui.label(RichText::new(&prompt.title).strong());
+                }
+                for (label, allow) in [("Allow", true), ("Don't Allow", false)] {
+                    if ui.button(label).clicked() {
+                        let _ = self
+                            .commands
+                            .send(SimulatorCommand::Service(ServiceCommand::AnswerPrompt(allow)));
+                    }
+                }
+            });
+        });
+        let banner = display.banners.last().filter(|_| !self.finished);
+        if ui
+            .add_enabled(banner.is_some(), egui::Button::new("Open Latest Notification"))
+            .on_hover_text("Tap the notification banner, as the user would.")
+            .clicked()
+            && let Some(banner) = banner
+        {
+            let _ = self.commands.send(SimulatorCommand::Service(ServiceCommand::TapNotification(
+                banner.identifier.clone(),
+            )));
+        }
+        ui.separator();
+        ui.menu_button("Location", |ui| self.location_menu(ui));
+    }
+
+    /// Features ▸ Location: the simulated device's location. Ycode has no
+    /// location fixes yet, so it offers only None; Core Location support adds
+    /// its choices here.
+    fn location_menu(&mut self, ui: &mut egui::Ui) {
+        ui.add_enabled_ui(false, |ui| {
+            let _ = ui.radio(true, "None");
+        });
+    }
+
+    /// Sends changed settings to the running app.
+    fn apply_settings(&mut self, next: GuestSettings) {
+        if next != self.settings {
+            self.settings = next.clone();
+            let _ = self.commands.send(SimulatorCommand::Settings(next));
+        }
+    }
+
+    /// Features ▸ Open URL…: a link to open in the app.
+    fn url_dialog(&mut self, ctx: &egui::Context) {
+        if !self.url_dialog {
+            return;
+        }
+        let modal = egui::Modal::new(egui::Id::new("open-url-dialog")).show(ctx, |ui| {
+            ui.set_width(320.0);
+            ui.label(RichText::new("Open URL").strong());
+            ui.small("Open a link from outside the app: one of its URL schemes or a universal link.");
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.url_input)
+                    .hint_text("myapp://path or https://…")
+                    .desired_width(f32::INFINITY),
+            );
+            let submitted = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+            if !field.has_focus() && !submitted {
+                field.request_focus();
+            }
+            let mut close = false;
+            ui.horizontal(|ui| {
+                let url = self.url_input.trim().to_owned();
+                let ready = !url.is_empty() && self.running();
+                if (ui.add_enabled(ready, egui::Button::new("Open")).clicked() || (submitted && ready))
+                    && self.commands.send(SimulatorCommand::OpenUrl(url)).is_ok()
+                {
+                    self.url_input.clear();
+                    close = true;
+                }
+                close |= ui.button("Cancel").clicked();
+            });
+            close
+        });
+        if modal.inner || modal.should_close() {
+            self.url_dialog = false;
+        }
+    }
+
     /// The title bar: the device and iOS version, and the screenshot, Home,
-    /// rotation, view, and controls buttons. Returns whether to save a
-    /// screenshot.
-    fn title_bar(&mut self, ui: &mut egui::Ui, shortcut: &egui::KeyboardShortcut) -> bool {
-        let mut save = false;
+    /// rotation, view, and controls buttons.
+    fn title_bar(&mut self, ui: &mut egui::Ui) {
+        let hint = |ui: &egui::Ui, label: &str, action: MenuAction| {
+            format!("{label} ({})", ui.ctx().format_shortcut(&action.shortcut()))
+        };
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .selectable_label(self.view.controls, RichText::new("☰").size(16.0))
@@ -439,44 +810,44 @@ impl AppSimulatorWindow {
             {
                 self.view.controls = !self.view.controls;
             }
-            self.view_menu(ui);
+            ui.menu_button(RichText::new("🔍").size(15.0), |ui| self.view_items(ui))
+                .response
+                .on_hover_text("View: bezel, status bar, and scale");
             let ready = self.rotation_ready();
             let portrait = self.orientation() == DeviceOrientation::Portrait;
-            // One landscape direction: rotating left from portrait turns the
-            // device's top to the left, and rotating right turns it back.
             if ui
                 .add_enabled(ready && !portrait, egui::Button::new(RichText::new("↻").size(16.0)))
-                .on_hover_text("Rotate right")
+                .on_hover_text(hint(ui, "Rotate right", MenuAction::RotateRight))
                 .on_disabled_hover_text("Rotate right (from landscape; one landscape direction is available)")
                 .clicked()
             {
-                self.rotate();
+                self.perform(MenuAction::RotateRight);
             }
             if ui
                 .add_enabled(ready && portrait, egui::Button::new(RichText::new("↺").size(16.0)))
-                .on_hover_text("Rotate left")
+                .on_hover_text(hint(ui, "Rotate left", MenuAction::RotateLeft))
                 .on_disabled_hover_text("Rotate left (from portrait; one landscape direction is available)")
                 .clicked()
             {
-                self.rotate();
+                self.perform(MenuAction::RotateLeft);
             }
             if ui
                 .button(RichText::new("🏠").size(15.0))
-                .on_hover_text("Home (not available yet: Ycode has no home screen)")
+                .on_hover_text(hint(ui, "Home (not available yet: Ycode has no home screen)", MenuAction::Home))
                 .clicked()
             {
-                self.press_home();
+                self.perform(MenuAction::Home);
             }
-            save |= ui
+            if ui
                 .add_enabled(
                     self.latest_frame.is_some(),
                     egui::Button::new(RichText::new("📷").size(15.0)),
                 )
-                .on_hover_text(format!(
-                    "Save screenshot of the app ({})",
-                    ui.ctx().format_shortcut(shortcut)
-                ))
-                .clicked();
+                .on_hover_text(hint(ui, "Save screenshot of the app", MenuAction::SaveScreenshot))
+                .clicked()
+            {
+                self.perform(MenuAction::SaveScreenshot);
+            }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 if self.restart_profile.is_some()
                     || self.requested_orientation.is_some()
@@ -491,38 +862,33 @@ impl AppSimulatorWindow {
                 ui.add(egui::Label::new(RichText::new(format!("— iOS {IOS_VERSION}")).weak()).truncate());
             });
         });
-        save
     }
 
-    /// Bezel, status bar, and window scale choices.
-    fn view_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button(RichText::new("🔍").size(15.0), |ui| {
-            ui.checkbox(&mut self.view.bezel, "Show device bezel");
-            ui.checkbox(&mut self.show_system_ui, "Show status bar")
-                .on_hover_text("Draw the status bar and home indicator over the app. Screenshots show only the app.");
-            ui.separator();
-            ui.radio_value(&mut self.view.scale, WindowScale::PhysicalSize, "Physical size")
-                .on_hover_text("About the device's real size. Set YCODE_HOST_DPI to your display's points per inch to calibrate it.");
-            ui.radio_value(&mut self.view.scale, WindowScale::PointAccurate, "Point accurate")
-                .on_hover_text("One device point per window point");
-            ui.radio_value(&mut self.view.scale, WindowScale::PixelAccurate, "Pixel accurate")
-                .on_hover_text("One device pixel per display pixel");
-            ui.radio_value(&mut self.view.scale, WindowScale::Fit, "Fit to window");
-            ui.separator();
-            if ui.button("Zoom in").clicked() {
-                self.view.scale = WindowScale::Zoom((self.last_factor * 1.25).min(4.0));
-            }
-            if ui.button("Zoom out").clicked() {
-                self.view.scale = WindowScale::Zoom((self.last_factor / 1.25).max(0.1));
-            }
-        })
-        .response
-        .on_hover_text("View: bezel, status bar, and scale");
+    /// Bezel, status bar, and window scale choices, in the View menu and the
+    /// title bar's 🔍 menu.
+    fn view_items(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(&mut self.view.bezel, "Show device bezel");
+        ui.checkbox(&mut self.show_system_ui, "Show status bar")
+            .on_hover_text("Draw the status bar and home indicator over the app. Screenshots show only the app.");
+        ui.separator();
+        ui.radio_value(&mut self.view.scale, WindowScale::PhysicalSize, "Physical size")
+            .on_hover_text("About the device's real size. Set YCODE_HOST_DPI to your display's points per inch to calibrate it.");
+        ui.radio_value(&mut self.view.scale, WindowScale::PointAccurate, "Point accurate")
+            .on_hover_text("One device point per window point");
+        ui.radio_value(&mut self.view.scale, WindowScale::PixelAccurate, "Pixel accurate")
+            .on_hover_text("One device pixel per display pixel");
+        ui.radio_value(&mut self.view.scale, WindowScale::Fit, "Fit to window");
+        ui.separator();
+        if ui.button("Zoom in").clicked() {
+            self.view.scale = WindowScale::Zoom((self.last_factor * 1.25).min(4.0));
+        }
+        if ui.button("Zoom out").clicked() {
+            self.view.scale = WindowScale::Zoom((self.last_factor / 1.25).max(0.1));
+        }
     }
 
     /// The device and app controls in the side panel.
-    fn controls(&mut self, ui: &mut egui::Ui, shortcut: &egui::KeyboardShortcut) -> bool {
-        let mut save = false;
+    fn controls(&mut self, ui: &mut egui::Ui) {
         ui.add(egui::Label::new(RichText::new(&self.app_name).strong()).truncate());
         if self.restart_profile.is_some() {
             ui.horizontal(|ui| {
@@ -550,13 +916,16 @@ impl AppSimulatorWindow {
             });
         }
         ui.horizontal_wrapped(|ui| {
-            save |= ui
+            if ui
                 .add_enabled(
                     self.latest_frame.is_some(),
                     egui::Button::new("Save screenshot…"),
                 )
-                .on_hover_text(ui.ctx().format_shortcut(shortcut))
-                .clicked();
+                .on_hover_text(ui.ctx().format_shortcut(&MenuAction::SaveScreenshot.shortcut()))
+                .clicked()
+            {
+                self.perform(MenuAction::SaveScreenshot);
+            }
             if ui
                 .add_enabled(
                     self.restart_profile.is_none(),
@@ -624,7 +993,6 @@ impl AppSimulatorWindow {
                 Err(message) => ui.colored_label(Color32::LIGHT_RED, message),
             };
         }
-        save
     }
 
     /// Resizes the window to fit the device when the device, orientation,
@@ -651,11 +1019,7 @@ impl AppSimulatorWindow {
         let size = (layout.size * factor + chrome).max(MIN_WINDOW).min(monitor * 0.95);
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         if previous != Some(layout.profile) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                "{} — iOS {IOS_VERSION} — {}",
-                self.device_profile.device_name(),
-                self.app_name
-            )));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.window_title()));
         }
     }
 
@@ -735,6 +1099,27 @@ impl AppSimulatorWindow {
         false
     }
 
+    /// Two translucent circles where the fingers of an Option-key gesture
+    /// touch, darker while they are down.
+    fn paint_touch_indicators(
+        &self,
+        ui: &egui::Ui,
+        screen: egui::Rect,
+        logical_size: [f64; 2],
+        points: [(f64, f64); 2],
+        down: bool,
+    ) {
+        let scale = screen.width() / logical_size[0] as f32;
+        let radius = (TOUCH_INDICATOR_RADIUS * scale).max(6.0);
+        let fill = Color32::from_white_alpha(if down { 150 } else { 90 });
+        let stroke = egui::Stroke::new(1.5_f32, Color32::from_black_alpha(110));
+        let painter = ui.painter().with_clip_rect(screen);
+        for (x, y) in points {
+            let center = screen.min + Vec2::new(x as f32 * scale, y as f32 * scale);
+            painter.circle(center, radius, fill, stroke);
+        }
+    }
+
     /// The app's frame, the device around it, and touch and text input.
     fn draw_device(&mut self, ui: &mut egui::Ui, layout: &FrameLayout, canvas: egui::Rect) {
         let ctx = ui.ctx().clone();
@@ -771,12 +1156,57 @@ impl AppSimulatorWindow {
             let pos = response
                 .interact_pointer_pos()
                 .map(|pos| screen_point_to_logical(rect, pos, logical_size));
-            let (focused, primary_down) = ctx.input(|input| {
-                (input.focused, input.pointer.primary_down())
+            let (focused, primary_down, alt, shift) = ctx.input(|input| {
+                (
+                    input.focused,
+                    input.pointer.primary_down(),
+                    input.modifiers.alt,
+                    input.modifiers.shift,
+                )
             });
             let held =
                 focused && primary_down && response.is_pointer_button_down_on();
-            if held {
+            // Option (Alt) shows two touch indicators mirrored around a
+            // center, and Shift with it moves both together, as in Apple's
+            // simulator.
+            let pointer = pos.or_else(|| {
+                response
+                    .hover_pos()
+                    .map(|pos| screen_point_to_logical(rect, pos, logical_size))
+            });
+            let [width, height] = logical_size;
+            let mut center = self.pinch_center.unwrap_or((width / 2.0, height / 2.0));
+            if alt && let Some((x, y)) = pointer {
+                if shift {
+                    let (dx, dy) = *self.pan_offset.get_or_insert((x - center.0, y - center.1));
+                    center = ((x - dx).clamp(0.0, width), (y - dy).clamp(0.0, height));
+                    self.pinch_center = Some(center);
+                } else {
+                    self.pan_offset = None;
+                }
+            } else if !alt && self.last_pair.is_none() {
+                (self.pinch_center, self.pan_offset) = (None, None);
+            }
+            let pair = pointer.map(|pointer| pinch_points(pointer, center, logical_size));
+            let pinching = self.last_pair.is_some() || (alt && self.last_logical_pos.is_none());
+            if pinching && let Some(points) = pair {
+                self.paint_touch_indicators(ui, rect, logical_size, points, held);
+            }
+            let send = |event| {
+                let _ = self.commands.send(SimulatorCommand::Touch(event));
+            };
+            if held && pinching {
+                if let Some(points) = pair {
+                    let phase = match self.last_pair.replace(points) {
+                        None => Some(TouchPhase::Began),
+                        Some(last) if last != points => Some(TouchPhase::Moved),
+                        _ => None,
+                    };
+                    if let Some(phase) = phase {
+                        send(TouchEvent::Pair { phase, points });
+                    }
+                }
+            } else if held {
                 if let Some((x, y)) = pos {
                     let event = match self.last_logical_pos.replace((x, y)) {
                         None => Some(TouchEvent::Began { x, y }),
@@ -786,9 +1216,13 @@ impl AppSimulatorWindow {
                         _ => None,
                     };
                     if let Some(event) = event {
-                        let _ = self.commands.send(SimulatorCommand::Touch(event));
+                        send(event);
                     }
                 }
+            } else if let Some(last) = self.last_pair.take() {
+                let points = pair.unwrap_or(last);
+                let phase = if focused { TouchPhase::Ended } else { TouchPhase::Cancelled };
+                send(TouchEvent::Pair { phase, points });
             } else if let Some(last) = self.last_logical_pos.take() {
                 let (x, y) = pos.unwrap_or(last);
                 let event = if focused {
@@ -796,18 +1230,19 @@ impl AppSimulatorWindow {
                 } else {
                     TouchEvent::Cancelled { x, y }
                 };
-                let _ = self.commands.send(SimulatorCommand::Touch(event));
+                send(event);
             } else if focused
                 && response.clicked_by(egui::PointerButton::Primary)
                 && let Some((x, y)) = pos
             {
                 // A press and release can arrive in one egui frame.
-                let _ = self
-                    .commands
-                    .send(SimulatorCommand::Touch(TouchEvent::Began { x, y }));
-                let _ = self
-                    .commands
-                    .send(SimulatorCommand::Touch(TouchEvent::Ended { x, y }));
+                if alt && let Some(points) = pair {
+                    send(TouchEvent::Pair { phase: TouchPhase::Began, points });
+                    send(TouchEvent::Pair { phase: TouchPhase::Ended, points });
+                } else {
+                    send(TouchEvent::Began { x, y });
+                    send(TouchEvent::Ended { x, y });
+                }
             }
             // Ask before `ctx.input`: it holds the context lock that
             // `wants_keyboard_input` needs, and calling it inside deadlocks.
@@ -876,36 +1311,70 @@ impl eframe::App for AppSimulatorWindow {
         if !self.finished {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
-        let screenshot_shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
-        let mut save = ctx.input_mut(|input| input.consume_shortcut(&screenshot_shortcut));
+        // Ask before `ctx.input_mut`: it holds the context lock that
+        // `wants_keyboard_input` needs, and calling it inside deadlocks.
+        let text_field_focused = ctx.wants_keyboard_input();
+        let (actions, dropped, hovering) = ctx.input_mut(|input| {
+            let actions: Vec<MenuAction> = if text_field_focused {
+                Vec::new()
+            } else {
+                MenuAction::ALL
+                    .into_iter()
+                    .filter(|action| input.consume_shortcut(&action.shortcut()))
+                    .collect()
+            };
+            let dropped = input.raw.dropped_files.iter().find_map(|file| file.path.clone());
+            (actions, dropped, !input.raw.hovered_files.is_empty())
+        });
+        for action in actions {
+            self.perform(action);
+        }
+        if let Some(path) = dropped {
+            self.open_app(&path);
+        }
+        let menu_bar = egui::TopBottomPanel::top("simulator-menu-bar").show(ctx, |ui| self.menu_bar(ui));
         let title_bar = egui::TopBottomPanel::top("simulator-title-bar")
             .exact_height(34.0)
-            .show(ctx, |ui| self.title_bar(ui, &screenshot_shortcut));
-        save |= title_bar.inner;
-        self.title_bar_height = title_bar.response.rect.height();
+            .show(ctx, |ui| self.title_bar(ui));
+        self.title_bar_height = menu_bar.response.rect.height() + title_bar.response.rect.height();
         if self.view.controls {
             let panel = egui::SidePanel::right("simulator-controls")
                 .resizable(false)
                 .exact_width(CONTROLS_WIDTH)
                 .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .show(ui, |ui| self.controls(ui, &screenshot_shortcut))
-                        .inner
+                    egui::ScrollArea::vertical().show(ui, |ui| self.controls(ui));
                 });
-            save |= panel.inner;
             self.controls_width = panel.response.rect.width();
-        }
-        if save {
-            self.save_screenshot();
-            if let Some(status) = self.screenshot_status.clone() {
-                self.show_toast(status);
-            }
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(DEVICE_MARGIN))
             .show(ctx, |ui| self.device_area(ui));
+        self.url_dialog(ctx);
+        if hovering {
+            paint_drop_target(ctx);
+        }
         self.paint_toast(ctx);
     }
+}
+
+/// Shows that dropping a file on the window opens it.
+fn paint_drop_target(ctx: &egui::Context) {
+    let screen = ctx.screen_rect();
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop-target")));
+    painter.rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+    painter.rect_stroke(
+        screen.shrink(6.0),
+        8.0,
+        egui::Stroke::new(2.0_f32, Color32::from_rgb(120, 170, 230)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        screen.center(),
+        egui::Align2::CENTER_CENTER,
+        "Drop an app to open it",
+        egui::FontId::proportional(18.0),
+        Color32::WHITE,
+    );
 }
 
 struct Preview {
@@ -1062,6 +1531,76 @@ mod tests {
                 .width(),
             315.0
         );
+    }
+
+    #[test]
+    fn menu_shortcuts_follow_the_reference_simulator() {
+        let shortcut = |modifiers, key| egui::KeyboardShortcut::new(modifiers, key);
+        let command = Modifiers::COMMAND;
+        for mac in [true, false] {
+            assert_eq!(MenuAction::SaveScreenshot.shortcut_for(mac), shortcut(command, egui::Key::S));
+            assert_eq!(MenuAction::Home.shortcut_for(mac), shortcut(command | Modifiers::SHIFT, egui::Key::H));
+            assert_eq!(MenuAction::Lock.shortcut_for(mac), shortcut(command, egui::Key::L));
+            assert_eq!(MenuAction::RotateLeft.shortcut_for(mac), shortcut(command, egui::Key::ArrowLeft));
+            assert_eq!(MenuAction::RotateRight.shortcut_for(mac), shortcut(command, egui::Key::ArrowRight));
+        }
+        assert_eq!(
+            MenuAction::Shake.shortcut_for(true),
+            shortcut(Modifiers::MAC_CMD | Modifiers::CTRL, egui::Key::Z)
+        );
+        assert_eq!(MenuAction::Shake.shortcut_for(false), shortcut(command | Modifiers::SHIFT, egui::Key::Z));
+        // Every shortcut is distinct, and a pressed shortcut triggers only its
+        // own command even though matching ignores extra Shift.
+        for mac in [true, false] {
+            let pressed = |action: MenuAction| {
+                let shortcut = action.shortcut_for(mac);
+                let mut modifiers = shortcut.modifiers;
+                if mac {
+                    modifiers.mac_cmd |= modifiers.command;
+                } else {
+                    modifiers.ctrl |= modifiers.command;
+                }
+                (modifiers, shortcut.logical_key)
+            };
+            for action in MenuAction::ALL {
+                let (modifiers, key) = pressed(action);
+                let first = MenuAction::ALL
+                    .into_iter()
+                    .find(|other| {
+                        let pattern = other.shortcut_for(mac);
+                        pattern.logical_key == key && modifiers.matches_logically(pattern.modifiers)
+                    });
+                assert_eq!(first, Some(action), "mac={mac}");
+            }
+        }
+    }
+
+    #[test]
+    fn mirrors_pinch_indicators_around_the_center() {
+        let size = [390.0, 844.0];
+        let center = (195.0, 422.0);
+        assert_eq!(pinch_points((215.0, 442.0), center, size), [(215.0, 442.0), (175.0, 402.0)]);
+        // The pointer at the center puts both fingers together.
+        assert_eq!(pinch_points(center, center, size), [center, center]);
+        // A moved center (Shift-Option) keeps the fingers around it.
+        assert_eq!(pinch_points((100.0, 100.0), (80.0, 120.0), size), [(100.0, 100.0), (60.0, 140.0)]);
+        // The mirrored finger stays on the screen.
+        assert_eq!(pinch_points((10.0, 20.0), (300.0, 800.0), size), [(10.0, 20.0), (390.0, 844.0)]);
+    }
+
+    #[test]
+    fn opens_app_bundles_and_folders_that_hold_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Runner.app");
+        std::fs::create_dir(&app).unwrap();
+        assert_eq!(app_bundle(&app).unwrap(), app);
+        assert_eq!(app_bundle(dir.path()).unwrap(), app);
+        std::fs::create_dir(dir.path().join("Other.app")).unwrap();
+        assert!(app_bundle(dir.path()).is_err());
+        let zip = dir.path().join("flutter-counter.zip");
+        std::fs::write(&zip, b"PK").unwrap();
+        assert!(app_bundle(&zip).unwrap_err().contains("Extract it"));
+        assert!(app_bundle(&dir.path().join("missing.app")).is_err());
     }
 
     #[test]

@@ -20,11 +20,35 @@ The [Build Ycode runs](https://github.com/vickdini/Ycode/actions/workflows/build
 
 The window shows the app inside a drawing of the device, with its rounded screen corners, side buttons, and Dynamic Island, notch, or Home button. Ycode draws these shapes itself; they approximate the real devices. Only the screen takes touches, so clicks on the bezel do nothing. The title bar shows the device and iOS version, such as `iPhone 16 Pro — iOS 18.5`, and these buttons:
 
-- 📷 saves the current app screen as a full-resolution PNG. You can also press **Ctrl+S** on Windows or Linux.
+- 📷 saves the current app screen as a full-resolution PNG.
 - 🏠 is Home. Ycode has no home screen yet, so it only shows a message and the app stays in front.
 - ↺ and ↻ rotate the device left to landscape and right back to portrait.
 - 🔍 opens the view menu: **Show device bezel** switches between the device and the screen alone, **Show status bar** draws the system status bar and home indicator, and the scale modes size the device. **Physical size** shows the device at about its real size, **Point accurate** shows one device point per window point, **Pixel accurate** shows one device pixel per display pixel, and **Fit to window** fits the device in the window. **Zoom in** and **Zoom out** change the size in steps. The window resizes to fit the device when you change the device, rotate, or change the scale. Physical size assumes 96 window points per inch on Windows and Linux and 110 on macOS; set `YCODE_HOST_DPI` to your display's points per inch to make it exact.
 - ☰ opens the side panel with the other controls: **Save screenshot…**, **Restart app**, **Device**, **Open URL**, and the settings.
+
+Above the title bar, the **File**, **Device**, **Features**, and **View** menus hold the same commands, arranged like the menus of Xcode's Simulator:
+
+- **File**: **Open App…** opens another `.app` bundle in the window, **Save Screenshot…**, **Restart App**, and **Close**.
+- **Device**: the device model, **Rotate Left**, **Rotate Right**, **Shake**, **Home**, **Lock**, and **Restart**. Ycode has no lock screen yet, so **Lock** only shows a message. **Shake** sends the app a shake motion event: UIKit's `motionBegan:withEvent:` and `motionEnded:withEvent:` with `UIEventSubtypeMotionShake`, to the first responder or the root view controller. If neither handles motion, the terminal shows `Shake: the app doesn't handle motion events.` Flutter's own view controller doesn't, so a Flutter app only sees a shake through a plugin that does.
+- **Features**: **Appearance**, **Text Size**, **Bold Text**, **Increase Contrast**, and **Reduce Motion**, which work like the side panel's settings; **Open URL…**; **Permission Prompt**, which answers the prompt the app is waiting on; **Open Latest Notification**, which taps the latest notification banner; and **Location**, which has no simulated locations yet.
+- **View**: the view options of 🔍 and **Show Controls**, which opens the side panel.
+
+The keyboard shortcuts are those of Xcode's Simulator. On Windows and Linux, press Ctrl where macOS uses ⌘:
+
+| Command | macOS | Windows and Linux |
+| --- | --- | --- |
+| Save Screenshot | ⌘S | Ctrl+S |
+| Home | ⇧⌘H | Ctrl+Shift+H |
+| Lock | ⌘L | Ctrl+L |
+| Rotate Left | ⌘← | Ctrl+Left |
+| Rotate Right | ⌘→ | Ctrl+Right |
+| Shake | ⌃⌘Z | Ctrl+Shift+Z |
+
+Shake uses Ctrl+Shift+Z on Windows and Linux because Ctrl+Alt acts as AltGr on many keyboard layouts. The shortcuts don't work while a text field in the window, such as the Open URL field, has the keyboard focus. The preview supports one landscape direction, so **Rotate Left** works from portrait and **Rotate Right** returns to portrait.
+
+To open another app, drag its `.app` folder, or a folder that holds one `.app`, onto the window, or choose **File** > **Open App…**. The current app stops and the new one starts on the same device with the same settings. Extract a zip archive before you open the app inside it.
+
+To make a two-finger gesture, such as a pinch, hold Option on macOS or Alt on Windows and Linux with the pointer over the screen. Two circles show where the fingers touch: one under the pointer and one mirrored around the center of the screen. Drag to move both fingers, closer together or farther apart, and release the mouse button to lift them. Hold Shift as well to move both circles together without changing the distance between them; the new center stays until you release Option or Alt. Some Linux desktops move the window when you drag with Alt held; change the desktop's window-move key, for example to Super, to use the gesture there. In `simulate`, set `YCODE_PINCH` to semicolon-separated `x,y` points in portrait to script the same gesture: the first finger follows the points and the second mirrors it around the center of the screen.
 
 Set `YCODE_PREVIEW_BEZEL` to `off` to start with the screen alone, and `YCODE_PREVIEW_STATUS_BAR` to `off` to start without the status bar.
 
@@ -77,7 +101,7 @@ Guest time in `simulate` advances with the instructions the app runs and skips a
 
 Ycode has no browser or other apps, so opening a link keeps your app on screen. The simulator acts as if Safari, Mail, Messages, and Phone are installed: apps can open `http`, `https`, `mailto`, `tel`, and `sms` URLs and the URL schemes in their own `CFBundleURLTypes`. A URL in one of the app's own schemes comes back to the app, as it does on a device. Each opened URL appears briefly at the bottom of the preview window, stays in its side panel, and appears in the terminal as `Guest opened URL: …`. As on a device, checking whether a URL can be opened requires listing its scheme under `LSApplicationQueriesSchemes` in the app's Info.plist. To also open `http` and `https` links in your computer's browser, set `YCODE_OPEN_URLS` to `host` before running `preview` or `simulate`.
 
-You can open a link in the app from outside it, as if you tapped it in another app. In the preview, open the side panel with ☰, type the URL in the **Open URL** field, and select **Open URL**. From a terminal, pass `--launch-url <url>` to `simulate` to launch the app with a link, and `--open-url <url>` to open one after the first frame; repeat `--open-url` to open several in order. You can set `YCODE_LAUNCH_URL` to a URL and `YCODE_OPEN_URL` to one or more space-separated URLs instead.
+You can open a link in the app from outside it, as if you tapped it in another app. In the preview, choose **Features** > **Open URL…**, or open the side panel with ☰ and use its **Open URL** field, then type the URL and select **Open** (**Open URL** in the side panel). From a terminal, pass `--launch-url <url>` to `simulate` to launch the app with a link, and `--open-url <url>` to open one after the first frame; repeat `--open-url` to open several in order. You can set `YCODE_LAUNCH_URL` to a URL and `YCODE_OPEN_URL` to one or more space-separated URLs instead.
 
 ```sh
 ./ycode simulate /path/to/Runner.app --launch-url myapp://item/1 --open-url https://links.example.com/item/2
@@ -101,7 +125,7 @@ The preview is experimental. Results vary by app, Flutter version, and plugin. F
 
 ### Permissions and notifications
 
-Each run starts like a fresh install: the app hasn't asked for notifications, the camera, the microphone, photos, location, contacts, calendars, or reminders. When the app asks, iOS shows a permission prompt. In `simulate`, the simulated user answers it at once and the terminal shows the prompt and the answer, for example `Permission prompt: “Runner” Would Like to Access the Camera "Scan codes." answered Allow (camera: granted)`. The user allows everything by default, as you usually do when you test in Xcode's simulator. In the preview, the prompt appears below the device controls with **Allow** and **Don't Allow**, and the app's completion handler runs once you answer.
+Each run starts like a fresh install: the app hasn't asked for notifications, the camera, the microphone, photos, location, contacts, calendars, or reminders. When the app asks, iOS shows a permission prompt. In `simulate`, the simulated user answers it at once and the terminal shows the prompt and the answer, for example `Permission prompt: “Runner” Would Like to Access the Camera "Scan codes." answered Allow (camera: granted)`. The user allows everything by default, as you usually do when you test in Xcode's simulator. In the preview, the prompt appears below the device controls with **Allow** and **Don't Allow**, and in **Features** > **Permission Prompt**, and the app's completion handler runs once you answer.
 
 Set `YCODE_PERMISSIONS` to choose the answers, as `service=answer` pairs separated by semicolons, for example `camera=allow;location=deny;default=deny`. The services are `notifications`, `camera`, `microphone`, `photos`, `location`, `contacts`, `calendars`, and `reminders`. The answers are `allow`, `deny`, `limited` (photos and contacts only), and `ask` (the preview's prompt). `default` sets the answer for services you don't list. For location, `allow` grants what the app asked for: while using the app, or always.
 
@@ -109,13 +133,13 @@ The app gets an answer only once, as on a device: later requests return the stor
 
 As on a device, the app's Info.plist must explain why it asks. If it lacks the usage description, such as `NSCameraUsageDescription` for the camera, asking stops the app with iOS's message: `This app has crashed because it attempted to access privacy-sensitive data without a usage description. …`. Location is the exception: iOS prints its message and ignores the request. Ycode supports the authorization APIs of `UNUserNotificationCenter`, `AVCaptureDevice`, `AVAudioSession`, `PHPhotoLibrary`, `CLLocationManager`, `CNContactStore`, and `EKEventStore`. The simulator has no cameras, microphones, photos, contacts, events, or location fixes yet: an allowed app finds no capture devices and no data.
 
-Apps can schedule local notifications with `UNUserNotificationCenter` and a time interval trigger, list and remove pending and delivered notifications, and set the app icon badge. Time follows the app's simulated clock, so a notification due in an hour fires after an hour of simulated time. The app is always in the foreground, so iOS asks the notification center delegate how to present a notification that fires. The terminal shows `Presented notification in the foreground: …` and the choice, and the preview shows the latest banner and the badge. Select **Open** next to the banner to tap it, which sends the delegate the response. In `simulate`, pass `--tap-notification <identifier>`, or set `YCODE_TAP_NOTIFICATION`, to tap a notification half a second after it appears; `*` taps any notification. Scheduling needs notification permission: without it, `addNotificationRequest:withCompletionHandler:` fails with `UNErrorDomain` error 1, as on a device.
+Apps can schedule local notifications with `UNUserNotificationCenter` and a time interval trigger, list and remove pending and delivered notifications, and set the app icon badge. Time follows the app's simulated clock, so a notification due in an hour fires after an hour of simulated time. The app is always in the foreground, so iOS asks the notification center delegate how to present a notification that fires. The terminal shows `Presented notification in the foreground: …` and the choice, and the preview shows the latest banner and the badge. Select **Open** next to the banner, or choose **Features** > **Open Latest Notification**, to tap it, which sends the delegate the response. In `simulate`, pass `--tap-notification <identifier>`, or set `YCODE_TAP_NOTIFICATION`, to tap a notification half a second after it appears; `*` taps any notification. Scheduling needs notification permission: without it, `addNotificationRequest:withCompletionHandler:` fails with `UNErrorDomain` error 1, as on a device.
 
 An app with the `aps-environment` entitlement that registers for remote notifications receives a stable 32-byte device token for its bundle identifier through `application:didRegisterForRemoteNotificationsWithDeviceToken:`. Without the entitlement, it receives the error iOS reports. To deliver a push, write the APNs payload as JSON, as for `xcrun simctl push`, and pass `--push <file>` to `simulate` or list files in `YCODE_PUSH`. Ycode delivers each payload after the first frame: with `"content-available": 1`, to `application:didReceiveRemoteNotification:fetchCompletionHandler:`, and with an alert, a badge, or a sound, to the notification center delegate like a local notification.
 
 ### Appearance, text size, language, and time zone
 
-The settings in the preview window's side panel (☰) change the running app's appearance and accessibility display options, as the Settings app does on a device: **Dark** turns on Dark Mode, the text size menu chooses a Dynamic Type size, and **Bold text**, **Increase contrast**, and **Reduce motion** turn on those options. The app receives each change right away, with the same notifications iOS sends, and Flutter apps redraw with the new settings. The settings stay the same when you restart the app or change the device.
+The settings in the preview window's side panel (☰) and **Features** menu change the running app's appearance and accessibility display options, as the Settings app does on a device: **Dark** turns on Dark Mode, the text size menu chooses a Dynamic Type size, and **Bold text**, **Increase contrast**, and **Reduce motion** turn on those options. The app receives each change right away, with the same notifications iOS sends, and Flutter apps redraw with the new settings. The settings stay the same when you restart the app or change the device.
 
 To start with other settings, set these variables before running `preview` or `simulate`:
 
