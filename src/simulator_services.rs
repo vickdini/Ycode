@@ -24,6 +24,7 @@ use crate::{
     simulator_darwin::SyntheticClass,
     simulator_location::{self, Authorization, Event, Fix, LocationScript, Locations, Scenario},
     simulator_privacy::{self, Access, Outcome, Privacy, Request, Service},
+    simulator_urlsession::{self, UrlObject, UrlSessions},
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -89,7 +90,7 @@ pub fn is_service_class(class: SyntheticClass) -> bool {
             | SyntheticClass::CnContactStore
             | SyntheticClass::EkEventStore
             | SyntheticClass::NsError
-    )
+    ) || simulator_urlsession::is_url_class(class)
 }
 
 /// `UNNotificationContent`'s properties.
@@ -166,6 +167,8 @@ pub enum ServiceObject {
         code: i64,
         description: Vec<u8>,
     },
+    /// URL loading objects.
+    Url(UrlObject),
 }
 
 impl ServiceObject {
@@ -189,6 +192,7 @@ impl ServiceObject {
             Self::EventStore => SyntheticClass::EkEventStore,
             Self::AudioSession => SyntheticClass::AvAudioSession,
             Self::Error { .. } => SyntheticClass::NsError,
+            Self::Url(object) => object.class(),
         }
     }
 }
@@ -233,6 +237,12 @@ pub trait ServicesGuest {
     fn object_mut(&mut self, address: u64) -> Option<&mut ServiceObject>;
     /// A new global block whose invoke function is the services' host stub.
     fn host_block(&mut self) -> Result<u64, String>;
+    /// The absolute string of an `NSURL`.
+    fn url_text(&self, object: u64) -> Option<Vec<u8>>;
+    /// A new `NSURL`.
+    fn url(&mut self, text: &[u8]) -> Result<u64, String>;
+    /// The bytes of an `NSData`.
+    fn data_bytes(&self, object: u64) -> Option<Vec<u8>>;
 }
 
 /// Work for the main thread: a completion handler or a delegate message.
@@ -479,6 +489,8 @@ pub struct Services {
     taps: Vec<(u64, Vec<u8>)>,
     /// The guest time of the latest call into the services.
     now: u64,
+    /// `NSURLSession` data tasks.
+    url: UrlSessions,
 }
 
 /// How long the simulated user takes to tap a banner.
@@ -522,12 +534,14 @@ impl Services {
             pushes_delivered: 0,
             taps: Vec::new(),
             now: 0,
+            url: UrlSessions::default(),
         })
     }
 
     /// Whether the main thread has service work to do at `now`.
     pub fn has_work(&self, now: u64, host_events: bool) -> bool {
         !self.calls.is_empty()
+            || self.url.has_results()
             || self
                 .locations
                 .has_work(now, host_events, self.location_access())
@@ -537,6 +551,16 @@ impl Services {
                 .any(|scheduled| scheduled.fire_at <= now)
             || self.taps.iter().any(|(at, _)| *at <= now)
             || (host_events && !self.script.pushes.is_empty())
+    }
+
+    /// Whether an `NSURLSession` request is running on the host.
+    pub fn network_pending(&self) -> bool {
+        self.url.pending()
+    }
+
+    /// Whether a finished `NSURLSession` request waits for the main thread.
+    pub fn network_results(&self) -> bool {
+        self.url.has_results()
     }
 
     /// When the next notification fires.
@@ -562,6 +586,9 @@ impl Services {
     ) -> Result<Option<Call>, String> {
         self.now = self.now.max(now);
         if let Some(call) = self.calls.pop_front() {
+            return Ok(Some(call));
+        }
+        if let Some(call) = self.url.next_call(guest)? {
             return Ok(Some(call));
         }
         let access = self.location_access();
@@ -1089,6 +1116,11 @@ impl Services {
         container: &mut Container,
     ) -> Result<Option<Reply>, String> {
         let x = &args.x;
+        if simulator_urlsession::is_url_class(class)
+            && let Some(reply) = self.url.class_message(class, selector, args, guest)?
+        {
+            return Ok(Some(reply));
+        }
         let value = match (class, selector) {
             (_, b"class" | b"self") => return Ok(Some(Reply::Value(x[0]))),
             (SyntheticClass::NsDate, b"alloc" | b"allocWithZone:" | b"new") => {
@@ -1259,6 +1291,11 @@ impl Services {
         let x = &args.x;
         let string = |guest: &mut dyn ServicesGuest, bytes: &[u8]| guest.string(bytes);
         if let Some(reply) = self.location_instance_message(&object, receiver, selector, args, guest)? {
+            return Ok(Some(reply));
+        }
+        if let ServiceObject::Url(url) = &object
+            && let Some(reply) = self.url.instance_message(url, receiver, selector, args, guest)?
+        {
             return Ok(Some(reply));
         }
         let value = match (&object, selector) {
@@ -2104,6 +2141,9 @@ pub enum Reply {
 /// The argument register that holds a block the call keeps, which the caller
 /// copies before the services see it.
 pub fn block_argument(selector: &[u8]) -> Option<usize> {
+    if let Some(index) = simulator_urlsession::block_argument(selector) {
+        return Some(index);
+    }
     Some(match selector {
         b"getNotificationSettingsWithCompletionHandler:"
         | b"getPendingNotificationRequestsWithCompletionHandler:"
@@ -2153,7 +2193,7 @@ fn new_instance(class: SyntheticClass) -> Option<ServiceObject> {
         },
         SyntheticClass::CnContactStore => ServiceObject::ContactStore,
         SyntheticClass::EkEventStore => ServiceObject::EventStore,
-        _ => return None,
+        _ => return simulator_urlsession::new_instance(class),
     })
 }
 
@@ -2286,6 +2326,15 @@ mod tests {
     }
 
     impl ServicesGuest for FakeGuest {
+        fn url_text(&self, _object: u64) -> Option<Vec<u8>> {
+            None
+        }
+        fn url(&mut self, text: &[u8]) -> Result<u64, String> {
+            self.string(text)
+        }
+        fn data_bytes(&self, _object: u64) -> Option<Vec<u8>> {
+            None
+        }
         fn string(&mut self, bytes: &[u8]) -> Result<u64, String> {
             let id = self.id();
             self.strings.insert(id, bytes.to_vec());

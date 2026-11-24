@@ -103,6 +103,12 @@ pub enum SyntheticClass {
     // Simulated location (simulator_location.rs, simulator_services.rs).
     NsDate = 81,
     ClLocation = 82,
+    // URL loading (simulator_urlsession.rs).
+    NsUrlSession = 83,
+    NsUrlSessionConfiguration = 84,
+    NsUrlRequest = 85,
+    NsUrlSessionTask = 86,
+    NsUrlResponse = 87,
 }
 
 impl SyntheticClass {
@@ -187,6 +193,17 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_NSError" => Some(Self::NsError),
             "_OBJC_CLASS_$_NSDate" => Some(Self::NsDate),
             "_OBJC_CLASS_$_CLLocation" => Some(Self::ClLocation),
+            "_OBJC_CLASS_$_NSURLSession" => Some(Self::NsUrlSession),
+            "_OBJC_CLASS_$_NSURLSessionConfiguration" => Some(Self::NsUrlSessionConfiguration),
+            "_OBJC_CLASS_$_NSURLRequest" | "_OBJC_CLASS_$_NSMutableURLRequest" => {
+                Some(Self::NsUrlRequest)
+            }
+            "_OBJC_CLASS_$_NSURLSessionTask" | "_OBJC_CLASS_$_NSURLSessionDataTask" => {
+                Some(Self::NsUrlSessionTask)
+            }
+            "_OBJC_CLASS_$_NSURLResponse" | "_OBJC_CLASS_$_NSHTTPURLResponse" => {
+                Some(Self::NsUrlResponse)
+            }
             "_OBJC_CLASS_$_UNMutableNotificationContent" => Some(Self::UnNotificationContent),
             "_OBJC_CLASS_$_NSUserActivity" => Some(Self::NsUserActivity),
             "_OBJC_CLASS_$_NSTimeZone" => Some(Self::NsTimeZone),
@@ -323,6 +340,11 @@ impl SyntheticClass {
             80 => Some(Self::NsError),
             81 => Some(Self::NsDate),
             82 => Some(Self::ClLocation),
+            83 => Some(Self::NsUrlSession),
+            84 => Some(Self::NsUrlSessionConfiguration),
+            85 => Some(Self::NsUrlRequest),
+            86 => Some(Self::NsUrlSessionTask),
+            87 => Some(Self::NsUrlResponse),
             _ => None,
         }
     }
@@ -1319,6 +1341,12 @@ const UMASK: u16 = 0o022;
 
 pub struct GuestSocket {
     pub domain: i32,
+    /// `SOCK_STREAM`, `SOCK_DGRAM`, or another socket type.
+    pub kind: i32,
+    pub nonblocking: bool,
+    /// The host socket behind an Internet stream socket, once it connects or
+    /// listens.
+    pub host: Option<Box<crate::simulator_net::HostSocket>>,
     pub bound_addr: Vec<u8>,
     pub listening: bool,
     pub shutdown_read: bool,
@@ -1335,6 +1363,14 @@ pub enum GuestFdKind {
 pub struct KqueueReadWatch {
     enabled: bool,
     user_data: u64,
+    /// `EV_CLEAR`: report a host socket again only after its state changes.
+    clear: bool,
+    /// `EV_ONESHOT`: delete the watch once it fires.
+    oneshot: bool,
+    /// `EV_DISPATCH`: disable the watch once it fires.
+    dispatch: bool,
+    /// The readiness generation an `EV_CLEAR` watch last reported.
+    reported: Option<u64>,
 }
 
 pub const KEVENT_BYTES: usize = 32;
@@ -1352,6 +1388,7 @@ pub struct GuestVfs {
     pub container: Container,
     dir_streams: BTreeMap<u64, DirStream>,
     next_temp: u64,
+    pub net: crate::simulator_net::NetState,
 }
 
 impl GuestVfs {
@@ -1365,6 +1402,7 @@ impl GuestVfs {
             container: Container::new(),
             dir_streams: BTreeMap::new(),
             next_temp: 0,
+            net: crate::simulator_net::NetState::default(),
         }
     }
 
@@ -1387,23 +1425,36 @@ impl GuestVfs {
         fd
     }
 
-    pub fn alloc_socket(&mut self, domain: i32) -> Result<i32, i32> {
+    pub fn alloc_socket(&mut self, domain: i32, kind: i32) -> Result<i32, i32> {
         if !matches!(domain, AF_UNIX | AF_INET | AF_INET6) {
             return Err(47); // EAFNOSUPPORT
         }
+        Ok(self.insert_socket(domain, kind, None))
+    }
+
+    /// Adds a socket to the file table, as `socket` or `accept` does.
+    pub fn insert_socket(
+        &mut self,
+        domain: i32,
+        kind: i32,
+        host: Option<Box<crate::simulator_net::HostSocket>>,
+    ) -> i32 {
         let fd = self.next_fd;
         self.next_fd += 1;
         self.extra_fds.insert(
             fd,
             GuestFdKind::Socket(GuestSocket {
                 domain,
+                kind,
+                nonblocking: false,
+                host,
                 bound_addr: Vec::new(),
                 listening: false,
                 shutdown_read: false,
                 shutdown_write: false,
             }),
         );
-        Ok(fd)
+        fd
     }
 
     pub fn bind_socket(&mut self, fd: i32, addr: &[u8]) -> Result<(), i32> {
@@ -1433,6 +1484,27 @@ impl GuestVfs {
             AF_UNIX if !bound.is_empty() => {}
             _ => return Err(22), // EINVAL
         }
+        // Internet stream sockets listen on the host, which assigns the port.
+        // std binds and listens in one step, so this happens at bind time; a
+        // later connect replaces the listener.
+        if socket.kind == crate::simulator_net::SOCK_STREAM
+            && let Some(address) = crate::simulator_net::decode_sockaddr(addr)
+        {
+            match crate::simulator_net::HostSocket::listen(address) {
+                Ok(host) => {
+                    if let Some(local) = host.local_addr() {
+                        socket.bound_addr = crate::simulator_net::encode_sockaddr(local);
+                    }
+                    socket.host = Some(Box::new(host));
+                    return Ok(());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    return Err(crate::simulator_net::EADDRINUSE);
+                }
+                // Hosts that refuse to listen keep the virtual socket.
+                Err(_) => {}
+            }
+        }
         socket.bound_addr = bound;
         if allocated_port {
             self.next_ephemeral_port = if next_port == u16::MAX {
@@ -1456,6 +1528,9 @@ impl GuestVfs {
         let Some(GuestFdKind::Socket(socket)) = self.extra_fds.get(&fd) else {
             return Err(9); // EBADF
         };
+        if let Some(local) = socket.host.as_ref().and_then(|host| host.local_addr()) {
+            return Ok(crate::simulator_net::encode_sockaddr(local));
+        }
         if !socket.bound_addr.is_empty() {
             return Ok(socket.bound_addr.clone());
         }
@@ -1480,6 +1555,12 @@ impl GuestVfs {
         let Some(GuestFdKind::Socket(socket)) = self.extra_fds.get_mut(&fd) else {
             return Err(9); // EBADF
         };
+        if let Some(host) = socket.host.as_mut() {
+            if !(0..=2).contains(&how) {
+                return Err(22);
+            }
+            host.shutdown(how != 1, how != 0);
+        }
         match how {
             0 => socket.shutdown_read = true,
             1 => socket.shutdown_write = true,
@@ -1537,6 +1618,10 @@ impl GuestVfs {
                 KqueueReadWatch {
                     enabled: true,
                     user_data,
+                    clear: flags & 0x20 != 0,
+                    oneshot: flags & 0x10 != 0,
+                    dispatch: flags & 0x80 != 0,
+                    reported: None,
                 },
             );
         }
@@ -1551,34 +1636,97 @@ impl GuestVfs {
         &self,
         queue: i32,
     ) -> Result<impl Iterator<Item = [u8; KEVENT_BYTES]>, i32> {
+        Ok(self.kqueue_ready(queue)?.into_iter().map(|(_, event, _)| event))
+    }
+
+    /// Returns up to `limit` pending events and records them as delivered for
+    /// `EV_CLEAR`, `EV_ONESHOT`, and `EV_DISPATCH` watches.
+    pub fn kqueue_take_events(
+        &mut self,
+        queue: i32,
+        limit: usize,
+    ) -> Result<Vec<[u8; KEVENT_BYTES]>, i32> {
+        let mut ready = self.kqueue_ready(queue)?;
+        ready.truncate(limit);
+        let Some(GuestFdKind::Kqueue(watches)) = self.extra_fds.get_mut(&queue) else {
+            return Err(9);
+        };
+        for (key, _, generation) in &ready {
+            let Some(watch) = watches.get_mut(key) else {
+                continue;
+            };
+            if watch.oneshot {
+                watches.remove(key);
+                continue;
+            }
+            if watch.dispatch {
+                watch.enabled = false;
+            }
+            if watch.clear {
+                watch.reported = *generation;
+            }
+        }
+        Ok(ready.into_iter().map(|(_, event, _)| event).collect())
+    }
+
+    /// The watches of `queue` whose condition holds, with their events and,
+    /// for host sockets, the readiness generation.
+    #[allow(clippy::type_complexity)]
+    fn kqueue_ready(
+        &self,
+        queue: i32,
+    ) -> Result<Vec<((i32, i16), [u8; KEVENT_BYTES], Option<u64>)>, i32> {
         let Some(GuestFdKind::Kqueue(watches)) = self.extra_fds.get(&queue) else {
             return Err(9);
         };
-        Ok(watches.iter().filter_map(|(&(fd, filter), watch)| {
-            if !watch.enabled || filter != -1 {
-                return None;
-            }
-            let Some(GuestFdKind::PipeRead(pipe)) = self.extra_fds.get(&fd) else {
-                return None;
-            };
-            let bytes = self.pipes[*pipe].len();
-            let closed = !self
-                .extra_fds
-                .values()
-                .any(|entry| matches!(entry, GuestFdKind::PipeWrite(other) if other == pipe));
-            if bytes == 0 && !closed {
-                return None;
-            }
-            let mut event = [0; KEVENT_BYTES];
-            event[..8].copy_from_slice(&(fd as u64).to_le_bytes());
-            event[8..10].copy_from_slice(&(-1_i16).to_le_bytes());
-            if closed {
-                event[10..12].copy_from_slice(&0x8000_u16.to_le_bytes());
-            } // EV_EOF
-            event[16..24].copy_from_slice(&(bytes as u64).to_le_bytes());
-            event[24..32].copy_from_slice(&watch.user_data.to_le_bytes());
-            Some(event)
-        }))
+        Ok(watches
+            .iter()
+            .filter_map(|(&(fd, filter), watch)| {
+                if !watch.enabled {
+                    return None;
+                }
+                let mut event = [0; KEVENT_BYTES];
+                event[..8].copy_from_slice(&(fd as u64).to_le_bytes());
+                event[8..10].copy_from_slice(&filter.to_le_bytes());
+                event[24..32].copy_from_slice(&watch.user_data.to_le_bytes());
+                match self.extra_fds.get(&fd) {
+                    Some(GuestFdKind::PipeRead(pipe)) if filter == -1 => {
+                        let bytes = self.pipes[*pipe].len();
+                        let closed = !self.extra_fds.values().any(
+                            |entry| matches!(entry, GuestFdKind::PipeWrite(other) if other == pipe),
+                        );
+                        if bytes == 0 && !closed {
+                            return None;
+                        }
+                        if closed {
+                            event[10..12].copy_from_slice(&0x8000_u16.to_le_bytes());
+                        } // EV_EOF
+                        event[16..24].copy_from_slice(&(bytes as u64).to_le_bytes());
+                        Some(((fd, filter), event, None))
+                    }
+                    Some(GuestFdKind::Socket(GuestSocket {
+                        host: Some(host), ..
+                    })) => {
+                        let readiness = if filter == -1 {
+                            host.read_readiness()
+                        } else {
+                            host.write_readiness()
+                        }?;
+                        if watch.clear && watch.reported == Some(readiness.generation) {
+                            return None;
+                        }
+                        if readiness.eof {
+                            event[10..12].copy_from_slice(&0x8000_u16.to_le_bytes());
+                            event[12..16]
+                                .copy_from_slice(&(readiness.error as u32).to_le_bytes());
+                        }
+                        event[16..24].copy_from_slice(&readiness.data.to_le_bytes());
+                        Some(((fd, filter), event, Some(readiness.generation)))
+                    }
+                    _ => None,
+                }
+            })
+            .collect())
     }
 
     fn locate(
@@ -2432,7 +2580,8 @@ mod tests {
     #[test]
     fn virtual_loopback_socket_binds_ephemeral_port_and_registers_with_kqueue() {
         let mut vfs = GuestVfs::new();
-        let sock = vfs.alloc_socket(AF_INET).unwrap();
+        // Datagram sockets stay virtual.
+        let sock = vfs.alloc_socket(AF_INET, 2).unwrap();
         let mut sa = [0_u8; 16];
         sa[0] = 16;
         sa[1] = AF_INET as u8;

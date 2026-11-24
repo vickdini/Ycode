@@ -17,7 +17,7 @@ use crate::{
     simulator_defaults::UserDefaults,
     simulator_chained, simulator_exports, simulator_json,
     simulator_keychain::{self, Keychain, SecurityGuest},
-    simulator_location,
+    simulator_location, simulator_net,
     simulator_nib, simulator_objc,
     simulator_presentation::{PresentError, Presentations},
     simulator_rebase,
@@ -117,6 +117,82 @@ const STORYBOARD_INIT_CODER_RETURN: u64 = u64::MAX - 4;
 const STORYBOARD_VIEW_INIT_RETURN: u64 = u64::MAX - 5;
 const THREAD_EXIT_RETURN: u64 = u64::MAX - 6;
 const QSORT_COMPARE_RETURN: u64 = u64::MAX - 7;
+/// `bsearch(key, base, nel, width, compar)` as ARM64 code, BSD's algorithm:
+/// halve the range around the middle element until `compar(key, element)`
+/// returns 0 (return the element) or the range is empty (return NULL).
+const BSEARCH_CODE: [u32; 31] = [
+    0xa9bc7bfd, // stp x29, x30, [sp, #-0x40]!
+    0x910003fd, // mov x29, sp
+    0xa90153f3, // stp x19, x20, [sp, #0x10]
+    0xa9025bf5, // stp x21, x22, [sp, #0x20]
+    0xa90363f7, // stp x23, x24, [sp, #0x30]
+    0xaa0003f3, // mov x19, x0 (key)
+    0xaa0103f4, // mov x20, x1 (base)
+    0xaa0203f5, // mov x21, x2 (remaining elements)
+    0xaa0303f6, // mov x22, x3 (width)
+    0xaa0403f7, // mov x23, x4 (compar)
+    0xb40001f5, // loop: cbz x21, not_found
+    0xd341fea9, // lsr x9, x21, #1
+    0x9b165138, // madd x24, x9, x22, x20 (middle element)
+    0xaa1303e0, // mov x0, x19
+    0xaa1803e1, // mov x1, x24
+    0xd63f02e0, // blr x23
+    0x340000e0, // cbz w0, found
+    0x7100001f, // cmp w0, #0
+    0x5400006d, // b.le next
+    0x8b160314, // add x20, x24, x22 (search above the middle)
+    0xd10006b5, // sub x21, x21, #1
+    0xd341feb5, // next: lsr x21, x21, #1
+    0x17fffff4, // b loop
+    0xaa1803e0, // found: mov x0, x24
+    0x14000002, // b done
+    0xd2800000, // not_found: mov x0, #0
+    0xa94363f7, // done: ldp x23, x24, [sp, #0x30]
+    0xa9425bf5, // ldp x21, x22, [sp, #0x20]
+    0xa94153f3, // ldp x19, x20, [sp, #0x10]
+    0xa8c47bfd, // ldp x29, x30, [sp], #0x40
+    0xd65f03c0, // ret
+];
+/// Where [`PTHREAD_ONCE_CODE`] starts in the guest routines page.
+const PTHREAD_ONCE_OFFSET: usize = 0x100;
+/// `pthread_once(control, init)` as ARM64 code. The control's signature word
+/// starts as `_PTHREAD_ONCE_SIG_init` (0x30B1BCBA) or zero; the first caller
+/// claims it with a compare-and-swap (`BUSY`), runs `init`, and stores
+/// `_PTHREAD_ONCE_SIG` ('ONCE'). Callers that find it busy spin until it is
+/// done, since another guest thread may be preempted inside `init`.
+const PTHREAD_ONCE_CODE: [u32; 31] = [
+    0xa9be7bfd, // stp x29, x30, [sp, #-0x20]!
+    0x910003fd, // mov x29, sp
+    0xa90153f3, // stp x19, x20, [sp, #0x10]
+    0xaa0003f3, // mov x19, x0 (control)
+    0xaa0103f4, // mov x20, x1 (init)
+    0xc8dffe68, // retry: ldar x8, [x19]
+    0xd28868a9, // mov x9, #0x4345
+    0xf2a9e9c9, // movk x9, #0x4f4e, lsl #16 ('ONCE')
+    0xeb09011f, // cmp x8, x9
+    0x54000240, // b.eq done
+    0xd297974a, // mov x10, #0xbcba
+    0xf2a6162a, // movk x10, #0x30b1, lsl #16
+    0xeb0a011f, // cmp x8, x10
+    0x54000080, // b.eq claim
+    0xb4000068, // cbz x8, claim
+    0xd503203f, // yield
+    0x17fffff5, // b retry
+    0xd28a6b2b, // claim: mov x11, #0x5359
+    0xf2a84aab, // movk x11, #0x4255, lsl #16 ('BUSY')
+    0xaa0803ec, // mov x12, x8
+    0xc8ecfe6b, // casal x12, x11, [x19]
+    0xeb08019f, // cmp x12, x8
+    0x54fffde1, // b.ne retry
+    0xd63f0280, // blr x20
+    0xd28868a9, // mov x9, #0x4345
+    0xf2a9e9c9, // movk x9, #0x4f4e, lsl #16
+    0xc89ffe69, // stlr x9, [x19]
+    0xd2800000, // done: mov x0, #0
+    0xa94153f3, // ldp x19, x20, [sp, #0x10]
+    0xa8c27bfd, // ldp x29, x30, [sp], #0x20
+    0xd65f03c0, // ret
+];
 const CF_ARRAY_CALLBACK_RETURN: u64 = u64::MAX - 8;
 const BLOCK_HELPER_RETURN: u64 = u64::MAX - 9;
 const ROOT_VIEW_LIFECYCLE_RETURN: u64 = u64::MAX - 10;
@@ -2122,6 +2198,27 @@ impl ServicesGuest for ServicesHost<'_, '_> {
         self.guest.write(block, &bytes)?;
         Ok(block)
     }
+
+    fn url_text(&self, object: u64) -> Option<Vec<u8>> {
+        foundation_url_text(self.guest.foundation, object)
+    }
+
+    fn url(&mut self, text: &[u8]) -> Result<u64, String> {
+        self.guest.make_nsurl(text)
+    }
+
+    fn data_bytes(&self, object: u64) -> Option<Vec<u8>> {
+        match self.guest.foundation.objects.get(&object).map(|object| &object.kind) {
+            Some(&SyntheticObjectKind::Data { address, length }) => {
+                if length == 0 {
+                    Some(Vec::new())
+                } else {
+                    self.guest.read(address, length)
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The entitlements a simulator build of the executable at `path` embeds.
@@ -2814,6 +2911,11 @@ fn synthetic_class_name(class: SyntheticClass) -> &'static str {
         SyntheticClass::NsError => "NSError",
         SyntheticClass::NsDate => "NSDate",
         SyntheticClass::ClLocation => "CLLocation",
+        SyntheticClass::NsUrlSession => "NSURLSession",
+        SyntheticClass::NsUrlSessionConfiguration => "NSURLSessionConfiguration",
+        SyntheticClass::NsUrlRequest => "NSMutableURLRequest",
+        SyntheticClass::NsUrlSessionTask => "NSURLSessionDataTask",
+        SyntheticClass::NsUrlResponse => "NSHTTPURLResponse",
     }
 }
 
@@ -4174,7 +4276,10 @@ fn wake_run_loop_deadlines(
     }
 }
 
-fn wake_kqueue_waiters(threads: &mut [GuestThread], vfs: &GuestVfs, now: u64) {
+fn wake_kqueue_waiters(threads: &mut [GuestThread], vfs: &mut GuestVfs, now: u64) {
+    if kqueue_waiter_blocked(threads) {
+        vfs.pump_network(false);
+    }
     for thread in threads {
         if let ThreadState::BlockedOnKqueue { queue } = thread.state
             && (thread
@@ -4188,6 +4293,20 @@ fn wake_kqueue_waiters(threads: &mut [GuestThread], vfs: &GuestVfs, now: u64) {
             thread.state = ThreadState::Runnable;
         }
     }
+}
+
+fn kqueue_waiter_blocked(threads: &[GuestThread]) -> bool {
+    threads
+        .iter()
+        .any(|thread| matches!(thread.state, ThreadState::BlockedOnKqueue { .. }))
+}
+
+/// Whether a thread blocked in `kevent` has an event to return.
+fn kqueue_waiter_ready(threads: &[GuestThread], vfs: &GuestVfs) -> bool {
+    threads.iter().any(|thread| {
+        matches!(thread.state, ThreadState::BlockedOnKqueue { queue }
+            if vfs.kqueue_read_events(queue).is_ok_and(|mut events| events.next().is_some()))
+    })
 }
 
 fn read_rect(vectors: &[[u8; 16]; 32]) -> [u64; 4] {
@@ -5122,7 +5241,7 @@ fn execute_with_io(
             threads[current_tid].flags = flags;
             threads[current_tid].cxx_frames = cxx_frames;
             guest_time_ns = guest_time_ns.saturating_add(slice_steps.max(1));
-            wake_kqueue_waiters(&mut threads, &vfs, guest_time_ns);
+            wake_kqueue_waiters(&mut threads, &mut vfs, guest_time_ns);
             wake_run_loop_deadlines(&mut threads, &sync, &foundation, guest_time_ns);
             if matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
                 && dispatch_queue
@@ -5203,6 +5322,21 @@ fn execute_with_io(
                     next_tid = Some(0);
                 }
             }
+            // Host sockets wake the app without a guest deadline: while a host
+            // connection is open, check them at least every IDLE_WAIT_NS, and
+            // when only a listening socket can wake the app, wait for it.
+            let (network_deadline, listener_deadline) = if next_tid.is_none()
+                && (vfs.network_sockets_open() || services.network_pending())
+            {
+                let wake = Some(guest_time_ns.saturating_add(simulator_net::IDLE_WAIT_NS));
+                if vfs.network_streams_open() || services.network_pending() {
+                    (wake, None)
+                } else {
+                    (None, wake.filter(|_| kqueue_waiter_blocked(&threads)))
+                }
+            } else {
+                (None, None)
+            };
             if next_tid.is_none()
                 && let Some(deadline) = threads
                     .iter()
@@ -5225,7 +5359,9 @@ fn execute_with_io(
                         .flatten(),
                     )
                     .chain(dispatcher.next_deadline())
+                    .chain(network_deadline)
                     .min()
+                    .or(listener_deadline)
             {
                 if headless_app && deadline.saturating_sub(last_frame_ns) > MAX_IDLE_GUEST_NS {
                     return Err(format!(
@@ -5234,8 +5370,18 @@ fn execute_with_io(
                         MAX_IDLE_GUEST_NS / 1_000_000_000
                     ));
                 }
-                guest_time_ns = guest_time_ns.max(deadline);
-                wake_kqueue_waiters(&mut threads, &vfs, guest_time_ns);
+                // While a host connection is open, or only a host socket can
+                // wake the app, idle guest time follows real time.
+                guest_time_ns = if network_deadline.is_some()
+                    || (listener_deadline.is_some() && Some(deadline) == listener_deadline)
+                {
+                    simulator_net::wait_for_host(&mut vfs, guest_time_ns, deadline, |vfs| {
+                        kqueue_waiter_ready(&threads, vfs) || services.network_results()
+                    })
+                } else {
+                    guest_time_ns.max(deadline)
+                };
+                wake_kqueue_waiters(&mut threads, &mut vfs, guest_time_ns);
                 wake_run_loop_deadlines(&mut threads, &sync, &foundation, guest_time_ns);
                 if matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
                     && (dispatch_queue
@@ -5332,6 +5478,32 @@ fn execute_with_io(
             }
         }};
     }
+    // Copies a sockaddr to a guest buffer of the capacity at `$len_ptr`, as
+    // accept and getpeername do, and stores its full length there.
+    macro_rules! write_sockaddr {
+        ($address:expr, $address_ptr:expr, $len_ptr:expr) => {{
+            let address: &[u8] = $address;
+            let (address_ptr, len_ptr): (u64, u64) = ($address_ptr, $len_ptr);
+            if len_ptr != 0 {
+                let capacity = guest_bytes_at(
+                    len_ptr,
+                    readable_regions(&text, &threads, &heap, &data),
+                )
+                .and_then(|bytes| bytes.get(..4))
+                .map_or(0, |bytes| u32::from_le_bytes(bytes.try_into().unwrap()) as usize);
+                let copied = address.len().min(capacity);
+                if address_ptr != 0 && copied > 0 {
+                    writable_slice(address_ptr, copied, &mut threads, &mut heap, &mut data)
+                        .ok_or("Unwritable guest sockaddr.")?
+                        .copy_from_slice(&address[..copied]);
+                }
+                writable_slice(len_ptr, 4, &mut threads, &mut heap, &mut data)
+                    .ok_or("Unwritable guest socklen.")?
+                    .copy_from_slice(&(address.len() as u32).to_le_bytes());
+            }
+        }};
+    }
+    let mut guest_routines = 0_u64;
     let mut opcode_cache = OpcodeCache::new();
     let cancelled = interactive.as_ref().and_then(|io| io.cancelled);
     // The hooks are fixed once libraries load; compare plain addresses per step.
@@ -14223,28 +14395,6 @@ fn execute_with_io(
                     }
                     0
                 }
-                "_pthread_once" => {
-                    let once_control = registers[0];
-                    let init_routine = registers[1];
-                    let current = guest_bytes_at(
-                        once_control,
-                        readable_regions(&text, &threads, &heap, &data),
-                    )
-                    .and_then(|bytes| u64_at(bytes, 0).ok())
-                    .ok_or_else(|| {
-                        format!("Unmapped pthread_once control at {once_control:#x}.")
-                    })?;
-                    if current != 0x30b1_bcba {
-                        writable_slice(once_control, 8, &mut threads, &mut heap, &mut data)
-                            .ok_or_else(|| {
-                                format!("Unwritable pthread_once control at {once_control:#x}.")
-                            })?
-                            .copy_from_slice(&0x30b1_bcba_u64.to_le_bytes());
-                        pc = init_routine;
-                        continue;
-                    }
-                    0
-                }
                 "__tlv_atexit" | "___cxa_atexit" | "_atexit" => 0,
                 "_CFLocaleCopyCurrent" => foundation.singleton(
                     |s| &mut s.current_locale,
@@ -15688,13 +15838,6 @@ fn execute_with_io(
                 | "_CVMetalTextureCacheCreateTextureFromImage"
                 | "_CVMetalTextureCacheFlush"
                 | "_CVMetalTextureGetTexture"
-                | "_SecCertificateCreateWithData"
-                | "_SecPolicyCreateSSL"
-                | "_SecTrustCreateWithCertificates"
-                | "_SecTrustEvaluateWithError"
-                | "_SecTrustGetTrustResult"
-                | "_SecTrustSetAnchorCertificates"
-                | "_SecTrustSetAnchorCertificatesOnly"
                 | "_voucher_adopt"
                 | "_thread_get_state"
                 | "_thread_suspend"
@@ -15729,9 +15872,7 @@ fn execute_with_io(
                 | "_copyfile"
                 | "_dup"
                 | "_dup2"
-                | "_ioctl"
                 | "_tcsetattr"
-                | "_getpeername"
                 | "_sscanf"
                 | "_sscanf_l"
                 | "_strftime_l" => 0,
@@ -17828,6 +17969,36 @@ fn execute_with_io(
                         }
                     }
                 }
+                "_bsearch" | "_pthread_once" => {
+                    // These call back into the guest, so they run as guest
+                    // code, mapped on first use.
+                    if guest_routines == 0 {
+                        guest_routines = next_mmap_addr;
+                        next_mmap_addr += 2 * 4096;
+                        let mut bytes = vec![0_u8; 4096];
+                        for (offset, code) in [
+                            (0, BSEARCH_CODE.as_slice()),
+                            (PTHREAD_ONCE_OFFSET, PTHREAD_ONCE_CODE.as_slice()),
+                        ] {
+                            for (slot, word) in bytes[offset..].as_chunks_mut::<4>().0.iter_mut().zip(code) {
+                                slot.copy_from_slice(&word.to_le_bytes());
+                            }
+                        }
+                        data.push(MappedData {
+                            address: guest_routines,
+                            writable: false,
+                            executable: true,
+                            bytes,
+                        });
+                    }
+                    pc = guest_routines
+                        + if name == "_bsearch" {
+                            0
+                        } else {
+                            PTHREAD_ONCE_OFFSET as u64
+                        };
+                    continue;
+                }
                 "_qsort" => {
                     let base = registers[0];
                     let nel = usize::try_from(registers[1]).unwrap_or(0);
@@ -18751,11 +18922,10 @@ fn execute_with_io(
                     } else if limit == 0 {
                         0
                     } else {
-                        let events: Vec<_> = vfs
-                            .kqueue_read_events(queue)
-                            .map_err(|_| "Unmapped guest kqueue.")?
-                            .take(limit as usize)
-                            .collect();
+                        vfs.pump_network(false);
+                        let events = vfs
+                            .kqueue_take_events(queue, limit as usize)
+                            .map_err(|_| "Unmapped guest kqueue.")?;
                         if events.is_empty() {
                             let deadline = match threads[current_tid].kevent_deadline {
                                 Some(deadline) => Some(deadline),
@@ -18830,6 +19000,21 @@ fn execute_with_io(
                             vfs.pipes[pipe_id].extend(bytes);
                         }
                         count as u64
+                    } else if matches!(
+                        vfs.extra_fds.get(&fd),
+                        Some(GuestFdKind::Socket(socket)) if socket.host.is_some()
+                    ) {
+                        let bytes = guest_bytes_at(
+                            buf_ptr,
+                            readable_regions(&text, &threads, &heap, &data),
+                        )
+                        .and_then(|b| b.get(..count))
+                        .ok_or_else(|| {
+                            format!("write reads outside mapped memory at {buf_ptr:#x}.")
+                        })?
+                        .to_vec();
+                        let result = vfs.socket_write(fd, &bytes).unwrap_or(Err(9));
+                        posix_result!(result.map(|n| n as u64))
                     } else if vfs.files.contains_key(&fd) {
                         let bytes = guest_bytes_at(
                             buf_ptr,
@@ -18869,6 +19054,7 @@ fn execute_with_io(
                     let hints_ptr = registers[2];
                     let res_ptr = registers[3];
                     let (mut req_family, mut req_socktype, mut req_protocol) = (0_i32, 0_i32, 0_i32);
+                    let mut req_flags = 0_i32;
                     if hints_ptr != 0 {
                         let hints = guest_bytes_at(
                             hints_ptr,
@@ -18876,6 +19062,7 @@ fn execute_with_io(
                         )
                         .and_then(|b| b.get(..48))
                         .ok_or("Unmapped getaddrinfo hints.")?;
+                        req_flags = i32::from_le_bytes(hints[0..4].try_into().unwrap());
                         req_family = i32::from_le_bytes(hints[4..8].try_into().unwrap());
                         req_socktype = i32::from_le_bytes(hints[8..12].try_into().unwrap());
                         req_protocol = i32::from_le_bytes(hints[12..16].try_into().unwrap());
@@ -18936,6 +19123,25 @@ fn execute_with_io(
                         }
                         if req_family == 0 || req_family == simulator_darwin::AF_INET6 {
                             sockaddrs.push(make_v6(std::net::Ipv6Addr::LOCALHOST));
+                        }
+                    } else if req_flags & 4 == 0 {
+                        // Not AI_NUMERICHOST: ask the host resolver.
+                        for ip in simulator_net::resolve(&node, vfs.net.mode).unwrap_or_default() {
+                            match ip {
+                                std::net::IpAddr::V4(ip)
+                                    if req_family == 0
+                                        || req_family == simulator_darwin::AF_INET =>
+                                {
+                                    sockaddrs.push(make_v4(ip));
+                                }
+                                std::net::IpAddr::V6(ip)
+                                    if req_family == 0
+                                        || req_family == simulator_darwin::AF_INET6 =>
+                                {
+                                    sockaddrs.push(make_v6(ip));
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     if sockaddrs.is_empty() {
@@ -19163,7 +19369,7 @@ fn execute_with_io(
                 }
                 "_socket" => {
                     let domain = registers[0] as i32;
-                    match vfs.alloc_socket(domain) {
+                    match vfs.alloc_socket(domain, registers[1] as i32) {
                         Ok(fd) => fd as u64,
                         Err(err) => {
                             let loc = if let Some(&loc) = thread_errno_addrs.get(&current_tid) {
@@ -19180,11 +19386,40 @@ fn execute_with_io(
                         }
                     }
                 }
-                "_setsockopt" => 0,
+                "_setsockopt" => {
+                    // IPPROTO_TCP, TCP_NODELAY reaches the host socket; other
+                    // options are accepted and ignored.
+                    if registers[1] == 6 && registers[2] == 1 && registers[3] != 0 {
+                        let enabled = guest_bytes_at(
+                            registers[3],
+                            readable_regions(&text, &threads, &heap, &data),
+                        )
+                        .and_then(|bytes| bytes.get(..4))
+                        .is_some_and(|bytes| bytes != [0; 4]);
+                        vfs.set_socket_no_delay(registers[0] as i32, enabled);
+                    }
+                    0
+                }
                 "_getsockopt" => {
                     let optval_ptr = registers[3];
                     let optlen_ptr = registers[4];
-                    if optval_ptr != 0 && optlen_ptr != 0 {
+                    // SOL_SOCKET options with an int value: SO_ERROR and SO_TYPE.
+                    let value = match (registers[1], registers[2]) {
+                        (0xffff, 0x1007) => vfs.socket_error(registers[0] as i32),
+                        (0xffff, 0x1008) => vfs.socket_kind(registers[0] as i32),
+                        _ => None,
+                    };
+                    if let Some(value) = value
+                        && optval_ptr != 0
+                        && optlen_ptr != 0
+                    {
+                        writable_slice(optval_ptr, 4, &mut threads, &mut heap, &mut data)
+                            .ok_or("Unwritable getsockopt optval.")?
+                            .copy_from_slice(&value.to_le_bytes());
+                        writable_slice(optlen_ptr, 4, &mut threads, &mut heap, &mut data)
+                            .ok_or("Unwritable getsockopt optlen.")?
+                            .copy_from_slice(&4_u32.to_le_bytes());
+                    } else if optval_ptr != 0 && optlen_ptr != 0 {
                         let len = guest_bytes_at(
                             optlen_ptr,
                             readable_regions(&text, &threads, &heap, &data),
@@ -19321,11 +19556,53 @@ fn execute_with_io(
                         }
                     }
                 }
-                "_accept" | "_recvfrom" | "_recvmsg" | "_connect" | "_sendto" | "_sendmsg" => {
+                "_recvfrom" | "_recv"
+                    if matches!(
+                        vfs.extra_fds.get(&(registers[0] as i32)),
+                        Some(GuestFdKind::Socket(socket)) if socket.host.is_some()
+                    ) =>
+                {
+                    let buf_ptr = registers[1];
+                    let count = usize::try_from(registers[2]).unwrap_or(0).min(16 * 1024 * 1024);
+                    let result = vfs.socket_read(registers[0] as i32, count).unwrap_or(Err(9));
+                    if let Ok(bytes) = &result
+                        && !bytes.is_empty()
+                    {
+                        writable_slice(buf_ptr, bytes.len(), &mut threads, &mut heap, &mut data)
+                            .ok_or_else(|| {
+                                format!("{name} writes outside writable memory at {buf_ptr:#x}.")
+                            })?
+                            .copy_from_slice(bytes);
+                    }
+                    if name == "_recvfrom"
+                        && result.is_ok()
+                        && let Ok(address) = vfs.socket_peer(registers[0] as i32)
+                    {
+                        write_sockaddr!(&address, registers[4], registers[5]);
+                    }
+                    posix_result!(result.map(|bytes| bytes.len() as u64))
+                }
+                "_sendto" | "_send"
+                    if matches!(
+                        vfs.extra_fds.get(&(registers[0] as i32)),
+                        Some(GuestFdKind::Socket(socket)) if socket.host.is_some()
+                    ) =>
+                {
+                    let count = usize::try_from(registers[2]).unwrap_or(0).min(1_048_576);
+                    let bytes = guest_bytes_at(
+                        registers[1],
+                        readable_regions(&text, &threads, &heap, &data),
+                    )
+                    .and_then(|b| b.get(..count))
+                    .ok_or_else(|| format!("{name} reads outside mapped memory."))?
+                    .to_vec();
+                    let result = vfs.socket_write(registers[0] as i32, &bytes).unwrap_or(Err(9));
+                    posix_result!(result.map(|n| n as u64))
+                }
+                "_recvfrom" | "_recv" | "_recvmsg" | "_sendto" | "_send" | "_sendmsg" => {
                     let err: i32 = match name.as_str() {
-                        "_connect" => 61,                // ECONNREFUSED
-                        "_sendto" | "_sendmsg" => 57,    // ENOTCONN
-                        _ => 35,                         // EAGAIN
+                        "_sendto" | "_send" | "_sendmsg" => 57, // ENOTCONN
+                        _ => 35,                                // EAGAIN
                     };
                     let loc = if let Some(&loc) = thread_errno_addrs.get(&current_tid) {
                         loc
@@ -19743,6 +20020,19 @@ fn execute_with_io(
                         }
                         posix_result!(result.map(|bytes| bytes.len() as u64))
                     } else if explicit_offset.is_none()
+                        && let Some(result) = vfs.socket_read(fd, count)
+                    {
+                        if let Ok(bytes) = &result
+                            && !bytes.is_empty()
+                        {
+                            writable_slice(buf_ptr, bytes.len(), &mut threads, &mut heap, &mut data)
+                                .ok_or_else(|| {
+                                    format!("read writes outside writable memory at {buf_ptr:#x}.")
+                                })?
+                                .copy_from_slice(bytes);
+                        }
+                        posix_result!(result.map(|bytes| bytes.len() as u64))
+                    } else if explicit_offset.is_none()
                         && let Some(GuestFdKind::PipeRead(pipe_id)) = vfs.extra_fds.get(&fd)
                     {
                         let pipe_id = *pipe_id;
@@ -19765,7 +20055,264 @@ fn execute_with_io(
                     registers[1] as i64,
                     registers[2] as i32
                 )),
-                "_fcntl" => 0,
+                "_fcntl" => {
+                    // F_GETFL and F_SETFL track O_NONBLOCK on sockets; the
+                    // variadic argument is on the stack.
+                    let fd = registers[0] as i32;
+                    match registers[1] as i32 {
+                        3 => match vfs.socket_nonblocking(fd) {
+                            Some(nonblocking) => 2 | if nonblocking { 4 } else { 0 },
+                            None => 0,
+                        },
+                        4 => {
+                            let flags = guest_bytes_at(
+                                sp,
+                                readable_regions(&text, &threads, &heap, &data),
+                            )
+                            .and_then(|bytes| u64_at(bytes, 0).ok())
+                            .unwrap_or(0);
+                            vfs.set_socket_nonblocking(fd, flags & 4 != 0);
+                            0
+                        }
+                        _ => 0,
+                    }
+                }
+                "_ioctl" => {
+                    // FIONREAD and FIONBIO take a pointer, passed on the stack
+                    // as a variadic argument.
+                    let fd = registers[0] as i32;
+                    let request = registers[1] as u32;
+                    let argument = guest_bytes_at(
+                        sp,
+                        readable_regions(&text, &threads, &heap, &data),
+                    )
+                    .and_then(|bytes| u64_at(bytes, 0).ok())
+                    .unwrap_or(0);
+                    match request {
+                        0x4004_667f if argument != 0 => {
+                            let available = match vfs.extra_fds.get(&fd) {
+                                Some(GuestFdKind::PipeRead(pipe)) => vfs.pipes[*pipe].len(),
+                                _ => vfs.socket_available(fd).unwrap_or(0),
+                            };
+                            writable_slice(argument, 4, &mut threads, &mut heap, &mut data)
+                                .ok_or("Unwritable FIONREAD result.")?
+                                .copy_from_slice(&(available.min(i32::MAX as usize) as i32).to_le_bytes());
+                            0
+                        }
+                        0x8004_667e if argument != 0 => {
+                            let enabled = guest_bytes_at(
+                                argument,
+                                readable_regions(&text, &threads, &heap, &data),
+                            )
+                            .and_then(|bytes| bytes.get(..4))
+                            .is_some_and(|bytes| bytes != [0; 4]);
+                            vfs.set_socket_nonblocking(fd, enabled);
+                            0
+                        }
+                        _ => 0,
+                    }
+                }
+                "_SecCertificateCreateWithData" => {
+                    // A certificate is its DER data object, retained.
+                    let der = registers[1];
+                    if matches!(
+                        foundation.objects.get(&der).map(|object| &object.kind),
+                        Some(SyntheticObjectKind::Data { length, .. }) if *length > 0
+                    ) {
+                        foundation.retain(der);
+                        der
+                    } else {
+                        0
+                    }
+                }
+                "_SecPolicyCreateSSL" => {
+                    let hostname = if registers[1] == 0 {
+                        None
+                    } else {
+                        Some(
+                            String::from_utf8_lossy(&read_nsstring(
+                                registers[1],
+                                &object_strings,
+                                &pointer_imports,
+                                |address| {
+                                    guest_bytes_at(
+                                        address,
+                                        readable_regions(&text, &threads, &heap, &data),
+                                    )
+                                },
+                            )?)
+                            .into_owned(),
+                        )
+                    };
+                    let policy = foundation.alloc(SyntheticObjectKind::PlainObject, false)?;
+                    vfs.net
+                        .security
+                        .insert(policy, simulator_net::SecObject::Policy { hostname });
+                    policy
+                }
+                "_SecTrustCreateWithCertificates"
+                | "_SecTrustSetAnchorCertificates"
+                | "_SecTrustSetAnchorCertificatesOnly"
+                | "_SecTrustEvaluateWithError"
+                | "_SecTrustGetTrustResult" => {
+                    // Certificates arrive as one data object or an array of them.
+                    let certificates = |value: u64| -> Vec<Vec<u8>> {
+                        let items = match foundation.objects.get(&value).map(|o| &o.kind) {
+                            Some(SyntheticObjectKind::Array { items }) => items.clone(),
+                            _ => vec![value],
+                        };
+                        items
+                            .iter()
+                            .filter_map(|item| match foundation.objects.get(item).map(|o| &o.kind) {
+                                Some(SyntheticObjectKind::Data { address, length }) => {
+                                    guest_bytes_at(
+                                        *address,
+                                        readable_regions(&text, &threads, &heap, &data),
+                                    )
+                                    .and_then(|bytes| bytes.get(..*length))
+                                    .map(<[u8]>::to_vec)
+                                }
+                                _ => None,
+                            })
+                            .collect()
+                    };
+                    match name.as_str() {
+                        "_SecTrustCreateWithCertificates" => {
+                            let chain = certificates(registers[0]);
+                            let policy = match foundation.objects.get(&registers[1]).map(|o| &o.kind) {
+                                Some(SyntheticObjectKind::Array { items }) => {
+                                    items.first().copied().unwrap_or(0)
+                                }
+                                _ => registers[1],
+                            };
+                            let hostname = match vfs.net.security.get(&policy) {
+                                Some(simulator_net::SecObject::Policy { hostname }) => hostname.clone(),
+                                _ => None,
+                            };
+                            if chain.is_empty() || registers[2] == 0 {
+                                u64::from((-50_i32) as u32) // errSecParam
+                            } else {
+                                let trust =
+                                    foundation.alloc(SyntheticObjectKind::PlainObject, false)?;
+                                vfs.net.security.insert(
+                                    trust,
+                                    simulator_net::SecObject::Trust {
+                                        chain,
+                                        hostname,
+                                        anchors: Vec::new(),
+                                        anchors_only: false,
+                                        result: None,
+                                    },
+                                );
+                                writable_slice(registers[2], 8, &mut threads, &mut heap, &mut data)
+                                    .ok_or("Unwritable SecTrustRef output.")?
+                                    .copy_from_slice(&trust.to_le_bytes());
+                                0
+                            }
+                        }
+                        "_SecTrustSetAnchorCertificates" => {
+                            let new_anchors = certificates(registers[1]);
+                            match vfs.net.security.get_mut(&registers[0]) {
+                                Some(simulator_net::SecObject::Trust {
+                                    anchors,
+                                    anchors_only,
+                                    result,
+                                    ..
+                                }) => {
+                                    *anchors = new_anchors;
+                                    *anchors_only = true;
+                                    *result = None;
+                                    0
+                                }
+                                _ => u64::from((-50_i32) as u32),
+                            }
+                        }
+                        "_SecTrustSetAnchorCertificatesOnly" => {
+                            match vfs.net.security.get_mut(&registers[0]) {
+                                Some(simulator_net::SecObject::Trust {
+                                    anchors_only,
+                                    result,
+                                    ..
+                                }) => {
+                                    *anchors_only = registers[1] & 0xff != 0;
+                                    *result = None;
+                                    0
+                                }
+                                _ => u64::from((-50_i32) as u32),
+                            }
+                        }
+                        _ => {
+                            let Some(simulator_net::SecObject::Trust {
+                                chain,
+                                hostname,
+                                anchors,
+                                anchors_only,
+                                result,
+                            }) = vfs.net.security.get_mut(&registers[0])
+                            else {
+                                return Err(format!("{name} got an unknown SecTrustRef."));
+                            };
+                            let trusted = *result.get_or_insert_with(|| {
+                                let outcome = simulator_net::evaluate_trust(
+                                    chain,
+                                    anchors,
+                                    *anchors_only,
+                                    hostname.as_deref(),
+                                );
+                                if trace_flutter {
+                                    eprintln!("[ycode-net] SecTrust {hostname:?}: {outcome:?}");
+                                }
+                                outcome.is_ok()
+                            });
+                            if name == "_SecTrustEvaluateWithError" {
+                                if !trusted && registers[1] != 0 {
+                                    writable_slice(registers[1], 8, &mut threads, &mut heap, &mut data)
+                                        .ok_or("Unwritable SecTrust error output.")?
+                                        .copy_from_slice(&0_u64.to_le_bytes());
+                                }
+                                u64::from(trusted)
+                            } else {
+                                if registers[1] != 0 {
+                                    let value = if trusted {
+                                        simulator_net::TRUST_RESULT_UNSPECIFIED
+                                    } else {
+                                        simulator_net::TRUST_RESULT_RECOVERABLE_FAILURE
+                                    };
+                                    writable_slice(registers[1], 4, &mut threads, &mut heap, &mut data)
+                                        .ok_or("Unwritable SecTrust result output.")?
+                                        .copy_from_slice(&value.to_le_bytes());
+                                }
+                                0
+                            }
+                        }
+                    }
+                }
+                "_getpeername" => {
+                    let result = vfs.socket_peer(registers[0] as i32);
+                    if let Ok(address) = &result {
+                        write_sockaddr!(address, registers[1], registers[2]);
+                    }
+                    posix_result!(result.map(|_| 0))
+                }
+                "_connect" => {
+                    let fd = registers[0] as i32;
+                    let length = (registers[2] as usize).min(256);
+                    let address = guest_bytes_at(
+                        registers[1],
+                        readable_regions(&text, &threads, &heap, &data),
+                    )
+                    .and_then(|bytes| bytes.get(..length))
+                    .ok_or("Unmapped connect sockaddr.")?
+                    .to_vec();
+                    posix_result!(vfs.connect_socket(fd, &address).map(|()| 0))
+                }
+                "_accept" => {
+                    let result = vfs.accept_socket(registers[0] as i32);
+                    if let Ok((_, address)) = &result {
+                        write_sockaddr!(address, registers[1], registers[2]);
+                    }
+                    posix_result!(result.map(|(fd, _)| fd as u64))
+                }
                 "_mmap" => {
                     let hint = registers[0];
                     let len = usize::try_from(registers[1])
@@ -19979,7 +20526,12 @@ fn execute_with_io(
                     match guest_string(registers[0])? {
                         b"HOME" => GUEST_HOME,
                         b"TMPDIR" => GUEST_TMPDIR,
-                        name => match device_profile.environment(name) {
+                        name => match device_profile.environment(name).or_else(|| {
+                            // As `xcrun simctl launch`, host variables named
+                            // SIMCTL_CHILD_<name> reach the app as <name>.
+                            let host = format!("SIMCTL_CHILD_{}", std::str::from_utf8(name).ok()?);
+                            std::env::var(host).ok()
+                        }) {
                             Some(value) => {
                                 intern_nsstring(value.as_bytes(), &mut object_strings, &mut data)?
                                     + simulator_strings::UTF8_BIAS
@@ -20254,7 +20806,8 @@ fn execute_with_io(
             | Opcode::Address
             | Opcode::Bitfield
             | Opcode::AddSubExtendedRegister
-            | Opcode::AddSubShiftedRegister) => {
+            | Opcode::AddSubShiftedRegister
+            | Opcode::AddSubCarry) => {
                 fastpath::execute_register_op(
                     opcode,
                     instruction,
@@ -20448,6 +21001,15 @@ fn execute_with_io(
                         format!("Guest pair read outside mapped memory at {second_addr:#x}.")
                     })?;
                     let second_value = load_word(second_bytes, 0, width)?;
+                    // LDPSW sign-extends both words.
+                    let (first_value, second_value) = if instruction >> 30 == 1 {
+                        (
+                            first_value as u32 as i32 as i64 as u64,
+                            second_value as u32 as i32 as i64 as u64,
+                        )
+                    } else {
+                        (first_value, second_value)
+                    };
                     if destination != 31 {
                         registers[destination] = first_value;
                     }
@@ -21114,6 +21676,15 @@ fn execute_with_io(
                 let mut out = [0_u8; 16];
                 out[..width].copy_from_slice(&vectors[chosen][..width]);
                 vectors[destination] = out;
+            }
+            // FMOV to and from the upper half of a vector (Vd.D[1]) and the
+            // half-precision forms.
+            Opcode::FloatIntegerConvert if (instruction >> 22) & 3 > 1 => {
+                if !crate::simulator_neon::execute(instruction, &mut vectors, &mut registers) {
+                    return Err(format!(
+                        "Unsupported ARM64 opcode {instruction:#010x} at guest address {current_pc:#x}."
+                    ));
+                }
             }
             // Scalar FP <-> integer conversions and FMOV (general <-> FP).
             Opcode::FloatIntegerConvert => {
@@ -23009,6 +23580,36 @@ fn execute_with_io(
                     registers[destination] = previous;
                 }
             }
+            // MRS and MSR for NZCV, and FPCR and FPSR, which read as zero.
+            Opcode::NeonFallback if instruction & 0xffdf_ff80 == 0xd51b_4200 => {
+                let rt = destination;
+                match (instruction & (1 << 21) != 0, (instruction >> 5) & 3) {
+                    (true, 0) => {
+                        if rt != 31 {
+                            registers[rt] = u64::from(flags.negative) << 31
+                                | u64::from(flags.zero) << 30
+                                | u64::from(flags.carry) << 29
+                                | u64::from(flags.overflow) << 28;
+                        }
+                    }
+                    (false, 0) => {
+                        let value = if rt == 31 { 0 } else { registers[rt] };
+                        flags.negative = value & (1 << 31) != 0;
+                        flags.zero = value & (1 << 30) != 0;
+                        flags.carry = value & (1 << 29) != 0;
+                        flags.overflow = value & (1 << 28) != 0;
+                    }
+                    _ => {}
+                }
+            }
+            Opcode::NeonFallback
+                if matches!(instruction & 0xffff_ffe0, 0xd53b_4400 | 0xd53b_4420) =>
+            {
+                if destination != 31 {
+                    registers[destination] = 0;
+                }
+            }
+            Opcode::NeonFallback if matches!(instruction & 0xffff_ffe0, 0xd51b_4400 | 0xd51b_4420) => {}
             Opcode::NeonFallback => {
                 if !crate::simulator_neon::execute(instruction, &mut vectors, &mut registers) {
                     return Err(format!(

@@ -182,6 +182,9 @@ pub fn execute(instruction: u32, v: &mut Vectors, x: &mut [u64; 32]) -> bool {
     let u = instruction & (1 << 29) != 0;
     let total = if q { 16 } else { 8 };
 
+    if crate::simulator_crypto::execute(instruction, v) {
+        return true;
+    }
     // FMOV Vd.D[1], Xn and FMOV Xd, Vn.D[1].
     if instruction & 0xffff_fc00 == 0x9eaf_0000 {
         let value = if rn == 31 { 0 } else { x[rn] };

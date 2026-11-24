@@ -46,6 +46,7 @@ pub(super) fn is_register_op(opcode: Opcode) -> bool {
             | Bitfield
             | AddSubExtendedRegister
             | AddSubShiftedRegister
+            | AddSubCarry
     )
 }
 
@@ -548,6 +549,33 @@ pub(super) fn execute_register_op(
             }
         }
         // ADD/SUB register with logical or arithmetic shift.
+        // ADC, ADCS, SBC, and SBCS: SBC adds the inverted operand.
+        Opcode::AddSubCarry => {
+            let other = ((instruction >> 16) & 31) as usize;
+            let mask = if instruction >> 31 == 1 {
+                u64::MAX
+            } else {
+                u64::from(u32::MAX)
+            };
+            let sign = (mask >> 1) + 1;
+            let left = registers[source] & mask;
+            let right = if instruction & (1 << 30) != 0 {
+                !registers[other] & mask
+            } else {
+                registers[other] & mask
+            };
+            let sum = u128::from(left) + u128::from(right) + u128::from(flags.carry);
+            let result = sum as u64 & mask;
+            if instruction & (1 << 29) != 0 {
+                flags.negative = result & sign != 0;
+                flags.zero = result == 0;
+                flags.carry = sum > u128::from(mask);
+                flags.overflow = !(left ^ right) & (left ^ result) & sign != 0;
+            }
+            if destination != 31 {
+                registers[destination] = result;
+            }
+        }
         Opcode::AddSubShiftedRegister => {
             let other = ((instruction >> 16) & 31) as usize;
             let wide = instruction >> 31 == 1;
@@ -820,7 +848,9 @@ impl Cpu {
         let immediate = ((instruction >> 15) & 0x7f) as i8;
         let displacement = i64::from(immediate << 1 >> 1) * width as i64;
         let base = self.base(source)?;
+        // LDPSW sign-extends; the full loop handles it.
         if (load && destination == second)
+            || instruction >> 30 == 1
             || (mode != 2 && source != 31 && [destination, second].contains(&source))
         {
             return None;
