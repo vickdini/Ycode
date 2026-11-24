@@ -15,7 +15,7 @@ use crate::{
         Container, DIRENT_BYTES, EBADF, ENAMETOOLONG, EPERM, O_CREAT, O_DIRECTORY, STAT_BYTES,
     },
     simulator_defaults::UserDefaults,
-    simulator_exports, simulator_json,
+    simulator_chained, simulator_exports, simulator_json,
     simulator_keychain::{self, Keychain, SecurityGuest},
     simulator_nib,
     simulator_presentation::{PresentError, Presentations},
@@ -57,6 +57,7 @@ const LC_BUILD_VERSION: u32 = 0x32;
 const LC_DYLD_INFO: u32 = 0x22;
 const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022;
 const LC_DYLD_EXPORTS_TRIE: u32 = 0x8000_0033;
+const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
 const LC_RPATH: u32 = 0x8000_001c;
 const MH_EXECUTE: u32 = 2;
 const MH_DYLIB: u32 = 6;
@@ -150,7 +151,7 @@ const HOST_RETURN: u64 = u64::MAX;
 
 struct DataSegment<'a> {
     address: u64,
-    bytes: &'a [u8],
+    bytes: Cow<'a, [u8]>,
     size: usize,
     writable: bool,
     command: &'a [u8],
@@ -312,6 +313,8 @@ struct Executable<'a> {
     imports: BTreeMap<u64, &'a str>,
     data: Vec<DataSegment<'a>>,
     pointer_imports: BTreeMap<u64, &'a str>,
+    /// Addends of pointer imports bound through chained fixups.
+    pointer_addends: BTreeMap<u64, i64>,
     exports: &'a [u8],
     rebases: Vec<u64>,
     rpaths: Vec<&'a str>,
@@ -738,6 +741,7 @@ fn load_image(image: &[u8], file_type: u32) -> Result<Executable<'_>, String> {
     let mut bind_stream = &image[..0];
     let mut legacy_exports = &image[..0];
     let mut exports = None;
+    let mut chained_fixups = None;
     let mut rpaths = Vec::new();
     let mut dependencies = Vec::new();
 
@@ -773,6 +777,13 @@ fn load_image(image: &[u8], file_type: u32) -> Result<Executable<'_>, String> {
                     u32_at(command, 40)? as usize,
                     u32_at(command, 44)? as usize,
                 )?;
+            }
+            LC_DYLD_CHAINED_FIXUPS => {
+                chained_fixups = Some(range(
+                    image,
+                    u32_at(command, 8)? as usize,
+                    u32_at(command, 12)? as usize,
+                )?);
             }
             LC_DYLD_EXPORTS_TRIE => {
                 exports = Some(range(
@@ -837,7 +848,7 @@ fn load_image(image: &[u8], file_type: u32) -> Result<Executable<'_>, String> {
                 let bytes = range(image, offset, file_size)?;
                 data.push(DataSegment {
                     address: u64_at(command, 24)?,
-                    bytes,
+                    bytes: Cow::Borrowed(bytes),
                     size,
                     writable: permissions & 2 != 0,
                     command,
@@ -886,6 +897,24 @@ fn load_image(image: &[u8], file_type: u32) -> Result<Executable<'_>, String> {
             .checked_sub(segment.size)
             .ok_or("Mach-O data mappings exceed the simulator memory budget.")?;
     }
+    let mut rebases = simulator_rebase::locations(rebase_stream, &segments)?;
+    let mut bindings = simulator_rebase::bindings(bind_stream, &segments)?;
+    let mut pointer_addends = BTreeMap::new();
+    if let Some(blob) = chained_fixups {
+        let mut buffers: Vec<_> = data
+            .iter_mut()
+            .map(|segment| (segment.address, segment.bytes.to_mut().as_mut_slice()))
+            .collect();
+        let fixups = simulator_chained::apply(blob, text_base, &mut buffers)?;
+        rebases.extend(fixups.rebases);
+        rebases.sort_unstable();
+        for bind in fixups.binds {
+            if bind.addend != 0 {
+                pointer_addends.insert(bind.slot, bind.addend);
+            }
+            bindings.push((bind.slot, bind.name, bind.ordinal));
+        }
+    }
     let mut pointer_imports = BTreeMap::new();
     for segment in &data {
         for (slot, name) in load_imports(
@@ -901,7 +930,7 @@ fn load_image(image: &[u8], file_type: u32) -> Result<Executable<'_>, String> {
         }
     }
     let mut binding_ordinals = BTreeMap::new();
-    for (slot, name, ordinal) in simulator_rebase::bindings(bind_stream, &segments)? {
+    for (slot, name, ordinal) in bindings {
         if ordinal > 0 {
             let index =
                 usize::try_from(ordinal - 1).map_err(|_| "Invalid Mach-O dependency ordinal.")?;
@@ -922,8 +951,9 @@ fn load_image(image: &[u8], file_type: u32) -> Result<Executable<'_>, String> {
     Ok(Executable {
         text,
         pointer_imports,
+        pointer_addends,
         exports: exports.unwrap_or(legacy_exports),
-        rebases: simulator_rebase::locations(rebase_stream, &segments)?,
+        rebases,
         rpaths,
         dependencies,
         binding_ordinals,
@@ -1313,7 +1343,7 @@ struct MappedData {
 impl MappedData {
     fn new(segment: &DataSegment<'_>, address: u64) -> Self {
         let mut bytes = vec![0; segment.size];
-        bytes[..segment.bytes.len()].copy_from_slice(segment.bytes);
+        bytes[..segment.bytes.len()].copy_from_slice(&segment.bytes);
         Self {
             address,
             writable: segment.writable,
@@ -2946,6 +2976,35 @@ fn bind_swift_data_imports(
     }
 }
 
+/// Stores pointer imports that carry an addend, which only chained fixups
+/// express, as plain data: the lazy pointer-import load path has no addend.
+fn bind_addend_imports(
+    swift: &SwiftState,
+    pointer_imports: &mut BTreeMap<u64, String>,
+    pointer_addends: &mut BTreeMap<u64, i64>,
+    bindings: &BTreeMap<u64, PathBuf>,
+    libraries: &[Library],
+    data: &mut [MappedData],
+) -> Result<(), String> {
+    for (slot, addend) in std::mem::take(pointer_addends) {
+        let Some(name) = pointer_imports.remove(&slot) else {
+            continue;
+        };
+        let target = match SyntheticClass::from_symbol(&name) {
+            Some(class) => Some(class.address(GUEST_SYNTHETIC_CLASS_BASE)),
+            None => match swift.data_symbol(&name) {
+                Some(address) => Some(address),
+                None => bound_export(slot, &name, bindings, libraries)?,
+            },
+        }
+        .ok_or_else(|| format!("Unresolved iOS pointer import {name}{addend:+} at {slot:#x}."))?;
+        mapped_data_slice_mut(data, slot, 8)
+            .ok_or("Mach-O pointer import is outside mapped data.")?
+            .copy_from_slice(&target.wrapping_add_signed(addend).to_le_bytes());
+    }
+    Ok(())
+}
+
 fn bound_export(
     slot: u64,
     symbol: &str,
@@ -3071,6 +3130,7 @@ fn load_library_tree(
     libraries: &mut Vec<Library>,
     imports: &mut BTreeMap<u64, String>,
     pointer_imports: &mut BTreeMap<u64, String>,
+    pointer_addends: &mut BTreeMap<u64, i64>,
     classes: &mut BTreeMap<u64, GuestClass>,
     synthetic_categories: &mut BTreeMap<SyntheticClass, (Vec<u64>, Vec<u64>)>,
     binding_libraries: &mut BTreeMap<u64, PathBuf>,
@@ -3161,6 +3221,9 @@ fn load_library_tree(
         }
         for (&address, &name) in &library.pointer_imports {
             pointer_imports.insert(relocate(address, 8)?, name.to_owned());
+        }
+        for (&address, &addend) in &library.pointer_addends {
+            pointer_addends.insert(relocate(address, 8)?, addend);
         }
         if let Some(addr) = library.flutter_hooks.surface_frame_submit {
             flutter_hooks.surface_frame_submit = Some(relocate(addr, 4)?);
@@ -4307,6 +4370,7 @@ fn execute_with_io(
         .iter()
         .map(|(&address, &name)| (address, name.to_owned()))
         .collect();
+    let mut pointer_addends = image.pointer_addends.clone();
     let mut classes = BTreeMap::new();
     let mut synthetic_categories = BTreeMap::<SyntheticClass, (Vec<u64>, Vec<u64>)>::new();
     let app_bundle_dir = executable
@@ -4562,6 +4626,7 @@ fn execute_with_io(
             &mut libraries,
             &mut imports,
             &mut pointer_imports,
+            &mut pointer_addends,
             &mut classes,
             &mut synthetic_categories,
             &mut binding_libraries,
@@ -4618,6 +4683,14 @@ fn execute_with_io(
         imports.insert(address, name.to_owned());
     }
     bind_swift_data_imports(&swift, &pointer_imports, &mut data);
+    bind_addend_imports(
+        &swift,
+        &mut pointer_imports,
+        &mut pointer_addends,
+        &binding_libraries,
+        &libraries,
+        &mut data,
+    )?;
     let (mut import_bloom, mut pointer_import_bloom) =
         PageBloom::rebuild_imports(&imports, &pointer_imports);
     let mut last_fetch: (bool, usize) = (true, 0);
@@ -7303,12 +7376,21 @@ fn execute_with_io(
                             &mut libraries,
                             &mut imports,
                             &mut pointer_imports,
+                            &mut pointer_addends,
                             &mut classes,
                             &mut synthetic_categories,
                             &mut binding_libraries,
                             &mut flutter_hooks,
                         )?;
                         bind_swift_data_imports(&swift, &pointer_imports, &mut data);
+                        bind_addend_imports(
+                            &swift,
+                            &mut pointer_imports,
+                            &mut pointer_addends,
+                            &binding_libraries,
+                            &libraries,
+                            &mut data,
+                        )?;
                         let (new_call_bloom, new_ptr_bloom) =
                             PageBloom::rebuild_imports(&imports, &pointer_imports);
                         import_bloom = new_call_bloom;
@@ -11675,7 +11757,9 @@ fn execute_with_io(
                         } else if object_strings.contains_key(&receiver)
                             || is_cfstring(receiver, &pointer_imports)
                         {
-                            let mutable = data.iter().any(|segment| segment.address == receiver && segment.writable);
+                            // A CFString literal can start a writable segment such as __DATA_CONST.
+                            let mutable = object_strings.contains_key(&receiver)
+                                && data.iter().any(|segment| segment.address == receiver && segment.writable);
                             match selector.as_slice() {
                                 b"UTF8String" => {
                                     if object_strings.contains_key(&receiver) {
@@ -22437,6 +22521,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            pointer_addends: BTreeMap::new(),
             flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::from([(0x1000, "___stack_chk_guard"), (0x1008, "_abs")]),
         };
@@ -22487,9 +22572,123 @@ mod tests {
             rpaths: vec!["@executable_path"],
             dependencies: vec!["@rpath/Helper.dylib"],
             binding_ordinals: BTreeMap::from([(0x1000, 0)]),
+            pointer_addends: BTreeMap::new(),
             flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::from([(0x1000, "_v")]),
         };
+        let runner = directory.path().join("Runner");
+        fs::write(&runner, []).unwrap();
+        assert_eq!(
+            execute_with_limit(&image, [0, 0], call_import, Some(&runner), TEST_MAX_STEPS)
+                .unwrap(),
+            42
+        );
+    }
+
+    /// An executable linked with chained fixups (the default for iOS 15 and
+    /// later): a `DYLD_CHAINED_PTR_64_OFFSET` rebase and a bind with an addend
+    /// to a data export of a library in the bundle.
+    fn chained_fixture() -> Vec<u8> {
+        let text_size = 0x1000_usize;
+        let mut blob = vec![0_u8; 32];
+        // starts_in_image for __TEXT and __DATA, then __DATA's starts_in_segment.
+        for word in [2_u32, 0, 16, 0, 24] {
+            blob.extend(word.to_le_bytes());
+        }
+        blob.extend(0x4000_u16.to_le_bytes());
+        blob.extend(6_u16.to_le_bytes()); // DYLD_CHAINED_PTR_64_OFFSET
+        blob.extend(0x4000_u64.to_le_bytes());
+        blob.extend(0_u32.to_le_bytes());
+        blob.extend([1, 0, 0, 0]); // one page, chain at offset 0
+        let imports = blob.len() as u32;
+        blob.extend((1_u32 << 9 | 1).to_le_bytes()); // _v from dependency 1
+        let symbols = blob.len() as u32;
+        blob.extend(b"\0_v\0");
+        for (index, word) in [0_u32, 32, imports, symbols, 1, 1, 0].into_iter().enumerate() {
+            blob[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+
+        let words = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+        let named = |kind: u32, offset: u32, name: &str| {
+            let mut command = words(&[kind, 0, offset, 0, 0, 0][..offset as usize / 4]);
+            command.extend(name.as_bytes());
+            command.resize((command.len() + 8) & !7, 0);
+            let size = command.len() as u32;
+            command[4..8].copy_from_slice(&size.to_le_bytes());
+            command
+        };
+        let segment = |name: &[u8], address: u64, offset: usize, size: usize, protection: u32| {
+            let mut command = words(&[LC_SEGMENT_64, 72]);
+            let mut segname = [0; 16];
+            segname[..name.len()].copy_from_slice(name);
+            command.extend(segname);
+            for value in [address, 0x4000, offset as u64, size as u64] {
+                command.extend(value.to_le_bytes());
+            }
+            command.extend(words(&[protection, protection, 0, 0]));
+            command
+        };
+        let data_offset = text_size;
+        let fixups_offset = data_offset + 16;
+        let commands = [
+            segment(b"__TEXT", 0x1_0000_0000, 0, text_size, 5),
+            segment(b"__DATA", 0x1_0000_4000, data_offset, 16, 3),
+            words(&[LC_BUILD_VERSION, 24, PLATFORM_IOS_SIMULATOR, 0, 0, 0]),
+            words(&[LC_MAIN, 24, 0, 0, 0, 0]),
+            words(&[LC_DYLD_CHAINED_FIXUPS, 16, fixups_offset as u32, blob.len() as u32]),
+            named(0xc, 24, "@rpath/Helper.dylib"),
+            named(LC_RPATH, 12, "@executable_path"),
+        ]
+        .concat();
+        let entry = 32 + commands.len();
+        let mut image = words(&[0xfeed_facf, CPU_TYPE_ARM64, 0, MH_EXECUTE, 7]);
+        image.extend(words(&[commands.len() as u32, 0, 0]));
+        image.extend(&commands);
+        let main = 32 + 2 * 72 + 24 + 8;
+        image[main..main + 4].copy_from_slice(&(entry as u32).to_le_bytes());
+        image.extend(words(&[
+            0x9000_0028, // adrp x8, 0x1_0000_4000
+            0xf940_0109, // ldr x9, [x8]
+            0xf940_0129, // ldr x9, [x9]
+            0xf940_0508, // ldr x8, [x8, #8]
+            0xf940_0108, // ldr x8, [x8]
+            0x8b09_0100, // add x0, x8, x9
+            0xd65f_03c0, // ret
+            35,
+            0,
+        ]));
+        image.resize(text_size, 0);
+        // A rebase to the literal 35, then a bind to _v + 8 that ends the chain.
+        let literal = (entry + 28) as u64;
+        image.extend((literal | 2 << 51).to_le_bytes());
+        image.extend((1_u64 << 63 | 8 << 24).to_le_bytes());
+        image.extend(blob);
+        image
+    }
+
+    #[test]
+    fn loads_an_executable_with_chained_fixups() {
+        let file = chained_fixture();
+        let image = load_executable(&file).unwrap();
+        assert_eq!(image.rebases, [0x1_0000_4000]);
+        assert_eq!(image.pointer_imports, BTreeMap::from([(0x1_0000_4008, "_v")]));
+        assert_eq!(image.pointer_addends, BTreeMap::from([(0x1_0000_4008, 8)]));
+        assert_eq!(image.binding_ordinals, BTreeMap::from([(0x1_0000_4008, 0)]));
+        let data = &image.data[0].bytes;
+        assert_eq!(u64_at(data, 0).unwrap(), image.entry + 28);
+        assert_eq!(u64_at(data, 8).unwrap(), 0);
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut library = fixture(PLATFORM_IOS_SIMULATOR, &[40, 0, 7, 0]);
+        // Export _v at image offset 152; the bind's addend selects the 7 after it.
+        let exports = [0, 1, b'_', b'v', 0, 6, 3, 0, 0x98, 1, 0];
+        let exports_offset = library.len() as u32;
+        library[12..16].copy_from_slice(&MH_DYLIB.to_le_bytes());
+        library[128..132].copy_from_slice(&LC_DYLD_EXPORTS_TRIE.to_le_bytes());
+        library[136..140].copy_from_slice(&exports_offset.to_le_bytes());
+        library[140..144].copy_from_slice(&(exports.len() as u32).to_le_bytes());
+        library.extend(exports);
+        fs::write(directory.path().join("Helper.dylib"), library).unwrap();
         let runner = directory.path().join("Runner");
         fs::write(&runner, []).unwrap();
         assert_eq!(
@@ -22542,6 +22741,7 @@ mod tests {
                 rpaths: Vec::new(),
                 dependencies: Vec::new(),
                 binding_ordinals: BTreeMap::new(),
+                pointer_addends: BTreeMap::new(),
             flutter_hooks: FlutterHooks::default(),
             })
         };
@@ -22903,6 +23103,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            pointer_addends: BTreeMap::new(),
             flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::new(),
         };
@@ -22972,6 +23173,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            pointer_addends: BTreeMap::new(),
             flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::from([(0x78, "__NSConcreteStackBlock")]),
         };
@@ -23020,6 +23222,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            pointer_addends: BTreeMap::new(),
             flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::new(),
         };
@@ -23078,7 +23281,7 @@ mod tests {
         image.text_base = 0;
         image.data.push(DataSegment {
             address: 0x1000,
-            bytes: &[],
+            bytes: Cow::Borrowed(&[]),
             size: bytes.len(),
             writable: false,
             command: &command,
@@ -23149,7 +23352,7 @@ mod tests {
             }
             guest.data.push(DataSegment {
                 address: section_start,
-                bytes,
+                bytes: Cow::Borrowed(bytes),
                 size: bytes.len(),
                 writable: false,
                 command: &command,
@@ -23379,6 +23582,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            pointer_addends: BTreeMap::new(),
             flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::from([(0x1000, "__DefaultRuneLocale")]),
         };
@@ -23432,6 +23636,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            pointer_addends: BTreeMap::new(),
             flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::from([(0x1000, "_OBJC_CLASS_$_NSString")]),
         };
@@ -23524,6 +23729,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            pointer_addends: BTreeMap::new(),
             flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::from([(0x1000, "__tlv_bootstrap")]),
         };
@@ -23617,6 +23823,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            pointer_addends: BTreeMap::new(),
             flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::new(),
         };
@@ -23655,6 +23862,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            pointer_addends: BTreeMap::new(),
             flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::new(),
         };
@@ -23679,6 +23887,7 @@ mod tests {
                 rpaths: Vec::new(),
                 dependencies: Vec::new(),
                 binding_ordinals: BTreeMap::new(),
+                pointer_addends: BTreeMap::new(),
             flutter_hooks: FlutterHooks::default(),
                 pointer_imports: BTreeMap::new(),
             })
@@ -23697,6 +23906,7 @@ mod tests {
                 rpaths: Vec::new(),
                 dependencies: Vec::new(),
                 binding_ordinals: BTreeMap::new(),
+                pointer_addends: BTreeMap::new(),
             flutter_hooks: FlutterHooks::default(),
                 pointer_imports: BTreeMap::new(),
             })
@@ -23774,6 +23984,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            pointer_addends: BTreeMap::new(),
             flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::new(),
         };
@@ -23821,6 +24032,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            pointer_addends: BTreeMap::new(),
             flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::new(),
         };
@@ -23962,6 +24174,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            pointer_addends: BTreeMap::new(),
             flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::new(),
         };
@@ -23981,6 +24194,7 @@ mod tests {
             rpaths: Vec::new(),
             dependencies: Vec::new(),
             binding_ordinals: BTreeMap::new(),
+            pointer_addends: BTreeMap::new(),
             flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::new(),
         }
