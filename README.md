@@ -104,6 +104,18 @@ Copy `build/ios/iphonesimulator/Runner.app` and remove any copied `libswift*.dyl
 python tests/flutter_counter.py /path/to/ycode /path/to/Runner.app frames
 ```
 
+With Xcode 26 or later, which requires an iOS 15 deployment target, build outside folders that a file provider syncs, such as an iCloud Desktop, because code signing rejects the extended attributes those folders add. `flutter build ios --simulator` can fail to merge architectures, so generate the project and build the arm64 slice with `xcodebuild`:
+
+```sh
+flutter build ios --simulator --debug --config-only
+xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
+  -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+  -derivedDataPath build/DerivedData ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
+  IPHONEOS_DEPLOYMENT_TARGET=15.0
+```
+
+The deployment target on the command line also applies to plugin pods. The app is in `build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app`. Such builds link the app, its `Runner.debug.dylib`, and plugin frameworks with chained fixups (`LC_DYLD_CHAINED_FIXUPS` and `LC_DYLD_EXPORTS_TRIE`), which Ycode loads like classic dyld information, so no extra linker flags are needed.
+
 On Windows, pass the path to `ycode.exe`. The test checks 1170×2532 screenshots in `frames` for the AppBar title and counter digit before and after a tap. It captures both PPM frames and saves the final frame as a PNG. The GitHub Actions workflow **Flutter simulator compatibility** runs the same test on x86-64 Linux and Windows. It takes a repository release tag whose `flutter-counter.zip` asset contains a top-level `Runner.app` directory prepared as above.
 
 Use the same fixture to measure launch-to-first-frame time and the time from the first frame to the frame after a scripted tap. Build both executables in release mode with timing support, then run the comparison on the same host.
@@ -141,7 +153,7 @@ xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug
 
 Copy `build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app`, prepare it as for the counter, and zip it with `Runner.app` at the top level as `flutter-device-profile.zip`. Run `python tests/flutter_device_profile.py /path/to/ycode /path/to/Runner.app frames --device-profile iphone-16-pro --landscape` for each profile. The app paints the safe area from `MediaQuery.padding` as a green box and encodes its size, pixel ratio, padding, view padding, and the native traits as rows of grey cells. The test checks the frame size, the box's edges, and every row in portrait and, with `--landscape`, after rotating. The native rows are the trait collection's and `UIDevice`'s idiom, the size classes, `UIDevice.model` and `name`, the `uname` and `hw.machine` values, `SIMULATOR_MODEL_IDENTIFIER`, `SIMULATOR_DEVICE_NAME`, the `UIApplication` status bar height, and the `UIWindowScene.statusBarManager` frame height, hidden state, and style.
 
-For device settings, build a template copy with [flutter_traits.dart](tests/fixtures/flutter_traits.dart) as its `lib/main.dart` and the native probe [flutter_traits.m](tests/fixtures/flutter_traits.m) as its plugin registrant, the same way as the device profile fixture. Build outside an iCloud-synced folder such as `~/Desktop`, whose file attributes break code signing. Xcode 26 and later require iOS 15, which links the app with chained fixups that Ycode doesn't load yet, so link it with classic dyld information and without the debug dylib stub:
+For device settings, build a template copy with [flutter_traits.dart](tests/fixtures/flutter_traits.dart) as its `lib/main.dart` and the native probe [flutter_traits.m](tests/fixtures/flutter_traits.m) as its plugin registrant, the same way as the device profile fixture. Build outside an iCloud-synced folder such as `~/Desktop`, whose file attributes break code signing. Xcode 26 and later require iOS 15:
 
 ```sh
 flutter create --platforms=ios ycode_traits_fixture
@@ -149,11 +161,10 @@ cd ycode_traits_fixture
 cp /path/to/Ycode/tests/fixtures/flutter_traits.dart lib/main.dart
 flutter build ios --simulator --debug --config-only
 cp /path/to/Ycode/tests/fixtures/flutter_traits.m ios/Runner/GeneratedPluginRegistrant.m
-echo 'OTHER_LDFLAGS = $(inherited) -Wl,-no_fixup_chains' >> ios/Flutter/Debug.xcconfig
 xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
   -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
   -derivedDataPath build/DerivedData ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
-  IPHONEOS_DEPLOYMENT_TARGET=15.0 ENABLE_DEBUG_DYLIB=NO
+  IPHONEOS_DEPLOYMENT_TARGET=15.0
 ```
 
 Prepare `Runner.app` as for the counter and zip it with `Runner.app` at the top level as `flutter-traits.zip`. Run `python tests/flutter_traits.py /path/to/ycode /path/to/Runner.app frames --device-profile iphone`. The app encodes, as rows of grey cells, Flutter's platform brightness, text scale, bold text, reduce motion, high contrast, 24-hour clock, and disable animations flags, its locales, `Platform.localeName`, and `DateTime` time zone names and offsets now and in January, and the native trait collection, `UIApplication` content size category, `UIAccessibility` flags, `NSLocale`, `NSTimeZone`, preferred languages, and counts of the change notifications the app received. The test checks the default settings, a configured launch (dark, XXL text, bold text, reduce motion, increased contrast, French in France, and Paris time), and a live change after the first frame with `YCODE_SETTINGS_AFTER_FIRST_FRAME`.
@@ -197,7 +208,7 @@ cp /path/to/Ycode/tests/fixtures/flutter_channels.swift ios/Runner/AppDelegate.s
 flutter build ios --simulator --debug
 ```
 
-Xcode 27 rejects the template's iOS 12 deployment target, and Ycode does not read the chained fixups that iOS 15 targets link with by default. With Xcode 27, set `IPHONEOS_DEPLOYMENT_TARGET = 15.0` and `OTHER_LDFLAGS = ("$(inherited)", "-Wl,-no_fixup_chains")` in `ios/Runner.xcodeproj/project.pbxproj`, set `platform :ios, '15.0'` in `ios/Podfile` and both settings for each pod target in its `post_install` hook, then run `flutter build ios --simulator --debug --config-only` and build with `xcodebuild` and `ARCHS=arm64` as for the device profile fixture.
+Xcode 27 rejects the template's iOS 12 deployment target. With Xcode 27, run `flutter build ios --simulator --debug --config-only` and build with `xcodebuild`, `ARCHS=arm64`, and `IPHONEOS_DEPLOYMENT_TARGET=15.0` as described for the counter.
 
 Prepare `Runner.app` as for the counter and zip it with `Runner.app` at the top level as `flutter-channels.zip`. Run `python tests/flutter_channels.py /path/to/ycode /path/to/Runner.app frames`. `GeneratedPluginRegistrant` registers both plugins. The app delegate streams three events from a block-based `Timer`, reports an error from `DispatchQueue.main.asyncAfter`, and counts up on the main queue until Dart cancels the stream. It also calls into Dart with `invokeMethod` and checks the reply, keeps its stream handlers as `NSObject & FlutterStreamHandler` values, and runs dispatch work off the main thread on global, concurrent, and serial queues with a barrier, a semaphore, `sync` calls, and a group. It casts values to a Swift protocol and to class-bound compositions with it, and times out semaphore waits, waits on a group, and runs `concurrentPerform` and a `DispatchWorkItem`. The Objective-C plugin streams two events from an `NSTimer`. Dart listens to every stream and calls both plugins. When every result matches, it shows a green `Channels OK` panel; otherwise it shows a red panel with the mismatched keys. The test checks that the first frame still shows the grey waiting panel, so later frames must come from the native events. It captures frame 20; the result shows by about frame 8, and Dart keeps redrawing a heartbeat after it.
 
@@ -230,7 +241,7 @@ flutter build ios --simulator --debug
 
 Prepare `Runner.app` as for the counter and zip it with `Runner.app` at the top level as `flutter-url-launcher-inapp.zip`. Run `python tests/flutter_url_launcher_inapp.py /path/to/ycode /path/to/Runner.app frames`, then again with `--user-closes`. The app opens `https://example.com/in-app` in `SFSafariViewController`, closes it with `closeInAppWebView()`, and opens `https://example.com/in-app-2`. By default both pages load, and the app shows `in-app: true`, `closed`, and `again: true`. With `--user-closes`, Ycode runs with `YCODE_IN_APP_BROWSER=close`, so the simulated user closes each browser before its page loads and both lines end in `false`. The test checks the AppBar title, the three result lines and their widths, and the `Guest opened URL in app`, `User closed in-app browser`, and `Guest closed in-app browser` lines that Ycode prints. The CI fixture asset is `flutter-url-launcher-inapp.zip`.
 
-For URL schemes, universal links, and view controller presentation, build a template copy with [flutter_deep_links.dart](tests/fixtures/flutter_deep_links.dart) as its `lib/main.dart`, [flutter_deep_links.swift](tests/fixtures/flutter_deep_links.swift) as its `ios/Runner/AppDelegate.swift`, and the native probe [flutter_deep_links.m](tests/fixtures/flutter_deep_links.m) as its plugin registrant. The app declares the `ycode-deep-links` scheme and claims `links.ycode.example` for universal links. Build outside folders that a file provider syncs, with `xcodebuild` so that Flutter keeps the custom registrant. Xcode 26 and later need an iOS 15 deployment target, and Ycode needs the classic dyld information that `-no_fixup_chains` keeps:
+For URL schemes, universal links, and view controller presentation, build a template copy with [flutter_deep_links.dart](tests/fixtures/flutter_deep_links.dart) as its `lib/main.dart`, [flutter_deep_links.swift](tests/fixtures/flutter_deep_links.swift) as its `ios/Runner/AppDelegate.swift`, and the native probe [flutter_deep_links.m](tests/fixtures/flutter_deep_links.m) as its plugin registrant. The app declares the `ycode-deep-links` scheme and claims `links.ycode.example` for universal links. Build outside folders that a file provider syncs, with `xcodebuild` so that Flutter keeps the custom registrant. Xcode 26 and later need an iOS 15 deployment target:
 
 ```sh
 flutter create --platforms=ios ycode_deep_links_fixture
@@ -250,7 +261,6 @@ cp /path/to/Ycode/tests/fixtures/flutter_deep_links.m ios/Runner/GeneratedPlugin
 xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
   -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
   -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
-  'OTHER_LDFLAGS=$(inherited) -Wl,-no_fixup_chains' \
   CODE_SIGN_ENTITLEMENTS=Runner/Runner.entitlements CODE_SIGN_IDENTITY=-
 ```
 

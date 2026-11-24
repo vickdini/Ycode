@@ -1,8 +1,10 @@
 mod desktop;
 mod simulator;
 mod simulator_arm64;
+mod simulator_bezel;
 mod simulator_bitmap;
 mod simulator_canvas;
+mod simulator_chained;
 mod simulator_container;
 mod simulator_defaults;
 mod simulator_device;
@@ -32,7 +34,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o> [--screenshot <png-path>]\n        [--launch-url <url>] [--open-url <url>]...\n    ycode preview [app-bundle]\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
+const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o> [--screenshot <png-path>]\n        [--screenshot-with-frame <png-path>] [--launch-url <url>] [--open-url <url>]...\n    ycode preview [app-bundle]\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
     .NET MAUI: pass the app's .csproj to check support.\n\n    Set YCODE_XCROSS to the path of an xcross executable to override PATH.";
 
 fn main() -> ExitCode {
@@ -66,6 +68,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     let path = PathBuf::from(args.next().ok_or(USAGE)?);
     if action == "simulate" {
         let mut screenshot = None;
+        let mut framed_screenshot = None;
         let mut links = simulator::ScriptedLinks::default();
         while let Some(flag) = args.next() {
             let mut value = |message: &str| {
@@ -79,6 +82,11 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                         "--screenshot requires an output path.",
                     )?));
                 }
+                Some("--screenshot-with-frame") if framed_screenshot.is_none() => {
+                    framed_screenshot = Some(PathBuf::from(value(
+                        "--screenshot-with-frame requires an output path.",
+                    )?));
+                }
                 Some("--launch-url") if links.launch.is_none() => {
                     let url = value("--launch-url requires a URL.")?;
                     links.launch = Some(url.to_string_lossy().into_owned());
@@ -90,7 +98,12 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 _ => return Err(USAGE.into()),
             }
         }
-        return simulator::run(&path, screenshot.as_deref(), links.with_env());
+        return simulator::run(
+            &path,
+            screenshot.as_deref(),
+            framed_screenshot.as_deref(),
+            links.with_env(),
+        );
     }
     if args.next().is_some() {
         return Err(USAGE.into());
