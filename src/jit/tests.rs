@@ -144,6 +144,7 @@ struct State {
     sp: u64,
     pc: u64,
     flags: [bool; 4],
+    v: [[u8; 16]; 32],
 }
 
 impl State {
@@ -158,10 +159,15 @@ impl State {
         } else {
             stack_middle + rng.below(0x4000)
         };
+        let mut v = [[0; 16]; 32];
+        for byte in v.as_flattened_mut() {
+            *byte = rng.next() as u8;
+        }
         Self {
             x,
             sp,
             pc: TEXT,
+            v,
             flags: [
                 rng.chance(50),
                 rng.chance(50),
@@ -185,8 +191,9 @@ impl State {
         }
     }
 
-    fn from_cpu(cpu: &Cpu) -> Self {
+    fn from_cpu(cpu: &Cpu, v: [[u8; 16]; 32]) -> Self {
         Self {
+            v,
             x: cpu.x,
             sp: cpu.sp,
             pc: cpu.pc,
@@ -278,6 +285,13 @@ const EXTRAS: &[(Opcode, u32, u32)] = &[
     (Opcode::LoadSignedWord, 0xffe0_0000, 0xb880_0000),
     (Opcode::LoadSignedWord, 0xffe0_0c00, 0xb8a0_0800),
     (Opcode::LoadStoreRcpc, 0x3f20_0c00, 0x1900_0000),
+    (Opcode::SimdLoadStore, 0x3f00_0000, 0x3d00_0000),
+    (Opcode::SimdLoadStore, 0x3f20_0000, 0x3c00_0000),
+    (Opcode::SimdLoadStore, 0x3f20_0c00, 0x3c20_0800),
+    (Opcode::SimdLoadStorePair, 0x3e00_0000, 0x2c00_0000),
+    (Opcode::AtomicMemory, 0x3f20_0c00, 0x3820_0000),
+    (Opcode::CompareAndSwap, 0x3fa0_7c00, 0x08a0_7c00),
+    (Opcode::SimdMoveImmediate, 0x9ff8_0c00, 0x0f00_0400),
 ];
 
 const BRANCHES: &[(Opcode, u32, u32)] = &[
@@ -297,7 +311,13 @@ fn random_instruction(rng: &mut Rng, patterns: &[(Opcode, u32, u32)]) -> u32 {
         // in mapped memory, and registers that hold pointers.
         if matches!(
             opcode,
-            Opcode::LoadStore | Opcode::LoadStorePair | Opcode::StoreByte | Opcode::LoadByte
+            Opcode::LoadStore
+                | Opcode::LoadStorePair
+                | Opcode::StoreByte
+                | Opcode::LoadByte
+                | Opcode::SimdLoadStore
+                | Opcode::SimdLoadStorePair
+                | Opcode::LoadStoreHalfword
         ) && rng.chance(70)
         {
             word &= !(0x7f << 15) | (0x7 << 15);
@@ -316,6 +336,7 @@ fn run_reference(parts: &mut Parts, state: &State, budget: u64, extras: bool) ->
     let mut sp = state.sp;
     let mut x = state.x;
     let mut cpu_flags = state.cpu().flags;
+    let mut v = state.v;
     let mut opcode_cache = OpcodeCache::new();
     let mut last_fetch = (true, 0);
     let import_bloom = PageBloom::default();
@@ -329,6 +350,7 @@ fn run_reference(parts: &mut Parts, state: &State, budget: u64, extras: bool) ->
             &mut sp,
             &mut x,
             &mut cpu_flags,
+            &mut v,
             &mut opcode_cache,
             &mut last_fetch,
             &import_bloom,
@@ -341,7 +363,7 @@ fn run_reference(parts: &mut Parts, state: &State, budget: u64, extras: bool) ->
             pc,
             flags: cpu_flags,
         };
-        return (executed, State::from_cpu(&cpu));
+        return (executed, State::from_cpu(&cpu, v));
     }
     let executed = fastpath::run(
         budget,
@@ -362,7 +384,7 @@ fn run_reference(parts: &mut Parts, state: &State, budget: u64, extras: bool) ->
         pc,
         flags: cpu_flags,
     };
-    (executed, State::from_cpu(&cpu))
+    (executed, State::from_cpu(&cpu, v))
 }
 
 /// Runs a translated block once. With `cached`, every page of guest memory
@@ -393,11 +415,13 @@ fn run_translated(
             }
         }
     }
+    let mut v = state.v;
     let mut ctx = Ctx {
         budget: block.len() as u64,
+        vectors: &mut v,
     };
     let ran = unsafe { (jit.trampoline)(func as usize, &mut cpu, &mut ctx) };
-    (ran, State::from_cpu(&cpu))
+    (ran, State::from_cpu(&cpu, v))
 }
 
 fn scan(world: &World) -> Vec<Insn> {
@@ -593,6 +617,7 @@ fn dispatcher_matches_the_fast_loop_across_budgets() {
             let mut calls = 0;
             while total < expected_count && calls < 64 {
                 let mut cpu = actual.cpu();
+                let mut v = actual.v;
                 let mut opcode_cache = OpcodeCache::new();
                 let mut last_fetch = (true, 0);
                 let import_bloom = PageBloom::default();
@@ -604,13 +629,14 @@ fn dispatcher_matches_the_fast_loop_across_budgets() {
                     &mut cpu.sp,
                     &mut cpu.x,
                     &mut cpu.flags,
+                    &mut v,
                     &mut opcode_cache,
                     &mut last_fetch,
                     &import_bloom,
                     &mut translated.memory(),
                 )
                 .unwrap();
-                actual = State::from_cpu(&cpu);
+                actual = State::from_cpu(&cpu, v);
                 total += ran;
                 calls += 1;
                 if ran == 0 {
@@ -659,4 +685,38 @@ fn show_typical_block() {
     jit.translator.disassemble = true;
     let code = jit.translator.compile(&block).unwrap();
     println!("{} bytes\n{}", code.len(), jit.translator.last_disassembly);
+}
+
+/// The x86-64 backends (System V and Windows) lower every block the
+/// generator makes, so Windows and Linux hosts can translate them too.
+#[test]
+fn x86_64_backends_compile_random_blocks() {
+    for triple in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+        let mut translator = translate::Translator::for_target(triple).expect(triple);
+        assert!(
+            translator.compile_trampoline().is_some(),
+            "{triple} trampoline"
+        );
+        let mut rng = Rng(0x1234_5678 ^ triple.len() as u64);
+        for _ in 0..400 {
+            let count = 1 + rng.below(12);
+            let mut code: Vec<u32> = (0..count)
+                .map(|_| {
+                    if rng.chance(30) {
+                        random_instruction(&mut rng, EXTRAS)
+                    } else {
+                        random_instruction(&mut rng, PATTERNS)
+                    }
+                })
+                .collect();
+            code.push(random_instruction(&mut rng, BRANCHES));
+            let world = World::new(&mut rng, &code);
+            let block = scan(&world);
+            assert!(
+                translator.compile(&block).is_some(),
+                "{triple}\n{}",
+                disassemble(&block)
+            );
+        }
+    }
 }

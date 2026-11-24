@@ -20101,6 +20101,7 @@ fn execute_with_io(
                     &mut sp,
                     &mut registers,
                     &mut flags,
+                    &mut vectors,
                     &mut opcode_cache,
                     &mut last_fetch,
                     &import_bloom,
@@ -22239,40 +22240,7 @@ fn execute_with_io(
             }
             // Advanced SIMD integer MOVI, MVNI, ORR, and BIC with modified immediates.
             Opcode::SimdMoveImmediate => {
-                let immediate =
-                    u64::from(((instruction >> 16) & 7) << 5 | ((instruction >> 5) & 31));
-                let mode = (instruction >> 12) & 15;
-                let invert = instruction & (1 << 29) != 0;
-                let width = if instruction & (1 << 30) != 0 { 16 } else { 8 };
-                let expanded = match mode {
-                    0..=7 => (immediate << (mode / 2 * 8)) * 0x0000_0001_0000_0001,
-                    8..=11 => (immediate << ((mode - 8) / 2 * 8)) * 0x0001_0001_0001_0001,
-                    12 | 13 => {
-                        let shift = (mode - 11) * 8;
-                        ((immediate << shift) | ((1 << shift) - 1)) * 0x0000_0001_0000_0001
-                    }
-                    14 if invert => u64::from_le_bytes(std::array::from_fn(|index| {
-                        if immediate & (1 << index) != 0 {
-                            0xff
-                        } else {
-                            0
-                        }
-                    })),
-                    _ => u64::from_le_bytes([immediate as u8; 8]),
-                };
-                let vector = &mut vectors[destination];
-                let combine = mode < 12 && mode & 1 != 0;
-                for lane in vector[..width].as_chunks_mut::<8>().0 {
-                    let previous = u64::from_le_bytes(*lane);
-                    let result = match (combine, invert && mode != 14) {
-                        (true, true) => previous & !expanded,
-                        (true, false) => previous | expanded,
-                        (false, true) => !expanded,
-                        (false, false) => expanded,
-                    };
-                    *lane = result.to_le_bytes();
-                }
-                vector[width..].fill(0);
+                simd_move_immediate(instruction, &mut vectors[destination]);
             }
             // Advanced SIMD floating-point FMOV (modified immediate: 2S, 4S, 2D).
             Opcode::SimdFloatMoveImmediate => {
@@ -23117,6 +23085,42 @@ fn execute_with_io(
     Err(format!(
         "Simulator instruction budget exhausted after {step_limit} steps. Guest threads: {state}."
     ))
+}
+
+/// MOVI, MVNI, and the vector ORR and BIC immediate forms.
+fn simd_move_immediate(instruction: u32, vector: &mut [u8; 16]) {
+    let immediate = u64::from(((instruction >> 16) & 7) << 5 | ((instruction >> 5) & 31));
+    let mode = (instruction >> 12) & 15;
+    let invert = instruction & (1 << 29) != 0;
+    let width = if instruction & (1 << 30) != 0 { 16 } else { 8 };
+    let expanded = match mode {
+        0..=7 => (immediate << (mode / 2 * 8)) * 0x0000_0001_0000_0001,
+        8..=11 => (immediate << ((mode - 8) / 2 * 8)) * 0x0001_0001_0001_0001,
+        12 | 13 => {
+            let shift = (mode - 11) * 8;
+            ((immediate << shift) | ((1 << shift) - 1)) * 0x0000_0001_0000_0001
+        }
+        14 if invert => u64::from_le_bytes(std::array::from_fn(|index| {
+            if immediate & (1 << index) != 0 {
+                0xff
+            } else {
+                0
+            }
+        })),
+        _ => u64::from_le_bytes([immediate as u8; 8]),
+    };
+    let combine = mode < 12 && mode & 1 != 0;
+    for lane in vector[..width].as_chunks_mut::<8>().0 {
+        let previous = u64::from_le_bytes(*lane);
+        let result = match (combine, invert && mode != 14) {
+            (true, true) => previous & !expanded,
+            (true, false) => previous | expanded,
+            (false, true) => !expanded,
+            (false, false) => expanded,
+        };
+        *lane = result.to_le_bytes();
+    }
+    vector[width..].fill(0);
 }
 
 fn decode_bitmask(n: u32, imms: u32, immr: u32, wide: bool) -> Option<u64> {

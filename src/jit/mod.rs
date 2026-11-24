@@ -302,6 +302,8 @@ fn page_region(
 pub(super) struct Ctx {
     /// How many guest instructions the blocks may run in total.
     pub budget: u64,
+    /// The guest's vector registers.
+    pub vectors: *mut [[u8; 16]; 32],
 }
 
 /// A dispatcher lookup table entry, which translated blocks also read to
@@ -650,6 +652,7 @@ pub(super) fn run(
     sp: &mut u64,
     registers: &mut [u64; 32],
     flags: &mut Flags,
+    vectors: &mut [[u8; 16]; 32],
     opcode_cache: &mut OpcodeCache,
     last_fetch: &mut (bool, usize),
     import_bloom: &PageBloom,
@@ -699,6 +702,7 @@ pub(super) fn run(
             {
                 let mut ctx = Ctx {
                     budget: budget - executed,
+                    vectors,
                 };
                 let ran = unsafe { (jit.trampoline)(slot.func, &mut cpu, &mut ctx) };
                 jit.stats.block_runs += 1;
@@ -756,7 +760,18 @@ pub(super) fn run(
                         Opcode::LoadStorePair => cpu.load_store_pair(instruction, memory),
                         Opcode::StoreByte => cpu.store_byte(instruction, memory),
                         Opcode::LoadByte => cpu.load_byte(instruction, memory),
-                        _ => translate::interpret_extra(opcode, instruction, &mut cpu, memory),
+                        Opcode::LoadStoreHalfword
+                        | Opcode::LoadSignedWord
+                        | Opcode::LoadStoreRcpc => {
+                            translate::interpret_extra(opcode, instruction, &mut cpu, memory)
+                        }
+                        _ => translate::interpret_vector(
+                            opcode,
+                            instruction,
+                            &mut cpu,
+                            vectors,
+                            memory,
+                        ),
                     };
                     let done = done.or_else(|| {
                         (opcode == Opcode::LoadStore)

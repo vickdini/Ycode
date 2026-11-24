@@ -91,9 +91,10 @@ pub(super) fn supported(opcode: Opcode, insn: u32) -> bool {
     match opcode {
         AddSubImmediate | BranchConditional | CompareBranch | BranchImmediate | HintOrBarrier
         | ConditionalCompare | BranchRegister | ConditionalSelect | TestBitBranch | Address
-        | Return | StoreByte | LoadByte | LoadStoreHalfword | LoadSignedWord | LoadStoreRcpc => {
-            true
-        }
+        | Return | StoreByte | LoadByte | LoadStoreHalfword | LoadSignedWord | LoadStoreRcpc
+        | AtomicMemory | CompareAndSwap => true,
+        SimdLoadStore | SimdLoadStorePair => vector_op(opcode, insn).is_some(),
+        SimdMoveImmediate => move_immediate_masks(insn).is_some(),
         LogicalImmediate => decode_bitmask(
             (insn >> 22) & 1,
             (insn >> 10) & 0x3f,
@@ -153,6 +154,16 @@ pub(super) fn access(
         Opcode::LoadStorePair => MemOp::pair(word),
         Opcode::StoreByte => MemOp::byte(word, false),
         Opcode::LoadByte => MemOp::byte(word, true),
+        Opcode::SimdLoadStore | Opcode::SimdLoadStorePair => {
+            let (op, pair) = vector_op(opcode, word)?;
+            let (address, _) = op.address(if op.base == 31 { sp } else { x[op.base] }, x);
+            return Some((address, op.width * if pair { 2 } else { 1 }, !op.load));
+        }
+        Opcode::AtomicMemory | Opcode::CompareAndSwap => {
+            let base = ((word >> 5) & 31) as usize;
+            let address = if base == 31 { sp } else { x[base] };
+            return Some((address, 1 << (word >> 30), true));
+        }
         _ => extra(opcode, word)?.0,
     };
     let (address, _) = op.address(if op.base == 31 { sp } else { x[op.base] }, x);
@@ -167,6 +178,269 @@ pub(super) fn access(
 /// The fields of a 32- or 64-bit LDR or STR, for the dispatcher.
 pub(super) fn load_store_fields(word: u32) -> MemOp {
     MemOp::load_store(word)
+}
+
+/// A vector load or store: LDR and STR of B, H, S, D, and Q registers, or
+/// LDP and STP of S, D, and Q registers, with whether it is a pair. `rt` and
+/// `rt2` name vector registers.
+fn vector_op(opcode: Opcode, insn: u32) -> Option<(MemOp, bool)> {
+    let rt = (insn & 31) as usize;
+    let base = ((insn >> 5) & 31) as usize;
+    let load = insn & (1 << 22) != 0;
+    match opcode {
+        Opcode::SimdLoadStore => {
+            let width = match ((insn >> 30) & 3, (insn >> 23) & 1) {
+                (0, 0) => 1,
+                (1, 0) => 2,
+                (2, 0) => 4,
+                (3, 0) => 8,
+                (0, 1) => 16,
+                _ => return None,
+            };
+            let register_offset = insn & (1 << 24) == 0 && insn & (1 << 21) != 0;
+            let (offset, mode) = if register_offset {
+                (
+                    Offset::Register {
+                        rm: ((insn >> 16) & 31) as usize,
+                        option: (insn >> 13) & 7,
+                        scale: if insn & (1 << 12) != 0 {
+                            width as u64
+                        } else {
+                            1
+                        },
+                    },
+                    0,
+                )
+            } else if insn & (1 << 24) != 0 {
+                (
+                    Offset::Immediate(i64::from((insn >> 10) & 0xfff) * i64::from(width)),
+                    0,
+                )
+            } else {
+                let immediate = ((insn >> 12) & 0x1ff) as i16;
+                (
+                    Offset::Immediate(i64::from(immediate << 7 >> 7)),
+                    (insn >> 10) & 3,
+                )
+            };
+            Some((
+                MemOp {
+                    rt,
+                    rt2: 31,
+                    base,
+                    width,
+                    load,
+                    offset,
+                    mode,
+                    writeback: mode & 1 != 0,
+                },
+                false,
+            ))
+        }
+        Opcode::SimdLoadStorePair => {
+            let width = match (insn >> 30) & 3 {
+                0 => 4,
+                1 => 8,
+                2 => 16,
+                _ => return None,
+            };
+            let mode = (insn >> 23) & 3;
+            let immediate = ((insn >> 15) & 0x7f) as i8;
+            Some((
+                MemOp {
+                    rt,
+                    rt2: ((insn >> 10) & 31) as usize,
+                    base,
+                    width,
+                    load,
+                    offset: Offset::Immediate(i64::from(immediate << 1 >> 1) * i64::from(width)),
+                    mode,
+                    writeback: mode & 1 != 0,
+                },
+                true,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// What MOVI, MVNI, ORR, or BIC (vector, immediate) does to each 64-bit
+/// lane, found by running the interpreter's handler on all-zero and all-one
+/// registers: `(previous & keep) | set`. `None` if a bit would invert.
+fn move_immediate_masks(insn: u32) -> Option<[(u64, u64); 2]> {
+    let mut zeros = [0; 16];
+    let mut ones = [0xff; 16];
+    super::super::simd_move_immediate(insn, &mut zeros);
+    super::super::simd_move_immediate(insn, &mut ones);
+    let mut lanes = [(0, 0); 2];
+    for (lane, masks) in lanes.iter_mut().enumerate() {
+        let zero = u64::from_le_bytes(zeros[lane * 8..lane * 8 + 8].try_into().unwrap());
+        let one = u64::from_le_bytes(ones[lane * 8..lane * 8 + 8].try_into().unwrap());
+        if zero & !one != 0 {
+            return None;
+        }
+        *masks = (zero ^ one, zero & one);
+    }
+    Some(lanes)
+}
+
+/// Runs a vector load or store, an LSE atomic, CAS, or a vector move
+/// immediate as the full loop does, or returns `None`, before changing any
+/// state, where the full loop would report an error.
+pub(super) fn interpret_vector(
+    opcode: Opcode,
+    word: u32,
+    cpu: &mut super::Cpu,
+    vectors: &mut [[u8; 16]; 32],
+    memory: &mut super::Memory<'_, '_>,
+) -> Option<()> {
+    let rt = (word & 31) as usize;
+    let base_register = ((word >> 5) & 31) as usize;
+    match opcode {
+        Opcode::SimdLoadStore | Opcode::SimdLoadStorePair => {
+            let (op, pair) = vector_op(opcode, word)?;
+            if op.base == 31 && !cpu.sp.is_multiple_of(16) {
+                return None;
+            }
+            let base = if op.base == 31 {
+                cpu.sp
+            } else {
+                cpu.x[op.base]
+            };
+            let (address, updated) = op.address(base, &cpu.x);
+            let width = op.width as usize;
+            let size = if pair { width * 2 } else { width };
+            if memory.has_import(
+                address.saturating_sub(7),
+                address.saturating_add(size as u64 - 1),
+            ) {
+                return None;
+            }
+            if op.load {
+                let bytes = super::super::fast_read_bytes(
+                    address,
+                    size,
+                    memory.current_tid,
+                    memory.read_hints,
+                    memory.text,
+                    memory.threads,
+                    memory.heap,
+                    memory.data,
+                )?;
+                vectors[op.rt] = [0; 16];
+                vectors[op.rt][..width].copy_from_slice(&bytes[..width]);
+                if pair {
+                    vectors[op.rt2] = [0; 16];
+                    vectors[op.rt2][..width].copy_from_slice(&bytes[width..size]);
+                }
+            } else {
+                let bytes = super::super::fast_writable_slice(
+                    address,
+                    size,
+                    memory.current_tid,
+                    memory.write_hints,
+                    memory.threads,
+                    memory.heap,
+                    memory.data,
+                )?;
+                bytes[..width].copy_from_slice(&vectors[op.rt][..width]);
+                if pair {
+                    bytes[width..size].copy_from_slice(&vectors[op.rt2][..width]);
+                }
+            }
+            if op.writeback {
+                if op.base == 31 {
+                    cpu.sp = updated;
+                } else {
+                    cpu.x[op.base] = updated;
+                }
+            }
+        }
+        Opcode::AtomicMemory => {
+            let width = 1_usize << (word >> 30);
+            let address = if base_register == 31 {
+                cpu.sp
+            } else {
+                cpu.x[base_register]
+            };
+            if !address.is_multiple_of(width as u64)
+                || memory
+                    .pointer_imports
+                    .range(address.saturating_sub(7)..=address.saturating_add(width as u64 - 1))
+                    .next()
+                    .is_some()
+            {
+                return None;
+            }
+            let rs = ((word >> 16) & 31) as usize;
+            let operand = if rs == 31 { 0 } else { cpu.x[rs] };
+            let cell = super::super::writable_slice(
+                address,
+                width,
+                memory.threads,
+                memory.heap,
+                memory.data,
+            )?;
+            let previous = super::super::load_word(cell, 0, width).ok()?;
+            let updated = atomic_result(word, width, previous, operand);
+            cell.copy_from_slice(&updated.to_le_bytes()[..width]);
+            if rt != 31 {
+                cpu.x[rt] = previous;
+            }
+        }
+        Opcode::CompareAndSwap => {
+            let width = 1_usize << (word >> 30);
+            let address = if base_register == 31 {
+                cpu.sp
+            } else {
+                cpu.x[base_register]
+            };
+            let rs = ((word >> 16) & 31) as usize;
+            let expected = if rs == 31 { 0 } else { cpu.x[rs] };
+            let replacement = if rt == 31 { 0 } else { cpu.x[rt] };
+            let cell = super::super::writable_slice(
+                address,
+                width,
+                memory.threads,
+                memory.heap,
+                memory.data,
+            )?;
+            let current = super::super::load_word(cell, 0, width).ok()?;
+            let mask = if width == 8 {
+                u64::MAX
+            } else {
+                (1_u64 << (width * 8)) - 1
+            };
+            if current == expected & mask {
+                cell.copy_from_slice(&replacement.to_le_bytes()[..width]);
+            }
+            if rs != 31 {
+                cpu.x[rs] = current;
+            }
+        }
+        Opcode::SimdMoveImmediate => super::super::simd_move_immediate(word, &mut vectors[rt]),
+        _ => return None,
+    }
+    Some(())
+}
+
+/// The value an LSE atomic stores, as the full loop computes it.
+fn atomic_result(word: u32, width: usize, previous: u64, operand: u64) -> u64 {
+    if word & (1 << 15) != 0 {
+        return operand;
+    }
+    match (word >> 12) & 7 {
+        0 => previous.wrapping_add(operand),
+        1 => previous & !operand,
+        2 => previous ^ operand,
+        3 => previous | operand,
+        4 if width == 8 => (previous as i64).max(operand as i64) as u64,
+        4 => (previous as i32).max(operand as i32) as u64,
+        5 if width == 8 => (previous as i64).min(operand as i64) as u64,
+        5 => (previous as i32).min(operand as i32) as u64,
+        6 => previous.max(operand),
+        _ => previous.min(operand),
+    }
 }
 
 /// How a load widens the bytes it reads.
@@ -505,6 +779,7 @@ const SP_OFFSET: i32 = offset_of!(super::Cpu, sp) as i32;
 const PC_OFFSET: i32 = offset_of!(super::Cpu, pc) as i32;
 const FLAGS_OFFSET: i32 = offset_of!(super::Cpu, flags) as i32;
 const BUDGET_OFFSET: i32 = offset_of!(Ctx, budget) as i32;
+const VECTORS_OFFSET: i32 = offset_of!(Ctx, vectors) as i32;
 
 fn register_offset(index: usize) -> i32 {
     if index == SP {
@@ -546,6 +821,27 @@ pub(super) struct Translator {
 
 impl Translator {
     pub(super) fn new(read_tlb: u64, write_tlb: u64, cache: u64) -> Option<Self> {
+        Self::with_isa(
+            cranelift_native::builder().ok()?,
+            read_tlb,
+            write_tlb,
+            cache,
+        )
+    }
+
+    /// A translator for another host, to check its backend in tests.
+    #[cfg(test)]
+    pub(super) fn for_target(triple: &str) -> Option<Self> {
+        let builder = cranelift_codegen::isa::lookup_by_name(triple).ok()?;
+        Self::with_isa(builder, 0x1000_0000, 0x2000_0000, 0x3000_0000)
+    }
+
+    fn with_isa(
+        builder: cranelift_codegen::isa::Builder,
+        read_tlb: u64,
+        write_tlb: u64,
+        cache: u64,
+    ) -> Option<Self> {
         let mut flags = settings::builder();
         let opt = std::env::var("YCODE_JIT_OPT").unwrap_or_else(|_| "none".to_owned());
         flags.set("opt_level", &opt).ok()?;
@@ -562,10 +858,9 @@ impl Translator {
                 },
             )
             .ok()?;
-        let isa = cranelift_native::builder()
-            .ok()?
-            .finish(settings::Flags::new(flags))
-            .ok()?;
+        // The x86-64 backend's tail calls rely on frame pointers.
+        flags.set("preserve_frame_pointers", "true").ok()?;
+        let isa = builder.finish(settings::Flags::new(flags)).ok()?;
         Some(Self {
             isa,
             context: Context::new(),
@@ -636,6 +931,7 @@ impl Translator {
             flags: [None; 4],
             exits: Vec::new(),
             exit_before: None,
+            vectors: None,
             read_tlb: self.read_tlb,
             write_tlb: self.write_tlb,
             block_sig,
@@ -703,6 +999,8 @@ struct Emit<'a> {
     exits: Vec<Exit>,
     /// The exit that leaves the current instruction to the interpreter.
     exit_before: Option<Block>,
+    /// The address of the vector registers, once loaded.
+    vectors: Option<Value>,
     read_tlb: i64,
     write_tlb: i64,
     block_sig: SigRef,
@@ -1649,6 +1947,108 @@ impl Emit<'_> {
                 }
                 self.write_back(&op, updated);
             }
+            Opcode::SimdLoadStore | Opcode::SimdLoadStorePair => {
+                let (op, pair) = vector_op(insn.opcode, word)?;
+                let (address, updated) = self.address(&op, index, pc);
+                let size = op.width * if pair { 2 } else { 1 };
+                let registers = if pair {
+                    vec![op.rt, op.rt2]
+                } else {
+                    vec![op.rt]
+                };
+                let host = self.host(index, pc, address, size, !op.load);
+                if op.load {
+                    let mut halves = Vec::new();
+                    for (slot, _) in registers.iter().enumerate() {
+                        halves.push(self.load_vector_bytes(host, slot as u32 * op.width, op.width));
+                    }
+                    for (&register, (low, high)) in registers.iter().zip(halves) {
+                        let vector = self.vector(register);
+                        self.b.ins().store(Self::guest_flags(), low, vector, 0);
+                        self.b.ins().store(Self::guest_flags(), high, vector, 8);
+                    }
+                } else {
+                    for (slot, &register) in registers.iter().enumerate() {
+                        let vector = self.vector(register);
+                        let offset = slot as u32 * op.width;
+                        if op.width == 16 {
+                            for half in 0..2 {
+                                let value =
+                                    self.b
+                                        .ins()
+                                        .load(I64, Self::guest_flags(), vector, half * 8);
+                                self.store_at(host, offset + half as u32 * 8, 8, value);
+                            }
+                        } else {
+                            let ty = Self::access_type(op.width);
+                            let value = self.b.ins().load(ty, Self::guest_flags(), vector, 0);
+                            self.b
+                                .ins()
+                                .store(Self::guest_flags(), value, host, offset as i32);
+                        }
+                    }
+                }
+                self.write_back(&op, updated);
+            }
+            Opcode::AtomicMemory | Opcode::CompareAndSwap => {
+                let width = 1_u32 << (word >> 30);
+                let address = if rn == 31 { self.sp() } else { self.x(rn) };
+                let rs = rm;
+                let operand = self.xz(rs);
+                let host = if insn.opcode == Opcode::AtomicMemory {
+                    let misaligned = self.b.ins().band_imm_u(address, i64::from(width - 1));
+                    self.bail_if(misaligned, index, pc);
+                    self.host(index, pc, address, width, true)
+                } else {
+                    self.host(index, pc, address, width, true)
+                };
+                let ty = Self::access_type(width);
+                let previous = self.b.ins().load(ty, Self::guest_flags(), host, 0);
+                let previous = if ty == I64 {
+                    previous
+                } else {
+                    self.zext(previous)
+                };
+                let stored = if insn.opcode == Opcode::AtomicMemory {
+                    self.atomic(word, width, previous, operand)
+                } else {
+                    let replacement = self.xz(rd);
+                    let mask = if width == 8 {
+                        u64::MAX
+                    } else {
+                        (1_u64 << (width * 8)) - 1
+                    };
+                    let expected = self.b.ins().band_imm_u(operand, mask as i64);
+                    let same = self.b.ins().icmp(IntCC::Equal, previous, expected);
+                    self.b.ins().select(same, replacement, previous)
+                };
+                self.store_at(host, 0, width, stored);
+                let target = if insn.opcode == Opcode::AtomicMemory {
+                    rd
+                } else {
+                    rs
+                };
+                if target != 31 {
+                    self.set(target, previous);
+                }
+            }
+            Opcode::SimdMoveImmediate => {
+                let lanes = move_immediate_masks(word)?;
+                let vector = self.vector(rd);
+                for (lane, (keep, set)) in lanes.into_iter().enumerate() {
+                    let offset = lane as i32 * 8;
+                    let value = if keep == 0 {
+                        self.iconst(set)
+                    } else {
+                        let previous = self.b.ins().load(I64, Self::guest_flags(), vector, offset);
+                        let kept = self.b.ins().band_imm_u(previous, keep as i64);
+                        self.b.ins().bor_imm_u(kept, set as i64)
+                    };
+                    self.b
+                        .ins()
+                        .store(Self::guest_flags(), value, vector, offset);
+                }
+            }
             Opcode::LoadStoreHalfword | Opcode::LoadSignedWord | Opcode::LoadStoreRcpc => {
                 let (op, extend) = extra(insn.opcode, word)?;
                 let (address, updated) = self.address(&op, index, pc);
@@ -1667,6 +2067,81 @@ impl Emit<'_> {
             _ => return None,
         }
         Some(())
+    }
+
+    /// The address of vector register `index`.
+    fn vector(&mut self, index: usize) -> Value {
+        let vectors = match self.vectors {
+            Some(vectors) => vectors,
+            None => {
+                let vectors = self
+                    .b
+                    .ins()
+                    .load(I64, Self::trusted(), self.ctx, VECTORS_OFFSET);
+                self.vectors = Some(vectors);
+                vectors
+            }
+        };
+        self.b.ins().iadd_imm_s(vectors, index as i64 * 16)
+    }
+
+    /// Reads `width` bytes at `host + offset` as the low and high halves of a
+    /// zero-extended vector register.
+    fn load_vector_bytes(&mut self, host: Value, offset: u32, width: u32) -> (Value, Value) {
+        if width == 16 {
+            let low = self
+                .b
+                .ins()
+                .load(I64, Self::guest_flags(), host, offset as i32);
+            let high = self
+                .b
+                .ins()
+                .load(I64, Self::guest_flags(), host, offset as i32 + 8);
+            return (low, high);
+        }
+        let ty = Self::access_type(width);
+        let value = self
+            .b
+            .ins()
+            .load(ty, Self::guest_flags(), host, offset as i32);
+        let low = if ty == I64 { value } else { self.zext(value) };
+        (low, self.iconst(0))
+    }
+
+    /// Mirrors `atomic_result`.
+    fn atomic(&mut self, word: u32, width: u32, previous: Value, operand: Value) -> Value {
+        if word & (1 << 15) != 0 {
+            return operand;
+        }
+        let op = (word >> 12) & 7;
+        match op {
+            0 => self.b.ins().iadd(previous, operand),
+            1 => {
+                let inverted = self.b.ins().bnot(operand);
+                self.b.ins().band(previous, inverted)
+            }
+            2 => self.b.ins().bxor(previous, operand),
+            3 => self.b.ins().bor(previous, operand),
+            4 | 5 if width == 8 => {
+                if op == 4 {
+                    self.b.ins().smax(previous, operand)
+                } else {
+                    self.b.ins().smin(previous, operand)
+                }
+            }
+            4 | 5 => {
+                // The full loop compares the low 32 bits as signed values.
+                let (a, b) = (self.low32(previous), self.low32(operand));
+                let chosen = if op == 4 {
+                    self.b.ins().smax(a, b)
+                } else {
+                    self.b.ins().smin(a, b)
+                };
+                self.b.ins().sextend(I64, chosen)
+            }
+            6 => self.b.ins().umax(previous, operand),
+            _ => self.b.ins().umin(previous, operand),
+        }
     }
 
     /// Mirrors `extend_value` on a zero-extended loaded value.
