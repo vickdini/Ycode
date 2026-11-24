@@ -3095,7 +3095,7 @@ fn bridge_value(
 /// Whether `metadata` is a `swift_newtype` wrapper the Clang importer made for an
 /// Objective-C object typedef, such as `UIApplication.OpenExternalURLOptionsKey`
 /// around `NSString`: an imported (`__C`) struct holding one reference.
-fn is_object_newtype(host: &dyn SwiftHost, metadata: u64) -> Result<bool, String> {
+pub(super) fn is_object_newtype(host: &dyn SwiftHost, metadata: u64) -> Result<bool, String> {
     if kind(host, metadata)? != Kind::Struct {
         return Ok(false);
     }
@@ -5804,6 +5804,38 @@ mod tests {
         // The value is an Any holding the NSNumber with its class wrapper.
         let number_wrapper = guest.wrapper(number);
         assert_eq!(guest.read_words(item, 4), [value, 0, 0, number_wrapper]);
+    }
+
+    #[test]
+    fn nsdictionaries_bridge_to_dictionaries_keyed_by_object_newtypes() {
+        // The stock app delegate's launch options: [UIApplication.LaunchOptionsKey: Any],
+        // whose key is an imported struct around an NSString.
+        let mut guest = guest();
+        guest.faked.clear();
+        let any = guest.data(ANY_SYMBOL) + 8;
+        let launch_key = object_newtype(&mut guest, "UIApplicationLaunchOptionsKey", 0);
+        let key = guest
+            .host
+            .object(FakeObject::String(b"UIApplicationLaunchOptionsURLKey".to_vec()));
+        let root = guest.class("NSObject", 0, false);
+        let url = guest.host.object(FakeObject::Url(b"ycode://open".to_vec()));
+        guest.host.map(url, &root.to_le_bytes());
+        let object = guest.host.object(FakeObject::Dictionary(vec![(key, url)]));
+        let x = guest
+            .run(
+                DICTIONARY_FROM_NSDICTIONARY,
+                regs(&[object, launch_key, any]),
+                &mut ignore,
+            )
+            .unwrap();
+        let entries =
+            super::super::hashed::entries(&guest.host, x[0], launch_key, any).unwrap();
+        assert_eq!(entries.len(), 1);
+        let (stored_key, item) = entries[0];
+        // The key is the NSString itself, retained, and the value an Any of the URL.
+        assert_eq!(guest.host.read_u64(stored_key).unwrap(), key);
+        assert_eq!(guest.host.objc[&key].1, 2);
+        assert_eq!(guest.host.read_u64(item).unwrap(), url);
     }
 
     #[test]

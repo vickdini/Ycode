@@ -443,7 +443,8 @@ fn nsdictionary_to_dictionary(
 }
 
 /// Builds native `Dictionary<Key, Value>` storage from an NSDictionary. Keys are
-/// Strings or, for `[CFString: Any]` and similar, the key objects themselves.
+/// Strings or, for `[CFString: Any]`, `[UIApplication.LaunchOptionsKey: Any]`, and
+/// similar, the key objects themselves.
 fn dictionary_from_nsdictionary(
     state: &mut SwiftState,
     host: &mut dyn SwiftHost,
@@ -456,7 +457,7 @@ fn dictionary_from_nsdictionary(
         object => host.nsdictionary_entries(object)?,
     };
     let string_keys = is_swift_string(state, host, key)?;
-    if !string_keys && !hashed::is_object_type(host, key) {
+    if !string_keys && !hashed::is_object_key(host, key) {
         return Err(format!(
             "Bridging NSDictionary to a Swift dictionary with key type {key:#x} is not supported."
         ));
