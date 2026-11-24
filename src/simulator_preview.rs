@@ -809,8 +809,11 @@ impl AppSimulatorWindow {
                     .commands
                     .send(SimulatorCommand::Touch(TouchEvent::Ended { x, y }));
             }
+            // Ask before `ctx.input`: it holds the context lock that
+            // `wants_keyboard_input` needs, and calling it inside deadlocks.
+            let text_field_focused = ctx.wants_keyboard_input();
             let text_events: Vec<TextInputEvent> = ctx.input(|input| {
-                if !input.focused || ctx.wants_keyboard_input() {
+                if !input.focused || text_field_focused {
                     return Vec::new();
                 }
                 input
