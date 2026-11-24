@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use super::{NumberValue, Outcome, SwiftCall, SwiftData, SwiftHost, SwiftState, abi};
 
+mod conformances;
 mod dictionaries;
 use dictionaries::{
     DICTIONARY_LITERAL, DICTIONARY_STORAGE_DESTROY, DICTIONARY_TO_NSDICTIONARY,
@@ -267,6 +268,12 @@ pub struct State {
     /// Witness table count → value witnesses of a class existential that holds them.
     class_existential_vwts: BTreeMap<usize, u64>,
     optional_descriptor: u64,
+    /// Witness table count → value witnesses of an opaque existential that holds them.
+    opaque_existential_vwts: BTreeMap<usize, u64>,
+    /// Conformance and protocol records of the loaded images, read on first use.
+    records: Option<conformances::Records>,
+    /// (type, protocol) → the conformance a lookup found.
+    conformances: BTreeMap<(u64, u64), Option<conformances::Conformance>>,
     /// Isa of [`SWIFT_ERROR_HEADER`]-style boxes created for Swift errors.
     pub swift_error_class: u64,
 }
@@ -364,6 +371,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         WILL_THROW,
         UNEXPECTED_ERROR,
         NEVER_WITNESS,
+        conformances::ALLOC_BOX,
     ]
     .into_iter()
     .chain(ANY_WITNESSES)
@@ -510,6 +518,10 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             get_type(casts, call, request, name, length, arguments)
         }
         GET_WITNESS_TABLE => get_witness_table(casts, call),
+        name if conformances::CONFORMS_TO_PROTOCOL.contains(&name) => {
+            conformances::conforms_to_protocol(casts, call)
+        }
+        conformances::GET_EXISTENTIAL_METADATA => conformances::get_existential_metadata(casts, call),
         GET_FOREIGN_TYPE => get_foreign_type(casts, call),
         DYNAMIC_CAST => dynamic_cast(casts, call),
         "_swift_dynamicCastObjCClass" | "_swift_dynamicCastObjCClassUnconditional" => {
@@ -792,38 +804,34 @@ fn open_existential(
 }
 
 /// Whether an object matches a class-bound composition: it is an instance of the
-/// superclass, if any, and conforms to each protocol. Only Objective-C protocols
-/// are checked; a Swift protocol would need its witness table in the container.
+/// superclass, if any, and conforms to each protocol. Returns the conformances to
+/// the composition's Swift protocols, whose witness tables follow the reference.
 fn conforms_to_composition(
-    casts: &State,
-    host: &dyn SwiftHost,
+    casts: &mut State,
+    host: &mut dyn SwiftHost,
     object: u64,
     target: u64,
     info: &ExistentialInfo,
-) -> Result<bool, String> {
+) -> Result<Option<Vec<conformances::Conformance>>, String> {
     let class = host.object_class(object)?;
-    let mut protocols = target + 16;
     if info.superclass {
         let superclass = host.read_u64(target + 16)?;
         if !is_subclass(host, class, metadata_class(host, superclass)?)? {
-            return Ok(false);
+            return Ok(None);
         }
-        protocols += 8;
     }
-    for index in 0..u64::from(info.protocols) {
-        let protocol = host.read_u64(protocols + 8 * index)?;
+    let protocols = conformances::existential_protocols(host, target, info)?;
+    for &protocol in &protocols {
         if protocol & 1 == 0 {
-            return Err(format!(
-                "Casting to '{}', which includes a Swift protocol, is unsupported.",
-                describe(casts, host, target)
-            ));
+            continue;
         }
         let name = host.read_c_string(host.read_u64((protocol & !1) + 8)?)?;
         if !class_conforms_to_objc_protocol(host, class, &name)? {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    Ok(true)
+    let metadata = object_type(casts, host, object)?;
+    conformances::swift_conformances(casts, host, metadata, &protocols)
 }
 
 /// Whether a class-bound composition names a protocol that no Foundation class
@@ -1151,6 +1159,15 @@ pub(super) enum Step {
         address: u64,
         byte: u8,
     },
+    /// Moves or copies a value into the box whose address a previous call stored at
+    /// `slot`, at `offset` in the box.
+    IntoBox {
+        slot: u64,
+        offset: u64,
+        src: u64,
+        metadata: u64,
+        take: bool,
+    },
 }
 
 impl Step {
@@ -1212,6 +1229,20 @@ fn continue_seq(
         match step {
             Step::Copy { dest, src, len } => copy(call.host, dest, src, len)?,
             Step::Write { address, byte } => call.host.write(address, &[byte])?,
+            Step::IntoBox {
+                slot,
+                offset,
+                src,
+                metadata,
+                take,
+            } => {
+                let boxed = call.host.read_u64(slot)?;
+                let mut inner = Vec::new();
+                transfer(call.host, boxed + offset, src, metadata, take, &mut inner)?;
+                for step in inner.into_iter().rev() {
+                    seq.steps.push_front(step);
+                }
+            }
             Step::Call {
                 target,
                 args,
@@ -1897,8 +1928,11 @@ fn named_protocol(
             name.escape_ascii()
         )));
     }
-    // A protocol declared in Swift that the compiler names rather than references
-    // symbolically is `@objc`; its Objective-C name is `_TtP<module><name>_`.
+    if let Some(protocol) = conformances::protocol_named(casts, host, &module, &name)? {
+        return Ok(Node::Protocol(protocol));
+    }
+    // A protocol the images do not declare as a Swift protocol is `@objc`; its
+    // Objective-C name is `_TtP<module><name>_`.
     let mut objc = b"_TtP".to_vec();
     for part in [&module, &name] {
         objc.extend_from_slice(part.len().to_string().as_bytes());
@@ -2113,10 +2147,7 @@ fn existential_metadata(
     } else if class_bound {
         class_existential_vwt(casts, host, witness_tables)?
     } else {
-        return Err(format!(
-            "Swift existentials of non-class protocols with witness tables are unsupported ({} protocols).",
-            protocols.len()
-        ));
+        conformances::opaque_existential_vwt(casts, host, witness_tables)?
     };
     let words = 3 + u64::from(superclass.is_some()) + protocols.len() as u64;
     let full = host.alloc(8 * words as usize)?;
@@ -2494,6 +2525,23 @@ fn cast(
 
     if target_kind == Kind::Existential {
         let info = existential(host, target)?;
+        if let Existential::Opaque { .. } = info.representation
+            && info.protocols != 0
+        {
+            // A value conforms when its type conforms to every protocol; the
+            // container holds the value, its type, and a witness table for each.
+            let protocols = conformances::existential_protocols(host, target, &info)?;
+            let Some(found) = conformances::swift_conformances(casts, host, source, &protocols)?
+            else {
+                return Ok(false);
+            };
+            conformances::store_opaque_value(casts, host, dest, src, source, take, steps)?;
+            for (index, conformance) in found.into_iter().enumerate() {
+                let slot = dest + BUFFER_BYTES + 8 * (1 + index as u64);
+                conformances::store_witness_table(casts, host, conformance, slot, steps)?;
+            }
+            return Ok(true);
+        }
         if info.protocols != 0 || info.superclass {
             if info.representation != (Existential::Class) {
                 return Err(format!(
@@ -2516,23 +2564,22 @@ fn cast(
                 return Ok(false);
             }
             let object = host.read_u64(src)?;
-            if object == 0 || !conforms_to_composition(casts, host, object, target, &info)? {
+            if object == 0 {
                 return Ok(false);
             }
+            let Some(found) = conforms_to_composition(casts, host, object, target, &info)? else {
+                return Ok(false);
+            };
             move_reference(casts, host, dest, src, take, steps)?;
+            for (index, conformance) in found.into_iter().enumerate() {
+                let slot = dest + 8 * (1 + index as u64);
+                conformances::store_witness_table(casts, host, conformance, slot, steps)?;
+            }
             return Ok(true);
         }
         return match info.representation {
             Existential::Opaque { .. } => {
-                let witnesses = Witnesses::of(host, source)?;
-                if !witnesses.inline() {
-                    return Err(format!(
-                        "Boxing a value of type '{}' into Any is unsupported.",
-                        describe(casts, host, source)
-                    ));
-                }
-                host.write_u64(dest + BUFFER_BYTES, source)?;
-                transfer(host, dest, src, source, take, steps)?;
+                conformances::store_opaque_value(casts, host, dest, src, source, take, steps)?;
                 Ok(true)
             }
             Existential::Class if source_kind.is_class() => {
@@ -3117,7 +3164,16 @@ fn bridge_array(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome, 
     run(casts, call, steps, Finish::NsArray { slots, count })
 }
 
-// Value witnesses for Any (a 32-byte opaque existential).
+// Value witnesses for Any (a 32-byte opaque existential) and for opaque
+// existentials of Swift protocols, whose witness tables follow and copy as is.
+
+/// Size of an opaque existential: 32 bytes for `Any`, plus 8 per witness table.
+fn opaque_existential_size(host: &dyn SwiftHost, metadata: u64) -> Result<u64, String> {
+    if metadata == 0 {
+        return Ok(BUFFER_BYTES + 8);
+    }
+    Ok(Witnesses::of(host, metadata)?.size.max(BUFFER_BYTES + 8))
+}
 
 fn any_witness(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
     let name = call.name;
@@ -3136,9 +3192,10 @@ fn any_witness(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome, S
             run(casts, call, vec![step], Finish::Value(0))
         }
         "__ycode_swift_any_initializeWithCopy" => {
-            let [dest, src] = [x[0], x[1]];
+            let [dest, src, metadata] = [x[0], x[1], x[2]];
+            let size = opaque_existential_size(host, metadata)?;
+            copy(host, dest + BUFFER_BYTES, src + BUFFER_BYTES, size - BUFFER_BYTES)?;
             let inner = host.read_u64(src + BUFFER_BYTES)?;
-            host.write_u64(dest + BUFFER_BYTES, inner)?;
             let witnesses = Witnesses::of(host, inner)?;
             let step = if witnesses.inline() {
                 Step::call(
@@ -3178,15 +3235,17 @@ fn any_witness(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome, S
             run(casts, call, steps, Finish::Value(dest))
         }
         "__ycode_swift_any_initializeWithTake" => {
-            copy(host, x[0], x[1], 32)?;
+            let size = opaque_existential_size(host, x[2])?;
+            copy(host, x[0], x[1], size)?;
             call.x[0] = x[0];
             Ok(Outcome::Return)
         }
         "__ycode_swift_any_assignWithTake" => {
             let [dest, src, metadata] = [x[0], x[1], x[2]];
+            let len = opaque_existential_size(host, metadata)?;
             let steps = vec![
                 Step::call(casts.stub(ANY_WITNESSES[1])?, vec![dest, metadata]),
-                Step::Copy { dest, src, len: 32 },
+                Step::Copy { dest, src, len },
             ];
             run(casts, call, steps, Finish::Value(dest))
         }
@@ -5093,7 +5152,8 @@ mod tests {
         );
 
         // A class-constrained Swift protocol, by symbolic reference, adds a witness
-        // table; a protocol that is not class-constrained is unsupported.
+        // table to a class existential; one that is not class-constrained makes an
+        // opaque existential with the table after the type.
         for (flags, suffix) in [(0, &b"_Xl"[..]), (1 << 16, b"_p")] {
             let module = guest.context(CONTEXT_MODULE, 0, "Fixture", 0);
             let descriptor = guest.context(CONTEXT_PROTOCOL | flags, module, "Delegate", 0);
@@ -5125,8 +5185,13 @@ mod tests {
                 assert_eq!(guest.read_words(dest, 2), [0x5000, 0x7777]);
                 assert_eq!(guest.called(guest.stub(UNKNOWN_RETAIN)), [0x5000]);
             } else {
-                let error = result.unwrap_err();
-                assert!(error.contains("non-class protocols"), "{error}");
+                let metadata = result.unwrap()[0];
+                assert_eq!(
+                    read_u32(&guest.host, metadata + 8).unwrap(),
+                    EXISTENTIAL_CLASS_CONSTRAINT_ANY | 1
+                );
+                let vwt = guest.host.read_u64(metadata - 8).unwrap();
+                assert_eq!(guest.host.read_u64(vwt + VWT_SIZE).unwrap(), 40);
             }
         }
 
@@ -5169,6 +5234,224 @@ mod tests {
                 regs(&[dest, src, any, composition, 0]),
                 &mut ignore,
             )
+            .unwrap();
+        assert_eq!(x[0], 0);
+    }
+
+    /// A conformance record of `protocol` for the type `reference` (a descriptor, or
+    /// an Objective-C class name with `kind` 2), with the witness table `pattern`.
+    fn conformance_record(
+        guest: &mut Guest,
+        protocol: u64,
+        kind: u32,
+        reference: u64,
+        pattern: u64,
+        flags: u32,
+    ) -> u64 {
+        let record = guest.host.alloc(32).unwrap();
+        guest.relative(record, protocol);
+        guest.relative(record + 4, reference);
+        guest.relative(record + 8, pattern);
+        guest.u32(record + 12, flags | (kind << 3));
+        record
+    }
+
+    /// Lists records in an image section of relative pointers.
+    fn section(guest: &mut Guest, name: &[u8], records: &[u64]) {
+        let start = guest.host.alloc(4 * records.len()).unwrap();
+        for (index, &record) in records.iter().enumerate() {
+            guest.relative(start + 4 * index as u64, record);
+        }
+        guest
+            .host
+            .sections
+            .insert(name.to_vec(), vec![(start, 4 * records.len() as u64)]);
+    }
+
+    #[test]
+    fn swift_protocol_conformances_cast_into_existentials() {
+        let mut guest = guest();
+        guest.faked.clear();
+        let module = guest.context(CONTEXT_MODULE, 0, "Fixture", 0);
+        // `protocol Greeter { func greet() -> String }`: not class-constrained.
+        let greeter = guest.context(CONTEXT_PROTOCOL | (1 << 16), module, "Greeter", 0);
+        guest.u32(greeter + 16, 1);
+        guest.u32(greeter + PROTOCOL_HEADER, REQUIREMENT_METHOD | REQUIREMENT_INSTANCE);
+        let other = guest.context(CONTEXT_PROTOCOL | (1 << 16), module, "Other", 0);
+
+        let small_descriptor = guest.context(CONTEXT_STRUCT, module, "Small", 0);
+        let small_vwt = guest.vwt(8, 7, 0);
+        let small = guest.value_type(KIND_STRUCT, small_vwt, small_descriptor);
+        // 40 bytes: too large for the inline buffer.
+        let large_descriptor = guest.context(CONTEXT_STRUCT, module, "Large", 0);
+        let large_vwt = guest.vwt(40, 7 | VW_NON_INLINE, 0);
+        let large = guest.value_type(KIND_STRUCT, large_vwt, large_descriptor);
+        let plain_descriptor = guest.context(CONTEXT_STRUCT, module, "Plain", 0);
+        let plain_vwt = guest.vwt(8, 7, 0);
+        let plain = guest.value_type(KIND_STRUCT, plain_vwt, plain_descriptor);
+        // A Swift class, its subclass, and an Objective-C class conforming by name.
+        let base_descriptor = guest.context(CONTEXT_CLASS, module, "Base", 0);
+        let base = guest.class("_TtC7Fixture4Base", 0, true);
+        guest.u64(base + 64, base_descriptor);
+        let derived = guest.class("_TtC7Fixture7Derived", base, true);
+        let objc = guest.class("ObjCGreeter", 0, false);
+        let objc_metadata = guest.wrapper(objc);
+
+        let greet = GUEST_CODE + 0x100;
+        let small_table = guest.words(&[0, greet]);
+        let base_table = guest.words(&[0, greet + 8]);
+        let objc_table = guest.words(&[0, greet + 16]);
+        let large_pattern = guest.words(&[0, greet + 24]);
+        let small_record = conformance_record(&mut guest, greeter, 0, small_descriptor, small_table, 0);
+        // Large's table is generic: swift_getWitnessTable instantiates it from the
+        // pattern (two words, no private data, no instantiator).
+        let large_record = conformance_record(
+            &mut guest,
+            greeter,
+            0,
+            large_descriptor,
+            large_pattern,
+            CONFORMANCE_GENERIC_TABLE,
+        );
+        guest.u32(large_record + 16, 2);
+        // Base's descriptor through a pointer slot (an indirect reference).
+        let slot = guest.words(&[base_descriptor]);
+        let base_record = conformance_record(&mut guest, greeter, 1, slot, base_table, 0);
+        let objc_name = guest.c_string("ObjCGreeter");
+        let objc_record = conformance_record(&mut guest, greeter, 2, objc_name, objc_table, 0);
+        let plain_record = conformance_record(&mut guest, other, 0, plain_descriptor, small_table, 0);
+        section(
+            &mut guest,
+            b"__swift5_proto",
+            &[small_record, large_record, base_record, objc_record, plain_record],
+        );
+        section(&mut guest, b"__swift5_protos", &[greeter, other]);
+
+        // swift_conformsToProtocol finds each conformance, inherited ones too.
+        for (metadata, expected) in [
+            (small, small_table),
+            (derived, base_table),
+            (base, base_table),
+            (objc_metadata, objc_table),
+            (plain, 0),
+        ] {
+            let x = guest
+                .run(conformances::CONFORMS_TO_PROTOCOL[0], regs(&[metadata, greeter]), &mut ignore)
+                .unwrap();
+            assert_eq!(x[0], expected, "metadata {metadata:#x}");
+        }
+        let x = guest
+            .run(conformances::CONFORMS_TO_PROTOCOL[0], regs(&[large, greeter]), &mut ignore)
+            .unwrap();
+        let large_table = x[0];
+        assert_eq!(guest.read_words(large_table, 2), [large_record, greet + 24]);
+        assert_eq!(
+            guest.state.casts.conformances.get(&(plain, greeter)),
+            Some(&None),
+            "misses are cached"
+        );
+
+        // `Greeter` by symbolic reference and by name: an opaque existential with one
+        // witness table, which Any's value witnesses copy as 40 bytes.
+        let mut name = vec![1, 0, 0, 0, 0];
+        name.extend_from_slice(b"_p");
+        let address = guest.alloc(&name);
+        guest.relative(address + 1, greeter);
+        let existential = guest
+            .run(GET_TYPE, regs(&[address, name.len() as u64, 0, 0]), &mut ignore)
+            .unwrap()[0];
+        assert_eq!(
+            read_u32(&guest.host, existential + 8).unwrap(),
+            EXISTENTIAL_CLASS_CONSTRAINT_ANY | 1
+        );
+        assert_eq!(resolve(&mut guest, b"7Fixture7Greeter_p"), existential);
+        let list = guest.words(&[greeter]);
+        let x = guest
+            .run(
+                conformances::GET_EXISTENTIAL_METADATA,
+                regs(&[1, 0, 1, list]),
+                &mut ignore,
+            )
+            .unwrap();
+        assert_eq!(x[0], existential);
+        let vwt = guest.host.read_u64(existential - 8).unwrap();
+        assert_eq!(guest.host.read_u64(vwt + VWT_SIZE).unwrap(), 40);
+
+        // Any holding a Small casts to Greeter with Small's witness table.
+        let any = guest.data(ANY_SYMBOL) + 8;
+        let dest = guest.words(&[0; 5]);
+        let src = guest.any(0x42, small);
+        let x = guest
+            .run(DYNAMIC_CAST, regs(&[dest, src, any, existential, 6]), &mut ignore)
+            .unwrap();
+        assert_eq!(x[0], 1);
+        assert_eq!(guest.read_words(dest, 5), [0x42, 0, 0, small, small_table]);
+        let copy = guest.words(&[0; 5]);
+        guest
+            .witness_call(existential, VWT_INIT_COPY, &[copy, dest, existential])
+            .unwrap();
+        assert_eq!(guest.read_words(copy + 24, 2), [small, small_table]);
+        let copies: Vec<_> = guest
+            .called_with(guest.witness(small, VWT_INIT_COPY))
+            .iter()
+            .map(|args| args[..3].to_vec())
+            .collect();
+        assert_eq!(copies, [[copy, dest, small]], "the value copies through its own witnesses");
+
+        // A Large value boxes: swift_allocBox, then a copy into the box, with the
+        // instantiated generic witness table after the type.
+        let value = guest.words(&[1, 2, 3, 4, 5]);
+        let dest = guest.words(&[0; 5]);
+        let x = guest
+            .run(DYNAMIC_CAST, regs(&[dest, value, large, existential, 0]), &mut ignore)
+            .unwrap();
+        assert_eq!(x[0], 1);
+        let boxed = guest.host.read_u64(dest).unwrap();
+        assert_ne!(boxed, 0);
+        assert_eq!(guest.read_words(dest + 24, 2), [large, large_table]);
+        let copies: Vec<_> = guest
+            .called_with(guest.witness(large, VWT_INIT_COPY))
+            .iter()
+            .map(|args| args[..3].to_vec())
+            .collect();
+        assert_eq!(copies, [[boxed + 16, value, large]]);
+        // The boxed value opens at its box offset.
+        let opened = open_existential(&mut guest.state.casts, &mut guest.host, dest, existential)
+            .unwrap();
+        assert_eq!((opened.value, opened.metadata, opened.boxed), (boxed + 16, large, true));
+
+        // A type without the conformance fails, and so does Any holding a string.
+        let src = guest.any(0x42, plain);
+        let x = guest
+            .run(DYNAMIC_CAST, regs(&[dest, src, any, existential, 0]), &mut ignore)
+            .unwrap();
+        assert_eq!(x[0], 0);
+
+        // `AnyObject & Greeter` holds the reference and then the witness table; an
+        // instance of a subclass casts with its superclass's conformance.
+        let mut name = vec![1, 0, 0, 0, 0];
+        name.extend_from_slice(b"_Xl");
+        let address = guest.alloc(&name);
+        guest.relative(address + 1, greeter);
+        let class_bound = guest
+            .run(GET_TYPE, regs(&[address, name.len() as u64, 0, 0]), &mut ignore)
+            .unwrap()[0];
+        assert_eq!(read_u32(&guest.host, class_bound + 8).unwrap(), 1);
+        for (class, table) in [(derived, base_table), (objc, objc_table)] {
+            let object = guest.object(class);
+            let metadata = if class == objc { objc_metadata } else { class };
+            let src = guest.any(object, metadata);
+            let dest = guest.words(&[0; 2]);
+            let x = guest
+                .run(DYNAMIC_CAST, regs(&[dest, src, any, class_bound, 0]), &mut ignore)
+                .unwrap();
+            assert_eq!(x[0], 1, "class {class:#x}");
+            assert_eq!(guest.read_words(dest, 2), [object, table]);
+        }
+        // A value type is never class-bound.
+        let src = guest.any(0x42, small);
+        let x = guest
+            .run(DYNAMIC_CAST, regs(&[dest, src, any, class_bound, 0]), &mut ignore)
             .unwrap();
         assert_eq!(x[0], 0);
     }

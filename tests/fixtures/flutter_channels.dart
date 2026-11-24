@@ -19,6 +19,11 @@ const expected = <String, String>{
   'ping': '42',
   'native': 'reply=42 listens=3 cancels=1 handlers=2',
   'dispatch': 'offMain=3 utility=3 main=true serial=s1 s2 s3 store= r2 r1 w r3',
+  'protocols': 'direct=small s,large 10 l,class c,object '
+      'cast=small s,large 10 l,class c,+class c,object,+object '
+      'objects=2 nsobjects=1 anyObject=class o generic=large 20 g copy=large 10 l',
+  'waits': 'semaphore=timedOut wall=timedOut group=success worked=1 apply=10 item=2 '
+      'label=ycode.apply',
 };
 
 void main() {
@@ -101,6 +106,8 @@ class _ChannelsProbeState extends State<ChannelsProbe> {
       objc.invokeMethod<String>('hello', 'hi').then((v) => record('objc', '$v')),
       swift.invokeMethod<String>('hello', 'hi').then((v) => record('swift', '$v')),
       calls.invokeMethod<String>('dispatch').then((v) => record('dispatch', '$v')),
+      calls.invokeMethod<String>('protocols').then((v) => record('protocols', '$v')),
+      calls.invokeMethod<String>('waits').then((v) => record('waits', '$v')),
     ]).timeout(const Duration(seconds: 30));
     record('native', '${await calls.invokeMethod<String>('summary')}');
   }

@@ -231,6 +231,14 @@ pub trait SwiftHost {
     fn class_named(&self, _name: &[u8]) -> Option<u64> {
         None
     }
+
+    /// The (address, size) of each loaded image's `__TEXT` section named `name`,
+    /// such as `__swift5_proto` (protocol conformance records) or `__swift5_protos`
+    /// (protocol records).
+    fn swift_sections(&self, name: &[u8]) -> Vec<(u64, u64)> {
+        let _ = name;
+        Vec::new()
+    }
 }
 
 /// The value of an `NSNumber`.
@@ -521,6 +529,8 @@ pub mod test_support {
         pub objc: BTreeMap<u64, (FakeObject, i64)>,
         /// Objective-C classes that `class_named` finds.
         pub named_classes: BTreeMap<Vec<u8>, u64>,
+        /// Image sections that `swift_sections` reports, by name.
+        pub sections: BTreeMap<Vec<u8>, Vec<(u64, u64)>>,
     }
 
     pub const TEST_OBJC_BASE: u64 = 0x6000_0000;
@@ -548,6 +558,7 @@ pub mod test_support {
                 freed: Vec::new(),
                 objc: BTreeMap::new(),
                 named_classes: BTreeMap::new(),
+                sections: BTreeMap::new(),
             }
         }
 
@@ -699,6 +710,10 @@ pub mod test_support {
 
         fn class_named(&self, name: &[u8]) -> Option<u64> {
             self.named_classes.get(name).copied()
+        }
+
+        fn swift_sections(&self, name: &[u8]) -> Vec<(u64, u64)> {
+            self.sections.get(name).cloned().unwrap_or_default()
         }
 
         fn nsarray_elements(&self, object: u64) -> Result<Vec<u64>, String> {
