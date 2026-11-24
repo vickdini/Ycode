@@ -148,7 +148,7 @@ def gpx_text():
 
 
 def run(args, frames, env, screenshot, extra=()):
-    environment = {key: value for key, value in os.environ.items() if not key.startswith("YCODE_") or key == "YCODE_JIT"}
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("YCODE_") or key.startswith("YCODE_JIT")}
     environment.update(YCODE_DEVICE_PROFILE=args.device_profile, YCODE_TARGET_FRAMES=str(frames))
     environment.update(env)
     screenshot.unlink(missing_ok=True)

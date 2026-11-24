@@ -780,6 +780,8 @@ const PC_OFFSET: i32 = offset_of!(super::Cpu, pc) as i32;
 const FLAGS_OFFSET: i32 = offset_of!(super::Cpu, flags) as i32;
 const BUDGET_OFFSET: i32 = offset_of!(Ctx, budget) as i32;
 const VECTORS_OFFSET: i32 = offset_of!(Ctx, vectors) as i32;
+const READ_TLB_OFFSET: i32 = offset_of!(Ctx, read_tlb) as i32;
+const WRITE_TLB_OFFSET: i32 = offset_of!(Ctx, write_tlb) as i32;
 
 fn register_offset(index: usize) -> i32 {
     if index == SP {
@@ -809,8 +811,6 @@ pub(super) struct Translator {
     isa: OwnedTargetIsa,
     context: Context,
     builder: FunctionBuilderContext,
-    read_tlb: i64,
-    write_tlb: i64,
     cache: i64,
     /// Keeps the host disassembly of the last block, for tests.
     #[cfg(test)]
@@ -820,28 +820,20 @@ pub(super) struct Translator {
 }
 
 impl Translator {
-    pub(super) fn new(read_tlb: u64, write_tlb: u64, cache: u64) -> Option<Self> {
-        Self::with_isa(
-            cranelift_native::builder().ok()?,
-            read_tlb,
-            write_tlb,
-            cache,
-        )
+    /// A translator for this host. Blocks find the dispatcher's lookup
+    /// table at `cache`.
+    pub(super) fn new(cache: u64) -> Option<Self> {
+        Self::with_isa(cranelift_native::builder().ok()?, cache)
     }
 
     /// A translator for another host, to check its backend in tests.
     #[cfg(test)]
     pub(super) fn for_target(triple: &str) -> Option<Self> {
         let builder = cranelift_codegen::isa::lookup_by_name(triple).ok()?;
-        Self::with_isa(builder, 0x1000_0000, 0x2000_0000, 0x3000_0000)
+        Self::with_isa(builder, 0x3000_0000)
     }
 
-    fn with_isa(
-        builder: cranelift_codegen::isa::Builder,
-        read_tlb: u64,
-        write_tlb: u64,
-        cache: u64,
-    ) -> Option<Self> {
+    fn with_isa(builder: cranelift_codegen::isa::Builder, cache: u64) -> Option<Self> {
         let mut flags = settings::builder();
         let opt = std::env::var("YCODE_JIT_OPT").unwrap_or_else(|_| "none".to_owned());
         flags.set("opt_level", &opt).ok()?;
@@ -865,8 +857,6 @@ impl Translator {
             isa,
             context: Context::new(),
             builder: FunctionBuilderContext::new(),
-            read_tlb: read_tlb as i64,
-            write_tlb: write_tlb as i64,
             cache: cache as i64,
             #[cfg(test)]
             disassemble: false,
@@ -932,9 +922,9 @@ impl Translator {
             exits: Vec::new(),
             exit_before: None,
             vectors: None,
+            read_table: None,
+            write_table: None,
             last: false,
-            read_tlb: self.read_tlb,
-            write_tlb: self.write_tlb,
             block_sig,
             frontend: self.isa.frontend_config(),
         };
@@ -1004,10 +994,11 @@ struct Emit<'a> {
     exit_before: Option<Block>,
     /// The address of the vector registers, once loaded.
     vectors: Option<Value>,
+    /// The host-pointer tables, once loaded.
+    read_table: Option<Value>,
+    write_table: Option<Value>,
     /// Whether the current instruction is the block's last.
     last: bool,
-    read_tlb: i64,
-    write_tlb: i64,
     block_sig: SigRef,
     frontend: TargetFrontendConfig,
 }
@@ -1278,16 +1269,11 @@ impl Emit<'_> {
         self.b.ins().brif(same, check, &[], stop, &[]);
 
         self.b.switch_to_block(check);
+        // A guarded block's length never fits.
         let len = self
             .b
             .ins()
             .uload32(Self::trusted(), slot, offset_of!(CacheSlot, len) as i32);
-        let guarded = self.b.ins().uload8(
-            I32,
-            Self::trusted(),
-            slot,
-            offset_of!(CacheSlot, guarded) as i32,
-        );
         let budget = self
             .b
             .ins()
@@ -1297,9 +1283,7 @@ impl Emit<'_> {
             .b
             .ins()
             .icmp(IntCC::UnsignedLessThanOrEqual, needed, budget);
-        let unguarded = self.b.ins().icmp_imm_s(IntCC::Equal, guarded, 0);
-        let go = self.b.ins().band(fits, unguarded);
-        self.b.ins().brif(go, jump, &[], stop, &[]);
+        self.b.ins().brif(fits, jump, &[], stop, &[]);
 
         self.b.switch_to_block(jump);
         let func = self.b.ins().load(
@@ -1312,7 +1296,9 @@ impl Emit<'_> {
             .ins()
             .return_call_indirect(self.block_sig, func, &[self.cpu, self.ctx, total]);
 
+        // The next block sets the program counter wherever it leaves.
         self.b.switch_to_block(stop);
+        self.b.ins().store(Self::trusted(), pc, self.cpu, PC_OFFSET);
         self.b.ins().return_(&[total]);
     }
 
@@ -1320,15 +1306,15 @@ impl Emit<'_> {
     fn finish(mut self) {
         for exit in std::mem::take(&mut self.exits) {
             self.b.switch_to_block(exit.block);
-            let pc = match exit.pc {
-                Target::Constant(pc) => self.b.ins().iconst(I64, pc as i64),
-                Target::Dynamic(pc) => pc,
-            };
-            self.b.ins().store(Self::trusted(), pc, self.cpu, PC_OFFSET);
             let total = self.b.ins().iadd_imm_s(self.executed, exit.count as i64);
             if exit.chain {
                 self.chain(exit.pc, total);
             } else {
+                let pc = match exit.pc {
+                    Target::Constant(pc) => self.b.ins().iconst(I64, pc as i64),
+                    Target::Dynamic(pc) => pc,
+                };
+                self.b.ins().store(Self::trusted(), pc, self.cpu, PC_OFFSET);
                 self.b.ins().return_(&[total]);
             }
         }
@@ -1348,22 +1334,23 @@ impl Emit<'_> {
 
     /// Checks the host-pointer table for an access of `size` bytes and
     /// returns whether it hits and the entry's address.
-    fn lookup(&mut self, address: Value, size: u32, write: bool) -> (Value, Value) {
-        let table = if write { self.write_tlb } else { self.read_tlb };
-        let ins = self.b.ins();
-        let page = ins.ushr_imm_u(address, 12);
-        let slot = self.b.ins().band_imm_u(page, (TLB_ENTRIES - 1) as i64);
-        let offset = self.b.ins().ishl_imm_u(slot, 4);
-        let entry = self.b.ins().iadd_imm_s(offset, table);
-        let tag = self.b.ins().load(I64, Self::trusted(), entry, 0);
-        let same = self.b.ins().icmp(IntCC::Equal, tag, page);
-        let low = self.b.ins().band_imm_u(address, 0xfff);
-        let fits =
-            self.b
-                .ins()
-                .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, low, i64::from(4096 - size));
-        let hit = self.b.ins().band(same, fits);
-        (hit, entry)
+    /// The address of the host-pointer table, loaded once per block.
+    fn table(&mut self, write: bool) -> Value {
+        let (cached, offset) = if write {
+            (&mut self.write_table, WRITE_TLB_OFFSET)
+        } else {
+            (&mut self.read_table, READ_TLB_OFFSET)
+        };
+        if let Some(table) = *cached {
+            return table;
+        }
+        let table = self.b.ins().load(I64, Self::trusted(), self.ctx, offset);
+        if write {
+            self.write_table = Some(table);
+        } else {
+            self.read_table = Some(table);
+        }
+        table
     }
 
     fn host_address(&mut self, address: Value, entry: Value) -> Value {
@@ -1389,9 +1376,20 @@ impl Emit<'_> {
     /// access leaves the instruction to the interpreter, which also caches
     /// the page if it can, so the block runs the access inline next time.
     fn host(&mut self, index: usize, pc: u64, address: Value, size: u32, write: bool) -> Value {
-        let (hit, entry) = self.lookup(address, size, write);
-        let miss = self.b.ins().bxor_imm_u(hit, 1);
-        self.bail_if(miss, index, pc);
+        let table = self.table(write);
+        let page = self.b.ins().ushr_imm_u(address, 12);
+        let slot = self.b.ins().band_imm_u(page, (TLB_ENTRIES - 1) as i64);
+        let offset = self.b.ins().ishl_imm_u(slot, 4);
+        let entry = self.b.ins().iadd(table, offset);
+        let tag = self.b.ins().load(I64, Self::trusted(), entry, 0);
+        let other = self.b.ins().icmp(IntCC::NotEqual, tag, page);
+        self.bail_if(other, index, pc);
+        let low = self.b.ins().band_imm_u(address, 0xfff);
+        let crosses =
+            self.b
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedGreaterThan, low, i64::from(4096 - size));
+        self.bail_if(crosses, index, pc);
         self.host_address(address, entry)
     }
 
