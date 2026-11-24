@@ -17,7 +17,8 @@ const expected = <String, String>{
   'objc': 'objc hi',
   'swift': 'swift hi',
   'ping': '42',
-  'native': 'reply=42 listens=3 cancels=1',
+  'native': 'reply=42 listens=3 cancels=1 handlers=2',
+  'dispatch': 'offMain=3 utility=3 main=true serial=s1 s2 s3 store= r2 r1 w r3',
 };
 
 void main() {
@@ -99,6 +100,7 @@ class _ChannelsProbeState extends State<ChannelsProbe> {
       answerNative(),
       objc.invokeMethod<String>('hello', 'hi').then((v) => record('objc', '$v')),
       swift.invokeMethod<String>('hello', 'hi').then((v) => record('swift', '$v')),
+      calls.invokeMethod<String>('dispatch').then((v) => record('dispatch', '$v')),
     ]).timeout(const Duration(seconds: 30));
     record('native', '${await calls.invokeMethod<String>('summary')}');
   }

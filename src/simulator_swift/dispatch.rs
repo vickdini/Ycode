@@ -1,6 +1,7 @@
 //! The Swift `Dispatch` overlay: `DispatchQueue(label:)`, `main`, `global(qos:)`,
-//! `async`, `asyncAfter`, `DispatchTime`, `DispatchTimeInterval`, `DispatchQoS`,
-//! `DispatchWorkItemFlags`, `DispatchQueue.Attributes`, and
+//! `async`, `asyncAfter`, `sync`, `DispatchGroup.notify` and `wait`,
+//! `DispatchSemaphore.wait` and `signal`, `DispatchTime`, `DispatchTimeInterval`,
+//! `DispatchQoS`, `DispatchWorkItemFlags`, `DispatchQueue.Attributes`, and
 //! `DispatchQueue.AutoreleaseFrequency`.
 //!
 //! `Dispatch` is a resilient library, so client code passes these value types by
@@ -17,7 +18,10 @@
 //!   `never` 2).
 //!
 //! Queue operations call the simulator's C `dispatch_*` imports, so Swift and
-//! Objective-C work items share one main queue and its guest-time deadlines.
+//! Objective-C work items share the main queue, the global and app queues, and
+//! their guest-time deadlines (see `simulator_dispatch`). A few private imports
+//! (`$ycode_dispatch_*`) take what the C API has no call for: a Swift closure for
+//! `sync`, a barrier with a group, and the queue attributes.
 //!
 //! The group also answers the `Darwin` overlay's `noErr`, which callers compare
 //! `OSStatus` results with.
@@ -63,6 +67,25 @@ const ASYNC: &str = "_$sSo17OS_dispatch_queueC8DispatchE5async5group3qos5flags7e
 const ASYNC_AFTER: &str = "_$sSo17OS_dispatch_queueC8DispatchE10asyncAfter8deadline3qos5flags7executeyAC0D4TimeV_AC0D3QoSVAC0D13WorkItemFlagsVyyXBtF";
 /// The dispatch thunk for `SetAlgebra.init<S: Sequence>(_:)`, which `[]` and array
 /// literals of `DispatchWorkItemFlags` and `DispatchQueue.Attributes` reach.
+/// `sync<T>(execute:)`, `sync(execute: () -> Void)`, and `sync<T>(flags:execute:)`.
+const SYNC: &str = "_$sSo17OS_dispatch_queueC8DispatchE4sync7executexxyKXE_tKlF";
+const SYNC_VOID: &str = "_$sSo17OS_dispatch_queueC8DispatchE4sync7executeyyyXE_tF";
+const SYNC_FLAGS: &str =
+    "_$sSo17OS_dispatch_queueC8DispatchE4sync5flags7executexAC0D13WorkItemFlagsV_xyKXEtKlF";
+const GROUP_NOTIFY: &str = "_$sSo17OS_dispatch_groupC8DispatchE6notify3qos5flags5queue7executeyAC0D3QoSV_AC0D13WorkItemFlagsVSo0a1_b1_H0CyyXBtF";
+const GROUP_WAIT: &str = "_$sSo17OS_dispatch_groupC8DispatchE4waityyF";
+const SEMAPHORE_WAIT: &str = "_$sSo21OS_dispatch_semaphoreC8DispatchE4waityyF";
+const SEMAPHORE_SIGNAL: &str = "_$sSo21OS_dispatch_semaphoreC8DispatchE6signalSiyF";
+/// Static option getters, which return the option through x8.
+const FLAGS_BARRIER: &str = "_$s8Dispatch0A13WorkItemFlagsV7barrierACvgZ";
+const ATTRIBUTES_CONCURRENT: &str =
+    "_$sSo17OS_dispatch_queueC8DispatchE10AttributesV10concurrentAEvgZ";
+const ATTRIBUTES_INITIALLY_INACTIVE: &str =
+    "_$sSo17OS_dispatch_queueC8DispatchE10AttributesV17initiallyInactiveAEvgZ";
+/// Raw values of those options.
+const BARRIER: u64 = 0x1;
+const CONCURRENT: u64 = 0x2;
+const INITIALLY_INACTIVE: u64 = 0x4;
 const SET_ALGEBRA_INIT: &str = "_$ss10SetAlgebraPyxqd__ncSTRd__7ElementQyd__ACRtzlufCTj";
 const FLAGS_SET_ALGEBRA: &str = "_$s8Dispatch0A13WorkItemFlagsVs10SetAlgebraAAMc";
 const ATTRIBUTES_SET_ALGEBRA: &str =
@@ -78,9 +101,22 @@ const DARWIN_NO_ERR: &str = "_$s6Darwin5noErrs5Int32Vvg";
 const DISPATCH_TIME: &str = "_dispatch_time";
 const DISPATCH_ASYNC: &str = "_dispatch_async";
 const DISPATCH_GROUP_ASYNC: &str = "_dispatch_group_async";
+const DISPATCH_BARRIER_ASYNC: &str = "_dispatch_barrier_async";
+const DISPATCH_GROUP_NOTIFY: &str = "_dispatch_group_notify";
+const DISPATCH_GROUP_WAIT: &str = "_dispatch_group_wait";
+const DISPATCH_SEMAPHORE_WAIT: &str = "_dispatch_semaphore_wait";
+const DISPATCH_SEMAPHORE_SIGNAL: &str = "_dispatch_semaphore_signal";
 const DISPATCH_AFTER: &str = "_dispatch_after";
 const DISPATCH_GLOBAL_QUEUE: &str = "_dispatch_get_global_queue";
-const DISPATCH_QUEUE_CREATE: &str = "_dispatch_queue_create";
+/// The simulator's private imports: a queue from the overlay's attributes raw
+/// value and `qos_class_t`; `dispatch_group_async` of a barrier block; and
+/// `dispatch_sync` of a Swift closure (queue, function, context, indirect result).
+const DISPATCH_QUEUE_CREATE: &str = "$ycode_dispatch_queue_create";
+const DISPATCH_GROUP_BARRIER_ASYNC: &str = "$ycode_dispatch_group_barrier_async";
+const DISPATCH_SYNC_SWIFT: &str = "$ycode_dispatch_sync_swift";
+const DISPATCH_BARRIER_SYNC_SWIFT: &str = "$ycode_dispatch_barrier_sync_swift";
+/// `DISPATCH_TIME_FOREVER`.
+const FOREVER: u64 = u64::MAX;
 /// Not a libdispatch export: the simulator's name for `&_dispatch_main_q`.
 const DISPATCH_MAIN_QUEUE: &str = "_dispatch_get_main_queue";
 const SWIFT_RELEASE: &str = "_swift_release";
@@ -341,6 +377,14 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         DISPATCH_TIME,
         DISPATCH_ASYNC,
         DISPATCH_GROUP_ASYNC,
+        DISPATCH_BARRIER_ASYNC,
+        DISPATCH_GROUP_BARRIER_ASYNC,
+        DISPATCH_GROUP_NOTIFY,
+        DISPATCH_GROUP_WAIT,
+        DISPATCH_SEMAPHORE_WAIT,
+        DISPATCH_SEMAPHORE_SIGNAL,
+        DISPATCH_SYNC_SWIFT,
+        DISPATCH_BARRIER_SYNC_SWIFT,
         DISPATCH_AFTER,
         DISPATCH_GLOBAL_QUEUE,
         DISPATCH_MAIN_QUEUE,
@@ -366,6 +410,16 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         GLOBAL,
         ASYNC,
         ASYNC_AFTER,
+        SYNC,
+        SYNC_VOID,
+        SYNC_FLAGS,
+        GROUP_NOTIFY,
+        GROUP_WAIT,
+        SEMAPHORE_WAIT,
+        SEMAPHORE_SIGNAL,
+        FLAGS_BARRIER,
+        ATTRIBUTES_CONCURRENT,
+        ATTRIBUTES_INITIALLY_INACTIVE,
         SET_ALGEBRA_INIT,
         DARWIN_NO_ERR,
     ] {
@@ -516,14 +570,19 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         // Static members of the imported class take the metatype in x20.
         MAIN => Ok(forward(stub(DISPATCH_MAIN_QUEUE), Vec::new(), returned, 0)),
         // The label in x0/x1, then qos, attributes, and autoreleaseFrequency by
-        // address, and the target queue. Every queue runs its work on the
-        // simulator's main queue, so only a new handle is needed.
-        QUEUE_INIT => Ok(forward(
-            stub(DISPATCH_QUEUE_CREATE),
-            vec![0, 0],
-            returned,
-            0,
-        )),
+        // address, and the target queue. The queue keeps its attributes and QoS;
+        // the label, autorelease frequency, and target are not modeled.
+        QUEUE_INIT => (|| {
+            let class = qos_class(call.host, call.x[2])?;
+            let qos = QOS_CLASSES[usize::from(class)].2;
+            let attributes = call.host.read_u64(call.x[3])?;
+            Ok(forward(
+                stub(DISPATCH_QUEUE_CREATE),
+                vec![attributes, qos],
+                returned,
+                0,
+            ))
+        })(),
         GLOBAL => (|| {
             let class = qos_class(call.host, call.x[0])?;
             let qos = QOS_CLASSES[usize::from(class)].2;
@@ -534,22 +593,85 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
                 0,
             ))
         })(),
-        // The queue has one serial order in the simulator, so QoS and flags (for
-        // example `.barrier`) need no handling. The block argument is borrowed; the C
-        // functions copy it.
-        ASYNC => {
+        // The group, QoS and flags by address, the block, and the queue in x20. The
+        // block runs at the queue's QoS; of the flags only `.barrier` changes how it
+        // runs. The block argument is borrowed; the C functions copy it.
+        ASYNC => (|| {
             let [group, block, queue] = [call.x[0], call.x[3], call.x[20]];
-            Ok(if group == 0 {
-                forward(stub(DISPATCH_ASYNC), vec![queue, block], returned, 0)
-            } else {
-                forward(
+            let barrier = call.host.read_u64(call.x[2])? & BARRIER != 0;
+            Ok(match (group, barrier) {
+                (0, false) => forward(stub(DISPATCH_ASYNC), vec![queue, block], returned, 0),
+                (0, true) => forward(
+                    stub(DISPATCH_BARRIER_ASYNC),
+                    vec![queue, block],
+                    returned,
+                    0,
+                ),
+                (_, false) => forward(
                     stub(DISPATCH_GROUP_ASYNC),
                     vec![group, queue, block],
                     returned,
                     0,
-                )
+                ),
+                (_, true) => forward(
+                    stub(DISPATCH_GROUP_BARRIER_ASYNC),
+                    vec![group, queue, block],
+                    returned,
+                    0,
+                ),
             })
-        }
+        })(),
+        // The closure and its context, the generic result type, and the queue in
+        // x20; the closure writes its result through x8 and throws through x21,
+        // which pass through unchanged.
+        SYNC | SYNC_VOID => Ok(forward(
+            stub(DISPATCH_SYNC_SWIFT),
+            vec![call.x[20], call.x[0], call.x[1], sync_result(call)],
+            returned,
+            0,
+        )),
+        SYNC_FLAGS => (|| {
+            let barrier = call.host.read_u64(call.x[0])? & BARRIER != 0;
+            let import = if barrier {
+                DISPATCH_BARRIER_SYNC_SWIFT
+            } else {
+                DISPATCH_SYNC_SWIFT
+            };
+            Ok(forward(
+                stub(import),
+                vec![call.x[20], call.x[1], call.x[2], call.x[8]],
+                returned,
+                0,
+            ))
+        })(),
+        // QoS and flags by address, the queue, the block, and the group in x20.
+        GROUP_NOTIFY => Ok(forward(
+            stub(DISPATCH_GROUP_NOTIFY),
+            vec![call.x[20], call.x[2], call.x[3]],
+            returned,
+            0,
+        )),
+        GROUP_WAIT => Ok(forward(
+            stub(DISPATCH_GROUP_WAIT),
+            vec![call.x[20], FOREVER],
+            returned,
+            0,
+        )),
+        SEMAPHORE_WAIT => Ok(forward(
+            stub(DISPATCH_SEMAPHORE_WAIT),
+            vec![call.x[20], FOREVER],
+            returned,
+            0,
+        )),
+        SEMAPHORE_SIGNAL => Ok(forward(
+            stub(DISPATCH_SEMAPHORE_SIGNAL),
+            vec![call.x[20]],
+            returned,
+            0,
+        )),
+        FLAGS_BARRIER => store_option(call, BARRIER),
+        ATTRIBUTES_CONCURRENT => store_option(call, CONCURRENT),
+        ATTRIBUTES_INITIALLY_INACTIVE => store_option(call, INITIALLY_INACTIVE),
         ASYNC_AFTER => (|| {
             let deadline = call.host.read_u64(call.x[0])?;
             let [block, queue] = [call.x[3], call.x[20]];
@@ -586,6 +708,17 @@ fn forward(target: u64, args: Vec<u64>, resume: super::Resume, slot: u64) -> Out
 /// Stores the import's result as an indirect `DispatchTime` result.
 fn store_x8(_: &mut SwiftState, call: &mut SwiftCall<'_>, data: &[u64]) -> Result<Outcome, String> {
     call.host.write_u64(data[0], call.x[0])?;
+    Ok(Outcome::Return)
+}
+
+/// The indirect result of `sync`: the generic form's x8, none for `() -> Void`.
+fn sync_result(call: &SwiftCall<'_>) -> u64 {
+    if call.name == SYNC { call.x[8] } else { 0 }
+}
+
+/// A static option getter: the raw value, through x8.
+fn store_option(call: &mut SwiftCall<'_>, raw: u64) -> Result<Outcome, String> {
+    call.host.write_u64(call.x[8], raw)?;
     Ok(Outcome::Return)
 }
 
@@ -929,18 +1062,26 @@ mod tests {
         assert_eq!((pc, x[0], x[1]), (imports[DISPATCH_GLOBAL_QUEUE], 0x19, 0));
         finish(&mut state, &mut host, &mut x, QUEUE);
 
-        let mut x = regs(&[0, VALUE, VALUE, BLOCK]);
-        x[20] = QUEUE;
-        let pc = call(&mut state, &mut host, ASYNC, &mut x, 0.0).unwrap();
-        assert_eq!((pc, x[0], x[1]), (imports[DISPATCH_ASYNC], QUEUE, BLOCK));
-        finish(&mut state, &mut host, &mut x, 0);
-
-        let mut x = regs(&[0x88, VALUE, VALUE, BLOCK]);
-        x[20] = QUEUE;
-        let pc = call(&mut state, &mut host, ASYNC, &mut x, 0.0).unwrap();
-        assert_eq!(pc, imports[DISPATCH_GROUP_ASYNC]);
-        assert_eq!(&x[..3], &[0x88, QUEUE, BLOCK]);
-        finish(&mut state, &mut host, &mut x, 0);
+        // async with no flags, then with `.barrier`, each with and without a group.
+        const FLAGS: u64 = VALUE + 0x40;
+        for (group, flags, import) in [
+            (0, 0, DISPATCH_ASYNC),
+            (0, BARRIER, DISPATCH_BARRIER_ASYNC),
+            (0x88, 0, DISPATCH_GROUP_ASYNC),
+            (0x88, BARRIER, DISPATCH_GROUP_BARRIER_ASYNC),
+        ] {
+            host.write_u64(FLAGS, flags).unwrap();
+            let mut x = regs(&[group, VALUE, FLAGS, BLOCK]);
+            x[20] = QUEUE;
+            let pc = call(&mut state, &mut host, ASYNC, &mut x, 0.0).unwrap();
+            assert_eq!(pc, imports[import], "{import}");
+            if group == 0 {
+                assert_eq!(&x[..2], &[QUEUE, BLOCK]);
+            } else {
+                assert_eq!(&x[..3], &[group, QUEUE, BLOCK]);
+            }
+            finish(&mut state, &mut host, &mut x, 0);
+        }
 
         host.write_u64(RESULT, 42_000).unwrap();
         let mut x = regs(&[RESULT, VALUE, VALUE, BLOCK]);
@@ -950,12 +1091,59 @@ mod tests {
         assert_eq!(&x[..3], &[42_000, QUEUE, BLOCK]);
         finish(&mut state, &mut host, &mut x, 0);
 
-        // DispatchQueue(label:...) creates a queue handle.
-        let mut x = regs(&[0x1234, 0x5678, VALUE, VALUE, VALUE, 0]);
+        // DispatchQueue(label:qos: .userInitiated, attributes: .concurrent) creates a
+        // queue with its attributes and QoS class.
+        const ATTRIBUTES: u64 = VALUE + 0x50;
+        let mut x = regs(&[]);
+        x[8] = ATTRIBUTES;
+        call(&mut state, &mut host, ATTRIBUTES_CONCURRENT, &mut x, 0.0).unwrap();
+        assert_eq!(host.read_u64(ATTRIBUTES).unwrap(), CONCURRENT);
+        let mut x = regs(&[0x1234, 0x5678, VALUE, ATTRIBUTES, VALUE, 0]);
         let pc = call(&mut state, &mut host, QUEUE_INIT, &mut x, 0.0).unwrap();
-        assert_eq!((pc, x[0], x[1]), (imports[DISPATCH_QUEUE_CREATE], 0, 0));
+        assert_eq!(
+            (pc, x[0], x[1]),
+            (imports[DISPATCH_QUEUE_CREATE], CONCURRENT, 0x19)
+        );
         assert_eq!(finish(&mut state, &mut host, &mut x, QUEUE), DONE);
         assert_eq!(x[0], QUEUE);
+
+        // sync<T> passes the closure, its context, and the result address.
+        const CLOSURE: u64 = 0x7000;
+        let mut x = regs(&[CLOSURE, 0x77, 0x99]);
+        x[8] = RESULT;
+        x[20] = QUEUE;
+        let pc = call(&mut state, &mut host, SYNC, &mut x, 0.0).unwrap();
+        assert_eq!(pc, imports[DISPATCH_SYNC_SWIFT]);
+        assert_eq!(&x[..4], &[QUEUE, CLOSURE, 0x77, RESULT]);
+        finish(&mut state, &mut host, &mut x, 0);
+        let mut x = regs(&[CLOSURE, 0x77]);
+        x[8] = RESULT;
+        x[20] = QUEUE;
+        call(&mut state, &mut host, SYNC_VOID, &mut x, 0.0).unwrap();
+        assert_eq!(&x[..4], &[QUEUE, CLOSURE, 0x77, 0]);
+        finish(&mut state, &mut host, &mut x, 0);
+        host.write_u64(VALUE + 0x40, BARRIER).unwrap();
+        let mut x = regs(&[VALUE + 0x40, CLOSURE, 0x77]);
+        x[8] = RESULT;
+        x[20] = QUEUE;
+        let pc = call(&mut state, &mut host, SYNC_FLAGS, &mut x, 0.0).unwrap();
+        assert_eq!(pc, imports[DISPATCH_BARRIER_SYNC_SWIFT]);
+        finish(&mut state, &mut host, &mut x, 0);
+
+        // Groups and semaphores take `self` in x20.
+        for (name, import, args) in [
+            (GROUP_WAIT, DISPATCH_GROUP_WAIT, vec![0x55, FOREVER]),
+            (SEMAPHORE_WAIT, DISPATCH_SEMAPHORE_WAIT, vec![0x55, FOREVER]),
+            (SEMAPHORE_SIGNAL, DISPATCH_SEMAPHORE_SIGNAL, vec![0x55]),
+            (GROUP_NOTIFY, DISPATCH_GROUP_NOTIFY, vec![0x55, QUEUE, BLOCK]),
+        ] {
+            let mut x = regs(&[VALUE, VALUE, QUEUE, BLOCK]);
+            x[20] = 0x55;
+            let pc = call(&mut state, &mut host, name, &mut x, 0.0).unwrap();
+            assert_eq!(pc, imports[import], "{name}");
+            assert_eq!(&x[..args.len()], args.as_slice(), "{name}");
+            finish(&mut state, &mut host, &mut x, 0);
+        }
 
         let mut x = regs(&[7]);
         assert_eq!(

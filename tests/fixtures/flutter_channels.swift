@@ -1,6 +1,8 @@
 // Native side of the Flutter channels fixture. The app delegate registers
 // event channels that stream from timers and dispatch queues while the app is
-// idle, and calls into Dart with FlutterMethodChannel.invokeMethod. The
+// idle, and calls into Dart with FlutterMethodChannel.invokeMethod. It keeps
+// the stream handlers as `NSObject & FlutterStreamHandler` values and runs
+// dispatch work off the main thread (DispatchProbe). The
 // Objective-C and Swift probe plugins (flutter_channels_objc_plugin.m and
 // flutter_channels_swift_plugin.swift) register through
 // GeneratedPluginRegistrant. flutter_channels.dart renders the results.
@@ -87,6 +89,80 @@ private final class EndlessStream: NSObject, FlutterStreamHandler {
   }
 }
 
+/// Runs dispatch work off the main thread and reports what it saw in one line:
+/// global queue work with its QoS, two readers that overlap on a concurrent queue
+/// (the first waits for the second), a barrier that waits for both and runs
+/// alone, a serial queue that the main thread waits on synchronously while it
+/// still has queued work, and a group that notifies the main queue.
+private final class DispatchProbe {
+  private let log = DispatchQueue(label: "ycode.log")
+  private let store = DispatchQueue(
+    label: "ycode.store", qos: .userInitiated, attributes: .concurrent)
+  private let serial = DispatchQueue(label: "ycode.serial")
+  private var events = ""
+  private var serialOrder = ""
+  private var offMain = 0
+  private var utility = 0
+
+  /// Appends to the event line from any thread through the serial log queue.
+  private func note(_ event: String) {
+    log.sync { events += " " + event }
+  }
+
+  func run(_ done: @escaping (String) -> Void) {
+    let group = DispatchGroup()
+    for _ in [1, 2, 3] {
+      DispatchQueue.global(qos: .utility).async(group: group) {
+        let main = Thread.isMainThread
+        let qos = qos_class_self().rawValue == QOS_CLASS_UTILITY.rawValue
+        self.log.sync {
+          if !main { self.offMain += 1 }
+          if qos { self.utility += 1 }
+        }
+      }
+    }
+    let overlap = DispatchSemaphore(value: 0)
+    store.async(group: group) {
+      overlap.wait()
+      self.note("r1")
+    }
+    store.async(group: group) {
+      self.note("r2")
+      overlap.signal()
+    }
+    store.async(group: group, flags: .barrier) { self.note("w") }
+    store.async(group: group) { self.note("r3") }
+    serial.async { self.serialOrder += "s1" }
+    serial.async { self.serialOrder += " s2" }
+    serial.sync { self.serialOrder += " s3" }
+    group.notify(queue: .main) {
+      let main = Thread.isMainThread
+      let events = self.log.sync { self.events }
+      done(
+        "offMain=\(self.offMain) utility=\(self.utility) main=\(main ? "true" : "false") "
+          + "serial=\(self.serialOrder) store=\(events)")
+    }
+  }
+}
+
+// The stream handlers, stored as a protocol composition.
+private let streamHandlers: [String: NSObject & FlutterStreamHandler] = [
+  "ycode/ticks": TickStream(),
+  "ycode/errors": ErrorStream(),
+  "ycode/endless": EndlessStream(),
+]
+
+/// Counts the values that cast to `NSObject & FlutterStreamHandler`.
+private func countStreamHandlers(_ values: [Any]) -> Int {
+  var count = 0
+  for value in values where value is NSObject & FlutterStreamHandler {
+    count += 1
+  }
+  return count
+}
+
+private let dispatchProbe = DispatchProbe()
+
 @main
 @objc class AppDelegate: FlutterAppDelegate {
   override func application(
@@ -95,12 +171,10 @@ private final class EndlessStream: NSObject, FlutterStreamHandler {
   ) -> Bool {
     GeneratedPluginRegistrant.register(with: self)
     let messenger = registrar(forPlugin: "YcodeChannels")!.messenger()
-    FlutterEventChannel(name: "ycode/ticks", binaryMessenger: messenger)
-      .setStreamHandler(TickStream())
-    FlutterEventChannel(name: "ycode/errors", binaryMessenger: messenger)
-      .setStreamHandler(ErrorStream())
-    FlutterEventChannel(name: "ycode/endless", binaryMessenger: messenger)
-      .setStreamHandler(EndlessStream())
+    for name in ["ycode/ticks", "ycode/errors", "ycode/endless"] {
+      FlutterEventChannel(name: name, binaryMessenger: messenger)
+        .setStreamHandler(streamHandlers[name])
+    }
     let calls = FlutterMethodChannel(name: "ycode/calls", binaryMessenger: messenger)
     calls.setMethodCallHandler { call, result in
       switch call.method {
@@ -120,7 +194,11 @@ private final class EndlessStream: NSObject, FlutterStreamHandler {
         }
         result(nil)
       case "summary":
-        result("reply=\(pingReply) listens=\(listens) cancels=\(cancels)")
+        let handlers = countStreamHandlers([TickStream(), "tick", NSObject(), ErrorStream()])
+        result(
+          "reply=\(pingReply) listens=\(listens) cancels=\(cancels) handlers=\(handlers)")
+      case "dispatch":
+        dispatchProbe.run { line in result(line) }
       default:
         result(FlutterMethodNotImplemented)
       }

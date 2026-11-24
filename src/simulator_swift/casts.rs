@@ -258,6 +258,14 @@ pub struct State {
     any: u64,
     any_object: u64,
     object_vwt: u64,
+    /// The `Error` protocol descriptor.
+    error_protocol: u64,
+    /// Objective-C protocol name → the `protocol_t` the host made for it.
+    objc_protocols: BTreeMap<Vec<u8>, u64>,
+    /// (protocols, superclass, class bound) → existential metadata.
+    existentials: BTreeMap<(Vec<u64>, u64, bool), u64>,
+    /// Witness table count → value witnesses of a class existential that holds them.
+    class_existential_vwts: BTreeMap<usize, u64>,
     optional_descriptor: u64,
     /// Isa of [`SWIFT_ERROR_HEADER`]-style boxes created for Swift errors.
     pub swift_error_class: u64,
@@ -288,6 +296,20 @@ impl State {
         host.write_u64(record + 16, class)?;
         self.objc_wrappers.insert(class, record + 8);
         Ok(record + 8)
+    }
+
+    /// A `ProtocolDescriptorRef` for the Objective-C protocol `name`: a `protocol_t`
+    /// (isa, then the name) with the low bit set. Casts compare protocols by name,
+    /// so the host makes one per name instead of finding the image's own.
+    fn objc_protocol(&mut self, host: &mut dyn SwiftHost, name: &[u8]) -> Result<u64, String> {
+        if let Some(&protocol) = self.objc_protocols.get(name) {
+            return Ok(protocol);
+        }
+        let record = host.alloc(16 + name.len() + 1)?;
+        host.write_u64(record + 8, record + 16)?;
+        host.write(record + 16, name)?;
+        self.objc_protocols.insert(name.to_vec(), record | 1);
+        Ok(record | 1)
     }
 
     /// Objective-C class for a class metadata record, unwrapping `ObjCClassWrapper`s.
@@ -420,6 +442,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     alias(data, "_$ss5ErrorTL", error + PROTOCOL_HEADER - 8);
 
     casts.swift_error_class = data.anonymous(16);
+    casts.error_protocol = error;
 
     install_never(casts, data, module, error);
 }
@@ -768,6 +791,115 @@ fn open_existential(
     }
 }
 
+/// Whether an object matches a class-bound composition: it is an instance of the
+/// superclass, if any, and conforms to each protocol. Only Objective-C protocols
+/// are checked; a Swift protocol would need its witness table in the container.
+fn conforms_to_composition(
+    casts: &State,
+    host: &dyn SwiftHost,
+    object: u64,
+    target: u64,
+    info: &ExistentialInfo,
+) -> Result<bool, String> {
+    let class = host.object_class(object)?;
+    let mut protocols = target + 16;
+    if info.superclass {
+        let superclass = host.read_u64(target + 16)?;
+        if !is_subclass(host, class, metadata_class(host, superclass)?)? {
+            return Ok(false);
+        }
+        protocols += 8;
+    }
+    for index in 0..u64::from(info.protocols) {
+        let protocol = host.read_u64(protocols + 8 * index)?;
+        if protocol & 1 == 0 {
+            return Err(format!(
+                "Casting to '{}', which includes a Swift protocol, is unsupported.",
+                describe(casts, host, target)
+            ));
+        }
+        let name = host.read_c_string(host.read_u64((protocol & !1) + 8)?)?;
+        if !class_conforms_to_objc_protocol(host, class, &name)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether a class-bound composition names a protocol that no Foundation class
+/// adopts, so no bridged value can match it.
+fn composition_has_app_protocol(
+    host: &dyn SwiftHost,
+    target: u64,
+    info: &ExistentialInfo,
+) -> Result<bool, String> {
+    const FOUNDATION: [&[u8]; 5] = [
+        b"NSObject",
+        b"NSCopying",
+        b"NSMutableCopying",
+        b"NSCoding",
+        b"NSSecureCoding",
+    ];
+    let protocols = target + 16 + 8 * u64::from(info.superclass);
+    for index in 0..u64::from(info.protocols) {
+        let protocol = host.read_u64(protocols + 8 * index)?;
+        if protocol & 1 == 0 {
+            return Ok(true);
+        }
+        let name = host.read_c_string(host.read_u64((protocol & !1) + 8)?)?;
+        if !FOUNDATION.contains(&name.as_slice()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `class` or a superclass adopts the Objective-C protocol `name`, directly
+/// or through a protocol that inherits it. Protocols match by name.
+fn class_conforms_to_objc_protocol(
+    host: &dyn SwiftHost,
+    mut class: u64,
+    name: &[u8],
+) -> Result<bool, String> {
+    for _ in 0..1024 {
+        if class == 0 {
+            return Ok(false);
+        }
+        let mut pending = host.class_protocols(class)?;
+        let mut seen = 0;
+        while let Some(protocol) = pending.pop() {
+            seen += 1;
+            if seen > 4096 {
+                return Err("Objective-C protocol inheritance does not end.".into());
+            }
+            if host.read_c_string(host.read_u64(protocol + 8)?)? == name {
+                return Ok(true);
+            }
+            pending.extend(objc_protocol_list(host, host.read_u64(protocol + 16)?)?);
+        }
+        class = host.class_superclass(class)?;
+    }
+    Err(format!(
+        "Objective-C superclass chain at {class:#x} does not end."
+    ))
+}
+
+/// The `protocol_t` pointers of a `protocol_list_t` (a count, then the pointers).
+fn objc_protocol_list(host: &dyn SwiftHost, list: u64) -> Result<Vec<u64>, String> {
+    if list == 0 {
+        return Ok(Vec::new());
+    }
+    let count = host.read_u64(list)?;
+    if count > 1024 {
+        return Err(format!(
+            "Objective-C protocol list at {list:#x} is too long."
+        ));
+    }
+    (0..count)
+        .map(|index| host.read_u64(list + 8 + 8 * index))
+        .collect()
+}
+
 /// Dynamic type metadata of a class instance: Swift classes are their own metadata,
 /// Objective-C classes get a wrapper.
 fn object_type(casts: &mut State, host: &mut dyn SwiftHost, object: u64) -> Result<u64, String> {
@@ -927,20 +1059,22 @@ pub fn type_name(
         }
         Kind::Existential => {
             let info = existential(host, metadata)?;
-            if info.superclass {
-                return Err(
-                    "Swift existentials with a superclass constraint are unsupported.".into(),
-                );
-            }
             let mut names = Vec::new();
+            let mut protocols = metadata + 16;
+            if info.superclass {
+                let superclass = host.read_u64(protocols)?;
+                names.push(type_name(casts, host, superclass, qualified)?);
+                protocols += 8;
+            }
             for index in 0..u64::from(info.protocols) {
-                let protocol = host.read_u64(metadata + 16 + 8 * index)?;
-                if protocol & 1 != 0 {
-                    return Err(
-                        "Objective-C protocols in Swift existentials are unsupported.".into(),
-                    );
-                }
-                names.push(context_path(host, protocol, qualified)?);
+                let protocol = host.read_u64(protocols + 8 * index)?;
+                names.push(if protocol & 1 != 0 {
+                    // An Objective-C protocol_t: isa, then the name.
+                    let name = host.read_c_string(host.read_u64((protocol & !1) + 8)?)?;
+                    String::from_utf8_lossy(&name).into_owned()
+                } else {
+                    context_path(host, protocol, qualified)?
+                });
             }
             if names.is_empty() {
                 names.push(
@@ -1165,8 +1299,18 @@ enum Node {
     /// The `_` after the first element of a list: a tuple's elements, or the end of
     /// one nesting level's generic arguments.
     List,
-    /// A tuple element label, before the element's type.
+    /// A tuple element label, before the element's type, or a module or protocol
+    /// name in a protocol list.
     Label(Vec<u8>),
+    /// A protocol in a protocol list: a Swift protocol descriptor, or an
+    /// Objective-C `protocol_t` with the low bit set (`ProtocolDescriptorRef`).
+    Protocol(u64),
+    /// A protocol composition (`p`, `Xl`, or `Xc`).
+    Existential {
+        protocols: Vec<u64>,
+        superclass: Option<Box<Node>>,
+        class_bound: bool,
+    },
 }
 
 enum Op {
@@ -1179,6 +1323,12 @@ enum Op {
     Tuple {
         count: usize,
         labels: Option<Vec<u8>>,
+    },
+    /// Pops the superclass when `superclass` is set.
+    Existential {
+        protocols: Vec<u64>,
+        superclass: bool,
+        class_bound: bool,
     },
 }
 
@@ -1280,6 +1430,24 @@ fn compile(node: Node, ops: &mut Vec<Op>) -> Result<(), String> {
         Node::List | Node::Label(_) => {
             return Err("Unterminated list in Swift mangled name.".into());
         }
+        Node::Protocol(_) => {
+            return Err("A Swift mangled name uses a protocol as a type.".into());
+        }
+        Node::Existential {
+            protocols,
+            superclass,
+            class_bound,
+        } => {
+            let has_superclass = superclass.is_some();
+            if let Some(superclass) = superclass {
+                compile(*superclass, ops)?;
+            }
+            ops.push(Op::Existential {
+                protocols,
+                superclass: has_superclass,
+                class_bound,
+            });
+        }
     }
     Ok(())
 }
@@ -1308,6 +1476,21 @@ fn run_type_job(
                 let labels = labels.clone();
                 let tuple = tuple_metadata(casts, call.host, &elements, labels.as_deref())?;
                 job.stack.push(tuple);
+            }
+            Op::Existential {
+                ref protocols,
+                superclass,
+                class_bound,
+            } => {
+                let superclass = if superclass {
+                    Some(job.stack.pop().ok_or("Swift type stack underflow.")?)
+                } else {
+                    None
+                };
+                let protocols = protocols.clone();
+                let metadata =
+                    existential_metadata(casts, call.host, &protocols, superclass, class_bound)?;
+                job.stack.push(metadata);
             }
             Op::Access {
                 accessor,
@@ -1485,7 +1668,11 @@ fn parse_type(
         let node = match byte {
             1 | 2 => {
                 let descriptor = parser.symbolic(host, byte)?;
-                nominal(host, descriptor)?
+                if read_u32(host, descriptor)? & 0x1f == CONTEXT_PROTOCOL {
+                    Node::Protocol(descriptor)
+                } else {
+                    nominal(host, descriptor)?
+                }
             }
             // `S` NATURAL KIND repeats a known type, as in `SDyS2SG` for
             // `[String: String]`.
@@ -1535,20 +1722,26 @@ fn parse_type(
                 }
                 b'o' => {
                     let name = parser.identifier()?;
-                    if parser.next()? != b'C' {
-                        return Err(parser.error("only supports Objective-C classes after So"));
-                    }
-                    let class = host.class_named(&name).ok_or_else(|| {
-                        parser.error(&format!(
-                            "names the unknown Objective-C class {}",
-                            name.escape_ascii()
-                        ))
-                    })?;
-                    Node::Metadata(if host.class_is_swift(class)? {
-                        class
+                    // In a protocol list, an imported protocol has no suffix.
+                    if parser.peek() != Some(b'C') {
+                        if repeat != 1 {
+                            return Err(parser.error("repeats an Objective-C protocol"));
+                        }
+                        Node::Protocol(casts.objc_protocol(host, &name)?)
                     } else {
-                        casts.objc_wrapper(host, class)?
-                    })
+                        parser.position += 1;
+                        let class = host.class_named(&name).ok_or_else(|| {
+                            parser.error(&format!(
+                                "names the unknown Objective-C class {}",
+                                name.escape_ascii()
+                            ))
+                        })?;
+                        Node::Metadata(if host.class_is_swift(class)? {
+                            class
+                        } else {
+                            casts.objc_wrapper(host, class)?
+                        })
+                    }
                 }
                 other => {
                     return Err(parser.error(&format!(
@@ -1578,7 +1771,45 @@ fn parse_type(
                 }
             }
             b'y' => Node::Arguments,
-            b'_' => Node::List,
+            b'_' => {
+                // The first protocol of a protocol list precedes the `_`.
+                if let [.., Node::Label(_), Node::Label(_)] = stack.as_slice() {
+                    let protocol = named_protocol(casts, host, &parser, &mut stack)?;
+                    stack.push(protocol);
+                }
+                Node::List
+            }
+            // `s` is the Swift module, as in `s5Error_p`.
+            b's' if parser.peek().is_some_and(|byte| byte.is_ascii_digit()) => {
+                Node::Label(b"Swift".to_vec())
+            }
+            b'p' => Node::Existential {
+                protocols: protocol_list(casts, host, &parser, &mut stack)?,
+                superclass: None,
+                class_bound: false,
+            },
+            b'X' if parser.peek() == Some(b'l') => {
+                parser.position += 1;
+                Node::Existential {
+                    protocols: protocol_list(casts, host, &parser, &mut stack)?,
+                    superclass: None,
+                    class_bound: true,
+                }
+            }
+            b'X' if parser.peek() == Some(b'c') => {
+                parser.position += 1;
+                let superclass = stack
+                    .pop()
+                    .filter(|node| {
+                        matches!(node, Node::Metadata(_) | Node::Nominal { .. })
+                    })
+                    .ok_or_else(|| parser.error("has Xc without a superclass"))?;
+                Node::Existential {
+                    protocols: protocol_list(casts, host, &parser, &mut stack)?,
+                    superclass: Some(Box::new(superclass)),
+                    class_bound: true,
+                }
+            }
             b'0'..=b'9' => {
                 parser.position -= 1;
                 Node::Label(parser.identifier()?)
@@ -1645,6 +1876,81 @@ fn parse_type(
         }
         _ => Err(parser.error("does not describe exactly one type")),
     }
+}
+
+/// Pops a protocol named by a module and a name label, as in `1t7Handler`.
+fn named_protocol(
+    casts: &mut State,
+    host: &mut dyn SwiftHost,
+    parser: &Parser,
+    stack: &mut Vec<Node>,
+) -> Result<Node, String> {
+    let (Some(Node::Label(name)), Some(Node::Label(module))) = (stack.pop(), stack.pop()) else {
+        return Err(parser.error("has a malformed protocol name"));
+    };
+    if module == b"Swift" {
+        if name == b"Error" {
+            return Ok(Node::Protocol(casts.error_protocol));
+        }
+        return Err(parser.error(&format!(
+            "names the unsupported standard protocol {}",
+            name.escape_ascii()
+        )));
+    }
+    // A protocol declared in Swift that the compiler names rather than references
+    // symbolically is `@objc`; its Objective-C name is `_TtP<module><name>_`.
+    let mut objc = b"_TtP".to_vec();
+    for part in [&module, &name] {
+        objc.extend_from_slice(part.len().to_string().as_bytes());
+        objc.extend_from_slice(part);
+    }
+    objc.push(b'_');
+    Ok(Node::Protocol(casts.objc_protocol(host, &objc)?))
+}
+
+/// Pops a protocol list ending at a composition operator: the first protocol, the
+/// `_` after it, and the others; or `y` for an empty list.
+fn protocol_list(
+    casts: &mut State,
+    host: &mut dyn SwiftHost,
+    parser: &Parser,
+    stack: &mut Vec<Node>,
+) -> Result<Vec<u64>, String> {
+    let mut protocols = Vec::new();
+    loop {
+        match stack.last() {
+            Some(Node::Protocol(_)) => {
+                let Some(Node::Protocol(protocol)) = stack.pop() else {
+                    unreachable!()
+                };
+                protocols.push(protocol);
+            }
+            Some(Node::Label(_)) => {
+                let Node::Protocol(protocol) = named_protocol(casts, host, parser, stack)? else {
+                    unreachable!()
+                };
+                protocols.push(protocol);
+            }
+            Some(Node::List) => {
+                stack.pop();
+                let Some(Node::Protocol(first)) = stack.pop() else {
+                    return Err(parser.error("has a protocol list without a first protocol"));
+                };
+                protocols.push(first);
+                break;
+            }
+            Some(Node::Arguments) if protocols.is_empty() => {
+                stack.pop();
+                break;
+            }
+            _ => return Err(parser.error("has a malformed protocol list")),
+        }
+    }
+    if protocols.len() > 16 {
+        return Err(parser.error("composes too many protocols"));
+    }
+    protocols.reverse();
+    Ok(protocols)
 }
 
 /// Closes a tuple at `t`: the element before the innermost `_` (since the last open
@@ -1752,6 +2058,114 @@ fn nominal(host: &dyn SwiftHost, descriptor: u64) -> Result<Node, String> {
         params,
         arguments: Vec::new(),
     })
+}
+
+/// Returns the unique existential metadata for a protocol composition, creating it
+/// as `swift_getExistentialTypeMetadata` does: flags, the protocol count, the
+/// superclass when there is one, then the protocols. The composition is class-bound
+/// when it says so, has a superclass, or includes an Objective-C or class-bound
+/// Swift protocol. Each Swift protocol adds a witness table to the container.
+fn existential_metadata(
+    casts: &mut State,
+    host: &mut dyn SwiftHost,
+    protocols: &[u64],
+    superclass: Option<u64>,
+    class_bound: bool,
+) -> Result<u64, String> {
+    if superclass.is_none() && protocols.is_empty() {
+        return Ok(if class_bound { casts.any_object } else { casts.any });
+    }
+    let key = (protocols.to_vec(), superclass.unwrap_or(0), class_bound);
+    if let Some(&metadata) = casts.existentials.get(&key) {
+        return Ok(metadata);
+    }
+    if let Some(superclass) = superclass {
+        metadata_class(host, superclass)?;
+    }
+    let mut class_bound = class_bound || superclass.is_some();
+    let mut witness_tables = 0;
+    for &protocol in protocols {
+        if protocol & 1 != 0 {
+            class_bound = true;
+            continue;
+        }
+        witness_tables += 1;
+        // ProtocolContextDescriptorFlags: bit 0 of the kind-specific flags is set
+        // for `Any` and clear for a class constraint.
+        if read_u32(host, protocol)? & (1 << 16) == 0 {
+            class_bound = true;
+        }
+    }
+    let error = protocols == [casts.error_protocol] && superclass.is_none() && !class_bound;
+    let mut flags = witness_tables as u32;
+    if error {
+        flags |= SPECIAL_PROTOCOL_ERROR << 24;
+    }
+    if !class_bound {
+        flags |= EXISTENTIAL_CLASS_CONSTRAINT_ANY;
+    }
+    if superclass.is_some() {
+        flags |= EXISTENTIAL_HAS_SUPERCLASS;
+    }
+    let vwt = if error || (class_bound && witness_tables == 0) {
+        // One reference: an object, or an error box.
+        casts.object_vwt
+    } else if class_bound {
+        class_existential_vwt(casts, host, witness_tables)?
+    } else {
+        return Err(format!(
+            "Swift existentials of non-class protocols with witness tables are unsupported ({} protocols).",
+            protocols.len()
+        ));
+    };
+    let words = 3 + u64::from(superclass.is_some()) + protocols.len() as u64;
+    let full = host.alloc(8 * words as usize)?;
+    host.write_u64(full, vwt)?;
+    host.write_u64(full + 8, KIND_EXISTENTIAL)?;
+    host.write(full + 16, &flags.to_le_bytes())?;
+    host.write(full + 20, &(protocols.len() as u32).to_le_bytes())?;
+    let mut cursor = full + 24;
+    if let Some(superclass) = superclass {
+        host.write_u64(cursor, superclass)?;
+        cursor += 8;
+    }
+    for &protocol in protocols {
+        host.write_u64(cursor, protocol)?;
+        cursor += 8;
+    }
+    casts.existentials.insert(key, full + 8);
+    Ok(full + 8)
+}
+
+/// Value witnesses of a class existential with `witness_tables` tables after the
+/// reference. The object witnesses copy the tables along with the reference.
+fn class_existential_vwt(
+    casts: &mut State,
+    host: &mut dyn SwiftHost,
+    witness_tables: usize,
+) -> Result<u64, String> {
+    if let Some(&table) = casts.class_existential_vwts.get(&witness_tables) {
+        return Ok(table);
+    }
+    if witness_tables > 2 {
+        return Err(
+            "Swift class existentials with more than two witness tables are unsupported.".into(),
+        );
+    }
+    let table = host.alloc(VWT_BYTES)?;
+    for (index, name) in OBJECT_WITNESSES.iter().enumerate() {
+        host.write_u64(table + 8 * index as u64, casts.stub(name)?)?;
+    }
+    let size = 8 * (1 + witness_tables as u64);
+    host.write_u64(table + VWT_SIZE, size)?;
+    host.write_u64(table + VWT_STRIDE, size)?;
+    host.write(table + VWT_FLAGS, &(7 | VW_NON_POD).to_le_bytes())?;
+    host.write(
+        table + VWT_EXTRA_INHABITANTS,
+        &POINTER_EXTRA_INHABITANTS.to_le_bytes(),
+    )?;
+    casts.class_existential_vwts.insert(witness_tables, table);
+    Ok(table)
 }
 
 /// Returns the unique `Optional<payload>` metadata, creating it with an enum value
@@ -2081,10 +2495,32 @@ fn cast(
     if target_kind == Kind::Existential {
         let info = existential(host, target)?;
         if info.protocols != 0 || info.superclass {
-            return Err(format!(
-                "Casting to the protocol existential '{}' is unsupported.",
-                describe(casts, host, target)
-            ));
+            if info.representation != (Existential::Class) {
+                return Err(format!(
+                    "Casting to the protocol existential '{}' is unsupported.",
+                    describe(casts, host, target)
+                ));
+            }
+            if !source_kind.is_class() {
+                // A bridged value becomes a Foundation object, which adopts only
+                // Foundation protocols; a composition with any other protocol fails.
+                if bridgeable_value(casts, host, source)?
+                    && !composition_has_app_protocol(host, target, &info)?
+                {
+                    return Err(format!(
+                        "Bridging a value of type '{}' to '{}' in a cast is unsupported.",
+                        describe(casts, host, source),
+                        describe(casts, host, target)
+                    ));
+                }
+                return Ok(false);
+            }
+            let object = host.read_u64(src)?;
+            if object == 0 || !conforms_to_composition(casts, host, object, target, &info)? {
+                return Ok(false);
+            }
+            move_reference(casts, host, dest, src, take, steps)?;
+            return Ok(true);
         }
         return match info.representation {
             Existential::Opaque { .. } => {
@@ -2807,6 +3243,17 @@ fn object_witness(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome
     let host = &mut *call.host;
     let retain = casts.stub(UNKNOWN_RETAIN)?;
     let release = casts.stub(UNKNOWN_RELEASE)?;
+    // A class existential's witness tables follow the reference and copy as is.
+    let tables = match name {
+        "__ycode_swift_object_destroy"
+        | "__ycode_swift_object_getEnumTagSinglePayload"
+        | "__ycode_swift_object_storeEnumTagSinglePayload" => 0,
+        _ if x[2] == 0 => 0,
+        _ => Witnesses::of(host, x[2]).map_or(0, |witnesses| witnesses.size.saturating_sub(8)),
+    };
+    if tables > 0 {
+        copy(host, x[0] + 8, x[1] + 8, tables)?;
+    }
     match name {
         "__ycode_swift_object_destroy" => {
             let object = host.read_u64(x[0])?;
@@ -4565,6 +5012,165 @@ mod tests {
                 &mut ignore,
             )
             .unwrap()[0]
+    }
+
+    /// An Objective-C `protocol_t` named `name` that inherits `inherited`.
+    fn objc_protocol_record(guest: &mut Guest, name: &str, inherited: &[u64]) -> u64 {
+        let name = guest.c_string(name);
+        let list = if inherited.is_empty() {
+            0
+        } else {
+            let mut words = vec![inherited.len() as u64];
+            words.extend_from_slice(inherited);
+            guest.words(&words)
+        };
+        guest.words(&[0, name, list])
+    }
+
+    /// Gives a test class a `class_ro_t` that adopts `protocols`.
+    fn adopt(guest: &mut Guest, class: u64, protocols: &[u64]) {
+        let old = guest.host.read_u64(class + 32).unwrap() & !7;
+        let name = guest.host.read_u64(old + 24).unwrap();
+        let mut words = vec![protocols.len() as u64];
+        words.extend_from_slice(protocols);
+        let list = guest.words(&words);
+        let read_only = guest.words(&[0, 0, 0, name, 0, list, 0]);
+        guest.u64(class + 32, read_only);
+    }
+
+    #[test]
+    fn protocol_compositions_resolve_and_cast() {
+        let mut guest = guest();
+        guest.faked.clear();
+        let root = guest.class("NSObject", 0, false);
+        guest.host.named_classes.insert(b"NSObject".to_vec(), root);
+        let root_metadata = guest.wrapper(root);
+
+        // `NSObject & FlutterStreamHandler`: a class-bound existential with a
+        // superclass, an Objective-C protocol, and no witness tables.
+        let composition = resolve(&mut guest, b"So20FlutterStreamHandler_So8NSObjectCXc");
+        assert_eq!(guest.host.read_u64(composition).unwrap(), KIND_EXISTENTIAL);
+        assert_eq!(
+            read_u32(&guest.host, composition + 8).unwrap(),
+            EXISTENTIAL_HAS_SUPERCLASS
+        );
+        assert_eq!(read_u32(&guest.host, composition + 12).unwrap(), 1);
+        assert_eq!(guest.host.read_u64(composition + 16).unwrap(), root_metadata);
+        let protocol = guest.host.read_u64(composition + 24).unwrap();
+        assert_eq!(protocol & 1, 1, "an Objective-C protocol reference");
+        assert_eq!(
+            guest.host.read_u64(composition - 8).unwrap(),
+            guest.state.casts.object_vwt
+        );
+        assert_eq!(
+            type_name(&guest.state.casts, &guest.host, composition, true).unwrap(),
+            "NSObject & FlutterStreamHandler"
+        );
+        assert_eq!(
+            resolve(&mut guest, b"So20FlutterStreamHandler_So8NSObjectCXc"),
+            composition
+        );
+        let string = guest.data("_$sSSN");
+        let dictionary = resolve(&mut guest, b"SDySSSo20FlutterStreamHandler_So8NSObjectCXcG");
+        assert_eq!(guest.read_words(dictionary + 16, 2), [string, composition]);
+
+        // `AnyObject & Handler` for an `@objc` protocol declared in Swift, and two
+        // Objective-C protocols with `p`, which are class-bound too.
+        let objc = resolve(&mut guest, b"1t7Handler_Xl");
+        assert_eq!(read_u32(&guest.host, objc + 8).unwrap(), 0);
+        assert_eq!(
+            type_name(&guest.state.casts, &guest.host, objc, true).unwrap(),
+            "_TtP1t7Handler_"
+        );
+        let pair = resolve(&mut guest, b"So9NSCopying_So8NSCodingp");
+        assert_eq!(read_u32(&guest.host, pair + 8).unwrap(), 0);
+        assert_eq!(read_u32(&guest.host, pair + 12).unwrap(), 2);
+        // `Error` keeps its special representation.
+        let error = resolve(&mut guest, b"s5Error_p");
+        assert_eq!(
+            read_u32(&guest.host, error + 8).unwrap(),
+            EXISTENTIAL_CLASS_CONSTRAINT_ANY | (SPECIAL_PROTOCOL_ERROR << 24) | 1
+        );
+
+        // A class-constrained Swift protocol, by symbolic reference, adds a witness
+        // table; a protocol that is not class-constrained is unsupported.
+        for (flags, suffix) in [(0, &b"_Xl"[..]), (1 << 16, b"_p")] {
+            let module = guest.context(CONTEXT_MODULE, 0, "Fixture", 0);
+            let descriptor = guest.context(CONTEXT_PROTOCOL | flags, module, "Delegate", 0);
+            let mut name = vec![1, 0, 0, 0, 0];
+            name.extend_from_slice(suffix);
+            let address = guest.alloc(&name);
+            guest.relative(address + 1, descriptor);
+            let result = guest.run(
+                GET_TYPE,
+                regs(&[address, name.len() as u64, 0, 0]),
+                &mut ignore,
+            );
+            if flags == 0 {
+                let metadata = result.unwrap()[0];
+                assert_eq!(read_u32(&guest.host, metadata + 8).unwrap(), 1);
+                assert_eq!(guest.host.read_u64(metadata + 16).unwrap(), descriptor);
+                assert_eq!(
+                    type_name(&guest.state.casts, &guest.host, metadata, true).unwrap(),
+                    "Fixture.Delegate"
+                );
+                // Copies move the witness table along with the retained reference.
+                let vwt = guest.host.read_u64(metadata - 8).unwrap();
+                assert_eq!(guest.host.read_u64(vwt + VWT_SIZE).unwrap(), 16);
+                let src = guest.words(&[0x5000, 0x7777]);
+                let dest = guest.words(&[0, 0]);
+                guest
+                    .witness_call(metadata, VWT_INIT_COPY, &[dest, src, metadata])
+                    .unwrap();
+                assert_eq!(guest.read_words(dest, 2), [0x5000, 0x7777]);
+                assert_eq!(guest.called(guest.stub(UNKNOWN_RETAIN)), [0x5000]);
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.contains("non-class protocols"), "{error}");
+            }
+        }
+
+        // Casts check the superclass and each protocol, including inherited ones.
+        let handler = objc_protocol_record(&mut guest, "FlutterStreamHandler", &[]);
+        let derived = objc_protocol_record(&mut guest, "TickHandler", &[handler]);
+        let conforming = guest.class("_TtC7Fixture10TickStream", root, true);
+        adopt(&mut guest, conforming, &[derived]);
+        let unrelated = guest.class("NSNull", 0, false);
+        adopt(&mut guest, unrelated, &[handler]);
+        let any = guest.data(ANY_SYMBOL) + 8;
+        let dest = guest.host.alloc(8).unwrap();
+        for (class, expected) in [(conforming, 1), (root, 0), (unrelated, 0)] {
+            let object = guest.object(class);
+            let metadata = if class == conforming {
+                class
+            } else {
+                guest.wrapper(class)
+            };
+            let src = guest.any(object, metadata);
+            guest.u64(dest, 0);
+            let x = guest
+                .run(
+                    DYNAMIC_CAST,
+                    regs(&[dest, src, any, composition, 6]),
+                    &mut ignore,
+                )
+                .unwrap();
+            assert_eq!(x[0], expected, "class {class:#x}");
+            if expected == 1 {
+                assert_eq!(guest.host.read_u64(dest).unwrap(), object);
+            }
+        }
+        // A value that bridges to a Foundation object cannot adopt the protocol.
+        let int = guest.data("_$sSiN");
+        let src = guest.any(5, int);
+        let x = guest
+            .run(
+                DYNAMIC_CAST,
+                regs(&[dest, src, any, composition, 0]),
+                &mut ignore,
+            )
+            .unwrap();
+        assert_eq!(x[0], 0);
     }
 
     #[test]
