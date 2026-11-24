@@ -33,6 +33,13 @@ Update the matching entry alongside each feature change and link the fixture, te
 
 [Apple's device interaction controls](https://developer.apple.com/documentation/xcode/interacting-with-your-app-in-device-hub) · [Apple's device configuration](https://developer.apple.com/documentation/xcode/configuring-the-environment-of-a-simulated-device)
 
+## Preview window
+
+- [ ] Draw the device around the screen as the reference simulator does: a bezel for each profile with rounded screen corners, side buttons, and the Dynamic Island, notch, or Home button. The bezel turns with the device, and the window can also show the screen alone. Ycode draws its own device shapes instead of using Apple's artwork.
+- [ ] Show the device name and iOS version in the title bar with screenshot, Home, and rotate buttons. Scale the window to physical size, point accurate, or pixel accurate size, and zoom it. Resize the window to fit the device when it changes or rotates.
+- [ ] Move the preview controls into Device, Features, and File menus with the reference simulator's keyboard shortcuts for Home, rotation, screenshots, lock, and shake. Show Option-key touch indicators for two-finger gestures, and open an app dropped on the window.
+- [ ] Show a home screen with each installed app's icon and name from its bundle, and animate launching an app from its icon. Home sends the app to the background, as the lifecycle item above describes.
+
 ## Input, accessibility, and display
 
 - [ ] Verify double tap, touch and hold, drag and drop, swipe timing, edge gestures, and cancelled gestures against apps that handle them.
