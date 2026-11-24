@@ -10,6 +10,7 @@ plist = "1"
 rfd = "0.15.4"
 tempfile = "3"
 ttf-parser = "0.25.1"
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
 epaint_default_fonts = "0.32.3"
 serde_json = "1"
 unicode-segmentation = "1.13"

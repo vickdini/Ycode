@@ -4080,6 +4080,7 @@ dependencies = [
  "rfd",
  "serde_json",
  "tempfile",
+ "tiny-skia",
  "ttf-parser",
  "unicode-segmentation",
 ]

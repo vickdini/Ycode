@@ -353,6 +353,7 @@ impl ScriptedLinks {
 pub fn run(
     path: &Path,
     screenshot_png: Option<&Path>,
+    framed_png: Option<&Path>,
     links: ScriptedLinks,
 ) -> Result<ExitCode, String> {
     let timing = std::env::var_os("YCODE_TIMINGS").map(|_| std::time::Instant::now());
@@ -488,6 +489,9 @@ pub fn run(
         if let Some(out) = screenshot_png {
             frame.save_png(out)?;
         }
+        if let Some(out) = framed_png {
+            crate::simulator_bezel::compose_from_env(&frame)?.save_png(out)?;
+        }
         println!(
             "Simulator rendered frame {} ({}x{}, {} draw ops, {} glyphs, {} colors)",
             frame.frame_number,
@@ -498,7 +502,7 @@ pub fn run(
             frame.distinct_rgb_count(16),
         );
     } else {
-        if screenshot_png.is_some() {
+        if screenshot_png.is_some() || framed_png.is_some() {
             return Err("The simulator did not render a frame to capture.".into());
         }
         println!("Simulator entry point returned {value}");
