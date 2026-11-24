@@ -428,6 +428,8 @@ fn run_translated(
     let mut v = state.v;
     let mut ctx = Ctx {
         budget: block.len() as u64,
+        read_tlb: jit.mem.read.as_ptr(),
+        write_tlb: jit.mem.write.as_ptr(),
         vectors: &mut v,
     };
     let ran = unsafe { (jit.trampoline)(func as usize, &mut cpu, &mut ctx) };

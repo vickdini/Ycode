@@ -34,6 +34,7 @@ use crate::simulator_arm64::{Opcode, OpcodeCache};
 use crate::simulator_threads::Flags;
 use code_buffer::CodeBuffer;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::time::{Duration, Instant};
 
 /// Enters a translated block, given its address, from Rust. Blocks take the
@@ -43,7 +44,7 @@ type Trampoline = unsafe extern "C" fn(usize, *mut Cpu, *mut Ctx) -> u64;
 
 const TLB_BITS: u32 = 10;
 const TLB_ENTRIES: usize = 1 << TLB_BITS;
-const CACHE_BITS: u32 = 16;
+const CACHE_BITS: u32 = 17;
 const COUNTER_BITS: u32 = 14;
 const CODE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 /// An invalid tag; guest page numbers stay below 2^52.
@@ -302,6 +303,9 @@ fn page_region(
 pub(super) struct Ctx {
     /// How many guest instructions the blocks may run in total.
     pub budget: u64,
+    /// The host-pointer tables for reads and writes.
+    pub read_tlb: *const TlbEntry,
+    pub write_tlb: *const TlbEntry,
     /// The guest's vector registers.
     pub vectors: *mut [[u8; 16]; 32],
 }
@@ -313,9 +317,13 @@ pub(super) struct Ctx {
 pub(super) struct CacheSlot {
     pub pc: u64,
     pub func: usize,
+    /// The block's length, with [`GUARDED`] set for a block whose
+    /// instruction words the dispatcher must check first. Such a length never
+    /// fits the budget check of a block continuing into it.
     pub len: u32,
-    pub guarded: u8,
 }
+
+pub(super) const GUARDED: u32 = 1 << 31;
 
 /// An empty entry for slot `index`. Its address belongs to another slot, so
 /// no lookup ever matches it.
@@ -324,7 +332,6 @@ fn empty_slot(index: usize) -> CacheSlot {
         pc: ((index ^ 1) as u64) << 2,
         func: 0,
         len: 0,
-        guarded: 0,
     }
 }
 
@@ -353,6 +360,10 @@ struct Stats {
     guard_failures: u64,
     flushes: u64,
     guarded_runs: u64,
+    /// Interpreted instructions: a block too long for the budget, a block
+    /// that left its first instruction to the interpreter, inside a block
+    /// whose rest is interpreted, and at a head not yet translated.
+    why: [u64; 4],
 }
 
 pub(super) struct Jit {
@@ -360,9 +371,9 @@ pub(super) struct Jit {
     code: CodeBuffer,
     trampoline: Trampoline,
     _entry: CodeBuffer,
-    blocks: HashMap<u64, Block>,
+    blocks: HashMap<u64, Block, PcHash>,
     /// Block heads whose first instruction cannot be translated.
-    rejected: HashSet<u64>,
+    rejected: HashSet<u64, PcHash>,
     cache: Box<[CacheSlot]>,
     counters: Box<[(u64, u32)]>,
     threshold: u32,
@@ -372,6 +383,28 @@ pub(super) struct Jit {
     report: bool,
     worker: Option<Worker>,
 }
+
+/// Hashes guest addresses for the block tables.
+#[derive(Default)]
+struct PcHasher(u64);
+
+impl Hasher for PcHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte) ^ self.0.rotate_left(8));
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (value ^ (value >> 29)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type PcHash = BuildHasherDefault<PcHasher>;
 
 /// A block for the compiler thread.
 struct Request {
@@ -394,7 +427,7 @@ struct Worker {
     requests: std::sync::mpsc::Sender<Request>,
     results: std::sync::mpsc::Receiver<Compiled>,
     /// Block heads sent to the compiler thread and not back yet.
-    pending: HashSet<u64>,
+    pending: HashSet<u64, PcHash>,
     /// Counts flushes, so blocks requested before one are dropped.
     generation: u64,
 }
@@ -425,11 +458,7 @@ impl Jit {
     pub(super) fn new(threshold: u32) -> Option<Self> {
         let mem = Box::new(MemCache::new());
         let cache = empty_cache();
-        let mut translator = translate::Translator::new(
-            mem.read.as_ptr() as u64,
-            mem.write.as_ptr() as u64,
-            cache.as_ptr() as u64,
-        )?;
+        let mut translator = translate::Translator::new(cache.as_ptr() as u64)?;
         // The trampoline lives in its own buffer, which flushes never reset.
         let mut entry = CodeBuffer::new(4096)?;
         let trampoline = entry.append(&translator.compile_trampoline()?)?;
@@ -438,8 +467,8 @@ impl Jit {
             code: CodeBuffer::new(CODE_BUFFER_BYTES)?,
             trampoline: unsafe { std::mem::transmute::<*const u8, Trampoline>(trampoline) },
             _entry: entry,
-            blocks: HashMap::new(),
-            rejected: HashSet::new(),
+            blocks: HashMap::default(),
+            rejected: HashSet::default(),
             cache,
             counters: vec![(u64::MAX, 0); 1 << COUNTER_BITS].into_boxed_slice(),
             threshold: threshold.max(1),
@@ -455,11 +484,7 @@ impl Jit {
     /// change what the guest computes, so the dispatcher interprets a block
     /// until its code arrives.
     fn start_worker(&mut self) -> Option<()> {
-        let mut translator = translate::Translator::new(
-            self.mem.read.as_ptr() as u64,
-            self.mem.write.as_ptr() as u64,
-            self.cache.as_ptr() as u64,
-        )?;
+        let mut translator = translate::Translator::new(self.cache.as_ptr() as u64)?;
         let (requests, inbox) = std::sync::mpsc::channel::<Request>();
         let (outbox, results) = std::sync::mpsc::channel();
         std::thread::Builder::new()
@@ -485,7 +510,7 @@ impl Jit {
         self.worker = Some(Worker {
             requests,
             results,
-            pending: HashSet::new(),
+            pending: HashSet::default(),
             generation: 0,
         });
         Some(())
@@ -522,7 +547,14 @@ impl Jit {
             *counter = (pc, 0);
         }
         counter.1 += 1;
-        counter.1 >= self.threshold
+        if counter.1 < self.threshold {
+            return false;
+        }
+        // Count again from zero, so a head that has no block yet, because
+        // it cannot be translated or is still compiling, is looked up only
+        // once per `threshold` arrivals.
+        counter.1 = 0;
+        true
     }
 
     /// Installs the translation for `pc`, translating it first if needed.
@@ -575,8 +607,7 @@ impl Jit {
         self.cache[(pc >> 2) as usize & ((1 << CACHE_BITS) - 1)] = CacheSlot {
             pc,
             func: block.func,
-            len: block.len,
-            guarded: u8::from(block.words.is_some()),
+            len: block.len | if block.words.is_some() { GUARDED } else { 0 },
         };
     }
 
@@ -726,6 +757,11 @@ impl Drop for Jit {
                 self.mem.uncacheable[0], self.mem.uncacheable[1]
             );
             eprintln!("{}", cranelift_codegen::timing::take_current());
+            eprintln!(
+                "Ycode JIT: interpreted at the budget's end {}, after leaving a block {}, \
+                 inside a block {}, at a cold block head {}",
+                self.stats.why[0], self.stats.why[1], self.stats.why[2], self.stats.why[3]
+            );
         }
     }
 }
@@ -819,6 +855,8 @@ pub(super) fn run(
     // Whether the current address starts a block: the first address, a
     // branch target, or the address after a block.
     let mut head = true;
+    // Whether the last instruction ran in a translated block.
+    let mut resumed = false;
     while executed < budget {
         let current_pc = cpu.pc;
         if current_pc >= SENTINEL_PC_MIN || stops.contains(&current_pc) {
@@ -831,9 +869,18 @@ pub(super) fn run(
             cleared_page = current_pc >> 12;
         }
         let slot = *jit.slot(current_pc);
+        let len = u64::from(slot.len & !GUARDED);
+        // Why the dispatcher interprets this instruction, if it does.
+        let why = if slot.pc == current_pc {
+            usize::from(len <= budget - executed)
+        } else if head {
+            3
+        } else {
+            2
+        };
         if slot.pc == current_pc {
-            if u64::from(slot.len) <= budget - executed
-                && (slot.guarded == 0 || {
+            if len <= budget - executed
+                && (slot.len & GUARDED == 0 || {
                     jit.stats.guarded_runs += 1;
                     let holds = jit.guard_holds(current_pc, last_fetch, memory);
                     if !holds {
@@ -844,21 +891,31 @@ pub(super) fn run(
             {
                 let mut ctx = Ctx {
                     budget: budget - executed,
+                    read_tlb: jit.mem.read.as_ptr(),
+                    write_tlb: jit.mem.write.as_ptr(),
                     vectors,
                 };
                 let ran = unsafe { (jit.trampoline)(slot.func, &mut cpu, &mut ctx) };
                 jit.stats.block_runs += 1;
                 jit.stats.block_instructions += ran;
                 executed += ran;
+                resumed = true;
                 if ran > 0 {
                     head = true;
                     continue;
                 }
             }
-        } else if head && jit.hot(current_pc) {
-            head = false;
-            jit.install(current_pc, text, memory.data);
-            continue;
+        } else if head {
+            if jit.blocks.contains_key(&current_pc) {
+                // Another block took its lookup slot.
+                jit.show(current_pc);
+                continue;
+            }
+            if jit.hot(current_pc) {
+                head = false;
+                jit.install(current_pc, text, memory.data);
+                continue;
+            }
         }
         let instruction = match guest_offset(current_pc, code_base, code.len(), 4) {
             Some(offset) if offset.is_multiple_of(4) => {
@@ -934,7 +991,11 @@ pub(super) fn run(
         let Some(next) = next else {
             break;
         };
-        head = next != current_pc + 4;
+        // A block that stopped before an instruction it could not run
+        // continues after it in a block of its own.
+        head = next != current_pc + 4 || resumed;
+        resumed = false;
+        jit.stats.why[why] += 1;
         cpu.pc = next;
         executed += 1;
         jit.stats.interpreted += 1;
