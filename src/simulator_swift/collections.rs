@@ -23,6 +23,11 @@ use std::collections::HashMap;
 
 use super::{Outcome, SwiftCall, SwiftData, SwiftHost, SwiftState, abi};
 
+mod builtin;
+mod growth;
+mod ranges;
+pub(super) use ranges::POD_WITNESSES;
+
 const ALLOCATE_UNINITIALIZED: &str = "_$ss27_allocateUninitializedArrayySayxG_BptBwlF";
 const ARRAY_ACCESSOR: &str = "_$sSaMa";
 const ARRAY_SUBSCRIPT: &str = "_$sSayxSicig";
@@ -125,6 +130,8 @@ pub struct State {
     /// `Array<Element>` metadata per element metadata.
     metadata: HashMap<u64, u64>,
     indexing_iterators: HashMap<u64, u64>,
+    /// `Range<Bound>` metadata per Bound metadata.
+    ranges: HashMap<u64, u64>,
     layout: Layout,
     /// `allSatisfy` calls waiting for their predicate, by job id.
     predicates: HashMap<u64, Predicate>,
@@ -156,6 +163,11 @@ struct Layout {
     collection_conformance: u64,
     collection_table: u64,
     sequence_conformance: u64,
+    range_descriptor: u64,
+    range_vwt: u64,
+    range_iterator_vwt: u64,
+    range_conformance: u64,
+    uint32_metadata: u64,
 }
 
 pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
@@ -195,6 +207,10 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         ("_$sSiSHsMc", hashable),
         ("_$sSSSQsMc", equatable),
         ("_$sSSSHsMc", hashable),
+        ("_$sSbSQsMc", equatable),
+        ("_$sSbSHsMc", hashable),
+        ("_$sSdSQsMc", equatable),
+        ("_$sSdSHsMc", hashable),
     ] {
         if let Some(conformance) = data.existing(conformance) {
             data.set_relative(conformance, protocol);
@@ -303,6 +319,31 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         sequence_table,
     );
 
+    let bidirectional = protocol(
+        data,
+        growth::BIDIRECTIONAL_PROTOCOL,
+        module,
+        b"BidirectionalCollection",
+        None,
+        &[],
+        &[],
+    );
+    let bidirectional_table = data.anonymous(8 * (1 + COLLECTION_WITNESS_SLOTS as usize));
+    let unsupported = data.stub(growth::ARRAY_BIDIRECTIONAL_WITNESS);
+    for slot in 1..=COLLECTION_WITNESS_SLOTS {
+        data.set_u64(bidirectional_table + 8 * slot, unsupported);
+    }
+    conformance(
+        data,
+        growth::BIDIRECTIONAL_CONFORMANCE,
+        bidirectional,
+        array_descriptor,
+        bidirectional_table,
+    );
+    let (range_descriptor, range_vwt, range_iterator_vwt, range_conformance) =
+        ranges::install(data, module, collection);
+    let uint32_metadata = builtin::install(data, module, equatable);
+
     let description_table = data.anonymous(16);
     let description = data.stub(ARRAY_DESCRIPTION);
     data.set_u64(description_table + 8, description);
@@ -325,6 +366,11 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         collection_conformance,
         collection_table,
         sequence_conformance,
+        range_descriptor,
+        range_vwt,
+        range_iterator_vwt,
+        range_conformance,
+        uint32_metadata,
     };
 }
 
@@ -339,6 +385,24 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         INDEXING_ITERATOR_ACCESSOR => indexing_iterator_accessor(state, call),
         name if ITERATOR_WITNESSES.contains(&name) => indexing_iterator_witness(state, call),
         ARRAY_DESCRIPTION => description(state, call),
+        growth::APPEND => growth::append(state, call),
+        growth::COUNT => growth::count(call),
+        growth::ALLOCATE_BUFFER => growth::allocate_buffer_uninitialized(state, call),
+        growth::JOINED => growth::joined(state, call),
+        ranges::RANGE_ACCESSOR => ranges::accessor(state, call),
+        builtin::UINT32_EQUALS => builtin::equals(call),
+        builtin::UINT32_ACCESSOR => {
+            [call.x[0], call.x[1]] = [state.collections.layout.uint32_metadata, 0];
+            Ok(Outcome::Return)
+        }
+        name if ranges::POD_WITNESSES.contains(&name) => ranges::pod_witness(call),
+        name if name == growth::ARRAY_BIDIRECTIONAL_WITNESS
+            || ranges::unsupported_witnesses().contains(&name) =>
+        {
+            Err(format!(
+                "The standard library witness {name} is only available through host functions."
+            ))
+        }
         ARRAY_COLLECTION_WITNESS | ARRAY_SEQUENCE_WITNESS => Err(
             "Array's Collection and Sequence witnesses are only available through host functions."
                 .into(),
@@ -866,6 +930,12 @@ fn array_element(layout: &Layout, host: &dyn SwiftHost, metadata: u64) -> Result
 /// x0 Self metadata, x1 collection witness table, x20 the consuming self, x8 result.
 fn make_indexing_iterator(state: &SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
     let layout = &state.collections.layout;
+    if ranges::is_range(layout, call.host, call.x[0])? {
+        if call.host.read_u64(call.x[1])? != layout.range_conformance {
+            return Err("IndexingIterator requires Range's Collection conformance.".into());
+        }
+        return ranges::make_iterator(call);
+    }
     array_element(layout, call.host, call.x[0])?;
     if call.host.read_u64(call.x[1])? != layout.collection_conformance {
         return Err("IndexingIterator requires Array's Collection conformance.".into());
@@ -884,10 +954,17 @@ fn indexing_iterator_accessor(
 ) -> Result<Outcome, String> {
     let collection = call.x[1];
     let layout = &state.collections.layout;
-    array_element(layout, call.host, collection)?;
     let metadata = if let Some(&metadata) = state.collections.indexing_iterators.get(&collection) {
         metadata
+    } else if ranges::is_range(layout, call.host, collection)? {
+        let metadata = ranges::iterator_metadata(layout, call.host, collection)?;
+        state
+            .collections
+            .indexing_iterators
+            .insert(collection, metadata);
+        metadata
     } else {
+        array_element(layout, call.host, collection)?;
         let block = call.host.alloc(40)?;
         let metadata = block + 8;
         call.host.write_u64(block, layout.indexing_iterator_vwt)?;
@@ -920,6 +997,9 @@ fn indexing_iterator_next(
         return Err("Invalid Swift IndexingIterator metadata.".into());
     }
     let collection = call.host.read_u64(metadata + 16)?;
+    if ranges::is_range(layout, call.host, collection)? {
+        return ranges::next(call);
+    }
     let element = array_element(layout, call.host, collection)?;
     let buffer = native_buffer(call.host.read_u64(iterator)?)?;
     let index = call.host.read_u64(iterator + 8)?;
@@ -1244,7 +1324,39 @@ fn associated_raw_value(
     if entry & 1 == 0 {
         return Ok(entry);
     }
-    let name = host.read_c_string(entry & !1)?;
+    let start = entry & !1;
+    let tag = host
+        .read(start, 1)
+        .ok_or("RawValue mangled name outside mapped memory.")?[0];
+    if matches!(tag, 1 | 2) {
+        // A symbolic reference to a standard library type's descriptor, directly
+        // or through a pointer slot, as for imported C types' raw values.
+        let offset = host
+            .read(start + 1, 4)
+            .map(|bytes| i32::from_le_bytes(bytes.try_into().unwrap()))
+            .ok_or("RawValue mangled name outside mapped memory.")?;
+        let mut descriptor = (start + 1).wrapping_add_signed(offset.into());
+        if tag == 2 {
+            descriptor = host.read_u64(descriptor)?;
+        }
+        for (descriptor_symbol, metadata_symbol) in [
+            ("_$sSiMn", "_$sSiN"),
+            ("_$sSSMn", "_$sSSN"),
+            ("_$sSbMn", "_$sSbN"),
+            ("_$sSdMn", "_$sSdN"),
+            ("_$ss6UInt32VMn", "_$ss6UInt32VN"),
+        ] {
+            if state.data_symbol(descriptor_symbol) == Some(descriptor) {
+                return state
+                    .data_symbol(metadata_symbol)
+                    .ok_or_else(|| format!("RawValue type metadata {metadata_symbol} is not available."));
+            }
+        }
+        return Err(format!(
+            "Unsupported RawValue type with descriptor {descriptor:#x}."
+        ));
+    }
+    let name = host.read_c_string(start)?;
     let symbol = match &name[..] {
         b"Si" => "_$sSiN",
         b"SS" => "_$sSSN",

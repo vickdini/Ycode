@@ -3,7 +3,10 @@
 // idle, and calls into Dart with FlutterMethodChannel.invokeMethod. It keeps
 // the stream handlers as `NSObject & FlutterStreamHandler` values and runs
 // dispatch work off the main thread (DispatchProbe). It casts Swift protocol
-// existentials (protocolProbe) and waits with finite timeouts (waitProbe). The
+// existentials (protocolProbe), waits with finite timeouts (waitProbe), uses
+// standard library protocols, conditional conformances, and errors
+// (stdlibProbe), and inactive, suspended, and targeted queues, work items, and
+// timer sources (queueProbe). The
 // Objective-C and Swift probe plugins (flutter_channels_objc_plugin.m and
 // flutter_channels_swift_plugin.swift) register through
 // GeneratedPluginRegistrant. flutter_channels.dart renders the results.
@@ -259,12 +262,186 @@ private func waitProbe(_ done: @escaping (String) -> Void) {
     let item = DispatchWorkItem { itemRuns += 1 }
     DispatchQueue.global().async(execute: item)
     item.wait()
-    item.perform()
+    // libdispatch stops the app when a work item that was waited on runs again,
+    // so a second item counts the synchronous perform().
+    DispatchWorkItem { itemRuns += 1 }.perform()
     DispatchQueue.main.async {
       done(
         "semaphore=" + timedOut + " wall=" + wall + " group=" + groupResult
           + " worked=\(worked) apply=\(sum) item=\(itemRuns) label=" + lock.label)
     }
+  }
+}
+
+// Casts that need conditional conformances, Error boxes, and the standard
+// library's own conformances, written as plain Swift (stdlibProbe).
+
+/// An array of greeters greets with each of them.
+extension Array: Greeter where Element: Greeter {
+  fileprivate func greet() -> String {
+    var parts: [String] = []
+    for element in self { parts.append(element.greet()) }
+    return "[" + parts.joined(separator: "|") + "]"
+  }
+}
+
+private enum ProbeError: Error {
+  case missing(Int)
+  case broken
+}
+
+private struct Labelled: CustomStringConvertible {
+  let n: Int
+  var description: String { "labelled \(n)" }
+}
+
+private protocol Named { var name: String { get } }
+private protocol Aged { var age: Int { get } }
+private protocol Tagged { var tag: String { get } }
+
+private final class Person: Named, Aged, Tagged {
+  var name: String { "ada" }
+  var age: Int { 36 }
+  var tag: String { "p" }
+}
+
+private func fail(_ code: Int) throws -> Int { throw ProbeError.missing(code) }
+
+private func stdlibProbe() -> String {
+  var parts: [String] = []
+  let nested: Any = [SmallGreeter(name: "a"), SmallGreeter(name: "b")]
+  parts.append("conditional=" + ((nested as? Greeter)?.greet() ?? "none"))
+  let numbers: Any = [1, 2]
+  parts.append("plain=\(numbers is Greeter)")
+
+  let failure: Any = ProbeError.missing(7)
+  if let error = failure as? Error, let probe = error as? ProbeError,
+    case .missing(let code) = probe
+  {
+    parts.append("error=\(code)")
+  }
+  do {
+    _ = try fail(3)
+  } catch ProbeError.missing(let code) {
+    parts.append("caught=\(code)")
+  } catch {
+    parts.append("caught=other")
+  }
+
+  let person: AnyObject = Person()
+  if let named = person as? AnyObject & Named & Aged & Tagged {
+    parts.append("three=\(named.name),\(named.age),\(named.tag)")
+  }
+
+  let values: [Any] = [42, "text", 2.5, true, [1, 2], Labelled(n: 3)]
+  var described: [String] = []
+  var printed: [String] = []
+  for value in values {
+    if let item = value as? CustomStringConvertible { described.append(item.description) }
+    printed.append(String(describing: value))
+  }
+  parts.append("described=" + described.joined(separator: ";"))
+  parts.append("printed=" + printed.joined(separator: ";"))
+
+  let scalars: [Any] = [42, "text", 2.5, true, Labelled(n: 3)]
+  var hashables = 0
+  var keys: [AnyHashable] = []
+  for value in scalars {
+    if value is any Hashable { hashables += 1 }
+    if let key = value as? AnyHashable { keys.append(key) }
+  }
+  parts.append(
+    "hashables=\(hashables) keys=\(keys.count) same=\(keys[0] == AnyHashable(42)) "
+      + "different=\(keys[0] == keys[1])")
+
+  var squares: [Int] = []
+  for i in 0..<4 { squares.append(i * i) }
+  let ready = squares.count == 4
+  parts.append("squares=\(squares) ready=\(ready)")
+  return parts.joined(separator: " ")
+}
+
+/// Dispatch beyond plain queues, on a worker thread: an initially inactive queue,
+/// a suspended queue, a queue whose target is suspended, QoS from a target queue
+/// and from a work item, DispatchWorkItem notify and cancel, concurrentPerform
+/// across workers, and a repeating timer source that cancels itself.
+private func queueProbe(_ done: @escaping (String) -> Void) {
+  DispatchQueue.global(qos: .userInitiated).async {
+    var parts: [String] = []
+    let signal = DispatchSemaphore(value: 0)
+
+    let inactive = DispatchQueue(label: "ycode.inactive", attributes: .initiallyInactive)
+    inactive.async { signal.signal() }
+    let idle = describe(signal.wait(timeout: .now() + .milliseconds(50)))
+    inactive.activate()
+    parts.append("inactive=" + idle + "," + describe(signal.wait(timeout: .now() + 5)))
+
+    let paused = DispatchQueue(label: "ycode.paused")
+    paused.suspend()
+    paused.async { signal.signal() }
+    let held = describe(signal.wait(timeout: .now() + .milliseconds(50)))
+    paused.resume()
+    parts.append("suspended=" + held + "," + describe(signal.wait(timeout: .now() + 5)))
+
+    let root = DispatchQueue(label: "ycode.root")
+    let child = DispatchQueue(label: "ycode.child", target: root)
+    root.suspend()
+    child.async { signal.signal() }
+    let blocked = describe(signal.wait(timeout: .now() + .milliseconds(50)))
+    root.resume()
+    parts.append("target=" + blocked + "," + describe(signal.wait(timeout: .now() + 5)))
+
+    let utility = DispatchQueue(label: "ycode.utility", target: .global(qos: .utility))
+    var inherited = false
+    utility.async {
+      inherited = qos_class_self() == QOS_CLASS_UTILITY
+      signal.signal()
+    }
+    signal.wait()
+    let plain = DispatchQueue(label: "ycode.plain")
+    var raised = false
+    plain.async(qos: .userInteractive) {
+      raised = qos_class_self() == QOS_CLASS_USER_INTERACTIVE
+      signal.signal()
+    }
+    signal.wait()
+    parts.append("qos=\(inherited),\(raised)")
+
+    var runs = 0
+    let item = DispatchWorkItem { runs += 1 }
+    item.notify(queue: plain) { signal.signal() }
+    DispatchQueue.global().async(execute: item)
+    signal.wait()
+    let skipped = DispatchWorkItem { runs += 100 }
+    skipped.cancel()
+    plain.async(execute: skipped)
+    plain.sync {}
+    parts.append("item=\(runs) cancelled=\(skipped.isCancelled)")
+
+    let meet = DispatchSemaphore(value: 0)
+    var met = "none"
+    DispatchQueue.concurrentPerform(iterations: 2) { index in
+      if index == 0 {
+        met = describe(meet.wait(timeout: .now() + 5))
+      } else {
+        meet.signal()
+      }
+    }
+    parts.append("apply=" + met)
+
+    var fires = 0
+    let timer = DispatchSource.makeTimerSource(queue: plain)
+    timer.setEventHandler {
+      fires += 1
+      if fires == 3 { timer.cancel() }
+    }
+    timer.setCancelHandler { signal.signal() }
+    timer.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20))
+    timer.resume()
+    signal.wait()
+    parts.append("timer=\(fires),\(timer.isCancelled)")
+
+    DispatchQueue.main.async { done(parts.joined(separator: " ")) }
   }
 }
 
@@ -308,6 +485,10 @@ private func waitProbe(_ done: @escaping (String) -> Void) {
         result(protocolProbe())
       case "waits":
         waitProbe { line in result(line) }
+      case "stdlib":
+        result(stdlibProbe())
+      case "queues":
+        queueProbe { line in result(line) }
       default:
         result(FlutterMethodNotImplemented)
       }

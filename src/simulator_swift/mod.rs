@@ -14,6 +14,7 @@
 pub mod abi;
 mod casts;
 mod collections;
+mod cryptokit;
 mod dispatch;
 mod foundation;
 mod hashed;
@@ -384,6 +385,13 @@ impl SwiftData {
     }
 }
 
+/// Whether `YCODE_TRACE_SWIFT` asks to name each handler that fails, for
+/// diagnosing runtime gaps.
+fn trace_swift() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("YCODE_TRACE_SWIFT").is_some())
+}
+
 /// Per-execution Swift runtime state. Each group keeps its own state struct.
 #[derive(Default)]
 pub struct SwiftState {
@@ -398,6 +406,7 @@ pub struct SwiftState {
     pub foundation: foundation::State,
     pub metadata: metadata::State,
     pub dispatch: dispatch::State,
+    pub cryptokit: cryptokit::State,
 }
 
 impl SwiftState {
@@ -414,6 +423,8 @@ impl SwiftState {
         foundation::install(&mut state, &mut data);
         metadata::install(&mut state, &mut data);
         dispatch::install(&mut state, &mut data);
+        cryptokit::install(&mut state, &mut data);
+        casts::finish_install(&mut state, &data);
         if data.bytes.len() > SWIFT_DATA_LIMIT {
             return Err("Swift data symbols exceed the simulator budget.".into());
         }
@@ -425,6 +436,13 @@ impl SwiftState {
     /// Address of a Swift data symbol for a guest pointer import.
     pub fn data_symbol(&self, name: &str) -> Option<u64> {
         self.symbols.get(name).copied()
+    }
+
+    /// The callable address of a handler a group reserved a stub for.
+    pub fn stub_address(&self, name: &str) -> Option<u64> {
+        self.stubs
+            .iter()
+            .find_map(|(&address, &stub)| (stub == name).then_some(address))
     }
 
     /// Host function addresses to register as imports, with their handler names.
@@ -442,7 +460,13 @@ impl SwiftState {
             .or_else(|| casts::call(self, call))
             .or_else(|| foundation::call(self, call))
             .or_else(|| metadata::call(self, call))
-            .or_else(|| dispatch::call(self, call))?;
+            .or_else(|| dispatch::call(self, call))
+            .or_else(|| cryptokit::call(self, call))?;
+        if let Err(error) = &outcome
+            && trace_swift()
+        {
+            eprintln!("[swift] {} failed: {error}", call.name);
+        }
         let return_pc = call.x[30];
         Some(outcome.and_then(|outcome| self.finish(call, outcome, return_pc)))
     }
@@ -466,8 +490,13 @@ impl SwiftState {
             host: call.host,
         };
         let mut resumed = resumed;
-        let outcome = (frame.resume)(self, &mut resumed, &frame.data)?;
-        self.finish(&mut resumed, outcome, frame.return_pc)
+        let outcome = (frame.resume)(self, &mut resumed, &frame.data);
+        if let Err(error) = &outcome
+            && trace_swift()
+        {
+            eprintln!("[swift] {name} continuation failed: {error}");
+        }
+        self.finish(&mut resumed, outcome?, frame.return_pc)
     }
 
     fn finish(
@@ -488,6 +517,9 @@ impl SwiftState {
                 resume,
                 data,
             } => {
+                if target == 0 {
+                    return Err(format!("Swift handler {} called a null function.", call.name));
+                }
                 if args.len() > 8 {
                     return Err("Swift host callbacks take at most eight arguments.".into());
                 }

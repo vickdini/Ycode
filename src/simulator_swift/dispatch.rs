@@ -35,6 +35,9 @@
 
 use super::{Outcome, SwiftCall, SwiftData, SwiftState, abi};
 
+mod objects;
+use objects::{WORK_ITEM_BLOCK, WORK_ITEM_GROUP, WORK_ITEM_SIZE};
+
 const KIND_STRUCT: u64 = 0x200;
 const KIND_ENUM: u64 = 0x201;
 
@@ -132,10 +135,14 @@ const QUEUE_ASYNC_WORK_ITEM: &str =
     "_$sSo17OS_dispatch_queueC8DispatchE5async7executeyAC0D8WorkItemC_tF";
 /// The work item class's heap destroyer.
 const WORK_ITEM_DESTROY: &str = "$ycode_dispatch_work_item_destroy";
-/// Work item fields after the object header: the block, then the group.
-const WORK_ITEM_BLOCK: u64 = 16;
-const WORK_ITEM_GROUP: u64 = 24;
-const WORK_ITEM_SIZE: u64 = 32;
+const FLAGS_ENFORCE_QOS: &str = "_$s8Dispatch0A13WorkItemFlagsV10enforceQoSACvgZ";
+const ENFORCE_QOS: u64 = 0x20;
+const TIMEOUT_RESULT_EQUALS: &str = "_$s8Dispatch0A13TimeoutResultO2eeoiySbAC_ACtFZ";
+/// Private imports: `dispatch_apply` across workers (iterations, queue, function,
+/// base, convention) and `dispatch_async` with an item QoS (queue, block, group,
+/// barrier, QoS with the enforce flag in bit 32).
+const DISPATCH_APPLY_ALL: &str = "$ycode_dispatch_apply";
+const DISPATCH_ASYNC_QOS: &str = "$ycode_dispatch_async_qos";
 
 /// `Darwin.noErr`, an `Int32` 0.
 const DARWIN_NO_ERR: &str = "_$s6Darwin5noErrs5Int32Vvg";
@@ -315,6 +322,11 @@ pub struct State {
     attributes_set_algebra: u64,
     /// Stub addresses of the imports the overlay forwards to.
     imports: std::collections::BTreeMap<&'static str, u64>,
+    /// Work item → the (queue, copied block) notifications waiting for it to run.
+    notifications: std::collections::BTreeMap<u64, Vec<(u64, u64)>>,
+    timer_flags_metadata: u64,
+    /// The `DispatchSource.TimerFlags: SetAlgebra` witness table.
+    timer_flags_set_algebra: u64,
 }
 
 pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
@@ -429,6 +441,17 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         data.set_u32(tag, index as u32);
     }
 
+    let timer_flags = descriptor(
+        data,
+        "_$sSo18OS_dispatch_sourceC8DispatchE10TimerFlagsVMn",
+        CONTEXT_STRUCT,
+        module,
+        b"TimerFlags",
+        objects::TIMER_FLAGS_ACCESSOR,
+    );
+    state.dispatch.timer_flags_metadata = metadata(data, int_vwt, KIND_STRUCT, timer_flags);
+    state.dispatch.timer_flags_set_algebra =
+        set_algebra_conformance(data, objects::TIMER_FLAGS_SET_ALGEBRA, timer_flags);
     state.dispatch.flags_set_algebra = set_algebra_conformance(data, FLAGS_SET_ALGEBRA, flags);
     state.dispatch.attributes_set_algebra =
         set_algebra_conformance(data, ATTRIBUTES_SET_ALGEBRA, attributes);
@@ -453,9 +476,18 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         DISPATCH_WALLTIME,
         DISPATCH_GROUP_CREATE,
         BLOCK_RELEASE,
-    ] {
+        DISPATCH_APPLY_ALL,
+        DISPATCH_ASYNC_QOS,
+        objects::WORK_ITEM_RUN,
+    ]
+    .into_iter()
+    .chain(objects::IMPORTS)
+    {
         let stub = data.stub(name);
         state.dispatch.imports.insert(name, stub);
+    }
+    for name in objects::HANDLERS {
+        data.stub(name);
     }
     for name in [
         TIME_ACCESSOR,
@@ -502,6 +534,8 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         WORK_ITEM_WAIT,
         WORK_ITEM_WAIT_TIMEOUT,
         QUEUE_ASYNC_WORK_ITEM,
+        FLAGS_ENFORCE_QOS,
+        TIMEOUT_RESULT_EQUALS,
     ] {
         data.stub(name);
     }
@@ -605,6 +639,9 @@ fn tagged_witnesses(
 }
 
 pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<Outcome, String>> {
+    if let Some(result) = objects::call(state, call) {
+        return Some(result);
+    }
     let dispatch = &state.dispatch;
     let accessor = match call.name {
         TIME_ACCESSOR => Some(dispatch.time_metadata),
@@ -692,7 +729,7 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             call.host.write(text + label.len() as u64, &[0])?;
             Ok(forward(
                 stub(DISPATCH_QUEUE_CREATE),
-                vec![attributes, qos, text],
+                vec![attributes, qos, text, call.x[5]],
                 record_label,
                 text,
             ))
@@ -723,16 +760,32 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             ))
         })(),
         // The iterations, the closure and its context, and the metatype in x20.
-        // The iterations run in order on the calling thread, as libdispatch may.
-        CONCURRENT_PERFORM => apply_next(call, [call.x[1], call.x[2], 0, call.x[0], call.x[20], 0]),
+        // The iterations run side by side on dispatch workers while the caller
+        // waits.
+        CONCURRENT_PERFORM => Ok(forward(
+            stub(DISPATCH_APPLY_ALL),
+            vec![call.x[0], 0, call.x[1], call.x[2], 0],
+            returned,
+            0,
+        )),
         // (iterations, queue, block): the block's invoke with the block and index.
         DISPATCH_APPLY => (|| {
             let invoke = call.host.read_u64(call.x[2] + 16)?;
-            apply_next(call, [invoke, call.x[2], 0, call.x[0], call.x[20], 1])
+            Ok(forward(
+                stub(DISPATCH_APPLY_ALL),
+                vec![call.x[0], call.x[1], invoke, call.x[2], 1],
+                returned,
+                0,
+            ))
         })(),
         // (iterations, queue, context, function): the function with the context
         // and index.
-        DISPATCH_APPLY_F => apply_next(call, [call.x[3], call.x[2], 0, call.x[0], call.x[20], 1]),
+        DISPATCH_APPLY_F => Ok(forward(
+            stub(DISPATCH_APPLY_ALL),
+            vec![call.x[0], call.x[1], call.x[3], call.x[2], 1],
+            returned,
+            0,
+        )),
         // The flags (and QoS) by address, the block (owned), and the metatype in
         // x20. The item's group comes from dispatch_group_create.
         WORK_ITEM_INIT | WORK_ITEM_INIT_QOS => {
@@ -745,12 +798,12 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             ))
         }
         // The item in x20: runs its block on the calling thread.
-        WORK_ITEM_PERFORM => (|| {
-            let block = call.host.read_u64(call.x[20] + WORK_ITEM_BLOCK)?;
-            let invoke = call.host.read_u64(block + 16)?;
-            Ok(forward(invoke, vec![block], returned, 0))
-        })(),
+        WORK_ITEM_PERFORM => {
+            let item = call.x[20];
+            objects::perform(state, call, item, false)
+        }
         WORK_ITEM_WAIT => (|| {
+            objects::mark_waited(call, call.x[20])?;
             let group = call.host.read_u64(call.x[20] + WORK_ITEM_GROUP)?;
             Ok(forward(
                 stub(DISPATCH_GROUP_WAIT),
@@ -760,6 +813,7 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             ))
         })(),
         WORK_ITEM_WAIT_TIMEOUT => (|| {
+            objects::mark_waited(call, call.x[20])?;
             let group = call.host.read_u64(call.x[20] + WORK_ITEM_GROUP)?;
             let timeout = call.host.read_u64(call.x[0])?;
             Ok(forward(
@@ -769,17 +823,26 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
                 0,
             ))
         })(),
-        // The item in x0 and the queue in x20: the item's block joins its group.
+        // The item in x0 and the queue in x20: the queue runs the item, which it
+        // keeps alive, as part of the item's group.
         QUEUE_ASYNC_WORK_ITEM => (|| {
-            let item = call.x[0];
-            let block = call.host.read_u64(item + WORK_ITEM_BLOCK)?;
+            let [item, queue] = [call.x[0], call.x[20]];
             let group = call.host.read_u64(item + WORK_ITEM_GROUP)?;
-            Ok(forward(
-                stub(DISPATCH_GROUP_ASYNC),
-                vec![group, call.x[20], block],
-                returned,
-                0,
-            ))
+            Ok(Outcome::Call {
+                target: stub("_swift_retain"),
+                args: vec![item],
+                context: None,
+                resume: |state, _, data| {
+                    let imports = &state.dispatch.imports;
+                    Ok(forward(
+                        imports["_dispatch_group_async_f"],
+                        vec![data[0], data[1], data[2], imports[objects::WORK_ITEM_RUN]],
+                        returned,
+                        0,
+                    ))
+                },
+                data: vec![group, queue, item],
+            })
         })(),
         // The heap destroyer, with the item in x20: releases the block, then
         // frees the item.
@@ -798,12 +861,25 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
                 0,
             ))
         })(),
-        // The group, QoS and flags by address, the block, and the queue in x20. The
-        // block runs at the queue's QoS; of the flags only `.barrier` changes how it
-        // runs. The block argument is borrowed; the C functions copy it.
+        // The group, QoS and flags by address, the block, and the queue in x20. A
+        // QoS other than `.unspecified` is the item's own, which applies when the
+        // queue has none or, with `.enforceQoS`, when it is higher. Of the other
+        // flags only `.barrier` changes how the item runs. The block argument is
+        // borrowed; the C functions copy it.
         ASYNC => (|| {
             let [group, block, queue] = [call.x[0], call.x[3], call.x[20]];
-            let barrier = call.host.read_u64(call.x[2])? & BARRIER != 0;
+            let flags = call.host.read_u64(call.x[2])?;
+            let barrier = flags & BARRIER != 0;
+            let qos = QOS_CLASSES[usize::from(qos_class(call.host, call.x[1])?)].2;
+            if qos != 0 {
+                let enforce = u64::from(flags & ENFORCE_QOS != 0) << 32;
+                return Ok(forward(
+                    stub(DISPATCH_ASYNC_QOS),
+                    vec![queue, block, group, u64::from(barrier), qos | enforce],
+                    returned,
+                    0,
+                ));
+            }
             Ok(match (group, barrier) {
                 (0, false) => forward(stub(DISPATCH_ASYNC), vec![queue, block], returned, 0),
                 (0, true) => forward(
@@ -875,6 +951,12 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             0,
         )),
         FLAGS_BARRIER => store_option(call, BARRIER),
+        FLAGS_ENFORCE_QOS => store_option(call, ENFORCE_QOS),
+        // DispatchTimeoutResult is a frozen enum passed as its case byte.
+        TIMEOUT_RESULT_EQUALS => {
+            call.x[0] = u64::from(call.x[0] & 0xff == call.x[1] & 0xff);
+            Ok(Outcome::Return)
+        }
         ATTRIBUTES_CONCURRENT => store_option(call, CONCURRENT),
         ATTRIBUTES_INITIALLY_INACTIVE => store_option(call, INITIALLY_INACTIVE),
         ASYNC_AFTER => (|| {
@@ -996,6 +1078,8 @@ fn free_work_item(
     call: &mut SwiftCall<'_>,
     data: &[u64],
 ) -> Result<Outcome, String> {
+    // Notifications of an item that never ran are dropped.
+    state.dispatch.notifications.remove(&data[0]);
     super::runtime::dealloc_host_object(state, call.host, data[0])?;
     Ok(Outcome::Return)
 }
@@ -1061,9 +1145,15 @@ fn option_set_from_sequence(
     // x0: the sequence (owned, indirect), x1: its metadata, x2: its Sequence
     // conformance, x3: Self, x4: Self's SetAlgebra witness table, x8: the result.
     let dispatch = &state.dispatch;
-    if ![dispatch.flags_set_algebra, dispatch.attributes_set_algebra].contains(&call.x[4]) {
+    if ![
+        dispatch.flags_set_algebra,
+        dispatch.attributes_set_algebra,
+        dispatch.timer_flags_set_algebra,
+    ]
+    .contains(&call.x[4])
+    {
         return Err(format!(
-            "SetAlgebra.init(_:) is supported only for DispatchWorkItemFlags and DispatchQueue.Attributes, not witness table {:#x}.",
+            "SetAlgebra.init(_:) is supported only for DispatchWorkItemFlags, DispatchQueue.Attributes, and DispatchSource.TimerFlags, not witness table {:#x}.",
             call.x[4]
         ));
     }
@@ -1340,8 +1430,10 @@ mod tests {
         assert_eq!((pc, x[0], x[1]), (imports[DISPATCH_GLOBAL_QUEUE], 0x19, 0));
         finish(&mut state, &mut host, &mut x, QUEUE);
 
-        // async with no flags, then with `.barrier`, each with and without a group.
+        // async with no flags, then with `.barrier`, each with and without a group,
+        // all at QoS `.unspecified` (case 5).
         const FLAGS: u64 = VALUE + 0x40;
+        host.write(VALUE, &[5]).unwrap();
         for (group, flags, import) in [
             (0, 0, DISPATCH_ASYNC),
             (0, BARRIER, DISPATCH_BARRIER_ASYNC),
@@ -1360,6 +1452,17 @@ mod tests {
             }
             finish(&mut state, &mut host, &mut x, 0);
         }
+
+        // An item QoS goes to the private import, with `.enforceQoS` in bit 32.
+        host.write(VALUE, &[4]).unwrap();
+        host.write_u64(FLAGS, ENFORCE_QOS | BARRIER).unwrap();
+        let mut x = regs(&[0, VALUE, FLAGS, BLOCK]);
+        x[20] = QUEUE;
+        let pc = call(&mut state, &mut host, ASYNC, &mut x, 0.0).unwrap();
+        assert_eq!(pc, imports[DISPATCH_ASYNC_QOS]);
+        assert_eq!(&x[..5], &[QUEUE, BLOCK, 0, 1, 0x21 | 1 << 32]);
+        finish(&mut state, &mut host, &mut x, 0);
+        host.write(VALUE, &[3]).unwrap();
 
         host.write_u64(RESULT, 42_000).unwrap();
         let mut x = regs(&[RESULT, VALUE, VALUE, BLOCK]);

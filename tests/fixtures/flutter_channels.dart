@@ -24,6 +24,12 @@ const expected = <String, String>{
       'objects=2 nsobjects=1 anyObject=class o generic=large 20 g copy=large 10 l',
   'waits': 'semaphore=timedOut wall=timedOut group=success worked=1 apply=10 item=2 '
       'label=ycode.apply',
+  'stdlib': 'conditional=[small a|small b] plain=false error=7 caught=3 three=ada,36,p '
+      'described=42;text;2.5;true;[1, 2];labelled 3 '
+      'printed=42;text;2.5;true;[1, 2];labelled 3 '
+      'hashables=4 keys=4 same=true different=false squares=[0, 1, 4, 9] ready=true',
+  'queues': 'inactive=timedOut,success suspended=timedOut,success target=timedOut,success '
+      'qos=true,true item=1 cancelled=true apply=success timer=3,true',
 };
 
 void main() {
@@ -108,6 +114,8 @@ class _ChannelsProbeState extends State<ChannelsProbe> {
       calls.invokeMethod<String>('dispatch').then((v) => record('dispatch', '$v')),
       calls.invokeMethod<String>('protocols').then((v) => record('protocols', '$v')),
       calls.invokeMethod<String>('waits').then((v) => record('waits', '$v')),
+      calls.invokeMethod<String>('stdlib').then((v) => record('stdlib', '$v')),
+      calls.invokeMethod<String>('queues').then((v) => record('queues', '$v')),
     ]).timeout(const Duration(seconds: 30));
     record('native', '${await calls.invokeMethod<String>('summary')}');
   }
@@ -117,6 +125,10 @@ class _ChannelsProbeState extends State<ChannelsProbe> {
     super.initState();
     run().then((_) {
       final failed = expected.keys.where((key) => results[key] != expected[key]);
+      // The log (YCODE_TRACE_FLUTTER) shows what each mismatched check saw.
+      for (final key in failed) {
+        print('Channels mismatch $key: ${results[key]}');
+      }
       return failed.isEmpty ? 'Channels OK' : 'Mismatch: ${failed.join(', ')}';
     }, onError: (Object error) => 'Error: $error').then((text) {
       setState(() => verdict = text);
@@ -136,8 +148,8 @@ class _ChannelsProbeState extends State<ChannelsProbe> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            for (final key in expected.keys) Text('$key: ${results[key] ?? '…'}'),
-            const SizedBox(height: 16),
+            // The verdict comes first so that the long result lines below it
+            // never push it off a small screen.
             Center(
               child: Container(
                 width: 240,
@@ -152,6 +164,17 @@ class _ChannelsProbeState extends State<ChannelsProbe> {
               ),
             ),
             Text('Heartbeat: $heartbeat'),
+            const SizedBox(height: 16),
+            Expanded(
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    for (final key in expected.keys) Text('$key: ${results[key] ?? '…'}'),
+                  ],
+                ),
+              ),
+            ),
           ],
         ),
       ),

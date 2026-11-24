@@ -9,6 +9,8 @@ use super::{Outcome, SwiftCall, SwiftData, SwiftHost, SwiftState};
 use crate::simulator_strings::display_class_name;
 use unicode_segmentation::UnicodeSegmentation;
 
+mod describing;
+
 /// `String` type metadata. Other groups reference it through [`SwiftData::existing`].
 pub const STRING_METADATA: &str = "_$sSSN";
 /// `Int` type metadata.
@@ -57,6 +59,17 @@ const STRING_HASH_INTO: &str = "_$sSSSHsSH4hash4intoys6HasherVz_tFTW";
 const STRING_RAW_HASH: &str = "_$sSSSHsSH13_rawHashValue4seedS2i_tFTW";
 const STRING_EQUALS: &str = "_$sSSSQsSQ2eeoiySbx_xtFZTW";
 const BOOL_ACCESSOR: &str = "_$sSbMa";
+/// Bool and Double conformances to CustomStringConvertible, Equatable, and Hashable.
+const BOOL_DESCRIPTION: &str = "_$sSbs23CustomStringConvertiblesSsACP11descriptionSSvgTW";
+const BOOL_EQUALS: &str = "_$sSbSQsSQ2eeoiySbx_xtFZTW";
+const BOOL_HASH_VALUE: &str = "_$sSbSHsSH9hashValueSivgTW";
+const BOOL_HASH_INTO: &str = "_$sSbSHsSH4hash4intoys6HasherVz_tFTW";
+const BOOL_RAW_HASH: &str = "_$sSbSHsSH13_rawHashValue4seedS2i_tFTW";
+const DOUBLE_DESCRIPTION: &str = "_$sSds23CustomStringConvertiblesSsACP11descriptionSSvgTW";
+const DOUBLE_EQUALS: &str = "_$sSdSQsSQ2eeoiySbx_xtFZTW";
+const DOUBLE_HASH_VALUE: &str = "_$sSdSHsSH9hashValueSivgTW";
+const DOUBLE_HASH_INTO: &str = "_$sSdSHsSH4hash4intoys6HasherVz_tFTW";
+const DOUBLE_RAW_HASH: &str = "_$sSdSHsSH13_rawHashValue4seedS2i_tFTW";
 const DOUBLE_ACCESSOR: &str = "_$sSdMa";
 const OBJC_MSG_SEND: &str = "_objc_msgSend";
 
@@ -214,6 +227,12 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         b"TextOutputStreamable",
         REQUIREMENT_INSTANCE_METHOD,
     );
+    // Method descriptors, which resilient conformances in the images name.
+    data.alias("_$ss23CustomStringConvertibleP11descriptionSSvgTq", describable + 24);
+    data.alias(
+        "_$ss20TextOutputStreamableP5write2toyqd__z_ts0aB6StreamRd__lFTq",
+        streamable + 24,
+    );
     let string_description = data.stub(STRING_DESCRIPTION);
     witness_table(
         data,
@@ -266,6 +285,74 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         int_descriptor,
         &hashable,
     );
+    // (witness table, conformance) symbols for CustomStringConvertible, Equatable,
+    // and Hashable.
+    for (descriptor, symbols, [description, equals, hash_value, hash_into, raw_hash]) in [
+        (
+            bool_descriptor,
+            [
+                ("_$sSbs23CustomStringConvertiblesWP", "_$sSbs23CustomStringConvertiblesMc"),
+                ("_$sSbSQsWP", "_$sSbSQsMc"),
+                ("_$sSbSHsWP", "_$sSbSHsMc"),
+            ],
+            [
+                BOOL_DESCRIPTION,
+                BOOL_EQUALS,
+                BOOL_HASH_VALUE,
+                BOOL_HASH_INTO,
+                BOOL_RAW_HASH,
+            ],
+        ),
+        (
+            double_descriptor,
+            [
+                ("_$sSds23CustomStringConvertiblesWP", "_$sSds23CustomStringConvertiblesMc"),
+                ("_$sSdSQsWP", "_$sSdSQsMc"),
+                ("_$sSdSHsWP", "_$sSdSHsMc"),
+            ],
+            [
+                DOUBLE_DESCRIPTION,
+                DOUBLE_EQUALS,
+                DOUBLE_HASH_VALUE,
+                DOUBLE_HASH_INTO,
+                DOUBLE_RAW_HASH,
+            ],
+        ),
+    ] {
+        let [describing, equating, hashing] = symbols;
+        let description = data.stub(description);
+        witness_table(
+            data,
+            describing.0,
+            describing.1,
+            Some(describable),
+            descriptor,
+            &[description],
+        );
+        let equals = data.stub(equals);
+        let equatable = witness_table(
+            data,
+            equating.0,
+            equating.1,
+            data.existing("_$sSQMp"),
+            descriptor,
+            &[equals],
+        );
+        let hashable = [
+            equatable,
+            data.stub(hash_value),
+            data.stub(hash_into),
+            data.stub(raw_hash),
+        ];
+        witness_table(
+            data,
+            hashing.0,
+            hashing.1,
+            data.existing("_$sSHMp"),
+            descriptor,
+            &hashable,
+        );
+    }
     let string_equals = data.stub(STRING_EQUALS);
     let string_equatable = witness_table(
         data,
@@ -433,7 +520,8 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             [call.x[0], call.x[1]] = EMPTY_STRING;
             Ok(Outcome::Return)
         }
-        APPEND_ANY => append_any(strings, call),
+        APPEND_ANY => describing::append_any(state, call),
+        describing::DESCRIBING => describing::describing(state, call),
         // The value and its metadata in x0/x1, then the CustomStringConvertible table.
         APPEND_DESCRIBABLE | APPEND_STREAMABLE => append_describable(strings, call),
         TYPE_NAME => type_name_call(call),
@@ -489,6 +577,41 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         INT_EQUALS => (|| {
             let equal = call.host.read_u64(call.x[0])? == call.host.read_u64(call.x[1])?;
             call.x[0] = u64::from(equal);
+            Ok(Outcome::Return)
+        })(),
+        // `self` by address in x20; `==` takes both operands by address.
+        BOOL_DESCRIPTION | DOUBLE_DESCRIPTION => (|| {
+            let name: &[u8] = if call.name == BOOL_DESCRIPTION { b"Bool" } else { b"Double" };
+            let text = describe_scalar(call.host, call.x[20], name)?.unwrap_or_default();
+            [call.x[0], call.x[1]] = abi::make_string(call.host, text.as_bytes())?;
+            Ok(Outcome::Return)
+        })(),
+        BOOL_EQUALS => (|| {
+            let [lhs, rhs] = [bool_at(call.host, call.x[0])?, bool_at(call.host, call.x[1])?];
+            call.x[0] = u64::from(lhs == rhs);
+            Ok(Outcome::Return)
+        })(),
+        DOUBLE_EQUALS => (|| {
+            let lhs = f64::from_bits(call.host.read_u64(call.x[0])?);
+            let rhs = f64::from_bits(call.host.read_u64(call.x[1])?);
+            call.x[0] = u64::from(lhs == rhs);
+            Ok(Outcome::Return)
+        })(),
+        BOOL_HASH_VALUE | BOOL_RAW_HASH | DOUBLE_HASH_VALUE | DOUBLE_RAW_HASH => (|| {
+            let seed = if matches!(call.name, BOOL_RAW_HASH | DOUBLE_RAW_HASH) {
+                call.x[0] as i64
+            } else {
+                0
+            };
+            let mut hasher = Hasher::seeded(seed);
+            combine_scalar(call.host, call.name, call.x[20], &mut hasher)?;
+            call.x[0] = hasher.finalize() as u64;
+            Ok(Outcome::Return)
+        })(),
+        BOOL_HASH_INTO | DOUBLE_HASH_INTO => (|| {
+            let mut hasher = Hasher::load(call.host, call.x[0])?;
+            combine_scalar(call.host, call.name, call.x[20], &mut hasher)?;
+            hasher.store(call.host, call.x[0])?;
             Ok(Outcome::Return)
         })(),
         name => {
@@ -580,24 +703,6 @@ fn append_describable(strings: &State, call: &mut SwiftCall<'_>) -> Result<Outco
         resume: append_returned_string,
         data: vec![target],
     })
-}
-
-/// `appendInterpolation<T>(_:)`, which Swift implements with `String(describing:)`.
-fn append_any(strings: &State, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
-    let [value, metadata, target] = [call.x[0], call.x[1], call.x[20]];
-    match describe(strings, call.host, value, metadata, 0)? {
-        Described::Text(text) => {
-            append_bytes(call.host, target, &text)?;
-            Ok(Outcome::Return)
-        }
-        Described::Object(object) => Ok(Outcome::Call {
-            target: strings.msg_send,
-            args: vec![object, strings.sel_description],
-            context: None,
-            resume: objc_description_returned,
-            data: vec![target],
-        }),
-    }
 }
 
 /// `-description` returned an NSString; ask it for its UTF-8 bytes.
@@ -721,6 +826,30 @@ fn string_hash_into(call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
     combine_string(&mut hasher, &bytes);
     hasher.store(call.host, call.x[0])?;
     Ok(Outcome::Return)
+}
+
+fn bool_at(host: &dyn SwiftHost, address: u64) -> Result<bool, String> {
+    let byte = host
+        .read(address, 1)
+        .ok_or_else(|| format!("Swift Bool outside mapped memory at {address:#x}."))?;
+    Ok(byte[0] & 1 != 0)
+}
+
+/// What `Bool.hash(into:)` and `Double.hash(into:)` feed the hasher: one byte, or
+/// the bit pattern with both zeros equal.
+fn combine_scalar(
+    host: &dyn SwiftHost,
+    witness: &str,
+    value: u64,
+    hasher: &mut Hasher,
+) -> Result<(), String> {
+    if matches!(witness, BOOL_HASH_VALUE | BOOL_RAW_HASH | BOOL_HASH_INTO) {
+        hasher.combine_bytes(&[u8::from(bool_at(host, value)?)]);
+    } else {
+        let double = f64::from_bits(host.read_u64(value)?);
+        hasher.combine_u64(if double == 0.0 { 0 } else { double.to_bits() });
+    }
+    Ok(())
 }
 
 fn int_hash_into(call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
@@ -991,6 +1120,14 @@ enum Described {
     Text(Vec<u8>),
     /// An Objective-C object whose `-description` provides the text.
     Object(u64),
+    /// A Swift value whose `CustomStringConvertible` conformance, if it has one,
+    /// provides the text; otherwise `fallback`, or the reflection the simulator
+    /// lacks when there is none.
+    Conforming {
+        value: u64,
+        metadata: u64,
+        fallback: Option<Vec<u8>>,
+    },
 }
 
 /// `String(describing:)` for the value at `value` of type `metadata`.
@@ -1010,28 +1147,39 @@ fn describe(
     let kind = host.read_u64(metadata)?;
     match kind {
         KIND_STRUCT => {
-            let path = context_path(host, host.read_u64(metadata + 8)?)?;
+            // Generic structs such as Array have no plain path; they describe
+            // themselves through their conformance.
+            let path = context_path(host, host.read_u64(metadata + 8)?).unwrap_or_default();
             if let [module, name] = path.as_slice()
                 && module == b"Swift"
                 && let Some(text) = describe_scalar(host, value, name)?
             {
                 return Ok(Described::Text(text.into_bytes()));
             }
-            Err(unsupported_description(&join_path(&path, true)))
+            Ok(Described::Conforming {
+                value,
+                metadata,
+                fallback: None,
+            })
         }
-        KIND_OBJC_CLASS_WRAPPER => describe_object(host, host.read_u64(value)?),
-        kind if kind > KIND_LAST_NON_CLASS => describe_object(host, host.read_u64(value)?),
+        KIND_ENUM => Ok(Described::Conforming {
+            value,
+            metadata,
+            fallback: None,
+        }),
+        KIND_OBJC_CLASS_WRAPPER => describe_object(host, value),
+        kind if kind > KIND_LAST_NON_CLASS => describe_object(host, value),
         KIND_METATYPE | KIND_EXISTENTIAL_METATYPE => {
             type_name(host, host.read_u64(value)?, false).map(Described::Text)
         }
         KIND_EXISTENTIAL => {
             let flags = read_u32(host, metadata + 8)?;
             if (flags >> 24) & 0x3f == 1 {
-                return Err(unsupported_description(b"Swift.Error"));
+                return describing::describe_error(strings, host, value, depth);
             }
             if flags & 0x8000_0000 == 0 {
                 // Class-bound: the object reference comes first.
-                return describe_object(host, host.read_u64(value)?);
+                return describe_object(host, value);
             }
             // Opaque existential container: three-word buffer, then the metadata.
             let dynamic = host.read_u64(value + 24)?;
@@ -1102,9 +1250,11 @@ fn float_description(text: String) -> String {
     }
 }
 
-/// Describes a class instance: pure Swift classes print their qualified name, and
+/// Describes the class instance referenced at `value`: pure Swift classes use
+/// their `CustomStringConvertible` conformance or print their qualified name, and
 /// anything with Objective-C ancestry uses `-description`.
-fn describe_object(host: &dyn SwiftHost, object: u64) -> Result<Described, String> {
+fn describe_object(host: &dyn SwiftHost, value: u64) -> Result<Described, String> {
+    let object = host.read_u64(value)?;
     if object == 0 {
         return Err("String(describing:) received a null object reference.".into());
     }
@@ -1116,13 +1266,13 @@ fn describe_object(host: &dyn SwiftHost, object: u64) -> Result<Described, Strin
     for _ in 0..64 {
         match is_swift_class(host, current) {
             Ok(true) => match host.read_u64(current + 8)? {
-                0 => return class_name(host, class, true).map(Described::Text),
+                0 => return pure_swift_object(host, value, class),
                 superclass => current = superclass,
             },
             Ok(false) => {
                 let root = objc_class_name(host, current)?;
                 if root == b"Swift._SwiftObject" || root == b"SwiftObject" {
-                    return class_name(host, class, true).map(Described::Text);
+                    return pure_swift_object(host, value, class);
                 }
                 return Ok(Described::Object(object));
             }
@@ -1130,6 +1280,14 @@ fn describe_object(host: &dyn SwiftHost, object: u64) -> Result<Described, Strin
         }
     }
     Err("Swift class hierarchy is too deep.".into())
+}
+
+fn pure_swift_object(host: &dyn SwiftHost, value: u64, class: u64) -> Result<Described, String> {
+    Ok(Described::Conforming {
+        value,
+        metadata: class,
+        fallback: Some(class_name(host, class, true)?),
+    })
 }
 
 #[cfg(test)]
@@ -1797,23 +1955,22 @@ mod tests {
         result.unwrap();
         assert_eq!(load_string(&host, SELF).unwrap(), b"n=7");
 
-        // A pure Swift class instance prints its qualified name.
-        let (result, _, _, host) = run_on_slot(
-            APPEND_ANY,
-            &[GUEST + 0x800, GUEST + 0x1000],
-            b"",
-            |_, host| {
-                let descriptor = map_nominal(host, GUEST, 0x50);
-                let mut class = vec![0_u8; 80];
-                class[..8].copy_from_slice(&0x9999_0000_u64.to_le_bytes()); // metaclass isa
-                class[32..40].copy_from_slice(&2_u64.to_le_bytes());
-                class[64..72].copy_from_slice(&descriptor.to_le_bytes());
-                host.map(GUEST + 0x1000, &class);
-                host.map(GUEST + 0x2000, &(GUEST + 0x1000).to_le_bytes()); // object isa
-                host.map(GUEST + 0x800, &(GUEST + 0x2000).to_le_bytes()); // the reference
-            },
-        );
-        result.unwrap();
+        // A pure Swift class instance without a CustomStringConvertible conformance
+        // prints its qualified name, after the conformance lookup finds none.
+        let (mut state, data) = SwiftState::install().unwrap();
+        let mut host = TestHost::new(data);
+        slot(&mut host, SELF, b"");
+        let descriptor = map_nominal(&mut host, GUEST, 0x50);
+        let mut class = vec![0_u8; 80];
+        class[..8].copy_from_slice(&0x9999_0000_u64.to_le_bytes()); // metaclass isa
+        class[32..40].copy_from_slice(&2_u64.to_le_bytes());
+        class[64..72].copy_from_slice(&descriptor.to_le_bytes());
+        host.map(GUEST + 0x1000, &class);
+        host.map(GUEST + 0x2000, &(GUEST + 0x1000).to_le_bytes()); // object isa
+        host.map(GUEST + 0x800, &(GUEST + 0x2000).to_le_bytes()); // the reference
+        let mut x = [0; 32];
+        [x[0], x[1], x[20]] = [GUEST + 0x800, GUEST + 0x1000, SELF];
+        run_guest(&mut state, &mut host, APPEND_ANY, &mut x, &mut |_, _, _| {}).unwrap();
         assert_eq!(load_string(&host, SELF).unwrap(), b"Probe.Outer.Inner");
 
         // Bool and Double from guest-provided Swift metadata names.
