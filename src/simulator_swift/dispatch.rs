@@ -1430,8 +1430,10 @@ mod tests {
         assert_eq!((pc, x[0], x[1]), (imports[DISPATCH_GLOBAL_QUEUE], 0x19, 0));
         finish(&mut state, &mut host, &mut x, QUEUE);
 
-        // async with no flags, then with `.barrier`, each with and without a group.
+        // async with no flags, then with `.barrier`, each with and without a group,
+        // all at QoS `.unspecified` (case 5).
         const FLAGS: u64 = VALUE + 0x40;
+        host.write(VALUE, &[5]).unwrap();
         for (group, flags, import) in [
             (0, 0, DISPATCH_ASYNC),
             (0, BARRIER, DISPATCH_BARRIER_ASYNC),
@@ -1450,6 +1452,17 @@ mod tests {
             }
             finish(&mut state, &mut host, &mut x, 0);
         }
+
+        // An item QoS goes to the private import, with `.enforceQoS` in bit 32.
+        host.write(VALUE, &[4]).unwrap();
+        host.write_u64(FLAGS, ENFORCE_QOS | BARRIER).unwrap();
+        let mut x = regs(&[0, VALUE, FLAGS, BLOCK]);
+        x[20] = QUEUE;
+        let pc = call(&mut state, &mut host, ASYNC, &mut x, 0.0).unwrap();
+        assert_eq!(pc, imports[DISPATCH_ASYNC_QOS]);
+        assert_eq!(&x[..5], &[QUEUE, BLOCK, 0, 1, 0x21 | 1 << 32]);
+        finish(&mut state, &mut host, &mut x, 0);
+        host.write(VALUE, &[3]).unwrap();
 
         host.write_u64(RESULT, 42_000).unwrap();
         let mut x = regs(&[RESULT, VALUE, VALUE, BLOCK]);

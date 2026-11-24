@@ -1955,23 +1955,22 @@ mod tests {
         result.unwrap();
         assert_eq!(load_string(&host, SELF).unwrap(), b"n=7");
 
-        // A pure Swift class instance prints its qualified name.
-        let (result, _, _, host) = run_on_slot(
-            APPEND_ANY,
-            &[GUEST + 0x800, GUEST + 0x1000],
-            b"",
-            |_, host| {
-                let descriptor = map_nominal(host, GUEST, 0x50);
-                let mut class = vec![0_u8; 80];
-                class[..8].copy_from_slice(&0x9999_0000_u64.to_le_bytes()); // metaclass isa
-                class[32..40].copy_from_slice(&2_u64.to_le_bytes());
-                class[64..72].copy_from_slice(&descriptor.to_le_bytes());
-                host.map(GUEST + 0x1000, &class);
-                host.map(GUEST + 0x2000, &(GUEST + 0x1000).to_le_bytes()); // object isa
-                host.map(GUEST + 0x800, &(GUEST + 0x2000).to_le_bytes()); // the reference
-            },
-        );
-        result.unwrap();
+        // A pure Swift class instance without a CustomStringConvertible conformance
+        // prints its qualified name, after the conformance lookup finds none.
+        let (mut state, data) = SwiftState::install().unwrap();
+        let mut host = TestHost::new(data);
+        slot(&mut host, SELF, b"");
+        let descriptor = map_nominal(&mut host, GUEST, 0x50);
+        let mut class = vec![0_u8; 80];
+        class[..8].copy_from_slice(&0x9999_0000_u64.to_le_bytes()); // metaclass isa
+        class[32..40].copy_from_slice(&2_u64.to_le_bytes());
+        class[64..72].copy_from_slice(&descriptor.to_le_bytes());
+        host.map(GUEST + 0x1000, &class);
+        host.map(GUEST + 0x2000, &(GUEST + 0x1000).to_le_bytes()); // object isa
+        host.map(GUEST + 0x800, &(GUEST + 0x2000).to_le_bytes()); // the reference
+        let mut x = [0; 32];
+        [x[0], x[1], x[20]] = [GUEST + 0x800, GUEST + 0x1000, SELF];
+        run_guest(&mut state, &mut host, APPEND_ANY, &mut x, &mut |_, _, _| {}).unwrap();
         assert_eq!(load_string(&host, SELF).unwrap(), b"Probe.Outer.Inner");
 
         // Bool and Double from guest-provided Swift metadata names.

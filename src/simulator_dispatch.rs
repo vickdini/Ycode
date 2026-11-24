@@ -1298,9 +1298,12 @@ mod tests {
         let effects = dispatcher.promote(150);
         assert_eq!(effects.main, [work(7)]);
         assert!(dispatcher.promote(1_000).main.is_empty());
-        assert_eq!(dispatcher.take_source_data(0x600), 2);
-        assert_eq!(dispatcher.take(10).unwrap().work.pc, 5);
-        dispatcher.finish_job(10).unwrap();
+        // Fires at 100 and 150, then the coalesced late fire at 1000.
+        assert_eq!(dispatcher.take_source_data(0x600), 3);
+        for _ in 0..2 {
+            assert_eq!(dispatcher.take(10).unwrap().work.pc, 5);
+            dispatcher.finish_job(10).unwrap();
+        }
         // Missed fires coalesce; the next fire stays on the interval grid.
         assert_eq!(dispatcher.next_deadline(), Some(1_050));
         dispatcher.suspend(0x600).unwrap();

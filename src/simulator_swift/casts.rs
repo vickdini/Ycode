@@ -5419,17 +5419,23 @@ mod tests {
         let small_record = conformance_record(&mut guest, greeter, 0, small_descriptor, small_table, 0);
         let error_table = guest.words(&[0, 0, 0, 0, 0]);
         let error_protocol = guest.state.casts.error_protocol;
+        // The Error protocol is in another image: an indirect reference (low bit).
+        let error_slot = guest.words(&[error_protocol]);
         let error_record =
-            conformance_record(&mut guest, error_protocol, 0, small_descriptor, error_table, 0);
+            conformance_record(&mut guest, error_slot, 0, small_descriptor, error_table, 0);
+        let raw = read_u32(&guest.host, error_record).unwrap();
+        guest.u32(error_record, raw | 1);
         // `extension Array: Greeter where Element: Greeter`: one conditional
         // requirement that passes a witness table, then a two-word pattern.
+        // Array's descriptor is in another image, so through a pointer slot.
         let array_descriptor = guest.data("_$sSaMn");
+        let array_slot = guest.words(&[array_descriptor]);
         let array_pattern = guest.words(&[0, greet + 8]);
         let record = guest.host.alloc(48).unwrap();
         guest.relative(record, greeter);
-        guest.relative(record + 4, array_descriptor);
+        guest.relative(record + 4, array_slot);
         guest.relative(record + 8, array_pattern);
-        guest.u32(record + 12, CONFORMANCE_GENERIC_TABLE | (1 << 8));
+        guest.u32(record + 12, CONFORMANCE_GENERIC_TABLE | (1 << 8) | (1 << 3));
         guest.u32(record + 16, 0x80);
         let parameter = guest.c_string("x");
         guest.relative(record + 20, parameter);
@@ -5452,6 +5458,7 @@ mod tests {
             .run(conformances::CONFORMS_TO_PROTOCOL[0], regs(&[small_array, greeter]), &mut ignore)
             .unwrap();
         let table = x[0];
+        assert_ne!(table, 0, "[Small] conforms to Greeter");
         assert_eq!(guest.read_words(table, 2), [record, greet + 8]);
         // The conditional requirement's table sits before the instantiated table.
         assert_eq!(guest.host.read_u64(table - 8).unwrap(), small_table);
@@ -5506,13 +5513,15 @@ mod tests {
             false,
         )
         .unwrap();
+        // Taking the value moves its bits; a copy would call its witness.
         let src = guest.any(7, small);
         let dest = guest.words(&[0]);
         let x = guest
-            .run(DYNAMIC_CAST, regs(&[dest, src, any, error, 0]), &mut ignore)
+            .run(DYNAMIC_CAST, regs(&[dest, src, any, error, CAST_TAKE_ON_SUCCESS]), &mut ignore)
             .unwrap();
         assert_eq!(x[0], 1);
         let boxed = guest.host.read_u64(dest).unwrap();
+        assert_ne!(boxed, 0, "the error box");
         assert_eq!(
             guest.host.read_u64(boxed).unwrap(),
             guest.state.casts.swift_error_class
@@ -5524,7 +5533,9 @@ mod tests {
         let x = guest
             .run(DYNAMIC_CAST, regs(&[back, dest, error, small, 0]), &mut ignore)
             .unwrap();
-        assert_eq!((x[0], guest.host.read_u64(back).unwrap()), (1, 7));
+        assert_eq!(x[0], 1);
+        let copies = guest.called_with(guest.witness(small, VWT_INIT_COPY));
+        assert_eq!(copies[0][..3], [back, boxed + SWIFT_ERROR_HEADER, small]);
         // swift_allocError makes the same box and returns the value's address.
         let x = guest
             .run(stdlib::ALLOC_ERROR, regs(&[small, error_table, 0, 0]), &mut ignore)
