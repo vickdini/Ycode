@@ -3,7 +3,9 @@ use crate::{
         DeviceOrientation, DeviceProfile, SimulatorCommand, TextInputEvent, TouchEvent, run_app_with_channels,
         run_preview_event,
     },
+    simulator_bezel::{self, FrameLayout, LayerStyle, WindowScale},
     simulator_canvas::RenderedFrame,
+    simulator_device::IOS_VERSION,
     simulator_fixture::counter_fixture,
     simulator_settings::{Appearance, CONTENT_SIZES, GuestSettings},
     simulator_urls,
@@ -47,12 +49,13 @@ pub fn launch_app(app_path: PathBuf) -> Result<ExitCode, String> {
         .map(|name| format!("Ycode Simulator — {name}"))
         .unwrap_or_else(|| "Ycode Simulator".to_owned());
     let app = AppSimulatorWindow::spawn(app_path, DeviceProfile::from_env()?, GuestSettings::from_env()?);
+    let size = initial_window_size(app.device_profile, app.view);
     eframe::run_native(
         &title,
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([430.0, 910.0])
-                .with_min_inner_size([320.0, 560.0]),
+                .with_inner_size(size)
+                .with_min_inner_size(MIN_WINDOW),
             ..Default::default()
         },
         Box::new(|cc| {
@@ -89,6 +92,17 @@ struct AppSimulatorWindow {
     /// restarts.
     settings: GuestSettings,
     finished: bool,
+    view: ViewOptions,
+    /// The rasterized device layer and what it shows.
+    chrome: Option<(ChromeKey, egui::TextureHandle)>,
+    /// What the window was last sized for.
+    fitted: Option<FitKey>,
+    /// Window points per device point in the last frame.
+    last_factor: f32,
+    title_bar_height: f32,
+    controls_width: f32,
+    /// A short message shown at the bottom of the window.
+    toast: Option<(Result<String, String>, std::time::Instant)>,
 }
 
 impl AppSimulatorWindow {
@@ -133,9 +147,16 @@ impl AppSimulatorWindow {
             cancelled,
             requested_orientation: None,
             restart_profile: None,
-            show_system_ui: true,
+            show_system_ui: simulator_bezel::env_switch("YCODE_PREVIEW_STATUS_BAR"),
             settings,
             finished: false,
+            view: ViewOptions::from_env(),
+            chrome: None,
+            fitted: None,
+            last_factor: 1.0,
+            title_bar_height: 34.0,
+            controls_width: CONTROLS_WIDTH,
+            toast: None,
         }
     }
 
@@ -166,6 +187,7 @@ impl AppSimulatorWindow {
             ctx.request_repaint();
         }
         if let Some(url) = simulator_urls::take_opened().pop() {
+            self.show_toast(Ok(format!("Opened URL: {url}")));
             self.opened_url = Some(url);
             ctx.request_repaint();
         }
@@ -186,8 +208,10 @@ impl AppSimulatorWindow {
             && self.finished
         {
             let show_system_ui = self.show_system_ui;
+            let (view, fitted) = (self.view, self.fitted);
             *self = Self::spawn(self.app_path.clone(), profile, self.settings.clone());
             self.show_system_ui = show_system_ui;
+            (self.view, self.fitted) = (view, fitted);
         }
     }
 
@@ -280,172 +304,515 @@ fn screen_point_to_logical(
     (x, y)
 }
 
-/// Where the preview draws the system UI over the app, in logical points.
-#[derive(Debug, PartialEq)]
-struct SystemOverlay {
-    status_bar: Option<egui::Rect>,
-    /// The Dynamic Island, which sits at the top in portrait and on the left
-    /// in landscape (the device rotated with its top to the left).
-    island: Option<egui::Rect>,
-    home_indicator: Option<egui::Rect>,
+/// How the window shows the device, kept across restarts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ViewOptions {
+    /// Draw the device around the screen, or only the screen.
+    bezel: bool,
+    scale: WindowScale,
+    /// Show the side panel with the device and app controls.
+    controls: bool,
 }
 
-impl SystemOverlay {
-    fn layout(profile: DeviceProfile, orientation: DeviceOrientation) -> Self {
-        let [width, height] = orientation.logical_size(profile).map(|value| value as f32);
-        let bar = profile.status_bar_height(orientation) as f32;
-        let status_bar =
-            (bar > 0.0).then(|| egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, bar)));
-        // The island is 126 × 37 points, 11 points from the top edge.
-        let island = profile.has_dynamic_island().then(|| match orientation {
-            DeviceOrientation::Portrait => {
-                egui::Rect::from_center_size(egui::pos2(width / 2.0, 29.5), Vec2::new(126.0, 37.0))
-            }
-            DeviceOrientation::Landscape => {
-                egui::Rect::from_center_size(egui::pos2(29.5, height / 2.0), Vec2::new(37.0, 126.0))
-            }
-        });
-        // An approximation of the home indicator: 5 points tall, 8 points
-        // above the bottom edge, and wider in landscape and on iPad.
-        let home_indicator = profile.has_home_indicator().then(|| {
-            let length = if profile.idiom() == crate::simulator_device::IDIOM_PAD {
-                315.0
-            } else if orientation == DeviceOrientation::Landscape {
-                214.0
-            } else {
-                134.0
-            };
-            egui::Rect::from_center_size(
-                egui::pos2(width / 2.0, height - 10.5),
-                Vec2::new(length, 5.0),
-            )
-        });
+impl ViewOptions {
+    fn from_env() -> Self {
         Self {
-            status_bar,
-            island,
-            home_indicator,
+            bezel: simulator_bezel::env_switch("YCODE_PREVIEW_BEZEL"),
+            scale: WindowScale::Fit,
+            controls: false,
+        }
+    }
+}
+
+/// What the window was last sized for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FitKey {
+    layout: FrameLayout,
+    scale: WindowScale,
+    controls: bool,
+    pixels_per_point: f32,
+    monitor: Option<Vec2>,
+}
+
+/// What the cached device layer texture shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ChromeKey {
+    layout: FrameLayout,
+    pixel_size: [u32; 2],
+    style: LayerStyle,
+}
+
+/// The width of the controls side panel, in window points.
+const CONTROLS_WIDTH: f32 = 250.0;
+/// The central panel's margin around the device, in window points.
+const DEVICE_MARGIN: f32 = 8.0;
+/// The smallest window the title bar fits in.
+const MIN_WINDOW: Vec2 = Vec2::new(300.0, 300.0);
+
+/// The window size that shows `profile` in portrait before the monitor size
+/// is known; the first frame refits it.
+fn initial_window_size(profile: DeviceProfile, view: ViewOptions) -> Vec2 {
+    let layout = FrameLayout::new(profile, DeviceOrientation::Portrait, view.bezel);
+    let factor = simulator_bezel::fit_factor(layout.size, Vec2::new(1200.0, 820.0)).min(1.0);
+    (layout.size * factor + Vec2::new(2.0 * DEVICE_MARGIN, 2.0 * DEVICE_MARGIN + 34.0)).max(MIN_WINDOW)
+}
+
+impl AppSimulatorWindow {
+    fn rotation_ready(&self) -> bool {
+        self.latest_frame.is_some()
+            && !self.finished
+            && self.restart_profile.is_none()
+            && self.requested_orientation.is_none()
+    }
+
+    fn show_toast(&mut self, message: Result<String, String>) {
+        self.toast = Some((message, std::time::Instant::now()));
+    }
+
+    /// Home has nothing to go to until Ycode has a home screen.
+    fn press_home(&mut self) {
+        let message = "Home: Ycode has no home screen yet, so the app stays in front.";
+        eprintln!("{message}");
+        self.show_toast(Ok(message.to_owned()));
+    }
+
+    /// The title bar: the device and iOS version, and the screenshot, Home,
+    /// rotation, view, and controls buttons. Returns whether to save a
+    /// screenshot.
+    fn title_bar(&mut self, ui: &mut egui::Ui, shortcut: &egui::KeyboardShortcut) -> bool {
+        let mut save = false;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .selectable_label(self.view.controls, RichText::new("☰").size(16.0))
+                .on_hover_text("Device, app, and settings controls")
+                .clicked()
+            {
+                self.view.controls = !self.view.controls;
+            }
+            self.view_menu(ui);
+            let ready = self.rotation_ready();
+            let portrait = self.orientation() == DeviceOrientation::Portrait;
+            // One landscape direction: rotating left from portrait turns the
+            // device's top to the left, and rotating right turns it back.
+            if ui
+                .add_enabled(ready && !portrait, egui::Button::new(RichText::new("↻").size(16.0)))
+                .on_hover_text("Rotate right")
+                .on_disabled_hover_text("Rotate right (from landscape; one landscape direction is available)")
+                .clicked()
+            {
+                self.rotate();
+            }
+            if ui
+                .add_enabled(ready && portrait, egui::Button::new(RichText::new("↺").size(16.0)))
+                .on_hover_text("Rotate left")
+                .on_disabled_hover_text("Rotate left (from portrait; one landscape direction is available)")
+                .clicked()
+            {
+                self.rotate();
+            }
+            if ui
+                .button(RichText::new("🏠").size(15.0))
+                .on_hover_text("Home (not available yet: Ycode has no home screen)")
+                .clicked()
+            {
+                self.press_home();
+            }
+            save |= ui
+                .add_enabled(
+                    self.latest_frame.is_some(),
+                    egui::Button::new(RichText::new("📷").size(15.0)),
+                )
+                .on_hover_text(format!(
+                    "Save screenshot of the app ({})",
+                    ui.ctx().format_shortcut(shortcut)
+                ))
+                .clicked();
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if self.restart_profile.is_some()
+                    || self.requested_orientation.is_some()
+                    || (self.latest_frame.is_none() && !self.finished)
+                {
+                    ui.spinner();
+                }
+                ui.add(
+                    egui::Label::new(RichText::new(self.device_profile.device_name()).strong())
+                        .truncate(),
+                );
+                ui.add(egui::Label::new(RichText::new(format!("— iOS {IOS_VERSION}")).weak()).truncate());
+            });
+        });
+        save
+    }
+
+    /// Bezel, status bar, and window scale choices.
+    fn view_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(RichText::new("🔍").size(15.0), |ui| {
+            ui.checkbox(&mut self.view.bezel, "Show device bezel");
+            ui.checkbox(&mut self.show_system_ui, "Show status bar")
+                .on_hover_text("Draw the status bar and home indicator over the app. Screenshots show only the app.");
+            ui.separator();
+            ui.radio_value(&mut self.view.scale, WindowScale::PhysicalSize, "Physical size")
+                .on_hover_text("About the device's real size. Set YCODE_HOST_DPI to your display's points per inch to calibrate it.");
+            ui.radio_value(&mut self.view.scale, WindowScale::PointAccurate, "Point accurate")
+                .on_hover_text("One device point per window point");
+            ui.radio_value(&mut self.view.scale, WindowScale::PixelAccurate, "Pixel accurate")
+                .on_hover_text("One device pixel per display pixel");
+            ui.radio_value(&mut self.view.scale, WindowScale::Fit, "Fit to window");
+            ui.separator();
+            if ui.button("Zoom in").clicked() {
+                self.view.scale = WindowScale::Zoom((self.last_factor * 1.25).min(4.0));
+            }
+            if ui.button("Zoom out").clicked() {
+                self.view.scale = WindowScale::Zoom((self.last_factor / 1.25).max(0.1));
+            }
+        })
+        .response
+        .on_hover_text("View: bezel, status bar, and scale");
+    }
+
+    /// The device and app controls in the side panel.
+    fn controls(&mut self, ui: &mut egui::Ui, shortcut: &egui::KeyboardShortcut) -> bool {
+        let mut save = false;
+        ui.add(egui::Label::new(RichText::new(&self.app_name).strong()).truncate());
+        if self.restart_profile.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.small("Restarting…");
+            });
+        } else if let Some(frame) = &self.latest_frame {
+            ui.label(
+                RichText::new(format!("Frame {}", frame.frame_number))
+                    .small()
+                    .color(Color32::from_rgb(155, 175, 190)),
+            )
+            .on_hover_text(format!(
+                "{} draw ops, {} glyphs",
+                frame.draw_ops, frame.text_glyphs
+            ));
+        } else if !self.finished {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Booting iOS runtime…")
+                        .small()
+                        .color(Color32::from_rgb(155, 175, 190)),
+                );
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            save |= ui
+                .add_enabled(
+                    self.latest_frame.is_some(),
+                    egui::Button::new("Save screenshot…"),
+                )
+                .on_hover_text(ui.ctx().format_shortcut(shortcut))
+                .clicked();
+            if ui
+                .add_enabled(
+                    self.restart_profile.is_none(),
+                    egui::Button::new("Restart app"),
+                )
+                .clicked()
+            {
+                self.restart(self.device_profile);
+                ui.ctx().request_repaint();
+            }
+        });
+        ui.separator();
+        ui.add_enabled_ui(self.restart_profile.is_none(), |ui| {
+            ui.label("Device");
+            let mut selected = self.device_profile;
+            egui::ComboBox::from_id_salt("device-profile")
+                .selected_text(selected.label())
+                .width(CONTROLS_WIDTH - 24.0)
+                .show_ui(ui, |ui| {
+                    for profile in DeviceProfile::ALL {
+                        ui.selectable_value(&mut selected, profile, profile.label());
+                    }
+                });
+            if selected != self.device_profile {
+                self.restart(selected);
+                ui.ctx().request_repaint();
+            }
+        });
+        ui.separator();
+        ui.label("Open URL");
+        ui.horizontal(|ui| {
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.url_input)
+                    .hint_text("myapp://path or https://…")
+                    .desired_width(CONTROLS_WIDTH - 90.0),
+            );
+            let submitted =
+                field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let url = self.url_input.trim().to_owned();
+            let ready = !url.is_empty() && self.latest_frame.is_some() && !self.finished;
+            if (ui
+                .add_enabled(ready, egui::Button::new("Open URL"))
+                .on_hover_text(
+                    "Open a link from outside the app: one of its URL schemes or a universal link.",
+                )
+                .clicked()
+                || (submitted && ready))
+                && self.commands.send(SimulatorCommand::OpenUrl(url)).is_ok()
+            {
+                self.url_input.clear();
+            }
+        });
+        if let Some(url) = &self.opened_url {
+            ui.add(egui::Label::new(RichText::new(format!("Opened URL: {url}")).small()).truncate())
+                .on_hover_text("Ycode has no browser, so the app stays in front.");
+        }
+        ui.separator();
+        ui.label("Settings");
+        self.settings_controls(ui);
+        if let Some(status) = &self.screenshot_status {
+            ui.separator();
+            match status {
+                Ok(message) => ui.small(message),
+                Err(message) => ui.colored_label(Color32::LIGHT_RED, message),
+            };
+        }
+        save
+    }
+
+    /// Resizes the window to fit the device when the device, orientation,
+    /// bezel, scale, or controls panel changes.
+    fn fit_window(&mut self, ctx: &egui::Context, layout: &FrameLayout, fixed: Option<f32>) {
+        let (monitor, pixels_per_point) = ctx.input(|input| (input.viewport().monitor_size, input.pixels_per_point));
+        let key = FitKey {
+            layout: *layout,
+            scale: self.view.scale,
+            controls: self.view.controls,
+            pixels_per_point,
+            monitor,
+        };
+        if self.fitted == Some(key) {
+            return;
+        }
+        let previous = self.fitted.map(|key| key.layout.profile);
+        self.fitted = Some(key);
+        let monitor = monitor.unwrap_or(Vec2::new(1280.0, 800.0));
+        let side = if self.view.controls { self.controls_width } else { 0.0 };
+        let chrome = Vec2::new(side + 2.0 * DEVICE_MARGIN, self.title_bar_height + 2.0 * DEVICE_MARGIN);
+        let room = Vec2::new(monitor.x * 0.92, monitor.y * 0.86) - chrome;
+        let factor = fixed.unwrap_or_else(|| simulator_bezel::fit_factor(layout.size, room).min(1.0));
+        let size = (layout.size * factor + chrome).max(MIN_WINDOW).min(monitor * 0.95);
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        if previous != Some(layout.profile) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                "{} — iOS {IOS_VERSION} — {}",
+                self.device_profile.device_name(),
+                self.app_name
+            )));
         }
     }
 
-    /// Paints the status bar, island, and home indicator over the app's frame
-    /// in `screen`, which shows the whole logical screen.
-    fn paint(
-        &self,
-        painter: &egui::Painter,
-        screen: egui::Rect,
-        profile: DeviceProfile,
-        orientation: DeviceOrientation,
-    ) {
-        // Screen pixels per logical point.
-        let k = screen.width() / orientation.logical_size(profile)[0] as f32;
-        let to_screen = |rect: egui::Rect| {
-            egui::Rect::from_min_max(
-                screen.min + rect.min.to_vec2() * k,
-                screen.min + rect.max.to_vec2() * k,
-            )
-        };
-        // Dark content, the default style on the light appearance Ycode reports.
-        let ink = Color32::from_rgb(10, 10, 12);
-        if let Some(island) = self.island {
-            let island = to_screen(island);
-            let radius = island.width().min(island.height()) / 2.0;
-            painter.rect_filled(island, radius, Color32::BLACK);
+    /// The device in the central panel, at the window scale.
+    fn device_area(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if let Some(error) = &self.error {
+            ui.label(RichText::new(error).color(Color32::LIGHT_RED));
         }
-        if let Some(bar) = self.status_bar {
-            let center_y = if self.island.is_some() {
-                29.5
-            } else {
-                bar.height() / 2.0
-            };
-            let pad = profile.idiom() == crate::simulator_device::IDIOM_PAD;
-            // The time and indicators sit in the "ears" beside the island or
-            // notch, centered on a home-button iPhone, and at the edges of an
-            // iPad's status bar.
-            let notched = bar.height() > 40.0;
-            let font = (bar.height() * 0.6).min(17.0);
-            let (time_pos, time_align, right_edge) = if pad {
-                (
-                    egui::pos2(20.0, center_y),
-                    egui::Align2::LEFT_CENTER,
-                    bar.width() - 20.0,
-                )
-            } else if notched {
-                let ear = (bar.width() / 2.0 - 63.0) / 2.0;
-                (
-                    egui::pos2(ear, center_y),
-                    egui::Align2::CENTER_CENTER,
-                    bar.width() - ear + 36.0,
-                )
-            } else {
-                (
-                    egui::pos2(bar.width() / 2.0, center_y),
-                    egui::Align2::CENTER_CENTER,
-                    bar.width() - 6.0,
-                )
-            };
-            painter.text(
-                screen.min + time_pos.to_vec2() * k,
-                time_align,
-                "9:41",
-                egui::FontId::proportional(font * k),
-                ink,
+        let layout = FrameLayout::new(self.device_profile, self.orientation(), self.view.bezel);
+        let pixels_per_point = ctx.pixels_per_point();
+        let fixed = self
+            .view
+            .scale
+            .factor(self.device_profile, pixels_per_point, simulator_bezel::host_dpi());
+        self.fit_window(&ctx, &layout, fixed);
+        let available = ui.available_size();
+        let factor = fixed.unwrap_or_else(|| simulator_bezel::fit_factor(layout.size, available));
+        self.last_factor = factor;
+        let size = layout.size * factor;
+        if size.x <= available.x + 0.5 && size.y <= available.y + 0.5 {
+            let (area, _) = ui.allocate_exact_size(available, Sense::hover());
+            let canvas = egui::Rect::from_center_size(area.center(), size);
+            // Align the device layer with physical pixels so it stays sharp.
+            let min = (canvas.min.to_vec2() * pixels_per_point).round() / pixels_per_point;
+            self.draw_device(ui, &layout, egui::Rect::from_min_size(min.to_pos2(), size));
+        } else {
+            egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+                let (canvas, _) = ui.allocate_exact_size(size, Sense::hover());
+                self.draw_device(ui, &layout, canvas);
+            });
+        }
+    }
+
+    /// The device layer for `layout` at `canvas` size, rasterized again only
+    /// when it changes.
+    fn chrome_texture(&mut self, ui: &egui::Ui, layout: &FrameLayout, canvas: egui::Rect) -> Option<egui::TextureId> {
+        let px_per_pt = canvas.width() / layout.size.x * ui.ctx().pixels_per_point();
+        let style = LayerStyle {
+            system_ui: self.show_system_ui && self.texture.is_some(),
+            background: ui.visuals().panel_fill.to_array(),
+        };
+        let key = ChromeKey {
+            layout: *layout,
+            pixel_size: [
+                (layout.size.x * px_per_pt).round() as u32,
+                (layout.size.y * px_per_pt).round() as u32,
+            ],
+            style,
+        };
+        if self.chrome.as_ref().map(|(cached, _)| *cached) != Some(key) {
+            let pixmap = simulator_bezel::render_layer(layout, px_per_pt, &style)?;
+            let image = egui::ColorImage::from_rgba_premultiplied(
+                [pixmap.width() as usize, pixmap.height() as usize],
+                pixmap.data(),
             );
-            let scale = font / 17.0;
-            // Battery: a rounded outline with a full charge and a nub.
-            let battery = egui::Rect::from_min_size(
-                egui::pos2(right_edge - 27.0 * scale, center_y - 6.5 * scale),
-                Vec2::new(25.0 * scale, 13.0 * scale),
-            );
-            painter.rect_stroke(
-                to_screen(battery),
-                4.0 * scale * k,
-                egui::Stroke::new(scale * k, ink.gamma_multiply(0.45)),
-                egui::StrokeKind::Inside,
-            );
-            painter.rect_filled(to_screen(battery.shrink(2.0 * scale)), 2.5 * scale * k, ink);
-            painter.rect_filled(
-                to_screen(egui::Rect::from_min_size(
-                    egui::pos2(battery.max.x + scale, center_y - 2.0 * scale),
-                    Vec2::new(1.5 * scale, 4.0 * scale),
-                )),
-                0.75 * scale * k,
-                ink.gamma_multiply(0.45),
-            );
-            // Wi-Fi: three arcs above a dot, opening upward.
-            let wifi = egui::pos2(battery.min.x - 13.0 * scale, center_y + 5.0 * scale);
-            painter.circle_filled(screen.min + wifi.to_vec2() * k, 1.6 * scale * k, ink);
-            for ring in 1..=3 {
-                let radius = (1.6 + 3.3 * ring as f32) * scale;
-                let points: Vec<egui::Pos2> = (0..=12)
-                    .map(|step| {
-                        let angle = std::f32::consts::PI * (1.25 + 0.5 * step as f32 / 12.0);
-                        let point = wifi + Vec2::angled(angle) * radius;
-                        screen.min + point.to_vec2() * k
-                    })
-                    .collect();
-                painter.add(egui::Shape::line(
-                    points,
-                    egui::Stroke::new(2.0 * scale * k, ink),
-                ));
-            }
-            // Cellular signal: four bars of increasing height. iPads show
-            // only Wi-Fi.
-            if !pad {
-                for bar_index in 0..4 {
-                    let bar_height = (4.0 + 2.6 * bar_index as f32) * scale;
-                    let x = wifi.x - 30.0 * scale + 4.8 * scale * bar_index as f32;
-                    let rect = egui::Rect::from_min_max(
-                        egui::pos2(x, center_y + 5.5 * scale - bar_height),
-                        egui::pos2(x + 3.2 * scale, center_y + 5.5 * scale),
-                    );
-                    painter.rect_filled(to_screen(rect), 1.0 * scale * k, ink);
+            match &mut self.chrome {
+                Some((cached, texture)) => {
+                    texture.set(image, egui::TextureOptions::LINEAR);
+                    *cached = key;
+                }
+                None => {
+                    let texture = ui.ctx().load_texture("ycode-device-frame", image, egui::TextureOptions::LINEAR);
+                    self.chrome = Some((key, texture));
                 }
             }
         }
-        if let Some(indicator) = self.home_indicator {
-            let indicator = to_screen(indicator);
-            painter.rect_filled(indicator, indicator.height() / 2.0, ink);
+        self.chrome.as_ref().map(|(_, texture)| texture.id())
+    }
+
+    /// Draws over the app's screen, above the app and the device layer: the
+    /// place for modal prompts and notification banners. `screen` is the
+    /// app's screen in window points; one logical point is
+    /// `screen.width() / logical width` window points. Returns whether it
+    /// takes the pointer, so touches don't reach the app.
+    fn paint_over_screen(&mut self, _ui: &mut egui::Ui, _screen: egui::Rect) -> bool {
+        false
+    }
+
+    /// The app's frame, the device around it, and touch and text input.
+    fn draw_device(&mut self, ui: &mut egui::Ui, layout: &FrameLayout, canvas: egui::Rect) {
+        let ctx = ui.ctx().clone();
+        let rect = layout.screen_in(canvas);
+        let full = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        if let Some(texture) = &self.texture {
+            ui.painter().image(texture.id(), rect, full, Color32::WHITE);
+        } else {
+            ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(24, 30, 38));
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                if self.finished {
+                    "Simulator stopped"
+                } else {
+                    "Starting Flutter engine…"
+                },
+                egui::FontId::proportional(16.0),
+                Color32::from_rgb(180, 195, 210),
+            );
         }
+        if let Some(chrome) = self.chrome_texture(ui, layout, canvas) {
+            ui.painter().image(chrome, canvas, full, Color32::WHITE);
+        }
+        let covered = self.paint_over_screen(ui, rect);
+        // Only the screen takes touches; the bezel ignores them.
+        let response = ui.interact(rect, ui.id().with("ios-screen"), Sense::click_and_drag());
+        let logical_size = layout.orientation.logical_size(layout.profile);
+        if !covered
+            && !self.finished
+            && self.restart_profile.is_none()
+            && self.requested_orientation.is_none()
+        {
+            let pos = response
+                .interact_pointer_pos()
+                .map(|pos| screen_point_to_logical(rect, pos, logical_size));
+            let (focused, primary_down) = ctx.input(|input| {
+                (input.focused, input.pointer.primary_down())
+            });
+            let held =
+                focused && primary_down && response.is_pointer_button_down_on();
+            if held {
+                if let Some((x, y)) = pos {
+                    let event = match self.last_logical_pos.replace((x, y)) {
+                        None => Some(TouchEvent::Began { x, y }),
+                        Some(last) if last != (x, y) => {
+                            Some(TouchEvent::Moved { x, y })
+                        }
+                        _ => None,
+                    };
+                    if let Some(event) = event {
+                        let _ = self.commands.send(SimulatorCommand::Touch(event));
+                    }
+                }
+            } else if let Some(last) = self.last_logical_pos.take() {
+                let (x, y) = pos.unwrap_or(last);
+                let event = if focused {
+                    TouchEvent::Ended { x, y }
+                } else {
+                    TouchEvent::Cancelled { x, y }
+                };
+                let _ = self.commands.send(SimulatorCommand::Touch(event));
+            } else if focused
+                && response.clicked_by(egui::PointerButton::Primary)
+                && let Some((x, y)) = pos
+            {
+                // A press and release can arrive in one egui frame.
+                let _ = self
+                    .commands
+                    .send(SimulatorCommand::Touch(TouchEvent::Began { x, y }));
+                let _ = self
+                    .commands
+                    .send(SimulatorCommand::Touch(TouchEvent::Ended { x, y }));
+            }
+            let text_events: Vec<TextInputEvent> = ctx.input(|input| {
+                if !input.focused || ctx.wants_keyboard_input() {
+                    return Vec::new();
+                }
+                input
+                    .events
+                    .iter()
+                    .filter_map(|event| match event {
+                        egui::Event::Text(text) if !text.is_empty() => {
+                            Some(TextInputEvent::Insert(text.clone()))
+                        }
+                        egui::Event::Key {
+                            key: egui::Key::Backspace,
+                            pressed: true,
+                            ..
+                        } => Some(TextInputEvent::DeleteBackward),
+                        egui::Event::Key {
+                            key: egui::Key::Enter,
+                            pressed: true,
+                            ..
+                        } => Some(TextInputEvent::Insert("\n".to_owned())),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            for event in text_events {
+                let _ = self.commands.send(SimulatorCommand::Text(event));
+            }
+        }
+    }
+
+    /// A short message at the bottom of the window for a few seconds.
+    fn paint_toast(&mut self, ctx: &egui::Context) {
+        let Some((message, shown)) = &self.toast else {
+            return;
+        };
+        let remaining = Duration::from_secs(4).saturating_sub(shown.elapsed());
+        if remaining.is_zero() {
+            self.toast = None;
+            return;
+        }
+        ctx.request_repaint_after(remaining);
+        let (text, color) = match message {
+            Ok(text) => (text.as_str(), Color32::from_rgb(225, 232, 240)),
+            Err(text) => (text.as_str(), Color32::LIGHT_RED),
+        };
+        egui::Area::new(egui::Id::new("simulator-toast"))
+            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -14.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width(320.0);
+                    ui.label(RichText::new(text).small().color(color));
+                });
+            });
     }
 }
 
@@ -457,261 +824,33 @@ impl eframe::App for AppSimulatorWindow {
         }
         let screenshot_shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
         let mut save = ctx.input_mut(|input| input.consume_shortcut(&screenshot_shortcut));
-        egui::TopBottomPanel::top("simulator-toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                save |= ui
-                    .add_enabled(
-                        self.latest_frame.is_some(),
-                        egui::Button::new("Save screenshot…"),
-                    )
-                    .on_hover_text(ctx.format_shortcut(&screenshot_shortcut))
-                    .clicked();
-                if ui
-                    .add_enabled(
-                        self.restart_profile.is_none(),
-                        egui::Button::new("Restart app"),
-                    )
-                    .clicked()
-                {
-                    self.restart(self.device_profile);
-                    ctx.request_repaint();
-                }
-                if self.restart_profile.is_some() {
-                    ui.spinner();
-                    ui.small("Restarting…");
-                } else if let Some(frame) = &self.latest_frame {
-                    ui.label(
-                        RichText::new(format!("Frame {}", frame.frame_number))
-                            .small()
-                            .color(Color32::from_rgb(155, 175, 190)),
-                    )
-                    .on_hover_text(format!(
-                        "{} draw ops, {} glyphs",
-                        frame.draw_ops, frame.text_glyphs
-                    ));
-                } else if !self.finished {
-                    ui.spinner();
-                    ui.label(
-                        RichText::new("Booting iOS runtime…")
-                            .small()
-                            .color(Color32::from_rgb(155, 175, 190)),
-                    );
-                }
-                ui.add(egui::Label::new(RichText::new(&self.app_name).strong()).truncate());
-            });
-            ui.add_enabled_ui(self.restart_profile.is_none(), |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Device");
-                    let mut selected = self.device_profile;
-                    egui::ComboBox::from_id_salt("device-profile")
-                        .selected_text(selected.label())
-                        .show_ui(ui, |ui| {
-                            for profile in DeviceProfile::ALL {
-                                ui.selectable_value(&mut selected, profile, profile.label());
-                            }
-                        });
-                    if selected != self.device_profile {
-                        self.restart(selected);
-                        ctx.request_repaint();
-                    }
+        let title_bar = egui::TopBottomPanel::top("simulator-title-bar")
+            .exact_height(34.0)
+            .show(ctx, |ui| self.title_bar(ui, &screenshot_shortcut));
+        save |= title_bar.inner;
+        self.title_bar_height = title_bar.response.rect.height();
+        if self.view.controls {
+            let panel = egui::SidePanel::right("simulator-controls")
+                .resizable(false)
+                .exact_width(CONTROLS_WIDTH)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .show(ui, |ui| self.controls(ui, &screenshot_shortcut))
+                        .inner
                 });
-            });
-            ui.horizontal(|ui| {
-                let label = match self.orientation() {
-                    DeviceOrientation::Portrait => "Rotate to landscape",
-                    DeviceOrientation::Landscape => "Rotate to portrait",
-                };
-                if ui
-                    .add_enabled(
-                        self.latest_frame.is_some()
-                            && !self.finished
-                            && self.restart_profile.is_none()
-                            && self.requested_orientation.is_none(),
-                        egui::Button::new(label),
-                    )
-                    .clicked()
-                {
-                    self.rotate();
-                }
-                if self.requested_orientation.is_some() {
-                    ui.spinner();
-                    ui.small("Rotating…");
-                }
-                ui.checkbox(&mut self.show_system_ui, "Status bar")
-                    .on_hover_text("Draw the status bar and home indicator over the app. Screenshots show only the app.");
-            });
-            ui.horizontal(|ui| {
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut self.url_input)
-                        .hint_text("myapp://path or https://…")
-                        .desired_width(180.0),
-                );
-                let submitted =
-                    field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                let url = self.url_input.trim().to_owned();
-                let ready = !url.is_empty() && self.latest_frame.is_some() && !self.finished;
-                if (ui
-                    .add_enabled(ready, egui::Button::new("Open URL"))
-                    .on_hover_text(
-                        "Open a link from outside the app: one of its URL schemes or a universal link.",
-                    )
-                    .clicked()
-                    || (submitted && ready))
-                    && self.commands.send(SimulatorCommand::OpenUrl(url)).is_ok()
-                {
-                    self.url_input.clear();
-                }
-            });
-            self.settings_controls(ui);
-            if let Some(url) = &self.opened_url {
-                ui.add(egui::Label::new(RichText::new(format!("Opened URL: {url}")).small()).truncate())
-                    .on_hover_text("Ycode has no browser, so the app stays in front.");
-            }
-            if let Some(status) = &self.screenshot_status {
-                match status {
-                    Ok(message) => ui.small(message),
-                    Err(message) => ui.colored_label(Color32::LIGHT_RED, message),
-                };
-            }
-        });
+            save |= panel.inner;
+            self.controls_width = panel.response.rect.width();
+        }
         if save {
             self.save_screenshot();
-        }
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(error) = &self.error {
-                ui.add_space(4.0);
-                ui.label(RichText::new(error).color(Color32::LIGHT_RED));
+            if let Some(status) = self.screenshot_status.clone() {
+                self.show_toast(status);
             }
-            ui.add_space(6.0);
-            let logical_size = self.orientation().logical_size(self.device_profile);
-            let [width, height] = logical_size;
-            let aspect = (width / height) as f32;
-            let avail = ui.available_size();
-            let frame_pad = 24.0_f32;
-            let max_w = (avail.x - frame_pad).max(120.0);
-            let max_h = (avail.y - frame_pad).max(200.0);
-            let (screen_w, screen_h) = if max_w / max_h > aspect {
-                (max_h * aspect, max_h)
-            } else {
-                (max_w, max_w / aspect)
-            };
-            ui.vertical_centered(|ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(18, 22, 28))
-                    .stroke(egui::Stroke::new(2.0_f32, Color32::from_rgb(67, 82, 98)))
-                    .corner_radius(28)
-                    .inner_margin(10)
-                    .show(ui, |ui| {
-                        let (rect, response) =
-                            ui.allocate_exact_size(Vec2::new(screen_w, screen_h), Sense::click_and_drag());
-                        if let Some(texture) = &self.texture {
-                            ui.painter().image(
-                                texture.id(),
-                                rect,
-                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                            if self.show_system_ui {
-                                let orientation = self.orientation();
-                                SystemOverlay::layout(self.device_profile, orientation).paint(
-                                    ui.painter(),
-                                    rect,
-                                    self.device_profile,
-                                    orientation,
-                                );
-                            }
-                        } else {
-                            ui.painter().rect_filled(rect, 18.0, Color32::from_rgb(24, 30, 38));
-                            ui.painter().text(
-                                rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                if self.finished {
-                                    "Simulator stopped"
-                                } else {
-                                    "Starting Flutter engine…"
-                                },
-                                egui::FontId::proportional(16.0),
-                                Color32::from_rgb(180, 195, 210),
-                            );
-                        }
-
-                        if !self.finished
-                            && self.restart_profile.is_none()
-                            && self.requested_orientation.is_none()
-                        {
-                            let pos = response
-                                .interact_pointer_pos()
-                                .map(|pos| screen_point_to_logical(rect, pos, logical_size));
-                            let (focused, primary_down) = ctx.input(|input| {
-                                (input.focused, input.pointer.primary_down())
-                            });
-                            let held =
-                                focused && primary_down && response.is_pointer_button_down_on();
-                            if held {
-                                if let Some((x, y)) = pos {
-                                    let event = match self.last_logical_pos.replace((x, y)) {
-                                        None => Some(TouchEvent::Began { x, y }),
-                                        Some(last) if last != (x, y) => {
-                                            Some(TouchEvent::Moved { x, y })
-                                        }
-                                        _ => None,
-                                    };
-                                    if let Some(event) = event {
-                                        let _ = self.commands.send(SimulatorCommand::Touch(event));
-                                    }
-                                }
-                            } else if let Some(last) = self.last_logical_pos.take() {
-                                let (x, y) = pos.unwrap_or(last);
-                                let event = if focused {
-                                    TouchEvent::Ended { x, y }
-                                } else {
-                                    TouchEvent::Cancelled { x, y }
-                                };
-                                let _ = self.commands.send(SimulatorCommand::Touch(event));
-                            } else if focused
-                                && response.clicked_by(egui::PointerButton::Primary)
-                                && let Some((x, y)) = pos
-                            {
-                                // A press and release can arrive in one egui frame.
-                                let _ = self
-                                    .commands
-                                    .send(SimulatorCommand::Touch(TouchEvent::Began { x, y }));
-                                let _ = self
-                                    .commands
-                                    .send(SimulatorCommand::Touch(TouchEvent::Ended { x, y }));
-                            }
-                            let text_events: Vec<TextInputEvent> = ctx.input(|input| {
-                                if !input.focused {
-                                    return Vec::new();
-                                }
-                                input
-                                    .events
-                                    .iter()
-                                    .filter_map(|event| match event {
-                                        egui::Event::Text(text) if !text.is_empty() => {
-                                            Some(TextInputEvent::Insert(text.clone()))
-                                        }
-                                        egui::Event::Key {
-                                            key: egui::Key::Backspace,
-                                            pressed: true,
-                                            ..
-                                        } => Some(TextInputEvent::DeleteBackward),
-                                        egui::Event::Key {
-                                            key: egui::Key::Enter,
-                                            pressed: true,
-                                            ..
-                                        } => Some(TextInputEvent::Insert("\n".to_owned())),
-                                        _ => None,
-                                    })
-                                    .collect()
-                            });
-                            for event in text_events {
-                                let _ = self.commands.send(SimulatorCommand::Text(event));
-                            }
-                        }
-                    });
-            });
-        });
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(DEVICE_MARGIN))
+            .show(ctx, |ui| self.device_area(ui));
+        self.paint_toast(ctx);
     }
 }
 
@@ -828,6 +967,7 @@ mod tests {
 
     #[test]
     fn lays_out_the_system_overlay_from_the_profile() {
+        use crate::simulator_bezel::SystemOverlay;
         use DeviceOrientation::{Landscape, Portrait};
         let phone = SystemOverlay::layout(DeviceProfile::StandardPhone, Portrait);
         assert_eq!(

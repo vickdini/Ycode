@@ -74,6 +74,69 @@ impl DeviceOrientation {
     }
 }
 
+/// The iOS version the simulator reports, as `SIMULATOR_RUNTIME_VERSION`.
+pub const IOS_VERSION: &str = "18.5";
+
+/// A cutout at the top of the screen in portrait, in points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScreenCutout {
+    None,
+    /// A notch hanging from the top edge, with rounded lower corners.
+    Notch { width: f64, height: f64 },
+    /// A pill-shaped Dynamic Island `top` points below the top edge.
+    DynamicIsland { width: f64, height: f64, top: f64 },
+}
+
+/// The edge of the device a hardware button sits on, in portrait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonEdge {
+    Left,
+    Right,
+    Top,
+}
+
+/// A hardware button: `start` and `length` run along its edge from the top
+/// (left and right edges) or from the left (top edge) of the device body, in
+/// points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HardwareButton {
+    pub edge: ButtonEdge,
+    pub start: f64,
+    pub length: f64,
+}
+
+/// Where a front camera sits in the bezel of a device without a cutout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrontCamera {
+    /// In the cutout, or under the screen.
+    Hidden,
+    /// Centered in the top bezel in portrait.
+    Top,
+    /// Centered in the right bezel in portrait, which is the top edge in
+    /// landscape.
+    Right,
+}
+
+/// The outside of a device, for drawing it around the screen: all values in
+/// the device's points, in portrait.
+#[derive(Debug, PartialEq)]
+pub struct DeviceHardware {
+    /// Body edge to screen edge: top, left, bottom, right.
+    pub bezel: [f64; 4],
+    pub body_corner_radius: f64,
+    pub screen_corner_radius: f64,
+    pub cutout: ScreenCutout,
+    /// The diameter of a Home button centered in the bottom bezel.
+    pub home_button: Option<f64>,
+    /// An earpiece slot above the screen (home-button iPhones).
+    pub earpiece: bool,
+    pub camera: FrontCamera,
+    pub buttons: &'static [HardwareButton],
+    /// Physical pixels per inch of the display, for sizing the preview to
+    /// the device's real size.
+    pub pixels_per_inch: f64,
+}
+
 /// `UIUserInterfaceIdiom` values.
 pub(crate) const IDIOM_PHONE: u64 = 0;
 pub(crate) const IDIOM_PAD: u64 = 1;
@@ -345,6 +408,186 @@ impl DeviceProfile {
         }
     }
 
+    /// The device's outside, approximated from published dimensions: body
+    /// size and pixel density from Apple's tech specs, converted to points,
+    /// display corner radii and cutout sizes from Use Your Loaf and
+    /// ScreenSizes.app measurements, and button positions estimated from
+    /// product photos. Ycode draws these shapes itself.
+    pub fn hardware(self) -> &'static DeviceHardware {
+        use ButtonEdge::{Left, Right, Top};
+        const fn button(edge: ButtonEdge, start: f64, length: f64) -> HardwareButton {
+            HardwareButton { edge, start, length }
+        }
+        // iPhone 14 and 16e (71.5 × 146.7 mm): ring switch or Action
+        // button and volume on the left, side button on the right.
+        const IPHONE_14_BUTTONS: [HardwareButton; 4] = [
+            button(Left, 126.0, 28.0),
+            button(Left, 196.0, 56.0),
+            button(Left, 266.0, 56.0),
+            button(Right, 214.0, 102.0),
+        ];
+        // iPhone 16 family: Action button, volume, side button, and the
+        // Camera Control low on the right.
+        const fn iphone_16_buttons(height: f64) -> [HardwareButton; 5] {
+            let k = height / 890.0;
+            [
+                button(Left, 126.0 * k, 28.0 * k),
+                button(Left, 194.0 * k, 56.0 * k),
+                button(Left, 264.0 * k, 56.0 * k),
+                button(Right, 214.0 * k, 102.0 * k),
+                button(Right, 507.0 * k, 58.0 * k),
+            ]
+        }
+        const IPHONE_16_BUTTONS: [HardwareButton; 5] = iphone_16_buttons(890.0);
+        const IPHONE_16_PLUS_BUTTONS: [HardwareButton; 5] = iphone_16_buttons(972.0);
+        const IPHONE_16_PRO_BUTTONS: [HardwareButton; 5] = iphone_16_buttons(904.0);
+        const IPHONE_16_PRO_MAX_BUTTONS: [HardwareButton; 5] = iphone_16_buttons(984.0);
+        const IPHONE_SE_BUTTONS: [HardwareButton; 4] = [
+            button(Left, 98.0, 26.0),
+            button(Left, 170.0, 44.0),
+            button(Left, 232.0, 44.0),
+            button(Right, 170.0, 60.0),
+        ];
+        // iPads: the top button on the top edge near the right corner and
+        // volume buttons high on the right side; the iPad mini has both
+        // volume buttons on the top edge.
+        const fn ipad_buttons(width: f64) -> [HardwareButton; 3] {
+            [
+                button(Top, width - 156.0, 76.0),
+                button(Right, 120.0, 60.0),
+                button(Right, 192.0, 60.0),
+            ]
+        }
+        const IPAD_PRO_11_BUTTONS: [HardwareButton; 3] = ipad_buttons(922.0);
+        const IPAD_AIR_11_BUTTONS: [HardwareButton; 3] = ipad_buttons(928.0);
+        const IPAD_AIR_13_BUTTONS: [HardwareButton; 3] = ipad_buttons(1116.0);
+        const IPAD_9TH_GEN_BUTTONS: [HardwareButton; 3] = ipad_buttons(904.0);
+        const IPAD_MINI_BUTTONS: [HardwareButton; 3] = [
+            button(Top, 560.0, 50.0),
+            button(Top, 616.0, 50.0),
+            button(Top, 720.0, 72.0),
+        ];
+        const NOTCH: ScreenCutout = ScreenCutout::Notch {
+            width: 162.0,
+            height: 33.0,
+        };
+        // The island is 126 × 37 points, 11 points below the top edge.
+        const ISLAND: ScreenCutout = ScreenCutout::DynamicIsland {
+            width: 126.0,
+            height: 37.0,
+            top: 11.0,
+        };
+        const fn phone(
+            bezel: f64,
+            screen_corner_radius: f64,
+            cutout: ScreenCutout,
+            buttons: &'static [HardwareButton],
+        ) -> DeviceHardware {
+            DeviceHardware {
+                bezel: [bezel; 4],
+                body_corner_radius: screen_corner_radius + bezel,
+                screen_corner_radius,
+                cutout,
+                home_button: None,
+                earpiece: false,
+                camera: FrontCamera::Hidden,
+                buttons,
+                pixels_per_inch: 460.0,
+            }
+        }
+        const fn pad(
+            bezel: [f64; 4],
+            screen_corner_radius: f64,
+            camera: FrontCamera,
+            buttons: &'static [HardwareButton],
+            pixels_per_inch: f64,
+        ) -> DeviceHardware {
+            DeviceHardware {
+                bezel,
+                body_corner_radius: screen_corner_radius + bezel[1],
+                screen_corner_radius,
+                cutout: ScreenCutout::None,
+                home_button: None,
+                earpiece: false,
+                camera,
+                buttons,
+                pixels_per_inch,
+            }
+        }
+        match self {
+            Self::StandardPhone => {
+                const HARDWARE: DeviceHardware = phone(20.0, 47.33, NOTCH, &IPHONE_14_BUTTONS);
+                &HARDWARE
+            }
+            Self::Iphone16e => {
+                const HARDWARE: DeviceHardware = phone(20.0, 47.33, NOTCH, &IPHONE_14_BUTTONS);
+                &HARDWARE
+            }
+            Self::Iphone16 => {
+                const HARDWARE: DeviceHardware = phone(19.0, 55.0, ISLAND, &IPHONE_16_BUTTONS);
+                &HARDWARE
+            }
+            Self::Iphone16Plus => {
+                const HARDWARE: DeviceHardware = phone(20.0, 55.0, ISLAND, &IPHONE_16_PLUS_BUTTONS);
+                &HARDWARE
+            }
+            Self::Iphone16Pro => {
+                const HARDWARE: DeviceHardware = phone(15.0, 62.0, ISLAND, &IPHONE_16_PRO_BUTTONS);
+                &HARDWARE
+            }
+            Self::Iphone16ProMax => {
+                const HARDWARE: DeviceHardware = phone(14.0, 62.0, ISLAND, &IPHONE_16_PRO_MAX_BUTTONS);
+                &HARDWARE
+            }
+            // 67.3 × 138.4 mm at 326 ppi: wide top and bottom bezels with
+            // the earpiece, camera, and Home button.
+            Self::IphoneSe => &DeviceHardware {
+                bezel: [110.0, 28.0, 110.0, 28.0],
+                body_corner_radius: 60.0,
+                screen_corner_radius: 0.0,
+                cutout: ScreenCutout::None,
+                home_button: Some(68.0),
+                earpiece: true,
+                camera: FrontCamera::Top,
+                buttons: &IPHONE_SE_BUTTONS,
+                pixels_per_inch: 326.0,
+            },
+            Self::IpadPro11M4 => {
+                const HARDWARE: DeviceHardware = pad([44.0; 4], 18.0, FrontCamera::Right, &IPAD_PRO_11_BUTTONS, 264.0);
+                &HARDWARE
+            }
+            Self::IpadAir11M3 => {
+                const HARDWARE: DeviceHardware = pad(
+                [53.0, 54.0, 53.0, 54.0],
+                18.0,
+                FrontCamera::Right,
+                &IPAD_AIR_11_BUTTONS,
+                264.0,
+            );
+                &HARDWARE
+            }
+            Self::IpadAir13M3 => {
+                const HARDWARE: DeviceHardware = pad([46.0; 4], 18.0, FrontCamera::Right, &IPAD_AIR_13_BUTTONS, 264.0);
+                &HARDWARE
+            }
+            Self::IpadMiniA17Pro => {
+                const HARDWARE: DeviceHardware = pad([60.0; 4], 21.5, FrontCamera::Top, &IPAD_MINI_BUTTONS, 326.0);
+                &HARDWARE
+            }
+            Self::Ipad9thGeneration => &DeviceHardware {
+                bezel: [111.0, 47.0, 111.0, 47.0],
+                body_corner_radius: 56.0,
+                screen_corner_radius: 0.0,
+                cutout: ScreenCutout::None,
+                home_button: Some(56.0),
+                earpiece: false,
+                camera: FrontCamera::Top,
+                buttons: &IPAD_9TH_GEN_BUTTONS,
+                pixels_per_inch: 264.0,
+            },
+        }
+    }
+
     pub fn from_env() -> Result<Self, String> {
         match std::env::var_os("YCODE_DEVICE_PROFILE") {
             None => Ok(Self::default()),
@@ -419,7 +662,7 @@ impl DeviceProfile {
     /// Whether the device is an iPhone with a Dynamic Island, whose 54 pt
     /// status bar sits beside the island.
     pub fn has_dynamic_island(self) -> bool {
-        self.idiom() == IDIOM_PHONE && self.spec().status_bar[0] == 54.0
+        matches!(self.hardware().cutout, ScreenCutout::DynamicIsland { .. })
     }
 
     /// Horizontal and vertical `UIUserInterfaceSizeClass` values.
@@ -437,7 +680,7 @@ impl DeviceProfile {
         Some(match name {
             b"SIMULATOR_MODEL_IDENTIFIER" => self.model_identifier().to_owned(),
             b"SIMULATOR_DEVICE_NAME" => self.device_name().to_owned(),
-            b"SIMULATOR_RUNTIME_VERSION" => "18.5".to_owned(),
+            b"SIMULATOR_RUNTIME_VERSION" => IOS_VERSION.to_owned(),
             b"SIMULATOR_MAINSCREEN_WIDTH" => format!("{}", width * scale),
             b"SIMULATOR_MAINSCREEN_HEIGHT" => format!("{}", height * scale),
             b"SIMULATOR_MAINSCREEN_SCALE" => format!("{scale:.6}"),
