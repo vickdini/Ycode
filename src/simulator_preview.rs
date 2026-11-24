@@ -484,11 +484,6 @@ impl AppSimulatorWindow {
                 {
                     ui.spinner();
                 }
-                ui.add(
-                    egui::Label::new(RichText::new(self.device_profile.device_name()).strong())
-                        .truncate(),
-                );
-                ui.add(egui::Label::new(RichText::new(format!("— iOS {IOS_VERSION}")).weak()).truncate());
             });
         });
         save

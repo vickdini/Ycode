@@ -18,7 +18,7 @@ The [Build Ycode runs](https://github.com/vickdini/Ycode/actions/workflows/build
 2. Select the complete simulator bundle, such as `Runner.app`. Keep its frameworks and assets inside the bundle.
 3. Wait for the first frame, then click inside the simulator to send a touch. With the stock Flutter counter, click **+** to change the counter from `0` to `1`.
 
-The window shows the app inside a drawing of the device, with its rounded screen corners, side buttons, and Dynamic Island, notch, or Home button. Ycode draws these shapes itself; they approximate the real devices. Only the screen takes touches, so clicks on the bezel do nothing. The title bar shows the device and iOS version, such as `iPhone 16 Pro — iOS 18.5`, and these buttons:
+The window shows the app inside a drawing of the device, with its rounded screen corners, side buttons, and Dynamic Island, notch, or Home button. Ycode draws these shapes itself; they approximate the real devices. Only the screen takes touches, so clicks on the bezel do nothing. The window title shows the device, iOS version, and app, such as `iPhone 16 Pro — iOS 18.5 — Runner.app`. The bar below it has these buttons:
 
 - 📷 saves the current app screen as a full-resolution PNG. You can also press **Ctrl+S** on Windows or Linux.
 - 🏠 is Home. Ycode has no home screen yet, so it only shows a message and the app stays in front.
