@@ -197,8 +197,37 @@ build_lifecycle() {
   echo "built lifecycle"
 }
 
+# The network fixture uses package:http and a native NSURLSession probe as its
+# plugin registrant, so it builds with xcodebuild outside ~/Desktop. It is
+# built as Xcode 27.2 builds apps normally, with chained fixups and ad-hoc
+# signing.
+build_network() {
+  local work=$(mktemp -d ${TMPDIR:-/private/tmp}/ycode-network.XXXXXX)
+  cd $work && flutter create --platforms=ios --project-name ycode_network_fixture app >/dev/null
+  cd $work/app
+  cp $REPO/tests/fixtures/flutter_network.dart lib/main.dart
+  flutter pub add http:1.4.0 >/dev/null
+  /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" \
+    -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" ios/Runner/Info.plist
+  flutter build ios --simulator --debug --config-only >/dev/null
+  cp $REPO/tests/fixtures/flutter_network.m ios/Runner/GeneratedPluginRegistrant.m
+  xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
+    -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+    -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+    CODE_SIGN_IDENTITY=- >$work/xcodebuild.log 2>&1 \
+    || { tail -20 $work/xcodebuild.log >&2; return 1; }
+  cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
+  rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
+  cd $work && ditto -c -k --keepParent Runner.app flutter-network.zip
+  rm -rf $OUT/network && mkdir -p $OUT/network
+  cp -R Runner.app flutter-network.zip $OUT/network/
+  cd / && rm -rf $work
+  echo "built network"
+}
+
 build_fixture() {
   case $1 in
+    network) build_network ;;
     counter) build counter counter ;;
     path-provider) build path-provider path_provider ;;
     swift-lifetimes) build swift-lifetimes lifetimes ;;
@@ -214,7 +243,7 @@ build_fixture() {
   esac
 }
 
-all=(counter path-provider swift-lifetimes url-launcher shared-preferences secure-storage traits deep-links permissions location lifecycle)
+all=(counter path-provider swift-lifetimes url-launcher shared-preferences secure-storage traits deep-links permissions location lifecycle network)
 for fixture in ${@:-$all}; do
   (build_fixture $fixture)
 done

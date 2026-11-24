@@ -6,6 +6,7 @@ mod simulator_bitmap;
 mod simulator_canvas;
 mod simulator_chained;
 mod simulator_container;
+mod simulator_crypto;
 mod simulator_defaults;
 mod simulator_device;
 mod simulator_dispatch;
@@ -13,11 +14,13 @@ mod simulator_darwin;
 mod simulator_exports;
 mod simulator_fixture;
 mod simulator_fonts;
+mod simulator_http;
 mod simulator_json;
 mod simulator_keychain;
 mod simulator_home;
 mod simulator_lifecycle;
 mod simulator_location;
+mod simulator_net;
 mod simulator_neon;
 mod simulator_nib;
 mod simulator_objc;
@@ -33,6 +36,7 @@ mod simulator_strings;
 mod simulator_swift;
 mod simulator_threads;
 mod simulator_urls;
+mod simulator_urlsession;
 
 use std::{
     env,

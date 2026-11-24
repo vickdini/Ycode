@@ -55,6 +55,9 @@ STEPS = [
     ("location", "location", "location", [["frames/location", "--device-profile", p] for p in BOTH_PHONES]),
     ("pinch", "pinch", "pinch", [["frames/pinch", "--device-profile", p] for p in BOTH_PHONES]),
     ("lifecycle", "lifecycle", "lifecycle", [["frames/lifecycle", "--device-profile", p] for p in BOTH_PHONES]),
+    # Starts local HTTP and HTTPS servers; set YCODE_TEST_EXTERNAL_NETWORK=1
+    # to also fetch https://example.com.
+    ("network", "network", "network", [["frames/network", "--device-profile", p] for p in BOTH_PHONES]),
 ]
 
 

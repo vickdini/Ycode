@@ -83,6 +83,14 @@ on:
         description: Also test Home, the home screen, lock and unlock, and the app lifecycle callbacks
         default: false
         type: boolean
+      network:
+        description: Also test sockets, DNS, HTTP, HTTPS, NSURLSession, and offline mode against local servers
+        default: false
+        type: boolean
+      network_external:
+        description: With network, also fetch https://example.com from the app (needs Internet access)
+        default: false
+        type: boolean
       benchmark_baseline:
         description: Optional timing-enabled Git ref to benchmark against on both hosts
         type: string
@@ -383,6 +391,25 @@ jobs:
           set -e
           for profile in iphone iphone-se; do
             python tests/flutter_lifecycle.py target/${{ matrix.target }}/release/${{ matrix.executable }} lifecycle-fixture/Runner.app frames/lifecycle --device-profile "$profile"
+          done
+      - name: Download the network fixture
+        if: inputs.network
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_TAG: ${{ inputs.fixture_tag }}
+        shell: bash
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern flutter-network.zip -- "$FIXTURE_TAG"
+          python -m zipfile -e flutter-network.zip network-fixture
+      - name: Make network requests online and offline
+        if: inputs.network
+        env:
+          YCODE_TEST_EXTERNAL_NETWORK: ${{ inputs.network_external && '1' || '0' }}
+        shell: bash
+        run: |
+          set -e
+          for profile in iphone iphone-se; do
+            python tests/flutter_network.py target/${{ matrix.target }}/release/${{ matrix.executable }} network-fixture/Runner.app frames/network --device-profile "$profile"
           done
       - name: Check out the timing baseline
         if: inputs.benchmark_baseline != ''

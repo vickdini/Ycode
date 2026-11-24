@@ -33,6 +33,8 @@ pub(crate) enum Opcode {
     Bitfield,
     AddSubExtendedRegister,
     AddSubShiftedRegister,
+    /// ADC, ADCS, SBC, and SBCS.
+    AddSubCarry,
     LoadStoreRcpc,
     LoadStoreHalfword,
     StoreByte,
@@ -166,6 +168,12 @@ pub(crate) fn decode(instruction: u32) -> Opcode {
         instruction if instruction & 0x7e00_0000 == 0x3600_0000 => TestBitBranch,
         instruction if instruction & 0x1f00_0000 == 0x1000_0000 => Address,
         instruction if instruction & 0x7e00_0000 == 0x2800_0000 => LoadStorePair,
+        // LDPSW: a pair of signed words.
+        instruction
+            if instruction & 0xfe40_0000 == 0x6840_0000 && (instruction >> 23) & 3 != 0 =>
+        {
+            LoadStorePair
+        }
         instruction if instruction & 0x3e00_0000 == 0x2c00_0000 => SimdLoadStorePair,
         instruction
             if matches!(
@@ -177,6 +185,7 @@ pub(crate) fn decode(instruction: u32) -> Opcode {
         }
         instruction if instruction & 0x1fe0_0000 == 0x0b20_0000 => AddSubExtendedRegister,
         instruction if instruction & 0x1f20_0000 == 0x0b00_0000 => AddSubShiftedRegister,
+        instruction if instruction & 0x1fe0_fc00 == 0x1a00_0000 => AddSubCarry,
         instruction if instruction & 0x3f20_0c00 == 0x1900_0000 => LoadStoreRcpc,
         instruction
             if matches!(
