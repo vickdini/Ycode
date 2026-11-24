@@ -2,7 +2,8 @@
 // event channels that stream from timers and dispatch queues while the app is
 // idle, and calls into Dart with FlutterMethodChannel.invokeMethod. It keeps
 // the stream handlers as `NSObject & FlutterStreamHandler` values and runs
-// dispatch work off the main thread (DispatchProbe). The
+// dispatch work off the main thread (DispatchProbe). It casts Swift protocol
+// existentials (protocolProbe) and waits with finite timeouts (waitProbe). The
 // Objective-C and Swift probe plugins (flutter_channels_objc_plugin.m and
 // flutter_channels_swift_plugin.swift) register through
 // GeneratedPluginRegistrant. flutter_channels.dart renders the results.
@@ -163,6 +164,110 @@ private func countStreamHandlers(_ values: [Any]) -> Int {
 
 private let dispatchProbe = DispatchProbe()
 
+// Swift protocol existentials and casts that need protocol conformance lookup.
+private protocol Greeter {
+  func greet() -> String
+}
+
+private struct SmallGreeter: Greeter {
+  let name: String
+  func greet() -> String { "small " + name }
+}
+
+/// Too large for an existential's inline buffer, so containers box it.
+private struct LargeGreeter: Greeter {
+  let a: Int
+  let b: Int
+  let c: Int
+  let d: Int
+  let label: String
+  func greet() -> String { "large \(a + b + c + d) " + label }
+}
+
+private final class ClassGreeter: Greeter {
+  let name: String
+  init(_ name: String) { self.name = name }
+  func greet() -> String { "class " + name }
+}
+
+private final class ObjectGreeter: NSObject, Greeter {
+  func greet() -> String { "object" }
+}
+
+/// Casts a value of a generic type, which reaches the runtime's dynamic cast
+/// with the concrete type as the source.
+private func genericGreeting<T>(_ value: T) -> String {
+  if let greeter = value as? Greeter { return greeter.greet() }
+  return "none"
+}
+
+/// Stores conformers in `[Greeter]` and `[Any]`, casts them back to `Greeter`
+/// and to class-bound compositions with it, and reports what each call saw.
+private func protocolProbe() -> String {
+  let greeters: [Greeter] = [
+    SmallGreeter(name: "s"), LargeGreeter(a: 1, b: 2, c: 3, d: 4, label: "l"),
+    ClassGreeter("c"), ObjectGreeter(),
+  ]
+  var direct = ""
+  for greeter in greeters { direct += (direct.isEmpty ? "" : ",") + greeter.greet() }
+  let values: [Any] = ["text", 7, greeters[0], greeters[1], greeters[2], greeters[3]]
+  var cast = ""
+  var objects = 0
+  var nsobjects = 0
+  for value in values {
+    if let greeter = value as? Greeter { cast += (cast.isEmpty ? "" : ",") + greeter.greet() }
+    if let greeter = value as? AnyObject & Greeter {
+      objects += 1
+      cast += ",+" + greeter.greet()
+    }
+    if value is NSObject & Greeter { nsobjects += 1 }
+  }
+  let object: AnyObject = ClassGreeter("o")
+  let fromObject = (object as? Greeter)?.greet() ?? "none"
+  let generic = genericGreeting(LargeGreeter(a: 5, b: 5, c: 5, d: 5, label: "g"))
+  let copies = greeters
+  return "direct=" + direct + " cast=" + cast
+    + " objects=\(objects) nsobjects=\(nsobjects) anyObject=" + fromObject
+    + " generic=" + generic + " copy=" + copies[1].greet()
+}
+
+private func describe(_ result: DispatchTimeoutResult) -> String {
+  switch result {
+  case .success: return "success"
+  case .timedOut: return "timedOut"
+  @unknown default: return "unknown"
+  }
+}
+
+/// Waits with finite timeouts on a worker thread, runs a work item and a
+/// concurrent loop, and reports the results on the main queue.
+private func waitProbe(_ done: @escaping (String) -> Void) {
+  DispatchQueue.global(qos: .userInitiated).async {
+    let never = DispatchSemaphore(value: 0)
+    let timedOut = describe(never.wait(timeout: .now() + .milliseconds(50)))
+    let wall = describe(never.wait(wallTimeout: .now() + 0.05))
+    let group = DispatchGroup()
+    var worked = 0
+    DispatchQueue.global(qos: .utility).async(group: group) { worked += 1 }
+    let groupResult = describe(group.wait(timeout: .now() + 5))
+    let lock = DispatchQueue(label: "ycode.apply")
+    var sum = 0
+    DispatchQueue.concurrentPerform(iterations: 4) { index in
+      lock.sync { sum += index + 1 }
+    }
+    var itemRuns = 0
+    let item = DispatchWorkItem { itemRuns += 1 }
+    DispatchQueue.global().async(execute: item)
+    item.wait()
+    item.perform()
+    DispatchQueue.main.async {
+      done(
+        "semaphore=" + timedOut + " wall=" + wall + " group=" + groupResult
+          + " worked=\(worked) apply=\(sum) item=\(itemRuns) label=" + lock.label)
+    }
+  }
+}
+
 @main
 @objc class AppDelegate: FlutterAppDelegate {
   override func application(
@@ -199,6 +304,10 @@ private let dispatchProbe = DispatchProbe()
           "reply=\(pingReply) listens=\(listens) cancels=\(cancels) handlers=\(handlers)")
       case "dispatch":
         dispatchProbe.run { line in result(line) }
+      case "protocols":
+        result(protocolProbe())
+      case "waits":
+        waitProbe { line in result(line) }
       default:
         result(FlutterMethodNotImplemented)
       }

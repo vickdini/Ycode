@@ -2,7 +2,14 @@
 //! `async`, `asyncAfter`, `sync`, `DispatchGroup.notify` and `wait`,
 //! `DispatchSemaphore.wait` and `signal`, `DispatchTime`, `DispatchTimeInterval`,
 //! `DispatchQoS`, `DispatchWorkItemFlags`, `DispatchQueue.Attributes`, and
-//! `DispatchQueue.AutoreleaseFrequency`.
+//! `DispatchQueue.AutoreleaseFrequency`; waits with `DispatchTime` and
+//! `DispatchWallTime` timeouts, `DispatchQueue.label`, `concurrentPerform` (and the
+//! C `dispatch_apply`), and `DispatchWorkItem`.
+//!
+//! - `DispatchWallTime`: `rawValue: UInt64`, a wall-clock `dispatch_time_t`.
+//! - `DispatchTimeoutResult` is frozen: `success` 0 and `timedOut` 1, returned in x0.
+//! - `DispatchWorkItem` is a host object: the object header, the block it runs, and
+//!   a dispatch group that tracks its submissions, so `wait` waits for them.
 //!
 //! `Dispatch` is a resilient library, so client code passes these value types by
 //! address and copies them through their value witness tables; only this module reads
@@ -94,6 +101,42 @@ const OPTION_SET_UNSUPPORTED_WITNESS: &str = "$ycode_dispatch_option_set_unsuppo
 /// Words in the `SetAlgebra` witness table; only the init requirement is supported.
 const FLAGS_WITNESS_WORDS: usize = 32;
 
+const WALL_TIME_ACCESSOR: &str = "_$s8Dispatch0A8WallTimeVMa";
+const WALL_NOW: &str = "_$s8Dispatch0A8WallTimeV3nowACyFZ";
+const WALL_PLUS_SECONDS: &str = "_$s8Dispatch1poiyAA0A8WallTimeVAD_SdtF";
+const WALL_PLUS_INTERVAL: &str = "_$s8Dispatch1poiyAA0A8WallTimeVAD_AA0aB8IntervalOtF";
+const GROUP_WAIT_TIMEOUT: &str =
+    "_$sSo17OS_dispatch_groupC8DispatchE4wait7timeoutAC0D13TimeoutResultOAC0D4TimeV_tF";
+const GROUP_WAIT_WALL: &str =
+    "_$sSo17OS_dispatch_groupC8DispatchE4wait11wallTimeoutAC0dG6ResultOAC0D8WallTimeV_tF";
+const SEMAPHORE_WAIT_TIMEOUT: &str =
+    "_$sSo21OS_dispatch_semaphoreC8DispatchE4wait7timeoutAC0D13TimeoutResultOAC0D4TimeV_tF";
+const SEMAPHORE_WAIT_WALL: &str =
+    "_$sSo21OS_dispatch_semaphoreC8DispatchE4wait11wallTimeoutAC0dG6ResultOAC0D8WallTimeV_tF";
+const QUEUE_LABEL: &str = "_$sSo17OS_dispatch_queueC8DispatchE5labelSSvg";
+const CONCURRENT_PERFORM: &str =
+    "_$sSo17OS_dispatch_queueC8DispatchE17concurrentPerform10iterations7executeySi_ySiXEtFZ";
+const DISPATCH_APPLY: &str = "_dispatch_apply";
+const DISPATCH_APPLY_F: &str = "_dispatch_apply_f";
+const WORK_ITEM_ACCESSOR: &str = "_$s8Dispatch0A8WorkItemCMa";
+/// `DispatchWorkItem(flags:block:)` and `(qos:flags:block:)`.
+const WORK_ITEM_INIT: &str = "_$s8Dispatch0A8WorkItemC5flags5blockAcA0abC5FlagsV_yyXBtcfC";
+const WORK_ITEM_INIT_QOS: &str =
+    "_$s8Dispatch0A8WorkItemC3qos5flags5blockAcA0A3QoSV_AA0abC5FlagsVyyXBtcfC";
+/// Dispatch thunks of `perform()`, `wait()`, and `wait(timeout:)`.
+const WORK_ITEM_PERFORM: &str = "_$s8Dispatch0A8WorkItemC7performyyFTj";
+const WORK_ITEM_WAIT: &str = "_$s8Dispatch0A8WorkItemC4waityyFTj";
+const WORK_ITEM_WAIT_TIMEOUT: &str =
+    "_$s8Dispatch0A8WorkItemC4wait7timeoutAA0A13TimeoutResultOAA0A4TimeV_tFTj";
+const QUEUE_ASYNC_WORK_ITEM: &str =
+    "_$sSo17OS_dispatch_queueC8DispatchE5async7executeyAC0D8WorkItemC_tF";
+/// The work item class's heap destroyer.
+const WORK_ITEM_DESTROY: &str = "$ycode_dispatch_work_item_destroy";
+/// Work item fields after the object header: the block, then the group.
+const WORK_ITEM_BLOCK: u64 = 16;
+const WORK_ITEM_GROUP: u64 = 24;
+const WORK_ITEM_SIZE: u64 = 32;
+
 /// `Darwin.noErr`, an `Int32` 0.
 const DARWIN_NO_ERR: &str = "_$s6Darwin5noErrs5Int32Vvg";
 
@@ -108,6 +151,9 @@ const DISPATCH_SEMAPHORE_WAIT: &str = "_dispatch_semaphore_wait";
 const DISPATCH_SEMAPHORE_SIGNAL: &str = "_dispatch_semaphore_signal";
 const DISPATCH_AFTER: &str = "_dispatch_after";
 const DISPATCH_GLOBAL_QUEUE: &str = "_dispatch_get_global_queue";
+const DISPATCH_WALLTIME: &str = "_dispatch_walltime";
+const DISPATCH_GROUP_CREATE: &str = "_dispatch_group_create";
+const BLOCK_RELEASE: &str = "__Block_release";
 /// The simulator's private imports: a queue from the overlay's attributes raw
 /// value and `qos_class_t`; `dispatch_group_async` of a barrier block; and
 /// `dispatch_sync` of a Swift closure (queue, function, context, indirect result).
@@ -259,6 +305,10 @@ pub struct State {
     interval_metadata: u64,
     attributes_metadata: u64,
     autorelease_metadata: u64,
+    wall_time_metadata: u64,
+    work_item_metadata: u64,
+    /// Labels of the queues the overlay created.
+    labels: std::collections::BTreeMap<u64, Vec<u8>>,
     /// The `DispatchWorkItemFlags: SetAlgebra` witness table.
     flags_set_algebra: u64,
     /// The `DispatchQueue.Attributes: SetAlgebra` witness table.
@@ -285,6 +335,16 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         TIME_ACCESSOR,
     );
     state.dispatch.time_metadata = metadata(data, int_vwt, KIND_STRUCT, time);
+    let wall_time = descriptor(
+        data,
+        "_$s8Dispatch0A8WallTimeVMn",
+        CONTEXT_STRUCT,
+        module,
+        b"DispatchWallTime",
+        WALL_TIME_ACCESSOR,
+    );
+    state.dispatch.wall_time_metadata = metadata(data, int_vwt, KIND_STRUCT, wall_time);
+    state.dispatch.work_item_metadata = work_item_class(data);
     let flags = descriptor(
         data,
         "_$s8Dispatch0A13WorkItemFlagsVMn",
@@ -390,6 +450,9 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         DISPATCH_MAIN_QUEUE,
         DISPATCH_QUEUE_CREATE,
         SWIFT_RELEASE,
+        DISPATCH_WALLTIME,
+        DISPATCH_GROUP_CREATE,
+        BLOCK_RELEASE,
     ] {
         let stub = data.stub(name);
         state.dispatch.imports.insert(name, stub);
@@ -422,12 +485,48 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         ATTRIBUTES_INITIALLY_INACTIVE,
         SET_ALGEBRA_INIT,
         DARWIN_NO_ERR,
+        WALL_TIME_ACCESSOR,
+        WALL_NOW,
+        WALL_PLUS_SECONDS,
+        WALL_PLUS_INTERVAL,
+        GROUP_WAIT_TIMEOUT,
+        GROUP_WAIT_WALL,
+        SEMAPHORE_WAIT_TIMEOUT,
+        SEMAPHORE_WAIT_WALL,
+        QUEUE_LABEL,
+        CONCURRENT_PERFORM,
+        WORK_ITEM_ACCESSOR,
+        WORK_ITEM_INIT,
+        WORK_ITEM_INIT_QOS,
+        WORK_ITEM_PERFORM,
+        WORK_ITEM_WAIT,
+        WORK_ITEM_WAIT_TIMEOUT,
+        QUEUE_ASYNC_WORK_ITEM,
     ] {
         data.stub(name);
     }
     for (_, getter, _) in QOS_CLASSES {
         data.stub(getter);
     }
+}
+
+/// Class metadata for `DispatchWorkItem` objects: a Swift class with the work
+/// item destroyer as its heap destroyer.
+fn work_item_class(data: &mut SwiftData) -> u64 {
+    let block = data.anonymous(16 + 80);
+    let metadata = block + 16;
+    let destroy = data.stub(WORK_ITEM_DESTROY);
+    data.set_u64(block, destroy);
+    if let Some(vwt) = data.existing("_$sBoWV") {
+        data.set_u64(block + 8, vwt);
+    }
+    // The Swift class bit in the rodata word, then the instance layout.
+    data.set_u64(metadata + 32, 2);
+    data.set_u32(metadata + 48, WORK_ITEM_SIZE as u32);
+    data.set_bytes(metadata + 52, &15_u16.to_le_bytes());
+    data.set_u32(metadata + 56, 96);
+    data.set_u32(metadata + 60, 16);
+    metadata
 }
 
 /// An option set's `SetAlgebra` conformance: a non-generic conformance whose witness
@@ -515,6 +614,8 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         INTERVAL_ACCESSOR => Some(dispatch.interval_metadata),
         ATTRIBUTES_ACCESSOR => Some(dispatch.attributes_metadata),
         AUTORELEASE_ACCESSOR => Some(dispatch.autorelease_metadata),
+        WALL_TIME_ACCESSOR => Some(dispatch.wall_time_metadata),
+        WORK_ITEM_ACCESSOR => Some(dispatch.work_item_metadata),
         _ => None,
     };
     if let Some(metadata) = accessor {
@@ -546,7 +647,15 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             store_x8,
             call.x[8],
         )),
-        PLUS_SECONDS => (|| {
+        // DispatchWallTime.now(): dispatch_walltime(NULL, 0) into x8. Adding to a
+        // wall time goes through dispatch_time, which keeps it wall-clock.
+        WALL_NOW => Ok(forward(
+            stub(DISPATCH_WALLTIME),
+            vec![0, 0],
+            store_x8,
+            call.x[8],
+        )),
+        PLUS_SECONDS | WALL_PLUS_SECONDS => (|| {
             let time = call.host.read_u64(call.x[0])?;
             let seconds = f64::from_le_bytes(call.v[0][..8].try_into().unwrap());
             let delta = clamp_nanoseconds(seconds * NSEC_PER_SEC);
@@ -557,7 +666,7 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
                 call.x[8],
             ))
         })(),
-        PLUS_INTERVAL => (|| {
+        PLUS_INTERVAL | WALL_PLUS_INTERVAL => (|| {
             let time = call.host.read_u64(call.x[0])?;
             let delta = interval_nanoseconds(call.host, call.x[1])?;
             Ok(forward(
@@ -570,18 +679,114 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         // Static members of the imported class take the metatype in x20.
         MAIN => Ok(forward(stub(DISPATCH_MAIN_QUEUE), Vec::new(), returned, 0)),
         // The label in x0/x1, then qos, attributes, and autoreleaseFrequency by
-        // address, and the target queue. The queue keeps its attributes and QoS;
-        // the label, autorelease frequency, and target are not modeled.
+        // address, and the target queue. The queue keeps its label, attributes,
+        // and QoS; the autorelease frequency and target are not modeled.
         QUEUE_INIT => (|| {
             let class = qos_class(call.host, call.x[2])?;
             let qos = QOS_CLASSES[usize::from(class)].2;
             let attributes = call.host.read_u64(call.x[3])?;
+            // The simulator copies the label from a C string, freed on return.
+            let label = super::abi::read_string(&*call.host, [call.x[0], call.x[1]])?;
+            let text = call.host.alloc(label.len() + 1)?;
+            call.host.write(text, &label)?;
+            call.host.write(text + label.len() as u64, &[0])?;
             Ok(forward(
                 stub(DISPATCH_QUEUE_CREATE),
-                vec![attributes, qos],
+                vec![attributes, qos, text],
+                record_label,
+                text,
+            ))
+        })(),
+        QUEUE_LABEL => (|| {
+            let label = dispatch.labels.get(&call.x[20]).cloned().unwrap_or_default();
+            [call.x[0], call.x[1]] = abi::make_string(call.host, &label)?;
+            Ok(Outcome::Return)
+        })(),
+        // The timeout by address and the group or semaphore in x20; returns a
+        // DispatchTimeoutResult.
+        GROUP_WAIT_TIMEOUT | GROUP_WAIT_WALL => (|| {
+            let timeout = call.host.read_u64(call.x[0])?;
+            Ok(forward(
+                stub(DISPATCH_GROUP_WAIT),
+                vec![call.x[20], timeout],
+                timeout_result,
+                0,
+            ))
+        })(),
+        SEMAPHORE_WAIT_TIMEOUT | SEMAPHORE_WAIT_WALL => (|| {
+            let timeout = call.host.read_u64(call.x[0])?;
+            Ok(forward(
+                stub(DISPATCH_SEMAPHORE_WAIT),
+                vec![call.x[20], timeout],
+                timeout_result,
+                0,
+            ))
+        })(),
+        // The iterations, the closure and its context, and the metatype in x20.
+        // The iterations run in order on the calling thread, as libdispatch may.
+        CONCURRENT_PERFORM => apply_next(call, [call.x[1], call.x[2], 0, call.x[0], call.x[20], 0]),
+        // (iterations, queue, block): the block's invoke with the block and index.
+        DISPATCH_APPLY => (|| {
+            let invoke = call.host.read_u64(call.x[2] + 16)?;
+            apply_next(call, [invoke, call.x[2], 0, call.x[0], call.x[20], 1])
+        })(),
+        // (iterations, queue, context, function): the function with the context
+        // and index.
+        DISPATCH_APPLY_F => apply_next(call, [call.x[3], call.x[2], 0, call.x[0], call.x[20], 1]),
+        // The flags (and QoS) by address, the block (owned), and the metatype in
+        // x20. The item's group comes from dispatch_group_create.
+        WORK_ITEM_INIT | WORK_ITEM_INIT_QOS => {
+            let block = if call.name == WORK_ITEM_INIT { call.x[1] } else { call.x[2] };
+            Ok(forward(
+                stub(DISPATCH_GROUP_CREATE),
+                Vec::new(),
+                make_work_item,
+                block,
+            ))
+        }
+        // The item in x20: runs its block on the calling thread.
+        WORK_ITEM_PERFORM => (|| {
+            let block = call.host.read_u64(call.x[20] + WORK_ITEM_BLOCK)?;
+            let invoke = call.host.read_u64(block + 16)?;
+            Ok(forward(invoke, vec![block], returned, 0))
+        })(),
+        WORK_ITEM_WAIT => (|| {
+            let group = call.host.read_u64(call.x[20] + WORK_ITEM_GROUP)?;
+            Ok(forward(
+                stub(DISPATCH_GROUP_WAIT),
+                vec![group, FOREVER],
                 returned,
                 0,
             ))
+        })(),
+        WORK_ITEM_WAIT_TIMEOUT => (|| {
+            let group = call.host.read_u64(call.x[20] + WORK_ITEM_GROUP)?;
+            let timeout = call.host.read_u64(call.x[0])?;
+            Ok(forward(
+                stub(DISPATCH_GROUP_WAIT),
+                vec![group, timeout],
+                timeout_result,
+                0,
+            ))
+        })(),
+        // The item in x0 and the queue in x20: the item's block joins its group.
+        QUEUE_ASYNC_WORK_ITEM => (|| {
+            let item = call.x[0];
+            let block = call.host.read_u64(item + WORK_ITEM_BLOCK)?;
+            let group = call.host.read_u64(item + WORK_ITEM_GROUP)?;
+            Ok(forward(
+                stub(DISPATCH_GROUP_ASYNC),
+                vec![group, call.x[20], block],
+                returned,
+                0,
+            ))
+        })(),
+        // The heap destroyer, with the item in x20: releases the block, then
+        // frees the item.
+        WORK_ITEM_DESTROY => (|| {
+            let item = call.x[20];
+            let block = call.host.read_u64(item + WORK_ITEM_BLOCK)?;
+            Ok(forward(stub(BLOCK_RELEASE), vec![block], free_work_item, item))
         })(),
         GLOBAL => (|| {
             let class = qos_class(call.host, call.x[0])?;
@@ -719,6 +924,79 @@ fn sync_result(call: &SwiftCall<'_>) -> u64 {
 /// A static option getter: the raw value, through x8.
 fn store_option(call: &mut SwiftCall<'_>, raw: u64) -> Result<Outcome, String> {
     call.host.write_u64(call.x[8], raw)?;
+    Ok(Outcome::Return)
+}
+
+/// Records the label of the queue the simulator created, and frees its C string.
+fn record_label(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+    data: &[u64],
+) -> Result<Outcome, String> {
+    let label = call.host.read_c_string(data[0])?;
+    call.host.free(data[0])?;
+    state.dispatch.labels.insert(call.x[0], label);
+    Ok(Outcome::Return)
+}
+
+/// A `DispatchTimeoutResult` from a wait's `dispatch_*_wait` result.
+fn timeout_result(
+    _: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+    _: &[u64],
+) -> Result<Outcome, String> {
+    call.x[0] = u64::from(call.x[0] != 0);
+    Ok(Outcome::Return)
+}
+
+/// Calls iteration `next` of a `concurrentPerform` or `dispatch_apply` loop, or
+/// returns once all ran. `apply` is (function, context, next, iterations, saved
+/// x20, C convention): Swift closures take the index with the context in x20, C
+/// functions and block invokes take the context and then the index.
+fn apply_next(call: &mut SwiftCall<'_>, apply: [u64; 6]) -> Result<Outcome, String> {
+    let [function, context, next, iterations, saved_self, c_convention] = apply;
+    if next >= iterations {
+        call.x[20] = saved_self;
+        return Ok(Outcome::Return);
+    }
+    let (args, x20) = if c_convention != 0 {
+        (vec![context, next], None)
+    } else {
+        (vec![next], Some(context))
+    };
+    Ok(Outcome::Call {
+        target: function,
+        args,
+        context: x20,
+        resume: |_, call, data| {
+            let mut apply: [u64; 6] = data.try_into().map_err(|_| "Bad dispatch_apply state.")?;
+            apply[2] += 1;
+            apply_next(call, apply)
+        },
+        data: vec![function, context, next, iterations, saved_self, c_convention],
+    })
+}
+
+/// Allocates a work item holding the block in `data` and the new group in x0.
+fn make_work_item(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+    data: &[u64],
+) -> Result<Outcome, String> {
+    let group = call.x[0];
+    let item = abi::alloc_object(call.host, state.dispatch.work_item_metadata, WORK_ITEM_SIZE)?;
+    call.host.write_u64(item + WORK_ITEM_BLOCK, data[0])?;
+    call.host.write_u64(item + WORK_ITEM_GROUP, group)?;
+    call.x[0] = item;
+    Ok(Outcome::Return)
+}
+
+fn free_work_item(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+    data: &[u64],
+) -> Result<Outcome, String> {
+    super::runtime::dealloc_host_object(state, call.host, data[0])?;
     Ok(Outcome::Return)
 }
 
@@ -1098,14 +1376,21 @@ mod tests {
         x[8] = ATTRIBUTES;
         call(&mut state, &mut host, ATTRIBUTES_CONCURRENT, &mut x, 0.0).unwrap();
         assert_eq!(host.read_u64(ATTRIBUTES).unwrap(), CONCURRENT);
-        let mut x = regs(&[0x1234, 0x5678, VALUE, ATTRIBUTES, VALUE, 0]);
+        let [label, label_bits] = abi::make_string(&mut host, b"ycode.store").unwrap();
+        let mut x = regs(&[label, label_bits, VALUE, ATTRIBUTES, VALUE, 0]);
         let pc = call(&mut state, &mut host, QUEUE_INIT, &mut x, 0.0).unwrap();
         assert_eq!(
             (pc, x[0], x[1]),
             (imports[DISPATCH_QUEUE_CREATE], CONCURRENT, 0x19)
         );
+        // The label reaches the simulator as a C string.
+        assert_eq!(host.read_c_string(x[2]).unwrap(), b"ycode.store");
         assert_eq!(finish(&mut state, &mut host, &mut x, QUEUE), DONE);
         assert_eq!(x[0], QUEUE);
+        let mut x = regs(&[]);
+        x[20] = QUEUE;
+        assert_eq!(call(&mut state, &mut host, QUEUE_LABEL, &mut x, 0.0).unwrap(), DONE);
+        assert_eq!(abi::read_string(&host, [x[0], x[1]]).unwrap(), b"ycode.store");
 
         // sync<T> passes the closure, its context, and the result address.
         const CLOSURE: u64 = 0x7000;

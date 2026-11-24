@@ -556,7 +556,7 @@ fn key_kind(state: &SwiftState, host: &dyn SwiftHost, key: &Element) -> Result<K
         Ok(KeyKind::String)
     } else if state.data_symbol(super::strings::INT_METADATA) == Some(key.metadata) {
         Ok(KeyKind::Int)
-    } else if is_object_type(host, key.metadata) {
+    } else if is_object_key(host, key.metadata) {
         Ok(KeyKind::Object)
     } else {
         Err(format!(
@@ -570,6 +570,13 @@ pub(super) fn is_object_type(host: &dyn SwiftHost, metadata: u64) -> bool {
     host.read_u64(metadata).is_ok_and(|kind| {
         matches!(kind, KIND_FOREIGN_CLASS | KIND_OBJC_WRAPPER) || kind > LAST_ENUMERATED_KIND
     })
+}
+
+/// Whether dictionary keys of a type are one object reference: a class, or an
+/// imported `swift_newtype` struct around one, such as `UIApplication.LaunchOptionsKey`.
+pub(super) fn is_object_key(host: &dyn SwiftHost, metadata: u64) -> bool {
+    is_object_type(host, metadata)
+        || super::casts::is_object_newtype(host, metadata).unwrap_or(false)
 }
 
 /// A key's identity: its UTF-8 bytes, its integer value, or, for object keys, the

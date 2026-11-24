@@ -26,6 +26,85 @@ pub const QOS_UTILITY: u32 = 0x11;
 pub const QOS_BACKGROUND: u32 = 0x09;
 pub const QOS_UNSPECIFIED: u32 = 0x00;
 
+/// `DISPATCH_TIME_FOREVER`.
+pub const TIME_FOREVER: u64 = u64::MAX;
+/// `DISPATCH_WALLTIME_NOW`.
+pub const WALLTIME_NOW: u64 = u64::MAX - 1;
+/// What `dispatch_semaphore_wait` and `dispatch_group_wait` return on timeout
+/// (`KERN_OPERATION_TIMED_OUT`).
+pub const TIMED_OUT: u64 = 49;
+/// The guest wall clock (`gettimeofday`, `time`) reads this many seconds since 1970
+/// at guest time 0.
+pub const WALL_CLOCK_EPOCH_SECONDS: u64 = 1_760_000_000;
+const NSEC_PER_SEC: u64 = 1_000_000_000;
+
+/// The guest wall clock in nanoseconds since 1970.
+fn wall_now(now: u64) -> u64 {
+    (WALL_CLOCK_EPOCH_SECONDS * NSEC_PER_SEC).saturating_add(now)
+}
+
+/// Adds a signed nanosecond delta, or `None` past `Int64.max`, which libdispatch
+/// reads as forever.
+fn offset(base: u64, delta: i64) -> Option<u64> {
+    let sum = if delta >= 0 {
+        base.checked_add(delta as u64)?
+    } else {
+        base.saturating_sub(delta.unsigned_abs())
+    };
+    (sum <= i64::MAX as u64).then_some(sum)
+}
+
+/// A wall-clock `dispatch_time_t`: the negated nanoseconds since 1970, as
+/// libdispatch encodes it.
+fn wall_time(nanoseconds: Option<u64>) -> u64 {
+    match nanoseconds {
+        Some(nanoseconds) => (nanoseconds as i64).wrapping_neg() as u64,
+        None => TIME_FOREVER,
+    }
+}
+
+/// `dispatch_time(when, delta)`. Uptime values are guest nanoseconds; wall-clock
+/// values (from `dispatch_walltime` or `DISPATCH_WALLTIME_NOW`) stay wall-clock.
+pub fn time(when: u64, delta: i64, now: u64) -> u64 {
+    match when {
+        TIME_FOREVER => TIME_FOREVER,
+        WALLTIME_NOW => wall_time(offset(wall_now(now), delta)),
+        when if when >> 63 != 0 => wall_time(offset((when as i64).wrapping_neg() as u64, delta)),
+        when => {
+            let base = if when == 0 { now } else { when };
+            offset(base, delta).unwrap_or(TIME_FOREVER)
+        }
+    }
+}
+
+/// `dispatch_walltime(when, delta)`: `when` is a `timespec` (seconds, nanoseconds)
+/// or, when absent, the current wall-clock time.
+pub fn walltime(when: Option<(i64, i64)>, delta: i64, now: u64) -> u64 {
+    let base = match when {
+        Some((seconds, nanoseconds)) => (seconds.max(0) as u64)
+            .saturating_mul(NSEC_PER_SEC)
+            .saturating_add(nanoseconds.max(0) as u64),
+        None => wall_now(now),
+    };
+    wall_time(offset(base, delta))
+}
+
+/// The guest uptime at which a `dispatch_time_t` deadline passes, or `None` for
+/// `DISPATCH_TIME_FOREVER`. Wall-clock deadlines convert through the guest wall
+/// clock.
+pub fn deadline(when: u64, now: u64) -> Option<u64> {
+    match when {
+        TIME_FOREVER => None,
+        0 => Some(now),
+        WALLTIME_NOW => Some(now),
+        when if when >> 63 != 0 => {
+            let wall = (when as i64).wrapping_neg() as u64;
+            Some(wall.saturating_sub(WALL_CLOCK_EPOCH_SECONDS * NSEC_PER_SEC))
+        }
+        when => Some(when),
+    }
+}
+
 /// Worker threads the dispatcher may start. Workers blocked in a sync call or a
 /// semaphore keep their thread, so more start while work is ready, up to this cap.
 pub const MAX_WORKERS: usize = 8;
@@ -536,6 +615,13 @@ impl Dispatcher {
         false
     }
 
+    /// Stops `tid` waiting on `group`, after its wait timed out.
+    pub fn group_cancel_wait(&mut self, group: u64, tid: usize) {
+        if let Some(state) = self.groups.get_mut(&group) {
+            state.waiters.retain(|&waiter| waiter != tid);
+        }
+    }
+
     /// `dispatch_group_wait` with `DISPATCH_TIME_NOW`: whether the group is empty.
     pub fn group_wait_now(&self, group: u64) -> bool {
         self.groups
@@ -547,6 +633,39 @@ impl Dispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_times_cover_uptime_wall_clock_and_forever() {
+        let now = 5_000_000_000;
+        assert_eq!(time(0, 50_000_000, now), now + 50_000_000);
+        assert_eq!(time(now, -1_000, now), now - 1_000);
+        assert_eq!(time(TIME_FOREVER, 1, now), TIME_FOREVER);
+        assert_eq!(time(0, i64::MAX, now), TIME_FOREVER);
+        assert_eq!(deadline(time(0, 7, now), now), Some(now + 7));
+        assert_eq!(deadline(0, now), Some(now));
+        assert_eq!(deadline(TIME_FOREVER, now), None);
+        // Wall-clock times are negated nanoseconds since 1970 and convert back to
+        // guest uptime through the guest wall clock.
+        let wall = walltime(None, 50_000_000, now);
+        assert!(wall >> 63 != 0);
+        assert_eq!(deadline(wall, now), Some(now + 50_000_000));
+        assert_eq!(deadline(time(wall, 1_000, now), now), Some(now + 50_001_000));
+        assert_eq!(deadline(time(WALLTIME_NOW, 0, now), now), Some(now));
+        let epoch = WALL_CLOCK_EPOCH_SECONDS as i64;
+        assert_eq!(deadline(walltime(Some((epoch + 2, 5)), 0, now), now), Some(2_000_000_005));
+    }
+
+    #[test]
+    fn timed_out_group_waiters_are_not_woken_later() {
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.create_group(0x300);
+        dispatcher.group_enter(0x300);
+        assert!(!dispatcher.group_wait(0x300, 4));
+        assert!(!dispatcher.group_wait(0x300, 5));
+        dispatcher.group_cancel_wait(0x300, 4);
+        let effects = dispatcher.group_leave(0x300).unwrap();
+        assert_eq!(effects.wake, [5]);
+    }
 
     const SERIAL: u64 = 0x100;
     const CONCURRENT: u64 = 0x200;

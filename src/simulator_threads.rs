@@ -77,18 +77,28 @@ pub enum ThreadState {
     BlockedOnKqueue {
         queue: i32,
     },
+    /// Waiting in `dispatch_semaphore_wait` until a signal or the guest-time
+    /// deadline, if any.
     BlockedOnSemaphore {
         semaphore: u64,
         return_pc: u64,
+        deadline: Option<u64>,
     },
     BlockedOnJoin {
         target: u64,
         retval_out: u64,
         return_pc: u64,
     },
-    /// Waiting in `dispatch_sync` for its queue or in `dispatch_group_wait`.
+    /// Waiting in `dispatch_sync` for its queue.
     BlockedOnDispatch {
         return_pc: u64,
+    },
+    /// Waiting in `dispatch_group_wait` until the group empties or the guest-time
+    /// deadline, if any.
+    BlockedOnGroup {
+        group: u64,
+        return_pc: u64,
+        deadline: Option<u64>,
     },
     /// A dispatch worker with no work item to run.
     IdleDispatchWorker,

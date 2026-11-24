@@ -2111,6 +2111,11 @@ impl SwiftHost for SwiftGuest<'_, '_> {
                 .get(&(class + 8))
                 .and_then(|symbol| symbol.strip_prefix("_OBJC_CLASS_$_"))
             {
+                // The root class of pure Swift classes, which the runtime does not
+                // load: the chain ends there.
+                Some("_TtCs12_SwiftObject") => Ok(self
+                    .class_named(b"_TtCs12_SwiftObject")
+                    .unwrap_or(0)),
                 Some(name) => self.class_named(name.as_bytes()).ok_or_else(|| {
                     format!("Unknown Objective-C superclass {name} of class {class:#x}.")
                 }),
@@ -2175,6 +2180,63 @@ impl SwiftHost for SwiftGuest<'_, '_> {
                     .map(|synthetic| synthetic.address(GUEST_SYNTHETIC_CLASS_BASE))
             })
     }
+
+    fn swift_sections(&self, name: &[u8]) -> Vec<(u64, u64)> {
+        self.text
+            .iter()
+            .flat_map(|(base, bytes)| macho_text_sections(*base, bytes, name))
+            .collect()
+    }
+}
+
+/// The guest (address, size) of each `__TEXT` section named `name` in the Mach-O
+/// image whose `__TEXT` segment, starting with the header, is mapped at `base`.
+fn macho_text_sections(base: u64, image: &[u8], name: &[u8]) -> Vec<(u64, u64)> {
+    let mut found = Vec::new();
+    if u32_at(image, 0).ok() != Some(0xfeed_facf) {
+        return found;
+    }
+    let (Ok(count), Ok(size)) = (u32_at(image, 16), u32_at(image, 20)) else {
+        return found;
+    };
+    let Ok(commands) = range(image, 32, size as usize) else {
+        return found;
+    };
+    let mut offset = 0;
+    for _ in 0..count {
+        let Some(command) = u32_at(commands, offset + 4)
+            .ok()
+            .and_then(|size| range(commands, offset, size as usize).ok())
+            .filter(|command| command.len() >= 8)
+        else {
+            break;
+        };
+        offset += command.len();
+        if u32_at(command, 0).ok() != Some(LC_SEGMENT_64)
+            || command.get(8..24) != Some(b"__TEXT\0\0\0\0\0\0\0\0\0\0")
+        {
+            continue;
+        }
+        let (Ok(text_vmaddr), Ok(sections)) = (u64_at(command, 24), u32_at(command, 64)) else {
+            continue;
+        };
+        let Ok(table) = table(command, 72, sections, 80) else {
+            continue;
+        };
+        for section in table.as_chunks::<80>().0 {
+            let section_name = section[..16].split(|&byte| byte == 0).next().unwrap_or(&[]);
+            if section_name != name {
+                continue;
+            }
+            if let (Ok(address), Ok(size)) = (u64_at(section, 32), u64_at(section, 40))
+                && let Some(offset) = address.checked_sub(text_vmaddr)
+                && offset.saturating_add(size) <= image.len() as u64
+            {
+                found.push((base + offset, size));
+            }
+        }
+    }
+    found
 }
 
 /// What follows presenting or dismissing a view controller.
@@ -3822,10 +3884,42 @@ fn apply_dispatch_effects(
 /// Returns 0 from the `dispatch_sync` or `dispatch_group_wait` a thread waits in.
 fn wake_dispatch_waiter(threads: &mut [GuestThread], tid: usize) {
     if let Some(thread) = threads.get_mut(tid)
-        && let ThreadState::BlockedOnDispatch { return_pc } = thread.state
+        && let ThreadState::BlockedOnDispatch { return_pc }
+        | ThreadState::BlockedOnGroup { return_pc, .. } = thread.state
     {
         thread.registers[0] = 0;
         thread.pc = return_pc;
+        thread.state = ThreadState::Runnable;
+    }
+}
+
+/// The deadline of a thread blocked in a semaphore or group wait with a timeout.
+fn dispatch_wait_deadline(thread: &GuestThread) -> Option<u64> {
+    match thread.state {
+        ThreadState::BlockedOnSemaphore { deadline, .. }
+        | ThreadState::BlockedOnGroup { deadline, .. } => deadline,
+        _ => None,
+    }
+}
+
+/// Returns `KERN_OPERATION_TIMED_OUT` from the semaphore and group waits whose
+/// deadline has passed.
+fn wake_dispatch_timeouts(threads: &mut [GuestThread], dispatcher: &mut Dispatcher, now: u64) {
+    for (tid, thread) in threads.iter_mut().enumerate() {
+        if !dispatch_wait_deadline(thread).is_some_and(|deadline| deadline <= now) {
+            continue;
+        }
+        match thread.state {
+            ThreadState::BlockedOnSemaphore { return_pc, .. } => thread.pc = return_pc,
+            ThreadState::BlockedOnGroup {
+                group, return_pc, ..
+            } => {
+                dispatcher.group_cancel_wait(group, tid);
+                thread.pc = return_pc;
+            }
+            _ => continue,
+        }
+        thread.registers[0] = simulator_dispatch::TIMED_OUT;
         thread.state = ThreadState::Runnable;
     }
 }
@@ -4548,6 +4642,7 @@ fn execute_with_io(
                 threads[0].state = ThreadState::Runnable;
             }
             dispatcher.promote(guest_time_ns);
+            wake_dispatch_timeouts(&mut threads, &mut dispatcher, guest_time_ns);
             run_dispatch(&mut dispatcher, &mut threads);
             if let Some(io) = interactive.as_deref_mut() {
                 if !io.poll_commands() {
@@ -4608,7 +4703,7 @@ fn execute_with_io(
                         ThreadState::BlockedOnRunLoop { run_loop, .. } => {
                             run_loop_wake_date(&sync, &foundation, thread, run_loop)
                         }
-                        _ => None,
+                        _ => dispatch_wait_deadline(thread),
                     })
                     .chain(
                         matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
@@ -4636,6 +4731,7 @@ fn execute_with_io(
                     threads[0].state = ThreadState::Runnable;
                 }
                 dispatcher.promote(guest_time_ns);
+                wake_dispatch_timeouts(&mut threads, &mut dispatcher, guest_time_ns);
                 run_dispatch(&mut dispatcher, &mut threads);
                 next_tid = SyncState::next_runnable(&threads, current_tid);
             }
@@ -6856,6 +6952,7 @@ fn execute_with_io(
                 let value = u64_at(bytes, 0)?;
                 Ok((value != 0).then_some(value))
             };
+            let alloc_init = name == "_objc_alloc_init";
             registers[0] = match name.as_str() {
                 "_setjmp" | "__setjmp" => {
                     let buffer = registers[0];
@@ -7892,6 +7989,9 @@ fn execute_with_io(
                             cxx_frames.push((address, ctors, registers[30]));
                             registers[0] = address;
                             registers[30] = HOST_CONTINUATION_RETURN;
+                            if name == "_objc_alloc_init" {
+                                return Err("objc_alloc_init of a class with C++ constructors is unsupported.".into());
+                            }
                             pc = first_ctor;
                             continue;
                         }
@@ -11604,7 +11704,9 @@ fn execute_with_io(
                                     String::from_utf8_lossy(&bytes).encode_utf16().count() as u64
                                 }
                                 b"copy" | b"copyWithZone:" if mutable => {
-                                    let value = object_strings[&receiver].clone();
+                                    let value = read_nsstring(receiver, &object_strings, &pointer_imports, |addr| {
+                                        guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                                    })?;
                                     intern_nsstring(&value, &mut object_strings, &mut data)?
                                 }
                                 b"mutableCopy" | b"mutableCopyWithZone:" => {
@@ -16005,20 +16107,22 @@ fn execute_with_io(
                     sync.semaphores.insert(handle, registers[0] as i64);
                     handle
                 }
+                // A wait that is not satisfied by its deadline returns non-zero;
+                // blocked waiters time out in guest time (wake_dispatch_timeouts).
                 "_dispatch_semaphore_wait" => {
                     let sem = registers[0];
-                    let timeout = registers[1];
+                    let deadline = simulator_dispatch::deadline(registers[1], guest_time_ns);
                     let count = sync.semaphores.entry(sem).or_insert(0);
                     if *count > 0 {
                         *count -= 1;
                         0
-                    } else if timeout == 0 {
-                        // DISPATCH_TIME_NOW: non-blocking try-wait returns non-zero when unavailable.
-                        1
+                    } else if deadline.is_some_and(|deadline| deadline <= guest_time_ns) {
+                        simulator_dispatch::TIMED_OUT
                     } else {
                         threads[current_tid].state = ThreadState::BlockedOnSemaphore {
                             semaphore: sem,
                             return_pc: registers[30],
+                            deadline,
                         };
                         yield_to_next_thread!();
                         continue;
@@ -16046,18 +16150,19 @@ fn execute_with_io(
                 }
                 "_dispatch_release" => 0,
                 "_dispatch_time" => {
-                    let when = registers[0];
-                    let delta = registers[1] as i64;
-                    if when == u64::MAX {
-                        u64::MAX
+                    simulator_dispatch::time(registers[0], registers[1] as i64, guest_time_ns)
+                }
+                "_dispatch_walltime" => {
+                    let when = if registers[0] == 0 {
+                        None
                     } else {
-                        let base = if when == 0 { guest_time_ns } else { when };
-                        if delta >= 0 {
-                            base.saturating_add(delta as u64).min(u64::MAX - 1)
-                        } else {
-                            base.saturating_sub(delta.unsigned_abs())
-                        }
-                    }
+                        let spec =
+                            guest_bytes_at(registers[0], readable_regions(&text, &threads, &heap, &data))
+                                .and_then(|bytes| bytes.get(..16))
+                                .ok_or("dispatch_walltime reads outside mapped memory.")?;
+                        Some((u64_at(spec, 0)? as i64, u64_at(spec, 8)? as i64))
+                    };
+                    simulator_dispatch::walltime(when, registers[1] as i64, guest_time_ns)
                 }
                 // `_dispatch_get_main_queue` is not a libdispatch export; the Swift
                 // `DispatchQueue.main` getter calls it.
@@ -16089,7 +16194,13 @@ fn execute_with_io(
                                     == Some(&attribute));
                         (label, concurrent, simulator_dispatch::QOS_UNSPECIFIED)
                     } else {
-                        (String::new(), registers[0] & 2 != 0, registers[1] as u32)
+                        // The overlay passes its label as a C string.
+                        let label = if registers[2] == 0 {
+                            String::new()
+                        } else {
+                            String::from_utf8_lossy(guest_string(registers[2])?).into_owned()
+                        };
+                        (label, registers[0] & 2 != 0, registers[1] as u32)
                     };
                     dispatcher.create_queue(handle, &label, concurrent, qos);
                     handle
@@ -16109,15 +16220,22 @@ fn execute_with_io(
                     apply_dispatch_effects(effects, &mut dispatch_queue, &mut threads, guest_time_ns);
                     0
                 }
-                // Timeouts other than DISPATCH_TIME_NOW wait until the group is empty.
                 "_dispatch_group_wait" => {
-                    if registers[1] == 0 {
-                        u64::from(!dispatcher.group_wait_now(registers[0]))
-                    } else if dispatcher.group_wait(registers[0], current_tid) {
+                    let group = registers[0];
+                    let deadline = simulator_dispatch::deadline(registers[1], guest_time_ns);
+                    if deadline.is_some_and(|deadline| deadline <= guest_time_ns) {
+                        if dispatcher.group_wait_now(group) {
+                            0
+                        } else {
+                            simulator_dispatch::TIMED_OUT
+                        }
+                    } else if dispatcher.group_wait(group, current_tid) {
                         0
                     } else {
-                        threads[current_tid].state = ThreadState::BlockedOnDispatch {
+                        threads[current_tid].state = ThreadState::BlockedOnGroup {
+                            group,
                             return_pc: registers[30],
+                            deadline,
                         };
                         yield_to_next_thread!();
                         continue;
@@ -18555,6 +18673,16 @@ fn execute_with_io(
                 name if simulator_darwin::call_math_import(name, &mut vectors) => 0,
                 _ => host_call(name, registers[0])?,
             };
+            // objc_alloc_init allocates as objc_alloc does, then sends -init.
+            if alloc_init && registers[0] != 0 {
+                registers[1] = intern_nsstring(b"init", &mut object_strings, &mut data)?
+                    + simulator_strings::UTF8_BIAS;
+                pc = imports
+                    .iter()
+                    .find_map(|(&address, import)| (import == "_objc_msgSend").then_some(address))
+                    .ok_or("objc_alloc_init needs an objc_msgSend import.")?;
+                continue;
+            }
             pc = registers[30];
             if pc == HOST_RETURN {
                 return Ok(registers[0]);
@@ -23649,7 +23777,59 @@ mod tests {
             flutter_hooks: FlutterHooks::default(),
             pointer_imports: BTreeMap::new(),
         };
-        assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 1);
+        assert_eq!(
+            execute_entry(&image, [0, 0], call_import).unwrap(),
+            simulator_dispatch::TIMED_OUT
+        );
+    }
+
+    #[test]
+    fn dispatch_semaphore_wait_times_out_at_its_guest_time_deadline() {
+        let code: Vec<_> = [
+            0xa9bf_7be1_u32, // stp x1, x30, [sp, #-16]!
+            0xd280_0000,     // mov x0, #0 (initial count 0)
+            0x9400_000b,     // bl _dispatch_semaphore_create (0x34)
+            0xaa00_03f3,     // mov x19, x0
+            0xd280_0000,     // mov x0, #0 (DISPATCH_TIME_NOW)
+            0xd29e_1001,     // movz x1, #0xf080
+            0xf2a0_5f41,     // movk x1, #0x2fa, lsl #16 (50 ms)
+            0x9400_0007,     // bl _dispatch_time (0x38)
+            0xaa00_03e1,     // mov x1, x0
+            0xaa13_03e0,     // mov x0, x19
+            0x9400_0005,     // bl _dispatch_semaphore_wait (0x3c)
+            0xa8c1_7be1,     // ldp x1, x30, [sp], #16
+            0xd65f_03c0,     // ret
+            0xd503_201f,     // 0x34: stub _dispatch_semaphore_create
+            0xd503_201f,     // 0x38: stub _dispatch_time
+            0xd503_201f,     // 0x3c: stub _dispatch_semaphore_wait
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let image = Executable {
+            text: &code,
+            text_base: 0,
+            entry: 0,
+            imports: BTreeMap::from([
+                (0x34, "_dispatch_semaphore_create"),
+                (0x38, "_dispatch_time"),
+                (0x3c, "_dispatch_semaphore_wait"),
+            ]),
+            data: Vec::new(),
+            exports: &[],
+            rebases: Vec::new(),
+            rpaths: Vec::new(),
+            dependencies: Vec::new(),
+            binding_ordinals: BTreeMap::new(),
+            flutter_hooks: FlutterHooks::default(),
+            pointer_imports: BTreeMap::new(),
+        };
+        // The only thread blocks; guest time advances to the deadline, where the
+        // wait returns KERN_OPERATION_TIMED_OUT.
+        assert_eq!(
+            execute_entry(&image, [0, 0], call_import).unwrap(),
+            simulator_dispatch::TIMED_OUT
+        );
     }
 
     /// Developer coverage probe: `YCODE_OPCODE_PROBE=<file of hex words>` runs each
