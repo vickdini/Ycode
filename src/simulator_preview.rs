@@ -5,6 +5,7 @@ use crate::{
     },
     simulator_canvas::RenderedFrame,
     simulator_fixture::counter_fixture,
+    simulator_settings::{Appearance, CONTENT_SIZES, GuestSettings},
     simulator_urls,
 };
 use eframe::egui::{self, Color32, RichText, Sense, Vec2};
@@ -45,7 +46,7 @@ pub fn launch_app(app_path: PathBuf) -> Result<ExitCode, String> {
         .and_then(|name| name.to_str())
         .map(|name| format!("Ycode Simulator — {name}"))
         .unwrap_or_else(|| "Ycode Simulator".to_owned());
-    let app = AppSimulatorWindow::spawn(app_path, DeviceProfile::from_env()?);
+    let app = AppSimulatorWindow::spawn(app_path, DeviceProfile::from_env()?, GuestSettings::from_env()?);
     eframe::run_native(
         &title,
         eframe::NativeOptions {
@@ -82,11 +83,14 @@ struct AppSimulatorWindow {
     restart_profile: Option<DeviceProfile>,
     /// Draw the status bar and home indicator over the app's frame.
     show_system_ui: bool,
+    /// The appearance and accessibility settings the app sees, kept across
+    /// restarts.
+    settings: GuestSettings,
     finished: bool,
 }
 
 impl AppSimulatorWindow {
-    fn spawn(app_path: PathBuf, device_profile: DeviceProfile) -> Self {
+    fn spawn(app_path: PathBuf, device_profile: DeviceProfile, settings: GuestSettings) -> Self {
         let app_name = app_path
             .file_name()
             .and_then(|name| name.to_str())
@@ -98,6 +102,7 @@ impl AppSimulatorWindow {
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
         let worker_path = app_path.clone();
+        let worker_settings = settings.clone();
         thread::spawn(move || {
             let result = run_app_with_channels(
                 &worker_path,
@@ -105,6 +110,7 @@ impl AppSimulatorWindow {
                 frame_tx,
                 &worker_cancelled,
                 device_profile,
+                worker_settings,
             );
             let _ = done_tx.send(result);
         });
@@ -125,6 +131,7 @@ impl AppSimulatorWindow {
             requested_orientation: None,
             restart_profile: None,
             show_system_ui: true,
+            settings,
             finished: false,
         }
     }
@@ -176,7 +183,7 @@ impl AppSimulatorWindow {
             && self.finished
         {
             let show_system_ui = self.show_system_ui;
-            *self = Self::spawn(self.app_path.clone(), profile);
+            *self = Self::spawn(self.app_path.clone(), profile, self.settings.clone());
             self.show_system_ui = show_system_ui;
         }
     }
@@ -202,6 +209,33 @@ impl AppSimulatorWindow {
         let requested = self.orientation().rotated();
         if self.commands.send(SimulatorCommand::Rotate(requested)).is_ok() {
             self.requested_orientation = Some(requested);
+        }
+    }
+
+    /// Appearance, text size, and accessibility display options, applied to
+    /// the running app like the Settings app on a device.
+    fn settings_controls(&mut self, ui: &mut egui::Ui) {
+        let mut next = self.settings.clone();
+        ui.horizontal_wrapped(|ui| {
+            let mut dark = next.appearance == Appearance::Dark;
+            ui.checkbox(&mut dark, "Dark");
+            next.appearance = if dark { Appearance::Dark } else { Appearance::Light };
+            egui::ComboBox::from_id_salt("content-size")
+                .selected_text(CONTENT_SIZES[next.content_size].1)
+                .show_ui(ui, |ui| {
+                    for (index, size) in CONTENT_SIZES.iter().enumerate() {
+                        ui.selectable_value(&mut next.content_size, index, size.1);
+                    }
+                })
+                .response
+                .on_hover_text("Text size (Dynamic Type)");
+            ui.checkbox(&mut next.bold_text, "Bold text");
+            ui.checkbox(&mut next.increase_contrast, "Increase contrast");
+            ui.checkbox(&mut next.reduce_motion, "Reduce motion");
+        });
+        if next != self.settings {
+            self.settings = next.clone();
+            let _ = self.commands.send(SimulatorCommand::Settings(next));
         }
     }
 
@@ -503,6 +537,7 @@ impl eframe::App for AppSimulatorWindow {
                 ui.checkbox(&mut self.show_system_ui, "Status bar")
                     .on_hover_text("Draw the status bar and home indicator over the app. Screenshots show only the app.");
             });
+            self.settings_controls(ui);
             if let Some(url) = &self.opened_url {
                 ui.add(egui::Label::new(RichText::new(format!("Opened URL: {url}")).small()).truncate())
                     .on_hover_text("Ycode has no browser, so the app stays in front.");
