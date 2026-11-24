@@ -83,7 +83,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             executable: ycode.exe
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
