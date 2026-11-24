@@ -91,6 +91,28 @@ Use `--screenshot` to save a full-resolution PNG from the terminal.
 
 The preview is experimental. Results vary by app, Flutter version, and plugin. For a sample, download `flutter-counter.zip` from the [Flutter counter fixture release](https://github.com/vickdini/Ycode/releases/tag/flutter-counter-fixture-3.32.8) and extract it. Preparing a new simulator bundle currently requires a compatible Flutter and Xcode toolchain on a local Mac. The preview itself runs locally on Windows or Linux with the prepared bundle.
 
+### Appearance, text size, language, and time zone
+
+The preview window's settings row changes the running app's appearance and accessibility display options, as the Settings app does on a device: **Dark** turns on Dark Mode, the text size menu chooses a Dynamic Type size, and **Bold text**, **Increase contrast**, and **Reduce motion** turn on those options. The app receives each change right away, with the same notifications iOS sends, and Flutter apps redraw with the new settings. The settings stay the same when you restart the app or change the device.
+
+To start with other settings, set these variables before running `preview` or `simulate`:
+
+| Variable | Values | Default |
+| --- | --- | --- |
+| `YCODE_APPEARANCE` | `light` or `dark` | `light` |
+| `YCODE_CONTENT_SIZE` | `xs`, `s`, `m`, `l`, `xl`, `xxl`, `xxxl`, or the accessibility sizes `ax1` to `ax5` | `l` |
+| `YCODE_BOLD_TEXT` | `1` or `0` | `0` |
+| `YCODE_INCREASE_CONTRAST` | `1` or `0` | `0` |
+| `YCODE_REDUCE_MOTION` | `1` or `0` | `0` |
+| `YCODE_LANGUAGES` | preferred languages in order, such as `fr-FR,en-US` | `en-US` |
+| `YCODE_REGION` | a region code, such as `FR` | the first language's region, or `US` |
+| `YCODE_LOCALE` | a language and region, such as `fr_FR`, which sets the region and, without `YCODE_LANGUAGES`, the preferred language | |
+| `YCODE_TIME_ZONE` | an IANA time zone, such as `Europe/Paris`, or a POSIX rule, such as `CET-1CEST,M3.5.0,M10.5.0/3` | `UTC` |
+
+`UITraitCollection`, `UIApplication.preferredContentSizeCategory`, and the `UIAccessibility` functions report the appearance and accessibility settings. `NSLocale`, `CFLocale`, and `Platform.localeName` report the locale, which combines the first preferred language with the region, such as `fr_FR`. The region also decides whether the app sees a 24-hour clock. `NSTimeZone`, `CFTimeZone`, and the C library's `localtime_r` report the time zone, including daylight saving time, so Dart's `DateTime.now().timeZoneName` reads, for example, `CEST`. Ycode knows common IANA time zones; for others, give the zone's POSIX rule. As on a device, Flutter reports Reduce Motion as `reduceMotion` in the platform's accessibility features, not as `MediaQuery.disableAnimations`.
+
+To change settings while a headless `simulate` run is going, set `YCODE_SETTINGS_AFTER_FIRST_FRAME` to `key=value` pairs separated by semicolons, using the variable names above in lowercase without the `YCODE_` prefix and with hyphens, such as `appearance=dark;content-size=xxl;locale=ja_JP;time-zone=Asia/Tokyo`. Ycode applies them after the first frame.
+
 ## Open a Flutter Project
 
 Choose the project folder containing `pubspec.yaml`. The desktop window shows the iOS bundle identifier, deployment target, and display name when the project has an `ios` directory. Use **Save display name** to update the project, then **Check toolchain** to diagnose the local device build setup. Follow the [Flutter device build instructions](../README.md#toolchain-and-cli) before choosing **Build release IPA**. To distribute an IPA, configure signing and provisioning for the target device or distribution channel.

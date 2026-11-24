@@ -141,6 +141,23 @@ xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug
 
 Copy `build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app`, prepare it as for the counter, and zip it with `Runner.app` at the top level as `flutter-device-profile.zip`. Run `python tests/flutter_device_profile.py /path/to/ycode /path/to/Runner.app frames --device-profile iphone-16-pro --landscape` for each profile. The app paints the safe area from `MediaQuery.padding` as a green box and encodes its size, pixel ratio, padding, view padding, and the native traits as rows of grey cells. The test checks the frame size, the box's edges, and every row in portrait and, with `--landscape`, after rotating. The native rows are the trait collection's and `UIDevice`'s idiom, the size classes, `UIDevice.model` and `name`, the `uname` and `hw.machine` values, `SIMULATOR_MODEL_IDENTIFIER`, `SIMULATOR_DEVICE_NAME`, the `UIApplication` status bar height, and the `UIWindowScene.statusBarManager` frame height, hidden state, and style.
 
+For device settings, build a template copy with [flutter_traits.dart](tests/fixtures/flutter_traits.dart) as its `lib/main.dart` and the native probe [flutter_traits.m](tests/fixtures/flutter_traits.m) as its plugin registrant, the same way as the device profile fixture. Build outside an iCloud-synced folder such as `~/Desktop`, whose file attributes break code signing. Xcode 26 and later require iOS 15, which links the app with chained fixups that Ycode doesn't load yet, so link it with classic dyld information and without the debug dylib stub:
+
+```sh
+flutter create --platforms=ios ycode_traits_fixture
+cd ycode_traits_fixture
+cp /path/to/Ycode/tests/fixtures/flutter_traits.dart lib/main.dart
+flutter build ios --simulator --debug --config-only
+cp /path/to/Ycode/tests/fixtures/flutter_traits.m ios/Runner/GeneratedPluginRegistrant.m
+echo 'OTHER_LDFLAGS = $(inherited) -Wl,-no_fixup_chains' >> ios/Flutter/Debug.xcconfig
+xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
+  -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+  -derivedDataPath build/DerivedData ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
+  IPHONEOS_DEPLOYMENT_TARGET=15.0 ENABLE_DEBUG_DYLIB=NO
+```
+
+Prepare `Runner.app` as for the counter and zip it with `Runner.app` at the top level as `flutter-traits.zip`. Run `python tests/flutter_traits.py /path/to/ycode /path/to/Runner.app frames --device-profile iphone`. The app encodes, as rows of grey cells, Flutter's platform brightness, text scale, bold text, reduce motion, high contrast, 24-hour clock, and disable animations flags, its locales, `Platform.localeName`, and `DateTime` time zone names and offsets now and in January, and the native trait collection, `UIApplication` content size category, `UIAccessibility` flags, `NSLocale`, `NSTimeZone`, preferred languages, and counts of the change notifications the app received. The test checks the default settings, a configured launch (dark, XXL text, bold text, reduce motion, increased contrast, French in France, and Paris time), and a live change after the first frame with `YCODE_SETTINGS_AFTER_FIRST_FRAME`.
+
 For the `path_provider` plugin, build a template copy with [flutter_path_provider.dart](tests/fixtures/flutter_path_provider.dart) as its `lib/main.dart` and pinned plugin versions:
 
 ```sh

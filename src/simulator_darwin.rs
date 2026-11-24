@@ -83,6 +83,7 @@ pub enum SyntheticClass {
     UiStatusBarManager = 55,
     /// Universal links arrive as browsing-web user activities.
     NsUserActivity = 64,
+    NsTimeZone = 65,
 }
 
 impl SyntheticClass {
@@ -144,6 +145,7 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_UITabBarController" => Some(Self::UiTabBarController),
             "_OBJC_CLASS_$_UIStatusBarManager" => Some(Self::UiStatusBarManager),
             "_OBJC_CLASS_$_NSUserActivity" => Some(Self::NsUserActivity),
+            "_OBJC_CLASS_$_NSTimeZone" => Some(Self::NsTimeZone),
             "_OBJC_CLASS_$_UIFont" => Some(Self::CtFont),
             "_OBJC_CLASS_$_NSSet" => Some(Self::NsMutableSet),
             "_OBJC_CLASS_$_NSAttributedString" | "_OBJC_CLASS_$_NSMutableAttributedString" => {
@@ -258,6 +260,7 @@ impl SyntheticClass {
             54 => Some(Self::UiTabBarController),
             55 => Some(Self::UiStatusBarManager),
             64 => Some(Self::NsUserActivity),
+            65 => Some(Self::NsTimeZone),
             _ => None,
         }
     }
@@ -419,6 +422,8 @@ pub enum SyntheticObjectKind {
         activity_type: Vec<u8>,
         webpage_url: u64,
     },
+    /// A time zone by IANA name, or the device's time zone when `None`.
+    TimeZone { name: Option<String> },
 }
 
 impl SyntheticObjectKind {
@@ -477,6 +482,7 @@ impl SyntheticObjectKind {
             Self::PlainObject => SyntheticClass::NsObject,
             Self::SwiftValue { .. } => SyntheticClass::SwiftValue,
             Self::UserDefaults { .. } => SyntheticClass::NsUserDefaults,
+            Self::TimeZone { .. } => SyntheticClass::NsTimeZone,
             Self::Pasteboard { .. } => SyntheticClass::UiPasteboard,
         }
     }
@@ -593,6 +599,7 @@ pub struct FoundationState {
     pub process_info: Option<u64>,
     pub main_screen: Option<u64>,
     pub current_locale: Option<u64>,
+    pub local_time_zone: Option<u64>,
     pub null: Option<u64>,
     pub white_color: Option<u64>,
     pub main_operation_queue: Option<u64>,
@@ -620,6 +627,7 @@ impl FoundationState {
             process_info: None,
             main_screen: None,
             current_locale: None,
+            local_time_zone: None,
             null: None,
             white_color: None,
             main_operation_queue: None,

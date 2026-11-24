@@ -67,6 +67,10 @@ on:
         description: Also check every device profile's safe area, status bar, and traits
         default: false
         type: boolean
+      traits:
+        description: Also check appearance, text size, accessibility, locale, and time zone settings
+        default: false
+        type: boolean
       benchmark_baseline:
         description: Optional timing-enabled Git ref to benchmark against on both hosts
         type: string
@@ -299,6 +303,23 @@ jobs:
           set -e
           for profile in iphone iphone-se iphone-16 iphone-16-plus iphone-16e iphone-16-pro iphone-16-pro-max ipad-pro-11 ipad-air-11 ipad-air-13 ipad-mini ipad-9th-gen; do
             python tests/flutter_device_profile.py target/${{ matrix.target }}/release/${{ matrix.executable }} device-profile-fixture/Runner.app frames/device-profile --device-profile "$profile" --landscape
+          done
+      - name: Download the settings fixture
+        if: inputs.traits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_TAG: ${{ inputs.fixture_tag }}
+        shell: bash
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern flutter-traits.zip -- "$FIXTURE_TAG"
+          python -m zipfile -e flutter-traits.zip traits-fixture
+      - name: Check device settings at launch and after a live change
+        if: inputs.traits
+        shell: bash
+        run: |
+          set -e
+          for profile in iphone iphone-se; do
+            python tests/flutter_traits.py target/${{ matrix.target }}/release/${{ matrix.executable }} traits-fixture/Runner.app frames/traits --device-profile "$profile"
           done
       - name: Check out the timing baseline
         if: inputs.benchmark_baseline != ''

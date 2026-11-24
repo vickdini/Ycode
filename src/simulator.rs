@@ -17,8 +17,11 @@ use crate::{
     simulator_defaults::UserDefaults,
     simulator_exports, simulator_json,
     simulator_keychain::{self, Keychain, SecurityGuest},
-    simulator_nib, simulator_rebase, simulator_strings,
+    simulator_nib,
     simulator_presentation::{PresentError, Presentations},
+    simulator_rebase,
+    simulator_settings::{self, GuestSettings},
+    simulator_strings,
     simulator_urls::{self, AppLink, OpenedIn, UrlSchemes},
     simulator_swift::{
         NumberValue, SWIFT_CONTINUATION_RETURN, SWIFT_DATA_BASE, SwiftCall, SwiftHost, SwiftState,
@@ -131,8 +134,6 @@ const DL_IMAGE_TRAP_BASE: u64 = u64::MAX - 1024;
 const SENTINEL_PC_MIN: u64 = DL_IMAGE_TRAP_BASE;
 const BLOCK_NEEDS_FREE: u32 = 1 << 24;
 const BLOCK_HAS_COPY_DISPOSE: u32 = 1 << 25;
-const DEFAULT_LOCALE: &[u8] = b"en_US";
-const DEFAULT_LANGUAGE: &[u8] = b"en-US";
 const SCREEN_FPS: u64 = 60;
 const ROOT_VIEW_LIFECYCLE: &[&[u8]] = &[
     b"loadView",
@@ -176,6 +177,9 @@ pub enum SimulatorCommand {
     Rotate(DeviceOrientation),
     /// Open a URL from outside the app, as tapping a link in another app does.
     OpenUrl(String),
+    /// Replace the device's appearance, accessibility, language, region, and
+    /// time zone settings while the app runs.
+    Settings(GuestSettings),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -193,6 +197,9 @@ struct FlutterHooks {
     gradient_vtables: [Option<u64>; 3],
     image_decode: Option<u64>,
     single_frame_callback: Option<u64>,
+    /// compiler-rt's `__isPlatformVersionAtLeast`, linked into the engine for
+    /// `@available` checks.
+    platform_version_check: Option<u64>,
 }
 
 impl FlutterHooks {
@@ -247,6 +254,8 @@ struct InteractiveIo<'a> {
     launch_url: Option<String>,
     /// URLs to open from outside the app once it has drawn a frame.
     pending_links: VecDeque<String>,
+    settings: GuestSettings,
+    pending_settings: Option<GuestSettings>,
 }
 
 impl InteractiveIo<'_> {
@@ -263,6 +272,9 @@ impl InteractiveIo<'_> {
                     self.pending_orientation = Some(orientation);
                 }
                 Ok(SimulatorCommand::OpenUrl(url)) => self.pending_links.push_back(url),
+                Ok(SimulatorCommand::Settings(settings)) => {
+                    self.pending_settings = Some(settings);
+                }
                 Err(mpsc::TryRecvError::Disconnected) => return false,
                 Err(mpsc::TryRecvError::Empty) => return true,
             }
@@ -357,6 +369,17 @@ pub fn run(
         Some(value) if value == "landscape" => Some(DeviceOrientation::Landscape),
         Some(_) => return Err("YCODE_ROTATE_AFTER_FIRST_FRAME must be landscape.".into()),
     };
+    let initial_settings = GuestSettings::from_env()?;
+    let scripted_settings = match std::env::var("YCODE_SETTINGS_AFTER_FIRST_FRAME") {
+        Ok(spec) => {
+            let mut settings = initial_settings.clone();
+            settings
+                .apply_spec(&spec)
+                .map_err(|error| format!("YCODE_SETTINGS_AFTER_FIRST_FRAME: {error}"))?;
+            Some(settings)
+        }
+        Err(_) => None,
+    };
     let mut target_frames = 1;
     let mut queued_taps = VecDeque::new();
     let mut queued_text = VecDeque::new();
@@ -384,6 +407,7 @@ pub fn run(
     target_frames += u64::from(scripted_orientation.is_some());
     let scripted_links = !links.open.is_empty();
     target_frames += u64::from(scripted_links);
+    target_frames += u64::from(scripted_settings.is_some());
     if let Some(override_frames) = std::env::var("YCODE_TARGET_FRAMES")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -422,7 +446,8 @@ pub fn run(
                     && ((drag_spec.is_none()
                         && text_spec.is_none()
                         && scripted_orientation.is_none()
-                        && !scripted_links)
+                        && !scripted_links
+                        && scripted_settings.is_none())
                         || input_complete);
                 rendered = Some(frame);
                 done
@@ -432,6 +457,8 @@ pub fn run(
             pending_orientation: scripted_orientation,
             launch_url: links.launch,
             pending_links: links.open,
+            settings: initial_settings,
+            pending_settings: scripted_settings.clone(),
         };
         execute_with_io(
             &loaded,
@@ -484,6 +511,7 @@ pub fn run_app_with_channels(
     frames: mpsc::Sender<RenderedFrame>,
     cancelled: &AtomicBool,
     device_profile: DeviceProfile,
+    settings: GuestSettings,
 ) -> Result<(), String> {
     let executable = bundle_executable(path)?;
     let image = fs::read(&executable)
@@ -499,6 +527,8 @@ pub fn run_app_with_channels(
         pending_orientation: None,
         launch_url: None,
         pending_links: VecDeque::new(),
+        settings,
+        pending_settings: None,
     };
     let _ = execute_with_io(
         &loaded,
@@ -545,6 +575,8 @@ pub fn run_app_capture_frames(
             pending_orientation: None,
             launch_url: None,
             pending_links: VecDeque::new(),
+            settings: GuestSettings::default(),
+            pending_settings: None,
         };
         let _ = execute_with_io(
             &loaded,
@@ -932,7 +964,10 @@ fn scan_flutter_hooks(image: &[u8], symbols: Option<&[u8]>) -> Result<FlutterHoo
         let Some(rest) = strings.get(name_start..) else {
             continue;
         };
-        if !rest.starts_with(b"__ZN") && !rest.starts_with(b"__ZTVN7flutter2") {
+        if !rest.starts_with(b"__ZN")
+            && !rest.starts_with(b"__ZTVN7flutter2")
+            && !rest.starts_with(b"___isPlatformVersionAtLeast\0")
+        {
             continue;
         }
         let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
@@ -984,6 +1019,7 @@ fn scan_flutter_hooks(image: &[u8], symbols: Option<&[u8]>) -> Result<FlutterHoo
             b"__ZNSt3_fl10__function6__funcIZN7flutter16SingleFrameCodec12getNextFrameEP12_Dart_HandleE3$_0NS_9allocatorIS6_EEFv5sk_spINS2_7DlImageEENS_12basic_stringIcNS_11char_traitsIcEENS7_IcEEEEEEclEOSB_OSG_" => {
                 hooks.single_frame_callback = Some(value)
             }
+            b"___isPlatformVersionAtLeast" => hooks.platform_version_check = Some(value),
             _ => {}
         }
     }
@@ -2413,6 +2449,7 @@ fn synthetic_class_name(class: SyntheticClass) -> &'static str {
         SyntheticClass::CtFontCollection => "__NSCFFontCollection",
         SyntheticClass::CtFontDescriptor => "UIFontDescriptor",
         SyntheticClass::NsLocale => "NSLocale",
+        SyntheticClass::NsTimeZone => "NSTimeZone",
         SyntheticClass::NsJsonSerialization => "NSJSONSerialization",
         SyntheticClass::NsData => "NSData",
         SyntheticClass::NsNull => "NSNull",
@@ -3098,6 +3135,9 @@ fn load_library_tree(
         }
         if let Some(addr) = library.flutter_hooks.single_frame_callback {
             flutter_hooks.single_frame_callback = Some(relocate(addr, 4)?);
+        }
+        if let Some(addr) = library.flutter_hooks.platform_version_check {
+            flutter_hooks.platform_version_check = Some(relocate(addr, 4)?);
         }
         for (target, source) in flutter_hooks
             .gradient_vtables
@@ -4097,6 +4137,12 @@ fn execute_with_io(
     let device_profile = interactive
         .as_ref()
         .map_or_else(DeviceProfile::default, |io| io.device_profile);
+    let mut settings = interactive
+        .as_ref()
+        .map_or_else(GuestSettings::default, |io| io.settings.clone());
+    // Observer callbacks (receiver, selector, method) still to run for a
+    // settings change.
+    let mut settings_calls = VecDeque::<(u64, u64, u64)>::new();
     let mut orientation = DeviceOrientation::default();
     let mut waiting_for_orientation_frame = false;
     let display_scale = device_profile.display_scale();
@@ -4217,6 +4263,7 @@ fn execute_with_io(
         "_UIAccessibilitySwitchControlStatusDidChangeNotification",
         "_UIAccessibilityVoiceOverStatusDidChangeNotification",
         "_UIContentSizeCategoryDidChangeNotification",
+        "_NSSystemTimeZoneDidChangeNotification",
     ] {
         let address = intern_nsstring(&symbol.as_bytes()[1..], &mut object_strings, &mut data)?;
         let slot = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
@@ -4515,7 +4562,9 @@ fn execute_with_io(
                     && (has_touch
                         || has_text
                         || io.pending_orientation.is_some()
-                        || !io.pending_links.is_empty())
+                        || !io.pending_links.is_empty()
+                        || io.pending_settings.is_some()
+                        || !settings_calls.is_empty())
                     && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
                 {
                     threads[0].state = ThreadState::Runnable;
@@ -4543,6 +4592,7 @@ fn execute_with_io(
                 if !waiting_for_orientation_frame
                     && (io.pending_orientation.is_some()
                         || !io.pending_links.is_empty()
+                        || io.pending_settings.is_some()
                         || !io.pending_taps.is_empty()
                         || (!io.pending_text.is_empty() && first_responder.is_some()))
                 {
@@ -4668,6 +4718,7 @@ fn execute_with_io(
     let cancelled = interactive.as_ref().and_then(|io| io.cancelled);
     // The hooks are fixed once libraries load; compare plain addresses per step.
     let image_decode_pc = flutter_hooks.image_decode.unwrap_or(u64::MAX);
+    let platform_version_pc = flutter_hooks.platform_version_check.unwrap_or(u64::MAX);
     let frame_submit_pc = flutter_hooks
         .surface_frame_submit
         .filter(|_| flutter_hooks.is_ready())
@@ -4702,6 +4753,16 @@ fn execute_with_io(
             if let Some(label) = hit {
                 eprintln!("[ycode-trace] {label} tid={}", threads[current_tid].name);
             }
+        }
+        if pc == platform_version_pc {
+            // The engine's own copy would read the OS version through
+            // `_availability_version_check` or SystemVersion.plist; answer as
+            // the `___isPlatformVersionAtLeast` import does.
+            registers[0] = u64::from(
+                (18, 5, 0) >= (registers[1] as u32, registers[2] as u32, registers[3] as u32),
+            );
+            pc = registers[30];
+            continue;
         }
         if pc == image_decode_pc
             && flutter_hooks.image_decode == Some(pc)
@@ -5017,7 +5078,9 @@ fn execute_with_io(
                             io.pending_taps.is_empty()
                                 && io.pending_text.is_empty()
                                 && io.pending_orientation.is_none()
-                                && io.pending_links.is_empty(),
+                                && io.pending_links.is_empty()
+                                && io.pending_settings.is_none()
+                                && settings_calls.is_empty(),
                         )
                     {
                         return Ok(0);
@@ -6262,6 +6325,87 @@ fn execute_with_io(
             if rec.stopped {
                 rec.stopped = false;
                 return Ok(0);
+            } else if current_tid == 0
+                && let Some((receiver, selector, method)) = settings_calls.pop_front()
+            {
+                // Deliver one change callback for new device settings.
+                registers[0] = receiver;
+                registers[1] = selector;
+                registers[2] = 0;
+                registers[30] = MAIN_EVENT_LOOP_RETURN;
+                pc = method;
+            } else if current_tid == 0
+                && rendered_frame_count >= 1
+                && !waiting_for_orientation_frame
+                && active_touch.is_none()
+                && let Some(next) = interactive
+                    .as_deref_mut()
+                    .and_then(|io| io.pending_settings.take())
+            {
+                let changes = settings.changes_to(&next);
+                settings = next;
+                if changes.locale
+                    && let Some(locale) = foundation.current_locale
+                    && let Some(object) = foundation.objects.get_mut(&locale)
+                {
+                    object.kind = SyntheticObjectKind::Locale {
+                        identifier: settings.locale_identifier().into_bytes(),
+                    };
+                }
+                let memory = |address| {
+                    guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                };
+                let parent_lookup = |class| {
+                    guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+                };
+                // Notifications first, as UIKit posts them before the
+                // trait collection change reaches view controllers.
+                let names: [(bool, &[u8]); 6] = [
+                    (changes.locale, b"NSCurrentLocaleDidChangeNotification"),
+                    (changes.time_zone, b"NSSystemTimeZoneDidChangeNotification"),
+                    (changes.bold_text, b"UIAccessibilityBoldTextStatusDidChangeNotification"),
+                    (
+                        changes.reduce_motion,
+                        b"UIAccessibilityReduceMotionStatusDidChangeNotification",
+                    ),
+                    (
+                        changes.contrast,
+                        b"UIAccessibilityDarkerSystemColorsStatusDidChangeNotification",
+                    ),
+                    (changes.content_size, b"UIContentSizeCategoryDidChangeNotification"),
+                ];
+                for (_, name) in names.into_iter().filter(|(changed, _)| *changed) {
+                    for observer in &foundation.observers {
+                        if observer.name != name || observer.selector.is_empty() {
+                            continue;
+                        }
+                        let Some(&(class, _)) = objects.live.get(&observer.observer) else {
+                            continue;
+                        };
+                        if let Some((selector, method)) = inherited_guest_method(
+                            class,
+                            &observer.selector,
+                            &classes,
+                            memory,
+                            parent_lookup,
+                        )? {
+                            settings_calls.push_back((observer.observer, selector, method));
+                        }
+                    }
+                }
+                if changes.traits()
+                    && let Some(vc_address) = root_view_controller
+                    && let Some(&(vc_class, _)) = objects.live.get(&vc_address)
+                    && let Some((selector, method)) = inherited_guest_method(
+                        vc_class,
+                        b"traitCollectionDidChange:",
+                        &classes,
+                        memory,
+                        parent_lookup,
+                    )?
+                {
+                    settings_calls.push_back((vc_address, selector, method));
+                }
             } else if let Some(idx) = dispatch_queue
                 .iter()
                 .position(|item| item.deadline <= guest_time_ns)
@@ -6874,11 +7018,11 @@ fn execute_with_io(
                     0
                 }
                 "_fflush" => 0,
-                "_UIAccessibilityDarkerSystemColorsEnabled"
-                | "_UIAccessibilityIsBoldTextEnabled"
-                | "_UIAccessibilityIsInvertColorsEnabled"
+                "_UIAccessibilityDarkerSystemColorsEnabled" => u64::from(settings.increase_contrast),
+                "_UIAccessibilityIsBoldTextEnabled" => u64::from(settings.bold_text),
+                "_UIAccessibilityIsReduceMotionEnabled" => u64::from(settings.reduce_motion),
+                "_UIAccessibilityIsInvertColorsEnabled"
                 | "_UIAccessibilityIsOnOffSwitchLabelsEnabled"
-                | "_UIAccessibilityIsReduceMotionEnabled"
                 | "_UIAccessibilityIsVoiceOverRunning" => 0,
                 "_os_log_create" => {
                     let subsystem = guest_string(registers[0])?.to_vec();
@@ -7671,7 +7815,7 @@ fn execute_with_io(
                             )?,
                             SyntheticClass::NsLocale => foundation.alloc(
                                 SyntheticObjectKind::Locale {
-                                    identifier: DEFAULT_LOCALE.to_vec(),
+                                    identifier: settings.locale_identifier().into_bytes(),
                                 },
                                 false,
                             )?,
@@ -8169,21 +8313,72 @@ fn execute_with_io(
                                 ) => foundation.singleton(
                                     |s| &mut s.current_locale,
                                     SyntheticObjectKind::Locale {
-                                        identifier: DEFAULT_LOCALE.to_vec(),
+                                        identifier: settings.locale_identifier().into_bytes(),
                                     },
                                 )?,
                                 (SyntheticClass::NsLocale, b"preferredLanguages") => {
-                                    let language = intern_nsstring(
-                                        DEFAULT_LANGUAGE,
-                                        &mut object_strings,
-                                        &mut data,
+                                    let items = settings
+                                        .languages
+                                        .iter()
+                                        .map(|language| {
+                                            intern_nsstring(
+                                                language.as_bytes(),
+                                                &mut object_strings,
+                                                &mut data,
+                                            )
+                                        })
+                                        .collect::<Result<_, _>>()?;
+                                    foundation
+                                        .alloc(SyntheticObjectKind::Array { items }, false)?
+                                }
+                                (
+                                    SyntheticClass::NsTimeZone,
+                                    b"localTimeZone" | b"systemTimeZone" | b"defaultTimeZone",
+                                ) => foundation.singleton(
+                                    |s| &mut s.local_time_zone,
+                                    SyntheticObjectKind::TimeZone { name: None },
+                                )?,
+                                (
+                                    SyntheticClass::NsTimeZone,
+                                    b"timeZoneWithName:" | b"timeZoneWithAbbreviation:",
+                                ) => {
+                                    let memory = |address| {
+                                        guest_bytes_at(
+                                            address,
+                                            readable_regions(&text, &threads, &heap, &data),
+                                        )
+                                    };
+                                    let name = read_nsstring(
+                                        registers[2],
+                                        &object_strings,
+                                        &pointer_imports,
+                                        memory,
                                     )?;
-                                    foundation.alloc(
-                                        SyntheticObjectKind::Array {
-                                            items: vec![language],
-                                        },
-                                        false,
-                                    )?
+                                    match String::from_utf8(name)
+                                        .ok()
+                                        .and_then(|name| simulator_settings::TimeZone::named(&name))
+                                    {
+                                        Some(zone) => foundation.alloc(
+                                            SyntheticObjectKind::TimeZone {
+                                                name: Some(zone.name().to_owned()),
+                                            },
+                                            false,
+                                        )?,
+                                        None => 0,
+                                    }
+                                }
+                                (SyntheticClass::NsTimeZone, b"knownTimeZoneNames") => {
+                                    let items = simulator_settings::TimeZone::names()
+                                        .map(|name| {
+                                            intern_nsstring(
+                                                name.as_bytes(),
+                                                &mut object_strings,
+                                                &mut data,
+                                            )
+                                        })
+                                        .collect::<Result<_, _>>()?;
+                                    foundation
+                                        .alloc(SyntheticObjectKind::Array { items }, false)?
                                 }
                                 (SyntheticClass::NsLocale, b"localeWithLocaleIdentifier:") => {
                                     let memory = |address| {
@@ -8593,7 +8788,15 @@ fn execute_with_io(
                                 (
                                     SyntheticClass::NsDateFormatter,
                                     b"dateFormatFromTemplate:options:locale:",
-                                ) => intern_nsstring(b"h:mm a", &mut object_strings, &mut data)?,
+                                ) => intern_nsstring(
+                                    if settings.uses_24_hour_clock() {
+                                        b"HH:mm"
+                                    } else {
+                                        b"h:mm a"
+                                    },
+                                    &mut object_strings,
+                                    &mut data,
+                                )?,
                                 (SyntheticClass::UiTraitCollection, b"currentTraitCollection") => {
                                     foundation.singleton(
                                         |s| &mut s.trait_collection,
@@ -9574,7 +9777,7 @@ fn execute_with_io(
                                     SyntheticObjectKind::Application,
                                     b"preferredContentSizeCategory",
                                 ) => intern_nsstring(
-                                    b"UICTContentSizeCategoryL",
+                                    settings.content_size_category(),
                                     &mut object_strings,
                                     &mut data,
                                 )?,
@@ -9806,12 +10009,18 @@ fn execute_with_io(
                                         |s| &mut s.key_window,
                                         SyntheticObjectKind::Window,
                                     )?,
-                                (SyntheticObjectKind::TraitCollection, b"userInterfaceStyle") => 1,
+                                (SyntheticObjectKind::TraitCollection, b"userInterfaceStyle") => {
+                                    settings.user_interface_style()
+                                }
+                                (SyntheticObjectKind::TraitCollection, b"accessibilityContrast") => {
+                                    u64::from(settings.increase_contrast)
+                                }
+                                (SyntheticObjectKind::TraitCollection, b"legibilityWeight") => {
+                                    u64::from(settings.bold_text)
+                                }
                                 (
                                     SyntheticObjectKind::TraitCollection,
-                                    b"accessibilityContrast"
-                                    | b"displayGamut"
-                                    | b"layoutDirection",
+                                    b"displayGamut" | b"layoutDirection",
                                 ) => 0,
                                 (SyntheticObjectKind::TraitCollection, b"userInterfaceIdiom") => {
                                     device_profile.idiom()
@@ -9831,7 +10040,7 @@ fn execute_with_io(
                                     SyntheticObjectKind::TraitCollection,
                                     b"preferredContentSizeCategory",
                                 ) => intern_nsstring(
-                                    b"UICTContentSizeCategoryL",
+                                    settings.content_size_category(),
                                     &mut object_strings,
                                     &mut data,
                                 )?,
@@ -10580,6 +10789,50 @@ fn execute_with_io(
                                     let offset = (address - heap.base()) as usize;
                                     let bytes = heap.bytes()[offset + start..offset + end].to_vec();
                                     allocate_foundation_data(&bytes, &mut foundation, &mut heap)?
+                                }
+                                (
+                                    SyntheticObjectKind::TimeZone { name },
+                                    b"name"
+                                    | b"description"
+                                    | b"abbreviation"
+                                    | b"secondsFromGMT"
+                                    | b"isDaylightSavingTime"
+                                    | b"daylightSavingTimeOffset",
+                                ) => {
+                                    let zone = name
+                                        .as_deref()
+                                        .and_then(simulator_settings::TimeZone::named)
+                                        .unwrap_or_else(|| settings.time_zone.clone());
+                                    let now = 1_760_000_000 + (guest_time_ns / 1_000_000_000) as i64;
+                                    let offset = zone.at(now);
+                                    match selector.as_slice() {
+                                        b"name" | b"description" => intern_nsstring(
+                                            zone.name().as_bytes(),
+                                            &mut object_strings,
+                                            &mut data,
+                                        )?,
+                                        b"abbreviation" => intern_nsstring(
+                                            offset.abbreviation.as_bytes(),
+                                            &mut object_strings,
+                                            &mut data,
+                                        )?,
+                                        b"secondsFromGMT" => offset.seconds_east as u64,
+                                        b"isDaylightSavingTime" => u64::from(offset.daylight),
+                                        _ => {
+                                            let saving = if offset.daylight { 3600.0_f64 } else { 0.0 };
+                                            vectors[0] = [0; 16];
+                                            vectors[0][..8].copy_from_slice(&saving.to_le_bytes());
+                                            0
+                                        }
+                                    }
+                                }
+                                (SyntheticObjectKind::Locale { identifier }, b"regionCode") => {
+                                    match locale_component(&identifier, b"countryCode") {
+                                        Some(value) => {
+                                            intern_nsstring(value, &mut object_strings, &mut data)?
+                                        }
+                                        None => 0,
+                                    }
                                 }
                                 (SyntheticObjectKind::Locale { .. }, b"initWithLocaleIdentifier:") => {
                                     let memory = |address| guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data));
@@ -11642,9 +11895,10 @@ fn execute_with_io(
                                             },
                                         )?
                                     };
+                                    // NSNotFound is NSIntegerMax.
                                     if needle.is_empty() {
                                         registers[1] = 0;
-                                        u64::MAX
+                                        i64::MAX as u64
                                     } else if let Some(pos) = haystack
                                         .windows(needle.len())
                                         .position(|window| window == needle.as_slice())
@@ -11653,7 +11907,7 @@ fn execute_with_io(
                                         pos as u64
                                     } else {
                                         registers[1] = 0;
-                                        u64::MAX
+                                        i64::MAX as u64
                                     }
                                 }
                                 b"stringByAppendingString:" => {
@@ -12819,18 +13073,54 @@ fn execute_with_io(
                 "_CFLocaleCopyCurrent" => foundation.singleton(
                     |s| &mut s.current_locale,
                     SyntheticObjectKind::Locale {
-                        identifier: DEFAULT_LOCALE.to_vec(),
+                        identifier: settings.locale_identifier().into_bytes(),
                     },
                 )?,
                 "_CFLocaleCopyPreferredLanguages" => {
-                    let language =
-                        intern_nsstring(DEFAULT_LANGUAGE, &mut object_strings, &mut data)?;
-                    foundation.alloc(
-                        SyntheticObjectKind::Array {
-                            items: vec![language],
-                        },
-                        false,
-                    )?
+                    let items = settings
+                        .languages
+                        .iter()
+                        .map(|language| {
+                            intern_nsstring(language.as_bytes(), &mut object_strings, &mut data)
+                        })
+                        .collect::<Result<_, _>>()?;
+                    foundation.alloc(SyntheticObjectKind::Array { items }, false)?
+                }
+                "_CFTimeZoneCopySystem" | "_CFTimeZoneCopyDefault" => foundation.singleton(
+                    |s| &mut s.local_time_zone,
+                    SyntheticObjectKind::TimeZone { name: None },
+                )?,
+                "_CFTimeZoneGetName" | "_CFTimeZoneGetSecondsFromGMT" | "_CFTimeZoneCopyAbbreviation" => {
+                    let Some(SyntheticObjectKind::TimeZone { name: zone_name }) = foundation
+                        .objects
+                        .get(&registers[0])
+                        .map(|object| &object.kind)
+                    else {
+                        return Err(format!("{name} requires a guest time zone."));
+                    };
+                    let zone = zone_name
+                        .as_deref()
+                        .and_then(simulator_settings::TimeZone::named)
+                        .unwrap_or_else(|| settings.time_zone.clone());
+                    // CFAbsoluteTime counts seconds from 2001-01-01.
+                    let at = f64::from_le_bytes(vectors[0][..8].try_into().unwrap()) as i64
+                        + 978_307_200;
+                    match name.as_str() {
+                        "_CFTimeZoneGetName" => {
+                            intern_nsstring(zone.name().as_bytes(), &mut object_strings, &mut data)?
+                        }
+                        "_CFTimeZoneCopyAbbreviation" => intern_nsstring(
+                            zone.at(at).abbreviation.as_bytes(),
+                            &mut object_strings,
+                            &mut data,
+                        )?,
+                        _ => {
+                            let seconds = zone.at(at).seconds_east as f64;
+                            vectors[0] = [0; 16];
+                            vectors[0][..8].copy_from_slice(&seconds.to_le_bytes());
+                            0
+                        }
+                    }
                 }
                 "_CFLocaleGetIdentifier" => {
                     let Some(SyntheticObjectKind::Locale { identifier }) = foundation
@@ -17633,7 +17923,17 @@ fn execute_with_io(
                         guest_bytes_at(t_ptr, readable_regions(&text, &threads, &heap, &data))
                             .and_then(|b| u64_at(b, 0).ok())
                             .unwrap_or(0) as i64;
-                    // Howard Hinnant's civil-from-days algorithm (UTC).
+                    let zone = if name == "_localtime_r" {
+                        settings.time_zone.at(secs)
+                    } else {
+                        simulator_settings::ZoneOffset {
+                            seconds_east: 0,
+                            daylight: false,
+                            abbreviation: "UTC".to_owned(),
+                        }
+                    };
+                    let secs = secs + zone.seconds_east;
+                    // Howard Hinnant's civil-from-days algorithm.
                     let days = secs.div_euclid(86_400);
                     let rem = secs.rem_euclid(86_400);
                     let z = days + 719_468;
@@ -17660,14 +17960,18 @@ fn execute_with_io(
                         year - 1900,
                         wday,
                         doy as i32,
-                        0, // tm_isdst
+                        i32::from(zone.daylight),
                     ];
                     for (idx, field) in fields.into_iter().enumerate() {
                         buf[idx * 4..idx * 4 + 4].copy_from_slice(&field.to_le_bytes());
                     }
-                    let utc_str = intern_nsstring(b"UTC", &mut object_strings, &mut data)?
-                        + simulator_strings::UTF8_BIAS;
-                    buf[48..56].copy_from_slice(&utc_str.to_le_bytes());
+                    buf[40..48].copy_from_slice(&zone.seconds_east.to_le_bytes());
+                    let zone_name = intern_nsstring(
+                        zone.abbreviation.as_bytes(),
+                        &mut object_strings,
+                        &mut data,
+                    )? + simulator_strings::UTF8_BIAS;
+                    buf[48..56].copy_from_slice(&zone_name.to_le_bytes());
                     writable_slice(out_ptr, 56, &mut threads, &mut heap, &mut data)
                         .ok_or_else(|| {
                             format!("{name} writes outside writable memory at {out_ptr:#x}.")
@@ -21903,6 +22207,8 @@ mod tests {
             pending_orientation: None,
             launch_url: None,
             pending_links: VecDeque::new(),
+            settings: GuestSettings::default(),
+            pending_settings: None,
         };
         assert_eq!(
             execute_with_io(
@@ -21945,6 +22251,8 @@ mod tests {
             pending_orientation: None,
             launch_url: None,
             pending_links: VecDeque::new(),
+            settings: GuestSettings::default(),
+            pending_settings: None,
         };
         let error = execute_with_io(&image, [0, 0], |_, _| Ok(0), None, 100_000, Some(&mut io))
             .unwrap_err();
