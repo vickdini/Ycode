@@ -360,6 +360,7 @@ struct Stats {
     guard_failures: u64,
     flushes: u64,
     guarded_runs: u64,
+    verified: u64,
     /// Interpreted instructions: a block too long for the budget, a block
     /// that left its first instruction to the interpreter, inside a block
     /// whose rest is interpreted, and at a head not yet translated.
@@ -382,6 +383,9 @@ pub(super) struct Jit {
     stats: Stats,
     report: bool,
     worker: Option<Worker>,
+    /// How many runs of each block `YCODE_JIT_VERIFY` still checks.
+    verify: u32,
+    verify_counts: HashMap<u64, u32, PcHash>,
 }
 
 /// Hashes guest addresses for the block tables.
@@ -448,6 +452,10 @@ impl Jit {
         }
         jit.map(|mut jit| {
             jit.report = std::env::var_os("YCODE_JIT_STATS").is_some();
+            jit.verify = std::env::var("YCODE_JIT_VERIFY")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
             if std::env::var_os("YCODE_JIT_SYNC").is_none() && jit.start_worker().is_none() {
                 eprintln!("Ycode could not start the translator thread; compiling inline.");
             }
@@ -477,6 +485,8 @@ impl Jit {
             stats: Stats::default(),
             report: false,
             worker: None,
+            verify: 0,
+            verify_counts: HashMap::default(),
         })
     }
 
@@ -540,6 +550,17 @@ impl Jit {
     }
 
     /// Counts one more arrival at a block head and reports whether it is hot.
+    /// Whether `YCODE_JIT_VERIFY` checks this run of the block at `pc`.
+    #[inline(always)]
+    fn verifying(&mut self, pc: u64) -> bool {
+        if self.verify == 0 {
+            return false;
+        }
+        let count = self.verify_counts.entry(pc).or_default();
+        *count += 1;
+        *count <= self.verify
+    }
+
     #[inline(always)]
     fn hot(&mut self, pc: u64) -> bool {
         let counter = &mut self.counters[(pc >> 2) as usize & ((1 << COUNTER_BITS) - 1)];
@@ -762,8 +783,198 @@ impl Drop for Jit {
                  inside a block {}, at a cold block head {}",
                 self.stats.why[0], self.stats.why[1], self.stats.why[2], self.stats.why[3]
             );
+            if self.verify > 0 {
+                eprintln!("Ycode JIT: verified {} block runs", self.stats.verified);
+            }
         }
     }
+}
+
+/// Runs one instruction as the fast loop does, plus the loads and stores the
+/// dispatcher covers, and returns the next address, or `None` where the full
+/// loop must run it.
+#[inline(always)]
+fn execute(
+    mem: &mut MemCache,
+    opcode: Opcode,
+    instruction: u32,
+    current_pc: u64,
+    cpu: &mut Cpu,
+    vectors: &mut [[u8; 16]; 32],
+    memory: &mut Memory<'_, '_>,
+) -> Result<Option<u64>, String> {
+    Ok(if fastpath::is_register_op(opcode) {
+        let mut next = current_pc + 4;
+        fastpath::execute_register_op(
+            opcode,
+            instruction,
+            current_pc,
+            &mut cpu.x,
+            &mut cpu.sp,
+            &mut next,
+            &mut cpu.flags,
+        )?;
+        Some(next)
+    } else {
+        match opcode {
+            Opcode::Return => {
+                let target = cpu.x[((instruction >> 5) & 31) as usize];
+                (target != HOST_RETURN).then_some(target)
+            }
+            _ => {
+                let access = translate::access(opcode, instruction, &cpu.x, cpu.sp);
+                let done = match opcode {
+                    Opcode::LoadStore => cpu.load_store(instruction, memory),
+                    Opcode::LoadStorePair => cpu.load_store_pair(instruction, memory),
+                    Opcode::StoreByte => cpu.store_byte(instruction, memory),
+                    Opcode::LoadByte => cpu.load_byte(instruction, memory),
+                    Opcode::LoadStoreHalfword | Opcode::LoadSignedWord | Opcode::LoadStoreRcpc => {
+                        translate::interpret_extra(opcode, instruction, cpu, memory)
+                    }
+                    _ => translate::interpret_vector(opcode, instruction, cpu, vectors, memory),
+                };
+                let done = done.or_else(|| {
+                    (opcode == Opcode::LoadStore)
+                        .then(|| special_load(instruction, cpu, memory))
+                        .flatten()
+                });
+                // Cache the page, so translated blocks access it inline.
+                if done.is_some()
+                    && let Some((address, size, write)) = access
+                    && (address & 0xfff) + u64::from(size) <= 0x1000
+                {
+                    mem.fill(memory, address, write);
+                }
+                done.map(|()| current_pc + 4)
+            }
+        }
+    })
+}
+
+fn guest_bytes(memory: &Memory<'_, '_>, address: u64, size: usize) -> Option<Vec<u8>> {
+    super::fast_read_bytes(
+        address,
+        size,
+        memory.current_tid,
+        &mut super::SegmentHints::new(),
+        memory.text,
+        memory.threads,
+        memory.heap,
+        memory.data,
+    )
+    .map(<[u8]>::to_vec)
+}
+
+/// Runs a block both ways for `YCODE_JIT_VERIFY`: first in the interpreter,
+/// recording what each store overwrites, along the path the block takes;
+/// then, with memory and registers restored, as translated code, finishing in
+/// the interpreter if the block stops early. Registers, flags, vector
+/// registers, the program counter, the instruction count, and every stored
+/// byte must agree.
+fn verify_block(
+    jit: &mut Jit,
+    slot: &CacheSlot,
+    cpu: &mut Cpu,
+    vectors: &mut [[u8; 16]; 32],
+    ctx: &mut Ctx,
+    memory: &mut Memory<'_, '_>,
+) -> Result<u64, String> {
+    let start_pc = slot.pc;
+    let len = u64::from(slot.len & !GUARDED);
+    let initial = (cpu.x, cpu.sp, cpu.pc, cpu.flags.clone(), *vectors);
+    let mut log: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut interpreted = 0;
+    let mut last_fetch = (true, 0);
+    while interpreted < len {
+        let current = cpu.pc;
+        let Some(word) = fastpath::fetch(current, &mut last_fetch, memory.text, memory.data) else {
+            break;
+        };
+        let opcode = crate::simulator_arm64::decode(word);
+        if let Some((address, size, true)) = translate::access(opcode, word, &cpu.x, cpu.sp)
+            && let Some(bytes) = guest_bytes(memory, address, size as usize)
+        {
+            log.push((address, bytes));
+        }
+        let Some(next) = execute(&mut jit.mem, opcode, word, current, cpu, vectors, memory)? else {
+            break;
+        };
+        cpu.pc = next;
+        interpreted += 1;
+        if next != current + 4 {
+            break;
+        }
+    }
+    let expected = (cpu.x, cpu.sp, cpu.pc, cpu.flags.clone(), *vectors);
+    let stored: Vec<Option<Vec<u8>>> = log
+        .iter()
+        .map(|(address, old)| guest_bytes(memory, *address, old.len()))
+        .collect();
+    for (address, old) in log.iter().rev() {
+        if let Some(bytes) = super::fast_writable_slice(
+            *address,
+            old.len(),
+            memory.current_tid,
+            &mut super::SegmentHints::new(),
+            memory.threads,
+            memory.heap,
+            memory.data,
+        ) {
+            bytes.copy_from_slice(old);
+        }
+    }
+    (cpu.x, cpu.sp, cpu.pc, cpu.flags, *vectors) = initial;
+    // A budget of zero keeps the block from continuing into another.
+    ctx.budget = 0;
+    let ran = unsafe { (jit.trampoline)(slot.func, cpu, ctx) };
+    let mut total = ran;
+    while total < interpreted {
+        let current = cpu.pc;
+        let word = fastpath::fetch(current, &mut last_fetch, memory.text, memory.data)
+            .ok_or("YCODE_JIT_VERIFY: the block stopped where the interpreter cannot fetch")?;
+        let opcode = crate::simulator_arm64::decode(word);
+        let Some(next) = execute(&mut jit.mem, opcode, word, current, cpu, vectors, memory)? else {
+            break;
+        };
+        cpu.pc = next;
+        total += 1;
+    }
+    jit.stats.verified += 1;
+    let actual = (cpu.x, cpu.sp, cpu.pc, cpu.flags.clone(), *vectors);
+    let flags = |f: &Flags| [f.negative, f.zero, f.carry, f.overflow];
+    let same_state = actual.0 == expected.0
+        && actual.1 == expected.1
+        && actual.2 == expected.2
+        && flags(&actual.3) == flags(&expected.3)
+        && actual.4 == expected.4;
+    let same_memory = log
+        .iter()
+        .zip(&stored)
+        .all(|((address, old), bytes)| guest_bytes(memory, *address, old.len()) == *bytes);
+    if ran > interpreted || total != interpreted || !same_state || !same_memory {
+        let words: Vec<String> = (0..len)
+            .filter_map(|index| {
+                let address = start_pc + index * 4;
+                fastpath::fetch(address, &mut last_fetch, memory.text, memory.data)
+                    .map(|word| format!("{address:#x}: {word:08x}"))
+            })
+            .collect();
+        return Err(format!(
+            "YCODE_JIT_VERIFY: translated block at {start_pc:#x} disagrees with the interpreter \
+             (block ran {ran}, interpreter {interpreted}, registers {}, memory {}).\n{}\n\
+             interpreter: x={:x?} sp={:#x} pc={:#x}\ntranslated:  x={:x?} sp={:#x} pc={:#x}",
+            if same_state { "agree" } else { "differ" },
+            if same_memory { "agrees" } else { "differs" },
+            words.join("\n"),
+            expected.0,
+            expected.1,
+            expected.2,
+            actual.0,
+            actual.1,
+            actual.2,
+        ));
+    }
+    Ok(total)
 }
 
 /// Runs a 64-bit load that the fast loop leaves to the full loop because it
@@ -895,7 +1106,11 @@ pub(super) fn run(
                     write_tlb: jit.mem.write.as_ptr(),
                     vectors,
                 };
-                let ran = unsafe { (jit.trampoline)(slot.func, &mut cpu, &mut ctx) };
+                let ran = if jit.verifying(current_pc) {
+                    verify_block(jit, &slot, &mut cpu, vectors, &mut ctx, memory)?
+                } else {
+                    unsafe { (jit.trampoline)(slot.func, &mut cpu, &mut ctx) }
+                };
                 jit.stats.block_runs += 1;
                 jit.stats.block_instructions += ran;
                 executed += ran;
@@ -934,60 +1149,15 @@ pub(super) fn run(
             }
         };
         let opcode = opcode_cache.decode(current_pc, instruction);
-        let next = if fastpath::is_register_op(opcode) {
-            let mut next = current_pc + 4;
-            fastpath::execute_register_op(
-                opcode,
-                instruction,
-                current_pc,
-                &mut cpu.x,
-                &mut cpu.sp,
-                &mut next,
-                &mut cpu.flags,
-            )?;
-            Some(next)
-        } else {
-            match opcode {
-                Opcode::Return => {
-                    let target = cpu.x[((instruction >> 5) & 31) as usize];
-                    (target != HOST_RETURN).then_some(target)
-                }
-                _ => {
-                    let access = translate::access(opcode, instruction, &cpu.x, cpu.sp);
-                    let done = match opcode {
-                        Opcode::LoadStore => cpu.load_store(instruction, memory),
-                        Opcode::LoadStorePair => cpu.load_store_pair(instruction, memory),
-                        Opcode::StoreByte => cpu.store_byte(instruction, memory),
-                        Opcode::LoadByte => cpu.load_byte(instruction, memory),
-                        Opcode::LoadStoreHalfword
-                        | Opcode::LoadSignedWord
-                        | Opcode::LoadStoreRcpc => {
-                            translate::interpret_extra(opcode, instruction, &mut cpu, memory)
-                        }
-                        _ => translate::interpret_vector(
-                            opcode,
-                            instruction,
-                            &mut cpu,
-                            vectors,
-                            memory,
-                        ),
-                    };
-                    let done = done.or_else(|| {
-                        (opcode == Opcode::LoadStore)
-                            .then(|| special_load(instruction, &mut cpu, memory))
-                            .flatten()
-                    });
-                    // Cache the page, so translated blocks access it inline.
-                    if done.is_some()
-                        && let Some((address, size, write)) = access
-                        && (address & 0xfff) + u64::from(size) <= 0x1000
-                    {
-                        jit.mem.fill(memory, address, write);
-                    }
-                    done.map(|()| current_pc + 4)
-                }
-            }
-        };
+        let next = execute(
+            &mut jit.mem,
+            opcode,
+            instruction,
+            current_pc,
+            &mut cpu,
+            vectors,
+            memory,
+        )?;
         let Some(next) = next else {
             break;
         };
