@@ -328,6 +328,16 @@ fn random_instruction(rng: &mut Rng, patterns: &[(Opcode, u32, u32)]) -> u32 {
     }
 }
 
+/// A conditional branch, which a block continues past when not taken.
+fn conditional_branch(rng: &mut Rng) -> u32 {
+    loop {
+        let word = random_instruction(rng, &BRANCHES[..3]);
+        if !(decode(word) == Opcode::BranchConditional && word & 0xe == 0xe) {
+            return word;
+        }
+    }
+}
+
 /// Runs the block at `TEXT` with a budget of `budget` in the fast loop, or,
 /// with `extras`, in the dispatcher without translation, which adds the
 /// loads and stores it runs itself.
@@ -450,7 +460,9 @@ fn differential(seed: u64, cases: usize, length: u64, with_branch: bool, extras:
         let count = 1 + rng.below(length);
         let mut code: Vec<u32> = (0..count)
             .map(|_| {
-                if extras && rng.chance(25) {
+                if rng.chance(8) {
+                    conditional_branch(&mut rng)
+                } else if extras && rng.chance(25) {
                     random_instruction(&mut rng, EXTRAS)
                 } else {
                     random_instruction(&mut rng, PATTERNS)

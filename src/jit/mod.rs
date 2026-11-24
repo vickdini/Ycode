@@ -370,6 +370,33 @@ pub(super) struct Jit {
     mem: Box<MemCache>,
     stats: Stats,
     report: bool,
+    worker: Option<Worker>,
+}
+
+/// A block for the compiler thread.
+struct Request {
+    generation: u64,
+    instructions: Vec<translate::Insn>,
+    words: Option<Box<[u32]>>,
+}
+
+/// A block the compiler thread finished.
+struct Compiled {
+    generation: u64,
+    pc: u64,
+    code: Option<Vec<u8>>,
+    len: u32,
+    words: Option<Box<[u32]>>,
+    time: Duration,
+}
+
+struct Worker {
+    requests: std::sync::mpsc::Sender<Request>,
+    results: std::sync::mpsc::Receiver<Compiled>,
+    /// Block heads sent to the compiler thread and not back yet.
+    pending: HashSet<u64>,
+    /// Counts flushes, so blocks requested before one are dropped.
+    generation: u64,
 }
 
 impl Jit {
@@ -388,6 +415,9 @@ impl Jit {
         }
         jit.map(|mut jit| {
             jit.report = std::env::var_os("YCODE_JIT_STATS").is_some();
+            if std::env::var_os("YCODE_JIT_SYNC").is_none() && jit.start_worker().is_none() {
+                eprintln!("Ycode could not start the translator thread; compiling inline.");
+            }
             jit
         })
     }
@@ -417,12 +447,57 @@ impl Jit {
             mem,
             stats: Stats::default(),
             report: false,
+            worker: None,
         })
+    }
+
+    /// Compiles blocks on a separate thread from now on. Translation does not
+    /// change what the guest computes, so the dispatcher interprets a block
+    /// until its code arrives.
+    fn start_worker(&mut self) -> Option<()> {
+        let mut translator = translate::Translator::new(
+            self.mem.read.as_ptr() as u64,
+            self.mem.write.as_ptr() as u64,
+            self.cache.as_ptr() as u64,
+        )?;
+        let (requests, inbox) = std::sync::mpsc::channel::<Request>();
+        let (outbox, results) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("ycode-jit".to_owned())
+            .spawn(move || {
+                for request in inbox {
+                    let start = Instant::now();
+                    let code = translator.compile(&request.instructions);
+                    let result = Compiled {
+                        generation: request.generation,
+                        pc: request.instructions[0].pc,
+                        code,
+                        len: request.instructions.len() as u32,
+                        words: request.words,
+                        time: start.elapsed(),
+                    };
+                    if outbox.send(result).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        self.worker = Some(Worker {
+            requests,
+            results,
+            pending: HashSet::new(),
+            generation: 0,
+        });
+        Some(())
     }
 
     /// Discards every translation and cached page, for example when the
     /// import filters change.
     pub(super) fn flush(&mut self) {
+        if let Some(worker) = &mut self.worker {
+            worker.generation += 1;
+            worker.pending.clear();
+        }
         self.blocks.clear();
         self.rejected.clear();
         for (index, slot) in self.cache.iter_mut().enumerate() {
@@ -451,6 +526,7 @@ impl Jit {
     }
 
     /// Installs the translation for `pc`, translating it first if needed.
+    /// With a compiler thread, the translation arrives in a later run.
     fn install(
         &mut self,
         pc: u64,
@@ -461,14 +537,40 @@ impl Jit {
             return;
         }
         if !self.blocks.contains_key(&pc) {
-            let start = Instant::now();
-            let Some(translated) = self.translate(pc, text, data) else {
+            if self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.pending.contains(&pc))
+            {
+                return;
+            }
+            let Some((instructions, words)) = self.scan(pc, text, data) else {
                 self.rejected.insert(pc);
                 return;
             };
+            if let Some(worker) = &mut self.worker {
+                let request = Request {
+                    generation: worker.generation,
+                    instructions,
+                    words,
+                };
+                if worker.requests.send(request).is_ok() {
+                    worker.pending.insert(pc);
+                }
+                return;
+            }
+            let start = Instant::now();
+            let code = self.translator.compile(&instructions);
             self.stats.compile_time += start.elapsed();
-            self.blocks.insert(pc, translated);
+            if !self.add(pc, code, instructions.len() as u32, words) {
+                return;
+            }
         }
+        self.show(pc);
+    }
+
+    /// Makes the dispatcher and chained blocks find the block at `pc`.
+    fn show(&mut self, pc: u64) {
         let block = &self.blocks[&pc];
         self.cache[(pc >> 2) as usize & ((1 << CACHE_BITS) - 1)] = CacheSlot {
             pc,
@@ -478,12 +580,65 @@ impl Jit {
         };
     }
 
-    fn translate(
+    /// Copies compiled code into the code buffer and records the block, or
+    /// rejects `pc` when it did not compile.
+    fn add(&mut self, pc: u64, code: Option<Vec<u8>>, len: u32, words: Option<Box<[u32]>>) -> bool {
+        let Some(code) = code else {
+            self.rejected.insert(pc);
+            return false;
+        };
+        let func = match self.code.append(&code) {
+            Some(func) => func,
+            None => {
+                // The buffer is full: start over with only this block.
+                self.flush();
+                let Some(func) = self.code.append(&code) else {
+                    return false;
+                };
+                func
+            }
+        };
+        self.stats.blocks += 1;
+        self.stats.translated_instructions += u64::from(len);
+        self.blocks.insert(
+            pc,
+            Block {
+                func: func as usize,
+                len,
+                words,
+            },
+        );
+        true
+    }
+
+    /// Installs the blocks the compiler thread finished.
+    fn collect(&mut self) {
+        let Some(worker) = &mut self.worker else {
+            return;
+        };
+        let finished: Vec<Compiled> = worker.results.try_iter().collect();
+        for result in finished {
+            let worker = self.worker.as_mut().unwrap();
+            worker.pending.remove(&result.pc);
+            self.stats.compile_time += result.time;
+            // Translations requested before a flush may be stale.
+            if result.generation == worker.generation
+                && self.add(result.pc, result.code, result.len, result.words)
+            {
+                self.show(result.pc);
+            }
+        }
+    }
+
+    /// The instructions of the block at `pc`, and their words if they come
+    /// from an executable mapping rather than image text.
+    #[allow(clippy::type_complexity)]
+    fn scan(
         &mut self,
         pc: u64,
         text: &[(u64, std::borrow::Cow<'_, [u8]>)],
         data: &[MappedData],
-    ) -> Option<Block> {
+    ) -> Option<(Vec<translate::Insn>, Option<Box<[u32]>>)> {
         let mut last_fetch = (true, 0);
         let mut from_text = true;
         let instructions = translate::scan(pc, self.stops, |address| {
@@ -498,22 +653,8 @@ impl Jit {
         if instructions.is_empty() {
             return None;
         }
-        let code = self.translator.compile(&instructions)?;
-        let func = match self.code.append(&code) {
-            Some(func) => func,
-            None => {
-                // The buffer is full: start over with only this block.
-                self.flush();
-                self.code.append(&code)?
-            }
-        };
-        self.stats.blocks += 1;
-        self.stats.translated_instructions += instructions.len() as u64;
-        Some(Block {
-            func: func as usize,
-            len: instructions.len() as u32,
-            words: (!from_text).then(|| instructions.iter().map(|insn| insn.word).collect()),
-        })
+        let words = (!from_text).then(|| instructions.iter().map(|insn| insn.word).collect());
+        Some((instructions, words))
     }
 
     /// Whether guest memory still holds a block's instructions where the
@@ -663,6 +804,7 @@ pub(super) fn run(
         jit.stops = stops;
     }
     jit.mem.validate(memory);
+    jit.collect();
     let mut cpu = Cpu {
         x: *registers,
         sp: *sp,

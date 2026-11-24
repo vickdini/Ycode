@@ -62,7 +62,7 @@ pub(super) fn scan(
             word,
             opcode,
         });
-        if ends_block(opcode) {
+        if ends_block(opcode, word) {
             break;
         }
         address += 4;
@@ -70,17 +70,17 @@ pub(super) fn scan(
     block
 }
 
-fn ends_block(opcode: Opcode) -> bool {
+/// Unconditional branches end a block. A conditional branch leaves the
+/// block when taken and continues with the next instruction otherwise.
+fn ends_block(opcode: Opcode, word: u32) -> bool {
     use Opcode::*;
-    matches!(
-        opcode,
-        BranchConditional
-            | CompareBranch
-            | BranchImmediate
-            | BranchRegister
-            | TestBitBranch
-            | Return
-    )
+    matches!(opcode, BranchImmediate | BranchRegister | Return)
+        || (opcode == BranchConditional && word & 0xe == 0xe)
+}
+
+fn is_conditional_branch(opcode: Opcode) -> bool {
+    use Opcode::*;
+    matches!(opcode, BranchConditional | CompareBranch | TestBitBranch)
 }
 
 /// Whether the translator covers this instruction: the fast loop runs it
@@ -932,6 +932,7 @@ impl Translator {
             exits: Vec::new(),
             exit_before: None,
             vectors: None,
+            last: false,
             read_tlb: self.read_tlb,
             write_tlb: self.write_tlb,
             block_sig,
@@ -940,13 +941,15 @@ impl Translator {
         let mut ended = false;
         for (index, insn) in block.iter().enumerate() {
             emit.exit_before = None;
+            emit.last = index + 1 == block.len();
             if emit.instruction(index, insn).is_none() {
                 // Start the next function from a clean builder.
                 drop(emit);
                 self.builder = FunctionBuilderContext::new();
                 return None;
             }
-            ended = ends_block(insn.opcode);
+            ended = ends_block(insn.opcode, insn.word)
+                || (emit.last && is_conditional_branch(insn.opcode));
         }
         if !ended {
             let last = block.last()?;
@@ -1001,6 +1004,8 @@ struct Emit<'a> {
     exit_before: Option<Block>,
     /// The address of the vector registers, once loaded.
     vectors: Option<Value>,
+    /// Whether the current instruction is the block's last.
+    last: bool,
     read_tlb: i64,
     write_tlb: i64,
     block_sig: SigRef,
@@ -1225,6 +1230,15 @@ impl Emit<'_> {
     /// Ends the main path at a conditional branch, with an exit per target so
     /// each can continue into its block.
     fn leave_if(&mut self, taken: Value, target: u64, next: u64, count: u64) {
+        if !self.last {
+            // Leave only when taken, and run the next instruction otherwise.
+            let taken_block = self.b.create_block();
+            let continued = self.b.create_block();
+            self.capture(taken_block, Target::Constant(target), count, true);
+            self.b.ins().brif(taken, taken_block, &[], continued, &[]);
+            self.b.switch_to_block(continued);
+            return;
+        }
         let taken_block = self.b.create_block();
         let next_block = self.b.create_block();
         self.capture(taken_block, Target::Constant(target), count, true);
