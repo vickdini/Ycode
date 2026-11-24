@@ -459,6 +459,11 @@ pub enum SyntheticObjectKind {
     },
     Event {
         timestamp_s: f64,
+        /// Every touch on the screen, for `allTouches`.
+        touches: Vec<u64>,
+        /// A shake motion event (`UIEventTypeMotion`,
+        /// `UIEventSubtypeMotionShake`) rather than a touch event.
+        shake: bool,
     },
     PlainObject,
     /// A Swift value boxed as an object: its type metadata and a heap copy.
