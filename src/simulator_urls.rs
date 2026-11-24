@@ -10,6 +10,16 @@
 //! keeps the URL for the preview window, and reports success to the app. Set
 //! `YCODE_OPEN_URLS=host` to also open `http` and `https` URLs in the host's browser.
 //!
+//! URLs in the app's own `CFBundleURLTypes` schemes open the app itself: Ycode
+//! delivers them to the app delegate's `application:openURL:options:`. `https`
+//! URLs on a domain the app claims with an `applinks:` associated domain in its
+//! entitlements are universal links, which the delegate receives as an
+//! `NSUserActivity` through `application:continueUserActivity:restorationHandler:`
+//! when they come from outside the app. As on iOS, an app that opens its own
+//! universal link gets Safari, and with `UIApplicationOpenURLOptionUniversalLinksOnly`
+//! the open fails. The host delivers URLs at launch (`YCODE_LAUNCH_URL`) or while
+//! the app runs (`YCODE_OPEN_URL`, or the preview's Open URL field).
+//!
 //! An in-app browser (`SFSafariViewController`) prints `Guest opened URL in app: …`
 //! and reports a successful initial load to its delegate. It stays open until the
 //! app dismisses it (`Guest closed in-app browser: …`). With
@@ -50,6 +60,28 @@ pub struct UrlSchemes {
     pub handled: Vec<String>,
     /// Schemes the app may pass to `canOpenURL:` (`LSApplicationQueriesSchemes`).
     pub queried: Vec<String>,
+    /// Domains the app claims for universal links (`applinks:` associated domains),
+    /// lowercased, without a `?mode=` suffix. `*.example.com` claims subdomains.
+    pub universal_link_domains: Vec<String>,
+}
+
+/// Where `openURL:` sends a URL that opens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OpenedIn {
+    /// A built-in app such as Safari or Phone.
+    System,
+    /// The app itself, through one of its own URL schemes.
+    ThisApp,
+}
+
+/// A link Ycode delivers to the app delegate.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AppLink {
+    /// A URL in one of the app's schemes, for `application:openURL:options:`.
+    /// `from_self` when the app opened it itself.
+    Url { url: String, from_self: bool },
+    /// A universal link, for `application:continueUserActivity:restorationHandler:`.
+    UniversalLink(String),
 }
 
 impl UrlSchemes {
@@ -77,7 +109,64 @@ impl UrlSchemes {
         Self {
             handled,
             queried: strings(info.get("LSApplicationQueriesSchemes")),
+            universal_link_domains: Vec::new(),
         }
+    }
+
+    /// Adds the universal link domains from the app's
+    /// `com.apple.developer.associated-domains` entitlement.
+    pub fn with_entitlements(mut self, entitlements: Option<&plist::Dictionary>) -> Self {
+        self.universal_link_domains = entitlements
+            .and_then(|entitlements| entitlements.get("com.apple.developer.associated-domains"))
+            .and_then(plist::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(plist::Value::as_string)
+            .filter_map(|entry| entry.strip_prefix("applinks:"))
+            .map(|domain| {
+                let domain = domain.split('?').next().unwrap_or(domain);
+                domain.to_ascii_lowercase()
+            })
+            .collect();
+        self
+    }
+
+    /// Whether `url` is a universal link the app claims.
+    pub fn claims_universal_link(&self, url: &[u8]) -> bool {
+        if url_scheme(url).as_deref() != Some("https") {
+            return false;
+        }
+        let Some(host) = url_host(url) else {
+            return false;
+        };
+        self.universal_link_domains.iter().any(|domain| {
+            let domain = domain.split(':').next().unwrap_or(domain);
+            match domain.strip_prefix("*.") {
+                Some(parent) => host
+                    .strip_suffix(parent)
+                    .is_some_and(|sub| sub.len() > 1 && sub.ends_with('.')),
+                None => host == domain,
+            }
+        })
+    }
+
+    /// What delivering `url` to the app from outside it does, such as tapping a
+    /// link in another app: a universal link or a URL in one of the app's schemes.
+    /// Anything else opens in a built-in app, which Ycode reports, and returns
+    /// `None`.
+    pub fn incoming(&self, url: &str) -> Option<AppLink> {
+        if self.claims_universal_link(url.as_bytes()) {
+            return Some(AppLink::UniversalLink(url.to_owned()));
+        }
+        if url_scheme(url.as_bytes()).is_some_and(|scheme| self.handled.contains(&scheme)) {
+            return Some(AppLink::Url {
+                url: url.to_owned(),
+                from_self: false,
+            });
+        }
+        eprintln!("The app doesn't claim URL {url}; it opens in another app.");
+        self.open(url.as_bytes(), false);
+        None
     }
 
     /// Whether some app on the simulated device opens URLs with `scheme`.
@@ -101,22 +190,28 @@ impl UrlSchemes {
     }
 
     /// `-[UIApplication openURL:options:completionHandler:]`. Records and reports the
-    /// URL and returns whether it opened. With `universal_links_only`, only an app
-    /// that claims the URL as a universal link may open it, and Ycode has none.
-    pub fn open(&self, url: &[u8], universal_links_only: bool) -> bool {
+    /// URL and returns where it opened, or `None`. With `universal_links_only`, only
+    /// another app that claims the URL as a universal link may open it, and Ycode
+    /// has none. URLs in the app's own schemes open the app itself, which the
+    /// caller then delivers to the app delegate.
+    pub fn open(&self, url: &[u8], universal_links_only: bool) -> Option<OpenedIn> {
         let text = String::from_utf8_lossy(url).into_owned();
-        let opens = !universal_links_only
-            && url_scheme(url).is_some_and(|scheme| self.has_handler(&scheme));
-        if !opens {
+        let scheme = url_scheme(url).filter(|scheme| self.has_handler(scheme));
+        let Some(scheme) = scheme.filter(|_| !universal_links_only) else {
             eprintln!("Guest could not open URL: {text}");
-            return false;
-        }
+            return None;
+        };
         eprintln!("Guest opened URL: {text}");
-        if std::env::var("YCODE_OPEN_URLS").is_ok_and(|value| value == "host") {
-            open_on_host(&text);
-        }
+        let target = if self.handled.contains(&scheme) {
+            OpenedIn::ThisApp
+        } else {
+            if std::env::var("YCODE_OPEN_URLS").is_ok_and(|value| value == "host") {
+                open_on_host(&text);
+            }
+            OpenedIn::System
+        };
         record(text);
-        true
+        Some(target)
     }
 }
 
@@ -181,6 +276,17 @@ pub fn url_scheme(url: &[u8]) -> Option<String> {
             .iter()
             .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
     valid.then(|| String::from_utf8_lossy(scheme).to_ascii_lowercase())
+}
+
+/// The lowercased host of an absolute URL with an authority, without user
+/// information or port.
+pub fn url_host(url: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(url).ok()?;
+    let (_, rest) = text.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    let host = host.split(':').next()?;
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
 fn open_on_host(url: &str) {
@@ -260,10 +366,13 @@ mod tests {
     fn opens_urls_with_a_handler_and_records_them() {
         let schemes = UrlSchemes::from_info_plist(Some(&info(PLIST)));
         take_opened();
-        assert!(schemes.open(b"mailto:someone@example.com", false));
-        assert!(schemes.open(b"myapp://route", false));
-        assert!(!schemes.open(b"ycode-unregistered://probe", false));
-        assert!(!schemes.open(b"https://example.com", true));
+        assert_eq!(
+            schemes.open(b"mailto:someone@example.com", false),
+            Some(OpenedIn::System)
+        );
+        assert_eq!(schemes.open(b"myapp://route", false), Some(OpenedIn::ThisApp));
+        assert_eq!(schemes.open(b"ycode-unregistered://probe", false), None);
+        assert_eq!(schemes.open(b"https://example.com", true), None);
         show_in_app(b"https://example.com/in-app");
         assert_eq!(
             take_opened(),
@@ -274,6 +383,59 @@ mod tests {
             ]
         );
         assert!(take_opened().is_empty());
+    }
+
+    const ENTITLEMENTS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>com.apple.developer.associated-domains</key>
+  <array>
+    <string>applinks:Links.Example.com</string>
+    <string>applinks:*.wild.example?mode=developer</string>
+    <string>webcredentials:links.example.com</string>
+  </array>
+</dict></plist>"#;
+
+    #[test]
+    fn claims_universal_links_on_associated_domains() {
+        let schemes = UrlSchemes::from_info_plist(Some(&info(PLIST)))
+            .with_entitlements(Some(&info(ENTITLEMENTS)));
+        assert_eq!(schemes.universal_link_domains, ["links.example.com", "*.wild.example"]);
+        assert!(schemes.claims_universal_link(b"https://links.example.com/a?b#c"));
+        assert!(schemes.claims_universal_link(b"https://user@LINKS.example.com:443"));
+        assert!(schemes.claims_universal_link(b"https://a.b.wild.example/x"));
+        assert!(!schemes.claims_universal_link(b"https://wild.example/x"));
+        assert!(!schemes.claims_universal_link(b"http://links.example.com/a"));
+        assert!(!schemes.claims_universal_link(b"https://other.example.com/a"));
+        assert!(!schemes.claims_universal_link(b"https://evillinks.example.com/a"));
+        assert_eq!(
+            schemes.incoming("https://links.example.com/a"),
+            Some(AppLink::UniversalLink("https://links.example.com/a".into()))
+        );
+        assert_eq!(
+            schemes.incoming("MyApp://route"),
+            Some(AppLink::Url {
+                url: "MyApp://route".into(),
+                from_self: false
+            })
+        );
+        take_opened();
+        assert_eq!(schemes.incoming("https://other.example.com/a"), None);
+        assert_eq!(take_opened(), ["https://other.example.com/a"]);
+        assert!(
+            UrlSchemes::default()
+                .with_entitlements(None)
+                .universal_link_domains
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn parses_url_hosts() {
+        assert_eq!(url_host(b"https://u:p@Host.example:8443/p").as_deref(), Some("host.example"));
+        assert_eq!(url_host(b"myapp://route/x").as_deref(), Some("route"));
+        assert_eq!(url_host(b"https://h.example?q").as_deref(), Some("h.example"));
+        assert_eq!(url_host(b"tel:+1555"), None);
+        assert_eq!(url_host(b"file:///tmp"), None);
     }
 
     #[test]

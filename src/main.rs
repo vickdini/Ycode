@@ -15,6 +15,7 @@ mod simulator_json;
 mod simulator_keychain;
 mod simulator_neon;
 mod simulator_nib;
+mod simulator_presentation;
 mod simulator_preview;
 mod simulator_rebase;
 mod simulator_strings;
@@ -30,7 +31,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o> [--screenshot <png-path>]\n    ycode preview [app-bundle]\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
+const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o> [--screenshot <png-path>]\n        [--launch-url <url>] [--open-url <url>]...\n    ycode preview [app-bundle]\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
     .NET MAUI: pass the app's .csproj to check support.\n\n    Set YCODE_XCROSS to the path of an xcross executable to override PATH.";
 
 fn main() -> ExitCode {
@@ -63,21 +64,32 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     }
     let path = PathBuf::from(args.next().ok_or(USAGE)?);
     if action == "simulate" {
-        let screenshot = match args.next() {
-            None => None,
-            Some(flag) if flag == "--screenshot" => {
-                let output = args
-                    .next()
-                    .filter(|output| !output.is_empty())
-                    .ok_or("--screenshot requires an output path.")?;
-                Some(PathBuf::from(output))
+        let mut screenshot = None;
+        let mut links = simulator::ScriptedLinks::default();
+        while let Some(flag) = args.next() {
+            let mut value = |message: &str| {
+                args.next()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| message.to_owned())
+            };
+            match flag.to_str() {
+                Some("--screenshot") if screenshot.is_none() => {
+                    screenshot = Some(PathBuf::from(value(
+                        "--screenshot requires an output path.",
+                    )?));
+                }
+                Some("--launch-url") if links.launch.is_none() => {
+                    let url = value("--launch-url requires a URL.")?;
+                    links.launch = Some(url.to_string_lossy().into_owned());
+                }
+                Some("--open-url") => {
+                    let url = value("--open-url requires a URL.")?;
+                    links.open.push_back(url.to_string_lossy().into_owned());
+                }
+                _ => return Err(USAGE.into()),
             }
-            Some(_) => return Err(USAGE.into()),
-        };
-        if args.next().is_some() {
-            return Err(USAGE.into());
         }
-        return simulator::run(&path, screenshot.as_deref());
+        return simulator::run(&path, screenshot.as_deref(), links.with_env());
     }
     if args.next().is_some() {
         return Err(USAGE.into());

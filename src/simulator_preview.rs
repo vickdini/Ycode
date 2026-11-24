@@ -77,6 +77,8 @@ struct AppSimulatorWindow {
     screenshot_status: Option<Result<String, String>>,
     /// The last URL the app opened, shown in the toolbar.
     opened_url: Option<String>,
+    /// A URL to open in the app, as if tapped in another app.
+    url_input: String,
     cancelled: Arc<AtomicBool>,
     requested_orientation: Option<DeviceOrientation>,
     restart_profile: Option<DeviceProfile>,
@@ -121,6 +123,7 @@ impl AppSimulatorWindow {
             error: None,
             screenshot_status: None,
             opened_url: None,
+            url_input: String::new(),
             cancelled,
             requested_orientation: None,
             restart_profile: None,
@@ -502,6 +505,28 @@ impl eframe::App for AppSimulatorWindow {
                 }
                 ui.checkbox(&mut self.show_system_ui, "Status bar")
                     .on_hover_text("Draw the status bar and home indicator over the app. Screenshots show only the app.");
+            });
+            ui.horizontal(|ui| {
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.url_input)
+                        .hint_text("myapp://path or https://…")
+                        .desired_width(180.0),
+                );
+                let submitted =
+                    field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let url = self.url_input.trim().to_owned();
+                let ready = !url.is_empty() && self.latest_frame.is_some() && !self.finished;
+                if (ui
+                    .add_enabled(ready, egui::Button::new("Open URL"))
+                    .on_hover_text(
+                        "Open a link from outside the app: one of its URL schemes or a universal link.",
+                    )
+                    .clicked()
+                    || (submitted && ready))
+                    && self.commands.send(SimulatorCommand::OpenUrl(url)).is_ok()
+                {
+                    self.url_input.clear();
+                }
             });
             if let Some(url) = &self.opened_url {
                 ui.add(egui::Label::new(RichText::new(format!("Opened URL: {url}")).small()).truncate())

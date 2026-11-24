@@ -81,6 +81,8 @@ pub enum SyntheticClass {
     UiNavigationController = 53,
     UiTabBarController = 54,
     UiStatusBarManager = 55,
+    /// Universal links arrive as browsing-web user activities.
+    NsUserActivity = 64,
 }
 
 impl SyntheticClass {
@@ -141,6 +143,7 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_UINavigationController" => Some(Self::UiNavigationController),
             "_OBJC_CLASS_$_UITabBarController" => Some(Self::UiTabBarController),
             "_OBJC_CLASS_$_UIStatusBarManager" => Some(Self::UiStatusBarManager),
+            "_OBJC_CLASS_$_NSUserActivity" => Some(Self::NsUserActivity),
             "_OBJC_CLASS_$_UIFont" => Some(Self::CtFont),
             "_OBJC_CLASS_$_NSSet" => Some(Self::NsMutableSet),
             "_OBJC_CLASS_$_NSAttributedString" | "_OBJC_CLASS_$_NSMutableAttributedString" => {
@@ -254,6 +257,7 @@ impl SyntheticClass {
             53 => Some(Self::UiNavigationController),
             54 => Some(Self::UiTabBarController),
             55 => Some(Self::UiStatusBarManager),
+            64 => Some(Self::NsUserActivity),
             _ => None,
         }
     }
@@ -410,6 +414,11 @@ pub enum SyntheticObjectKind {
     SwiftValue { metadata: u64, storage: u64 },
     /// `NSUserDefaults` for a suite, or for the app's own domain when `None`.
     UserDefaults { suite: Option<Vec<u8>> },
+    /// An `NSUserActivity`, such as a universal link.
+    UserActivity {
+        activity_type: Vec<u8>,
+        webpage_url: u64,
+    },
 }
 
 impl SyntheticObjectKind {
@@ -462,6 +471,7 @@ impl SyntheticObjectKind {
             Self::Window => SyntheticClass::UiWindow,
             Self::WindowScene => SyntheticClass::UiWindowScene,
             Self::StatusBarManager => SyntheticClass::UiStatusBarManager,
+            Self::UserActivity { .. } => SyntheticClass::NsUserActivity,
             Self::Touch { .. } => SyntheticClass::UiTouch,
             Self::Event { .. } => SyntheticClass::UiEvent,
             Self::PlainObject => SyntheticClass::NsObject,
@@ -774,6 +784,32 @@ pub const SYNTHETIC_STRING_GLOBALS: &[(&str, &[u8])] = &[
         "_UIApplicationOpenURLOptionUniversalLinksOnly",
         b"UIApplicationOpenURLOptionUniversalLinksOnly",
     ),
+    (
+        "_UIApplicationOpenURLOptionsSourceApplicationKey",
+        b"UIApplicationOpenURLOptionsSourceApplicationKey",
+    ),
+    (
+        "_UIApplicationOpenURLOptionsOpenInPlaceKey",
+        b"UIApplicationOpenURLOptionsOpenInPlaceKey",
+    ),
+    (
+        "_UIApplicationOpenURLOptionsAnnotationKey",
+        b"UIApplicationOpenURLOptionsAnnotationKey",
+    ),
+    ("_UIApplicationLaunchOptionsURLKey", b"UIApplicationLaunchOptionsURLKey"),
+    (
+        "_UIApplicationLaunchOptionsSourceApplicationKey",
+        b"UIApplicationLaunchOptionsSourceApplicationKey",
+    ),
+    (
+        "_UIApplicationLaunchOptionsUserActivityDictionaryKey",
+        b"UIApplicationLaunchOptionsUserActivityDictionaryKey",
+    ),
+    (
+        "_UIApplicationLaunchOptionsUserActivityTypeKey",
+        b"UIApplicationLaunchOptionsUserActivityTypeKey",
+    ),
+    ("_NSUserActivityTypeBrowsingWeb", b"NSUserActivityTypeBrowsingWeb"),
     (
         "_UIContentSizeCategoryExtraSmall",
         b"UICTContentSizeCategoryXS",
