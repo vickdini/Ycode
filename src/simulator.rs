@@ -38,6 +38,9 @@ use crate::{
         THREAD_STACK_SIZE, THREAD_STACK_STRIDE, TIME_SLICE_STEPS, ThreadState,
     },
 };
+#[path = "simulator_fastpath.rs"]
+mod fastpath;
+
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -5123,7 +5126,11 @@ fn execute_with_io(
         .surface_frame_submit
         .filter(|_| flutter_hooks.is_ready())
         .unwrap_or(u64::MAX);
-    for step in 0..step_limit {
+    let mut fast_stop_pc = u64::MAX;
+    let mut next_step = 0;
+    while next_step < step_limit {
+        let step = next_step;
+        next_step += 1;
         if step.is_multiple_of(4096)
             && cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
         {
@@ -19588,6 +19595,47 @@ fn execute_with_io(
             }
             continue;
         }
+        if !trace_flutter && pc != fast_stop_pc {
+            // Run common instructions in the fast loop, up to the next
+            // cancellation check, thread switch, or step limit.
+            let mut budget = ((step | 4095) + 1 - step).min(step_limit - step);
+            if threads.len() > 1 {
+                budget = budget.min(TIME_SLICE_STEPS.saturating_sub(slice_steps) + 1);
+            }
+            let executed = fastpath::run(
+                budget,
+                [platform_version_pc, image_decode_pc, frame_submit_pc],
+                &mut pc,
+                &mut sp,
+                &mut registers,
+                &mut flags,
+                &mut opcode_cache,
+                &mut last_fetch,
+                &import_bloom,
+                &mut fastpath::Memory {
+                    current_tid,
+                    read_hints: &mut last_data_read,
+                    write_hints: &mut last_data_write,
+                    text: &text,
+                    threads: &mut threads,
+                    heap: &mut heap,
+                    data: &mut data,
+                    pointer_import_bloom: &pointer_import_bloom,
+                    pointer_imports: &pointer_imports,
+                },
+            )?;
+            if executed > 0 {
+                // The fast loop stopped before an instruction that it would
+                // stop at again, so the next iteration runs it here.
+                fast_stop_pc = pc;
+                // This iteration already counted the first instruction.
+                let extra = executed - 1;
+                slice_steps += extra;
+                threads[current_tid].executed_steps += extra;
+                next_step += extra;
+                continue;
+            }
+        }
         let current_pc = pc;
         let instruction = if last_fetch.0 {
             text.get(last_fetch.1)
@@ -19774,293 +19822,41 @@ fn execute_with_io(
                     }
                 }
             }
-            // ADD/SUB immediate. Rn=31 means SP, while flag-setting Rd=31 discards the result.
-            Opcode::AddSubImmediate => {
-                let shift = ((instruction >> 22) & 1) * 12;
-                let immediate = u64::from((instruction >> 10) & 0xfff) << shift;
-                let base = if source == 31 { sp } else { registers[source] };
-                let set_flags = instruction & (1 << 29) != 0;
-                let state = if set_flags {
-                    &mut flags
-                } else {
-                    &mut Flags::default()
-                };
-                let value = state.arithmetic(
-                    base,
-                    immediate,
-                    instruction & (1 << 30) != 0,
-                    instruction >> 31 == 1,
-                );
-                if destination != 31 {
-                    registers[destination] = value;
-                } else if !set_flags {
-                    sp = value;
-                }
+            // Integer data processing and branches that only touch registers, flags, and pc.
+            opcode @ (Opcode::AddSubImmediate
+            | Opcode::BranchConditional
+            | Opcode::CompareBranch
+            | Opcode::BranchImmediate
+            | Opcode::HintOrBarrier
+            | Opcode::LogicalImmediate
+            | Opcode::LogicalShiftedRegister
+            | Opcode::DataProcessing1Source
+            | Opcode::DataProcessing2Source
+            | Opcode::DataProcessing3Source
+            | Opcode::ConditionalCompare
+            | Opcode::ExtractRegister
+            | Opcode::MoveWide
+            | Opcode::BranchRegister
+            | Opcode::ConditionalSelect
+            | Opcode::TestBitBranch
+            | Opcode::Address
+            | Opcode::Bitfield
+            | Opcode::AddSubExtendedRegister
+            | Opcode::AddSubShiftedRegister) => {
+                fastpath::execute_register_op(
+                    opcode,
+                    instruction,
+                    current_pc,
+                    &mut registers,
+                    &mut sp,
+                    &mut pc,
+                    &mut flags,
+                )?;
             }
-            // B.cond branches according to the NZCV flags.
-            Opcode::BranchConditional => {
-                if flags.matches(instruction & 15) {
-                    let displacement = ((((instruction >> 5) & 0x7ffff) as i32) << 13 >> 13) * 4;
-                    pc = current_pc.wrapping_add_signed(i64::from(displacement));
-                }
-            }
-            // CBZ and CBNZ test either the full register or its low 32 bits.
-            Opcode::CompareBranch => {
-                let value = registers[destination];
-                let zero = if instruction >> 31 == 1 {
-                    value == 0
-                } else {
-                    value as u32 == 0
-                };
-                if zero == (instruction & (1 << 24) == 0) {
-                    let displacement = ((((instruction >> 5) & 0x7ffff) as i32) << 13 >> 13) * 4;
-                    pc = current_pc.wrapping_add_signed(i64::from(displacement));
-                }
-            }
-            // B and BL share the same signed PC-relative displacement.
-            Opcode::BranchImmediate => {
-                let displacement = i64::from((instruction as i32) << 6 >> 4);
-                if instruction >> 31 == 1 {
-                    registers[30] = pc;
-                }
-                pc = current_pc.wrapping_add_signed(displacement);
-            }
-            // Architectural hints (NOP, YIELD, WFE, WFI, SEV, BTI) and memory barriers (DMB/DSB/ISB/CLREX).
-            Opcode::HintOrBarrier => {}
             Opcode::Return => {
                 pc = registers[source];
                 if pc == HOST_RETURN {
                     return Ok(registers[0]);
-                }
-            }
-            // Logical immediate: AND, ORR, EOR, ANDS.
-            Opcode::LogicalImmediate => {
-                let wide = instruction >> 31 == 1;
-                let opc = (instruction >> 29) & 3;
-                let imm = decode_bitmask(
-                    (instruction >> 22) & 1,
-                    (instruction >> 10) & 0x3f,
-                    (instruction >> 16) & 0x3f,
-                    wide,
-                )
-                .ok_or_else(|| format!("Invalid ARM64 logical immediate at {current_pc:#x}."))?;
-                let lhs = if source == 31 { 0 } else { registers[source] };
-                let raw = match opc {
-                    0 | 3 => lhs & imm,
-                    1 => lhs | imm,
-                    _ => lhs ^ imm,
-                };
-                let value = if wide { raw } else { u64::from(raw as u32) };
-                if opc == 3 {
-                    let sign = if wide { 1_u64 << 63 } else { 1_u64 << 31 };
-                    flags.negative = value & sign != 0;
-                    flags.zero = value == 0;
-                    flags.carry = false;
-                    flags.overflow = false;
-                    if destination != 31 {
-                        registers[destination] = value;
-                    }
-                } else if destination != 31 {
-                    registers[destination] = value;
-                } else {
-                    sp = value;
-                }
-            }
-            // Logical shifted register: AND/BIC, ORR/ORN (includes MOV), EOR/EON, ANDS/BICS.
-            Opcode::LogicalShiftedRegister => {
-                let wide = instruction >> 31 == 1;
-                let opc = (instruction >> 29) & 3;
-                let shift_type = (instruction >> 22) & 3;
-                let invert = instruction & (1 << 21) != 0;
-                let other = ((instruction >> 16) & 31) as usize;
-                let amount = (instruction >> 10) & 63;
-                if !wide && amount >= 32 {
-                    return Err(format!(
-                        "Invalid 32-bit ARM64 logical shift at {current_pc:#x}."
-                    ));
-                }
-                let rhs = if other == 31 { 0 } else { registers[other] };
-                let shifted = match (shift_type, wide) {
-                    (0, _) => rhs << amount,
-                    (1, true) => rhs >> amount,
-                    (1, false) => u64::from((rhs as u32) >> amount),
-                    (2, true) => ((rhs as i64) >> amount) as u64,
-                    (2, false) => u64::from(((rhs as i32) >> amount) as u32),
-                    (3, true) => rhs.rotate_right(amount),
-                    _ => u64::from((rhs as u32).rotate_right(amount)),
-                };
-                let rhs = if invert { !shifted } else { shifted };
-                let lhs = if source == 31 { 0 } else { registers[source] };
-                let raw = match opc {
-                    0 | 3 => lhs & rhs,
-                    1 => lhs | rhs,
-                    _ => lhs ^ rhs,
-                };
-                let value = if wide { raw } else { u64::from(raw as u32) };
-                if opc == 3 {
-                    let sign = if wide { 1_u64 << 63 } else { 1_u64 << 31 };
-                    flags.negative = value & sign != 0;
-                    flags.zero = value == 0;
-                    flags.carry = false;
-                    flags.overflow = false;
-                }
-                if destination != 31 {
-                    registers[destination] = value;
-                }
-            }
-            // Data-processing (1 source): RBIT, REV16, REV32, REV, CLZ, CLS.
-            Opcode::DataProcessing1Source => {
-                let wide = instruction >> 31 == 1;
-                let src = if source == 31 { 0 } else { registers[source] };
-                let value = match ((instruction >> 10) & 0x3f, wide) {
-                    (0, true) => src.reverse_bits(),
-                    (0, false) => u64::from((src as u32).reverse_bits()),
-                    (1, true) => {
-                        let mut b = src.to_le_bytes();
-                        for chunk in b.as_chunks_mut::<2>().0 {
-                            chunk.reverse();
-                        }
-                        u64::from_le_bytes(b)
-                    }
-                    (1, false) => {
-                        let mut b = (src as u32).to_le_bytes();
-                        for chunk in b.as_chunks_mut::<2>().0 {
-                            chunk.reverse();
-                        }
-                        u64::from(u32::from_le_bytes(b))
-                    }
-                    (2, true) => {
-                        let lo = (src as u32).swap_bytes();
-                        let hi = ((src >> 32) as u32).swap_bytes();
-                        u64::from(lo) | (u64::from(hi) << 32)
-                    }
-                    (2, false) => u64::from((src as u32).swap_bytes()),
-                    (3, true) => src.swap_bytes(),
-                    (4, true) => u64::from(src.leading_zeros()),
-                    (4, false) => u64::from((src as u32).leading_zeros()),
-                    (5, true) => {
-                        let x = src as i64;
-                        let flipped = if x < 0 { !src } else { src };
-                        u64::from(flipped.leading_zeros().saturating_sub(1))
-                    }
-                    (5, false) => {
-                        let x = src as i32;
-                        let u = src as u32;
-                        let flipped = if x < 0 { !u } else { u };
-                        u64::from(flipped.leading_zeros().saturating_sub(1))
-                    }
-                    _ => {
-                        return Err(format!(
-                            "Unsupported ARM64 opcode {instruction:#010x} at guest address {current_pc:#x}."
-                        ));
-                    }
-                };
-                if destination != 31 {
-                    registers[destination] = value;
-                }
-            }
-            // Data-processing (2 source): UDIV, SDIV, LSLV, LSRV, ASRV, RORV.
-            Opcode::DataProcessing2Source => {
-                let wide = instruction >> 31 == 1;
-                let other = ((instruction >> 16) & 31) as usize;
-                let lhs = if source == 31 { 0 } else { registers[source] };
-                let rhs = if other == 31 { 0 } else { registers[other] };
-                let value = match ((instruction >> 10) & 0x3f, wide) {
-                    (2, true) => lhs.checked_div(rhs).unwrap_or(0),
-                    (2, false) => u64::from((lhs as u32).checked_div(rhs as u32).unwrap_or(0)),
-                    (3, true) => {
-                        let (a, b) = (lhs as i64, rhs as i64);
-                        if b == 0 { 0 } else { a.wrapping_div(b) as u64 }
-                    }
-                    (3, false) => {
-                        let (a, b) = (lhs as i32, rhs as i32);
-                        if b == 0 {
-                            0
-                        } else {
-                            u64::from(a.wrapping_div(b) as u32)
-                        }
-                    }
-                    (8, true) => lhs << (rhs & 63),
-                    (8, false) => u64::from((lhs as u32) << (rhs & 31)),
-                    (9, true) => lhs >> (rhs & 63),
-                    (9, false) => u64::from((lhs as u32) >> (rhs & 31)),
-                    (10, true) => ((lhs as i64) >> (rhs & 63)) as u64,
-                    (10, false) => u64::from(((lhs as i32) >> (rhs & 31)) as u32),
-                    (11, true) => lhs.rotate_right((rhs & 63) as u32),
-                    (11, false) => u64::from((lhs as u32).rotate_right((rhs & 31) as u32)),
-                    _ => {
-                        return Err(format!(
-                            "Unsupported ARM64 opcode {instruction:#010x} at guest address {current_pc:#x}."
-                        ));
-                    }
-                };
-                if destination != 31 {
-                    registers[destination] = value;
-                }
-            }
-            // Data-processing (3 source): MADD/MSUB/MUL, SMADDL/SMSUBL, UMADDL/UMSUBL, SMULH, UMULH.
-            Opcode::DataProcessing3Source => {
-                let wide = instruction >> 31 == 1;
-                let op31 = (instruction >> 21) & 7;
-                let o0 = (instruction >> 15) & 1;
-                let rm = ((instruction >> 16) & 31) as usize;
-                let ra = ((instruction >> 10) & 31) as usize;
-                let a = if source == 31 { 0 } else { registers[source] };
-                let b = if rm == 31 { 0 } else { registers[rm] };
-                let c = if ra == 31 { 0 } else { registers[ra] };
-                let value = match (wide, op31, o0) {
-                    (true, 0, 0) => c.wrapping_add(a.wrapping_mul(b)),
-                    (true, 0, 1) => c.wrapping_sub(a.wrapping_mul(b)),
-                    (false, 0, 0) => {
-                        u64::from((c as u32).wrapping_add((a as u32).wrapping_mul(b as u32)))
-                    }
-                    (false, 0, 1) => {
-                        u64::from((c as u32).wrapping_sub((a as u32).wrapping_mul(b as u32)))
-                    }
-                    (true, 1, 0) => c.wrapping_add(
-                        (i64::from(a as i32).wrapping_mul(i64::from(b as i32))) as u64,
-                    ),
-                    (true, 1, 1) => c.wrapping_sub(
-                        (i64::from(a as i32).wrapping_mul(i64::from(b as i32))) as u64,
-                    ),
-                    (true, 5, 0) => {
-                        c.wrapping_add(u64::from(a as u32).wrapping_mul(u64::from(b as u32)))
-                    }
-                    (true, 5, 1) => {
-                        c.wrapping_sub(u64::from(a as u32).wrapping_mul(u64::from(b as u32)))
-                    }
-                    (true, 2, 0) => ((i128::from(a as i64) * i128::from(b as i64)) >> 64) as u64,
-                    (true, 6, 0) => ((u128::from(a) * u128::from(b)) >> 64) as u64,
-                    _ => {
-                        return Err(format!(
-                            "Unsupported ARM64 opcode {instruction:#010x} at guest address {current_pc:#x}."
-                        ));
-                    }
-                };
-                if destination != 31 {
-                    registers[destination] = value;
-                }
-            }
-            // Conditional compare (CCMP/CCMN, immediate and register).
-            Opcode::ConditionalCompare => {
-                let cond = (instruction >> 12) & 15;
-                if flags.matches(cond) {
-                    let wide = instruction >> 31 == 1;
-                    let sub = instruction & (1 << 30) != 0;
-                    let lhs = if source == 31 { 0 } else { registers[source] };
-                    let rhs = if instruction & (1 << 11) != 0 {
-                        u64::from((instruction >> 16) & 31)
-                    } else {
-                        let rm = ((instruction >> 16) & 31) as usize;
-                        if rm == 31 { 0 } else { registers[rm] }
-                    };
-                    flags.arithmetic(lhs, rhs, sub, wide);
-                } else {
-                    let nzcv = instruction & 15;
-                    flags.negative = nzcv & 8 != 0;
-                    flags.zero = nzcv & 4 != 0;
-                    flags.carry = nzcv & 2 != 0;
-                    flags.overflow = nzcv & 1 != 0;
                 }
             }
             // LDR (literal) for general-purpose and SIMD/FP registers.
@@ -20172,115 +19968,6 @@ fn execute_with_io(
                 }
                 if rs != 31 {
                     registers[rs] = current;
-                }
-            }
-            // EXTR (extract register / ROR immediate).
-            Opcode::ExtractRegister => {
-                let wide = instruction >> 31 == 1;
-                let n = (instruction >> 22) & 1 != 0;
-                let rm = ((instruction >> 16) & 31) as usize;
-                let lsb = (instruction >> 10) & 63;
-                if n != wide || (!wide && lsb >= 32) {
-                    return Err(format!("Invalid ARM64 EXTR at {current_pc:#x}."));
-                }
-                let hi = if source == 31 { 0 } else { registers[source] };
-                let lo = if rm == 31 { 0 } else { registers[rm] };
-                let value = if wide {
-                    if lsb == 0 {
-                        lo
-                    } else {
-                        (lo >> lsb) | (hi << (64 - lsb))
-                    }
-                } else {
-                    let lo = lo as u32;
-                    let hi = hi as u32;
-                    u64::from(if lsb == 0 {
-                        lo
-                    } else {
-                        (lo >> lsb) | (hi << (32 - lsb))
-                    })
-                };
-                if destination != 31 {
-                    registers[destination] = value;
-                }
-            }
-            // Move-wide encodings share the halfword immediate.
-            Opcode::MoveWide => {
-                let shift = ((instruction >> 21) & 3) * 16;
-                if instruction >> 31 == 0 && shift >= 32 {
-                    return Err(format!(
-                        "Invalid 32-bit move-wide instruction at guest address {current_pc:#x}."
-                    ));
-                }
-                if destination != 31 {
-                    let immediate = u64::from((instruction >> 5) & 0xffff) << shift;
-                    let value = match (instruction >> 29) & 3 {
-                        0 => !immediate,                                              // MOVN
-                        2 => immediate,                                               // MOVZ
-                        3 => registers[destination] & !(0xffff << shift) | immediate, // MOVK
-                        _ => {
-                            return Err(format!(
-                                "Invalid move-wide instruction at {current_pc:#x}."
-                            ));
-                        }
-                    };
-                    registers[destination] = if instruction >> 31 == 1 {
-                        value
-                    } else {
-                        u64::from(value as u32)
-                    };
-                }
-            }
-            // BR and BLR branch through a register, optionally saving the return address.
-            Opcode::BranchRegister => {
-                let target = registers[source];
-                if instruction & (1 << 21) != 0 {
-                    registers[30] = pc;
-                }
-                pc = target;
-            }
-            // Conditional select and its increment/invert/negate forms preserve flags.
-            Opcode::ConditionalSelect => {
-                if destination != 31 {
-                    let condition = (instruction >> 12) & 15;
-                    let other = ((instruction >> 16) & 31) as usize;
-                    let value = if flags.matches(condition) {
-                        registers[source]
-                    } else {
-                        let value = registers[other];
-                        match ((instruction >> 29) & 2) | ((instruction >> 10) & 1) {
-                            0 => value,
-                            1 => value.wrapping_add(1),
-                            2 => !value,
-                            _ => value.wrapping_neg(),
-                        }
-                    };
-                    registers[destination] = if instruction >> 31 == 1 {
-                        value
-                    } else {
-                        u64::from(value as u32)
-                    };
-                }
-            }
-            // TBZ and TBNZ test the bit selected by the split bit-number field.
-            Opcode::TestBitBranch => {
-                let bit = ((instruction >> 19) & 31) | ((instruction >> 26) & 32);
-                let zero = registers[destination] & (1 << bit) == 0;
-                if zero == (instruction & (1 << 24) == 0) {
-                    let displacement = ((((instruction >> 5) & 0x3fff) as i32) << 18 >> 18) * 4;
-                    pc = current_pc.wrapping_add_signed(i64::from(displacement));
-                }
-            }
-            // ADR and ADRP use a signed 21-bit immediate split across two fields.
-            Opcode::Address => {
-                let immediate = ((instruction >> 5) & 0x7ffff) << 2 | ((instruction >> 29) & 3);
-                let displacement = i64::from((immediate as i32) << 11 >> 11);
-                if destination != 31 {
-                    registers[destination] = if instruction >> 31 == 1 {
-                        (current_pc & !0xfff).wrapping_add_signed(displacement << 12)
-                    } else {
-                        current_pc.wrapping_add_signed(displacement)
-                    };
                 }
             }
             // 32/64-bit LDP/STP with signed offset or pre/post-index writeback (and LDNP/STNP).
@@ -20470,121 +20157,6 @@ fn execute_with_io(
                     } else {
                         registers[source] = updated;
                     }
-                }
-            }
-            // BFM / SBFM / UBFM cover shifts, extensions and bitfield extract/insert aliases.
-            Opcode::Bitfield => {
-                let wide = instruction >> 31 == 1;
-                let opc = (instruction >> 29) & 3;
-                let rotate = (instruction >> 16) & 63;
-                let end = (instruction >> 10) & 63;
-                let width = if wide { 64 } else { 32 };
-                if end >= width || rotate >= width || ((instruction >> 22) & 1 != 0) != wide {
-                    return Err(format!("Invalid ARM64 bitfield form at {current_pc:#x}."));
-                }
-                let src = if source == 31 { 0 } else { registers[source] };
-                let value = if opc == 1 {
-                    // BFM: insert bitfield into existing destination.
-                    let dst = if destination == 31 {
-                        0
-                    } else {
-                        registers[destination]
-                    };
-                    if end >= rotate {
-                        let bits = end - rotate + 1;
-                        let mask = if bits == 64 {
-                            u64::MAX
-                        } else {
-                            (1_u64 << bits) - 1
-                        };
-                        (dst & !mask) | ((src >> rotate) & mask)
-                    } else {
-                        let bits = end + 1;
-                        let left_shift = width - rotate;
-                        let mask = ((1_u64 << bits) - 1) << left_shift;
-                        (dst & !mask) | ((src << left_shift) & mask)
-                    }
-                } else {
-                    let (field, bits, left_shift) = if end >= rotate {
-                        (src >> rotate, end - rotate + 1, 0)
-                    } else {
-                        (src, end + 1, width - rotate)
-                    };
-                    let trim = 64 - bits;
-                    let field = if opc == 0 {
-                        (((field << trim) as i64) >> trim) as u64
-                    } else {
-                        (field << trim) >> trim
-                    };
-                    field << left_shift
-                };
-                if destination != 31 {
-                    registers[destination] = if wide { value } else { u64::from(value as u32) };
-                }
-            }
-            // ADD/SUB extended register.
-            Opcode::AddSubExtendedRegister => {
-                let wide = instruction >> 31 == 1;
-                let sub = instruction & (1 << 30) != 0;
-                let set_flags = instruction & (1 << 29) != 0;
-                let rm = ((instruction >> 16) & 31) as usize;
-                let option = (instruction >> 13) & 7;
-                let shift = (instruction >> 10) & 7;
-                if shift > 4 {
-                    return Err(format!(
-                        "Invalid ARM64 extended register shift at {current_pc:#x}."
-                    ));
-                }
-                let lhs = if source == 31 { sp } else { registers[source] };
-                let rhs_raw = if rm == 31 { 0 } else { registers[rm] };
-                let rhs = extend_register(rhs_raw, option).wrapping_shl(shift);
-                let state = if set_flags {
-                    &mut flags
-                } else {
-                    &mut Flags::default()
-                };
-                let value = state.arithmetic(lhs, rhs, sub, wide);
-                if destination != 31 {
-                    registers[destination] = value;
-                } else if !set_flags {
-                    sp = value;
-                }
-            }
-            // ADD/SUB register with logical or arithmetic shift.
-            Opcode::AddSubShiftedRegister => {
-                let other = ((instruction >> 16) & 31) as usize;
-                let wide = instruction >> 31 == 1;
-                let amount = (instruction >> 10) & 63;
-                if !wide && amount >= 32 {
-                    return Err(format!("Invalid 32-bit ARM64 shift at {current_pc:#x}."));
-                }
-                let value = registers[other];
-                let shifted = match ((instruction >> 22) & 3, wide) {
-                    (0, _) => value << amount,
-                    (1, true) => value >> amount,
-                    (1, false) => u64::from((value as u32) >> amount),
-                    (2, true) => ((value as i64) >> amount) as u64,
-                    (2, false) => u64::from(((value as i32) >> amount) as u32),
-                    _ => {
-                        return Err(format!(
-                            "Invalid ARM64 arithmetic shift at {current_pc:#x}."
-                        ));
-                    }
-                };
-                let set_flags = instruction & (1 << 29) != 0;
-                let state = if set_flags {
-                    &mut flags
-                } else {
-                    &mut Flags::default()
-                };
-                let value = state.arithmetic(
-                    registers[source],
-                    shifted,
-                    instruction & (1 << 30) != 0,
-                    wide,
-                );
-                if destination != 31 {
-                    registers[destination] = value;
                 }
             }
             // ARMv8.4-RCPC2 unscaled acquire/release loads and stores (STLUR*, LDAPUR*).
