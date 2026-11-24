@@ -6,6 +6,7 @@ mod simulator_canvas;
 mod simulator_container;
 mod simulator_defaults;
 mod simulator_device;
+mod simulator_dispatch;
 mod simulator_darwin;
 mod simulator_exports;
 mod simulator_fixture;

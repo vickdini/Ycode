@@ -22,6 +22,7 @@ use crate::{
     simulator_swift::{
         NumberValue, SWIFT_CONTINUATION_RETURN, SWIFT_DATA_BASE, SwiftCall, SwiftHost, SwiftState,
     },
+    simulator_dispatch::{self, Dispatcher, Effects, MAX_WORKERS, SyncStart, Target, Work},
     simulator_threads::{
         Flags, GuestThread, MAX_GUEST_THREADS, QsortFrame, RunLoopRecord, SyncState,
         THREAD_STACK_SIZE, THREAD_STACK_STRIDE, TIME_SLICE_STEPS, ThreadState,
@@ -113,6 +114,13 @@ const FLUTTER_DISPATCH_PATH_RETURN: u64 = u64::MAX - 16;
 const FLUTTER_IMAGE_DECODE_RETURN: u64 = u64::MAX - 17;
 const STORYBOARD_AWAKE_RETURN: u64 = u64::MAX - 18;
 const DELEGATE_WINDOW_RETURN: u64 = u64::MAX - 19;
+// u64::MAX - 20 is SWIFT_CONTINUATION_RETURN.
+/// A dispatch worker thread asks for its next work item here.
+const DISPATCH_WORKER_LOOP: u64 = u64::MAX - 21;
+/// A work item on a dispatch worker returns here.
+const DISPATCH_WORKER_RETURN: u64 = u64::MAX - 22;
+/// A `dispatch_sync` item that ran on the calling thread returns here.
+const DISPATCH_SYNC_RETURN: u64 = u64::MAX - 23;
 const DL_OP_TRAP_COUNT: u64 = 54;
 const DL_OP_TRAP_BASE: u64 = u64::MAX - 512;
 const DL_PATH_TRAP_COUNT: u64 = 12;
@@ -2012,7 +2020,18 @@ impl SwiftHost for SwiftGuest<'_, '_> {
             Some(synthetic) => Ok(synthetic
                 .superclass()
                 .map_or(0, |superclass| superclass.address(GUEST_SYNTHETIC_CLASS_BASE))),
-            None => self.read_u64(class + 8),
+            // A superclass from another image is a bound import, which the guest
+            // memory does not hold: find it by its class name.
+            None => match self
+                .pointer_imports
+                .get(&(class + 8))
+                .and_then(|symbol| symbol.strip_prefix("_OBJC_CLASS_$_"))
+            {
+                Some(name) => self.class_named(name.as_bytes()).ok_or_else(|| {
+                    format!("Unknown Objective-C superclass {name} of class {class:#x}.")
+                }),
+                None => self.read_u64(class + 8),
+            },
         }
     }
 
@@ -2034,6 +2053,31 @@ impl SwiftHost for SwiftGuest<'_, '_> {
             .get(&class)
             .map(|class| class.name.clone())
             .ok_or_else(|| format!("Unknown Objective-C class at {class:#x}."))
+    }
+
+    fn class_protocols(&self, class: u64) -> Result<Vec<u64>, String> {
+        // Synthetic Foundation classes adopt no protocols the guest checks.
+        if SyntheticClass::from_address(class, GUEST_SYNTHETIC_CLASS_BASE).is_some() {
+            return Ok(Vec::new());
+        }
+        // Classes the runtime initialized at run time (Swift singleton metadata)
+        // are not in the image's class list; their data word still points at the
+        // class_ro_t.
+        let read_only = match self.classes.get(&class) {
+            Some(class) => class.read_only,
+            None => self.read_u64(class + OBJC_CLASS_DATA_OFFSET)? & 0x0000_7fff_ffff_fff8,
+        };
+        if read_only == 0 {
+            return Ok(Vec::new());
+        }
+        let list = self.read_u64(read_only + 40)?;
+        if list == 0 {
+            return Ok(Vec::new());
+        }
+        let count = self.read_u64(list)?.min(1024);
+        (0..count)
+            .map(|index| self.read_u64(list + 8 + 8 * index))
+            .collect()
     }
 
     fn class_named(&self, name: &[u8]) -> Option<u64> {
@@ -3488,11 +3532,177 @@ enum BlockHelperResult {
     Dispose(u64),
     DispatchAsync {
         block: u64,
-        deadline: u64,
+        request: DispatchRequest,
     },
     /// Returns `value` once a block's copy helper finishes, for a method that copies
     /// a block argument but returns something else.
     Value(u64),
+}
+
+/// Where a copied dispatch block goes once its copy helper, if any, finishes.
+#[derive(Clone, Copy, Debug)]
+struct DispatchRequest {
+    queue: u64,
+    deadline: u64,
+    barrier: bool,
+    group: Option<u64>,
+    /// `dispatch_group_notify`: run once `group` is empty.
+    notify: bool,
+}
+
+/// An item on the main queue, which the main thread's run loop drains.
+#[derive(Clone, Copy, Debug)]
+struct MainWork {
+    deadline: u64,
+    work: Work,
+    group: Option<u64>,
+    /// A thread blocked in `dispatch_sync` onto the main queue.
+    waiter: Option<usize>,
+}
+
+/// Queues a copied dispatch block: on the main queue (also for queue handles the
+/// dispatcher does not know), or on a dispatcher queue.
+#[allow(clippy::too_many_arguments)]
+fn submit_dispatch(
+    request: DispatchRequest,
+    work: Work,
+    main_queue: u64,
+    dispatcher: &mut Dispatcher,
+    main_items: &mut Vec<MainWork>,
+    threads: &mut [GuestThread],
+    now: u64,
+) -> Result<(), String> {
+    let on_main = request.queue == main_queue || !dispatcher.is_queue(request.queue);
+    let effects = if request.notify {
+        let group = request
+            .group
+            .ok_or("dispatch_group_notify needs a group.")?;
+        let target = if on_main {
+            Target::Main
+        } else {
+            Target::Queue(request.queue)
+        };
+        dispatcher.group_notify(group, target, work)?
+    } else if on_main {
+        if let Some(group) = request.group {
+            dispatcher.group_enter(group);
+        }
+        main_items.push(MainWork {
+            deadline: request.deadline,
+            work,
+            group: request.group,
+            waiter: None,
+        });
+        Effects::default()
+    } else if request.deadline > now {
+        dispatcher.submit_after(request.deadline, request.queue, work)?;
+        Effects::default()
+    } else {
+        dispatcher.submit(request.queue, work, request.barrier, request.group)?;
+        Effects::default()
+    };
+    apply_dispatch_effects(effects, main_items, threads, now);
+    Ok(())
+}
+
+/// Queues main-queue work from a group and resumes threads waiting on a group.
+fn apply_dispatch_effects(
+    effects: Effects,
+    main_items: &mut Vec<MainWork>,
+    threads: &mut [GuestThread],
+    now: u64,
+) {
+    for work in effects.main {
+        main_items.push(MainWork {
+            deadline: 0,
+            work,
+            group: None,
+            waiter: None,
+        });
+    }
+    for tid in effects.wake {
+        wake_dispatch_waiter(threads, tid);
+    }
+    if main_items.iter().any(|item| item.deadline <= now)
+        && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
+    {
+        threads[0].state = ThreadState::Runnable;
+    }
+}
+
+/// Returns 0 from the `dispatch_sync` or `dispatch_group_wait` a thread waits in.
+fn wake_dispatch_waiter(threads: &mut [GuestThread], tid: usize) {
+    if let Some(thread) = threads.get_mut(tid)
+        && let ThreadState::BlockedOnDispatch { return_pc } = thread.state
+    {
+        thread.registers[0] = 0;
+        thread.pc = return_pc;
+        thread.state = ThreadState::Runnable;
+    }
+}
+
+/// Starts work on the dispatcher's queues: blocked `dispatch_sync` callers whose
+/// turn came run their item, idle workers wake for ready items, and new worker
+/// threads start while items are still waiting.
+fn run_dispatch(dispatcher: &mut Dispatcher, threads: &mut Vec<GuestThread>) {
+    let qos: Vec<u32> = threads.iter().map(|thread| thread.qos).collect();
+    for grant in dispatcher.grants(|tid| qos.get(tid).copied().unwrap_or(0)) {
+        let thread = &mut threads[grant.tid];
+        set_work_registers(&mut thread.registers, grant.work, DISPATCH_SYNC_RETURN);
+        thread.pc = grant.work.pc;
+        thread.qos = grant.qos;
+        thread.state = ThreadState::Runnable;
+    }
+    let mut ready = dispatcher.ready();
+    // Workers already woken for earlier items take those first.
+    let woken = threads
+        .iter()
+        .enumerate()
+        .filter(|(tid, thread)| {
+            dispatcher.workers.contains(tid)
+                && thread.state == ThreadState::Runnable
+                && thread.pc == DISPATCH_WORKER_LOOP
+        })
+        .count();
+    ready = ready.saturating_sub(woken);
+    for (tid, thread) in threads.iter_mut().enumerate() {
+        if ready == 0 {
+            return;
+        }
+        if dispatcher.workers.contains(&tid) && thread.state == ThreadState::IdleDispatchWorker {
+            thread.state = ThreadState::Runnable;
+            ready -= 1;
+        }
+    }
+    while ready > 0 && dispatcher.workers.len() < MAX_WORKERS && threads.len() < MAX_GUEST_THREADS
+    {
+        let id = threads.len();
+        let mut worker = GuestThread::new(
+            id,
+            GUEST_MAIN_THREAD + id as u64 * 8,
+            STACK_TOP - id as u64 * THREAD_STACK_STRIDE,
+            THREAD_STACK_SIZE,
+            DISPATCH_WORKER_LOOP,
+            THREAD_EXIT_RETURN,
+            &[],
+        );
+        worker.name = format!("dispatch-worker-{}", dispatcher.workers.len() + 1);
+        threads.push(worker);
+        dispatcher.workers.insert(id);
+        ready -= 1;
+    }
+}
+
+/// Loads a work item's arguments and return address.
+fn set_work_registers(registers: &mut [u64; 32], work: Work, return_pc: u64) {
+    registers[0] = work.x0;
+    if let Some(x8) = work.x8 {
+        registers[8] = x8;
+    }
+    if let Some(x20) = work.x20 {
+        registers[20] = x20;
+    }
+    registers[30] = return_pc;
 }
 
 /// A guest block copied for a callee that keeps it: global and heap blocks are
@@ -4087,8 +4297,9 @@ fn execute_with_io(
     let mut objects = GuestObjects::default();
     let mut block_references = BTreeMap::<u64, usize>::new();
     let mut block_helpers = BTreeMap::<usize, Vec<(u64, BlockHelperResult)>>::new();
-    let mut dispatch_queue = Vec::<(u64, u64)>::new();
-    let mut dispatch_active = Vec::<u64>::new();
+    let mut dispatch_queue = Vec::<MainWork>::new();
+    let mut dispatch_active = Vec::<MainWork>::new();
+    let mut dispatcher = Dispatcher::default();
     let mut jump_buffers = BTreeMap::<(usize, u64), GuestJumpBuffer>::new();
     let mut delegate_started = false;
     let mut app_delegate = 0;
@@ -4124,10 +4335,12 @@ fn execute_with_io(
             if matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
                 && dispatch_queue
                     .iter()
-                    .any(|&(deadline, _)| deadline <= guest_time_ns)
+                    .any(|item| item.deadline <= guest_time_ns)
             {
                 threads[0].state = ThreadState::Runnable;
             }
+            dispatcher.promote(guest_time_ns);
+            run_dispatch(&mut dispatcher, &mut threads);
             if let Some(io) = interactive.as_deref_mut() {
                 if !io.poll_commands() {
                     return Ok(0);
@@ -4178,9 +4391,10 @@ fn execute_with_io(
                     })
                     .chain(
                         matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
-                            .then(|| dispatch_queue.iter().map(|&(d, _)| d).min())
+                            .then(|| dispatch_queue.iter().map(|item| item.deadline).min())
                             .flatten(),
                     )
+                    .chain(dispatcher.next_deadline())
                     .min()
             {
                 if headless_app && deadline.saturating_sub(last_frame_ns) > MAX_IDLE_GUEST_NS {
@@ -4196,10 +4410,12 @@ fn execute_with_io(
                 if matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
                     && dispatch_queue
                         .iter()
-                        .any(|&(deadline, _)| deadline <= guest_time_ns)
+                        .any(|item| item.deadline <= guest_time_ns)
                 {
                     threads[0].state = ThreadState::Runnable;
                 }
+                dispatcher.promote(guest_time_ns);
+                run_dispatch(&mut dispatcher, &mut threads);
                 next_tid = SyncState::next_runnable(&threads, current_tid);
             }
             let Some(next_tid) = next_tid else {
@@ -4220,6 +4436,38 @@ fn execute_with_io(
             flags = threads[current_tid].flags.clone();
             cxx_frames = std::mem::take(&mut threads[current_tid].cxx_frames);
             slice_steps = 0;
+        }};
+    }
+    // Releases a dispatched block once its work item returned, through its dispose
+    // helper when it has one, then continues at `$return_pc`.
+    macro_rules! release_dispatched_block {
+        ($block:expr, $return_pc:expr) => {{
+            let block: u64 = $block;
+            pc = $return_pc;
+            if let Some(count) = block_references.get_mut(&block) {
+                *count -= 1;
+                if *count == 0 {
+                    block_references.remove(&block);
+                    let memory = |address| {
+                        guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                    };
+                    let bytes = memory(block).ok_or("Unmapped dispatched guest block.")?;
+                    if u32_at(bytes, 8)? & BLOCK_HAS_COPY_DISPOSE != 0 {
+                        let descriptor = memory(u64_at(bytes, 24)?)
+                            .ok_or("Unmapped guest block descriptor.")?;
+                        let helper = u64_at(descriptor, 24)?;
+                        block_helpers
+                            .entry(current_tid)
+                            .or_default()
+                            .push(($return_pc, BlockHelperResult::Dispose(block)));
+                        registers[0] = block;
+                        registers[30] = BLOCK_HELPER_RETURN;
+                        pc = helper;
+                    } else {
+                        heap.free(block)?;
+                    }
+                }
+            }
         }};
     }
     // Returns a POSIX call's value, or stores the Darwin errno and returns -1.
@@ -5394,13 +5642,22 @@ fn execute_with_io(
                     0
                 }
                 BlockHelperResult::Value(value) => value,
-                BlockHelperResult::DispatchAsync { block, deadline } => {
-                    dispatch_queue.push((deadline, block));
-                    if deadline <= guest_time_ns
-                        && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
-                    {
-                        threads[0].state = ThreadState::Runnable;
-                    }
+                BlockHelperResult::DispatchAsync { block, request } => {
+                    let invoke = guest_bytes_at(
+                        block,
+                        readable_regions(&text, &threads, &heap, &data),
+                    )
+                    .ok_or_else(|| "Unmapped dispatched guest block.".to_owned())
+                    .and_then(|bytes| u64_at(bytes, 16))?;
+                    submit_dispatch(
+                        request,
+                        Work::copied_block(block, invoke),
+                        synthetic_globals["__dispatch_main_q"],
+                        &mut dispatcher,
+                        &mut dispatch_queue,
+                        &mut threads,
+                        guest_time_ns,
+                    )?;
                     0
                 }
             };
@@ -5408,34 +5665,40 @@ fn execute_with_io(
             continue;
         }
         if pc == DISPATCH_BLOCK_RETURN {
-            let block = dispatch_active
+            let item = dispatch_active
                 .pop()
                 .ok_or("Unexpected dispatch block completion.")?;
-            if let Some(count) = block_references.get_mut(&block) {
-                *count -= 1;
-                if *count == 0 {
-                    block_references.remove(&block);
-                    let memory = |address| {
-                        guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
-                    };
-                    let bytes = memory(block).ok_or("Unmapped dispatched guest block.")?;
-                    if u32_at(bytes, 8)? & BLOCK_HAS_COPY_DISPOSE != 0 {
-                        let descriptor = memory(u64_at(bytes, 24)?)
-                            .ok_or("Unmapped guest block descriptor.")?;
-                        let helper = u64_at(descriptor, 24)?;
-                        block_helpers
-                            .entry(current_tid)
-                            .or_default()
-                            .push((MAIN_EVENT_LOOP_RETURN, BlockHelperResult::Dispose(block)));
-                        registers[0] = block;
-                        registers[30] = BLOCK_HELPER_RETURN;
-                        pc = helper;
-                        continue;
-                    }
-                    heap.free(block)?;
-                }
+            if let Some(group) = item.group {
+                let effects = dispatcher.group_leave(group)?;
+                apply_dispatch_effects(effects, &mut dispatch_queue, &mut threads, guest_time_ns);
             }
-            pc = MAIN_EVENT_LOOP_RETURN;
+            if let Some(waiter) = item.waiter {
+                wake_dispatch_waiter(&mut threads, waiter);
+            }
+            release_dispatched_block!(item.work.block, MAIN_EVENT_LOOP_RETURN);
+            continue;
+        }
+        if pc == DISPATCH_WORKER_LOOP {
+            if let Some(job) = dispatcher.take(current_tid) {
+                threads[current_tid].qos = job.qos;
+                set_work_registers(&mut registers, job.work, DISPATCH_WORKER_RETURN);
+                pc = job.work.pc;
+            } else {
+                threads[current_tid].state = ThreadState::IdleDispatchWorker;
+                yield_to_next_thread!();
+            }
+            continue;
+        }
+        if pc == DISPATCH_WORKER_RETURN {
+            let (job, effects) = dispatcher.finish_job(current_tid)?;
+            apply_dispatch_effects(effects, &mut dispatch_queue, &mut threads, guest_time_ns);
+            release_dispatched_block!(job.work.block, DISPATCH_WORKER_LOOP);
+            continue;
+        }
+        if pc == DISPATCH_SYNC_RETURN {
+            let frame = dispatcher.finish_sync(current_tid)?;
+            threads[current_tid].qos = frame.qos;
+            pc = frame.return_pc;
             continue;
         }
         if pc == CF_ARRAY_CALLBACK_RETURN {
@@ -5771,19 +6034,12 @@ fn execute_with_io(
                 return Ok(0);
             } else if let Some(idx) = dispatch_queue
                 .iter()
-                .position(|&(deadline, _)| deadline <= guest_time_ns)
+                .position(|item| item.deadline <= guest_time_ns)
             {
-                let (_, block) = dispatch_queue.remove(idx);
-                let invoke = guest_bytes_at(
-                    block,
-                    readable_regions(&text, &threads, &heap, &data),
-                )
-                .ok_or_else(|| "Unmapped dispatched guest block.".to_owned())
-                .and_then(|bytes| u64_at(bytes, 16))?;
-                dispatch_active.push(block);
-                registers[0] = block;
-                registers[30] = DISPATCH_BLOCK_RETURN;
-                pc = invoke;
+                let item = dispatch_queue.remove(idx);
+                dispatch_active.push(item);
+                set_work_registers(&mut registers, item.work, DISPATCH_BLOCK_RETURN);
+                pc = item.work.pc;
             } else if let Some((fire_date, timer)) = next_timer
                 && fire_date <= guest_time_ns
             {
@@ -14978,14 +15234,158 @@ fn execute_with_io(
                         }
                     }
                 }
-                // Every queue is the main queue. `_dispatch_get_main_queue` is not a
-                // libdispatch export; the Swift `DispatchQueue.main` getter calls it.
-                "_dispatch_get_global_queue" | "_dispatch_get_main_queue" => {
-                    synthetic_globals["__dispatch_main_q"]
+                // `_dispatch_get_main_queue` is not a libdispatch export; the Swift
+                // `DispatchQueue.main` getter calls it.
+                "_dispatch_get_main_queue" => synthetic_globals["__dispatch_main_q"],
+                "_dispatch_get_global_queue" => {
+                    let qos = simulator_dispatch::global_qos(registers[0] as i64);
+                    dispatcher.global(qos, || {
+                        sync.next_semaphore += 1;
+                        GUEST_SEMAPHORE_BASE + sync.next_semaphore * 8
+                    })
                 }
-                "_dispatch_queue_create" | "_dispatch_group_create" => {
+                // C callers pass a label and an attribute; the Swift overlay passes its
+                // `DispatchQueue.Attributes` raw value and a `qos_class_t`.
+                "_dispatch_queue_create" | "$ycode_dispatch_queue_create" => {
                     sync.next_semaphore += 1;
-                    GUEST_SEMAPHORE_BASE + sync.next_semaphore * 8
+                    let handle = GUEST_SEMAPHORE_BASE + sync.next_semaphore * 8;
+                    let (label, concurrent, qos) = if name == "_dispatch_queue_create" {
+                        let label = if registers[0] == 0 {
+                            String::new()
+                        } else {
+                            String::from_utf8_lossy(guest_string(registers[0])?).into_owned()
+                        };
+                        let attribute = registers[1];
+                        let concurrent = attribute != 0
+                            && (pointer_imports
+                                .get(&attribute)
+                                .is_some_and(|symbol| symbol == "__dispatch_queue_attr_concurrent")
+                                || synthetic_globals.get("__dispatch_queue_attr_concurrent")
+                                    == Some(&attribute));
+                        (label, concurrent, simulator_dispatch::QOS_UNSPECIFIED)
+                    } else {
+                        (String::new(), registers[0] & 2 != 0, registers[1] as u32)
+                    };
+                    dispatcher.create_queue(handle, &label, concurrent, qos);
+                    handle
+                }
+                "_dispatch_group_create" => {
+                    sync.next_semaphore += 1;
+                    let handle = GUEST_SEMAPHORE_BASE + sync.next_semaphore * 8;
+                    dispatcher.create_group(handle);
+                    handle
+                }
+                "_dispatch_group_enter" => {
+                    dispatcher.group_enter(registers[0]);
+                    0
+                }
+                "_dispatch_group_leave" => {
+                    let effects = dispatcher.group_leave(registers[0])?;
+                    apply_dispatch_effects(effects, &mut dispatch_queue, &mut threads, guest_time_ns);
+                    0
+                }
+                // Timeouts other than DISPATCH_TIME_NOW wait until the group is empty.
+                "_dispatch_group_wait" => {
+                    if registers[1] == 0 {
+                        u64::from(!dispatcher.group_wait_now(registers[0]))
+                    } else if dispatcher.group_wait(registers[0], current_tid) {
+                        0
+                    } else {
+                        threads[current_tid].state = ThreadState::BlockedOnDispatch {
+                            return_pc: registers[30],
+                        };
+                        yield_to_next_thread!();
+                        continue;
+                    }
+                }
+                "_qos_class_self" => u64::from(threads[current_tid].qos),
+                "_dispatch_async_f" => {
+                    let request = DispatchRequest {
+                        queue: registers[0],
+                        deadline: 0,
+                        barrier: false,
+                        group: None,
+                        notify: false,
+                    };
+                    submit_dispatch(
+                        request,
+                        Work::borrowed(registers[2], registers[1]),
+                        synthetic_globals["__dispatch_main_q"],
+                        &mut dispatcher,
+                        &mut dispatch_queue,
+                        &mut threads,
+                        guest_time_ns,
+                    )?;
+                    0
+                }
+                // The caller runs the item itself once the queue is free. The Swift
+                // overlay passes a closure, its context, and its indirect result.
+                "_dispatch_sync"
+                | "_dispatch_barrier_sync"
+                | "_dispatch_sync_f"
+                | "_dispatch_barrier_sync_f"
+                | "$ycode_dispatch_sync_swift"
+                | "$ycode_dispatch_barrier_sync_swift" => {
+                    let queue = registers[0];
+                    let work = match name.as_str() {
+                        "_dispatch_sync" | "_dispatch_barrier_sync" => {
+                            let invoke = guest_bytes_at(
+                                registers[1],
+                                readable_regions(&text, &threads, &heap, &data),
+                            )
+                            .ok_or_else(|| "Unmapped dispatch_sync block.".to_owned())
+                            .and_then(|bytes| u64_at(bytes, 16))?;
+                            Work::borrowed(invoke, registers[1])
+                        }
+                        "_dispatch_sync_f" | "_dispatch_barrier_sync_f" => {
+                            Work::borrowed(registers[2], registers[1])
+                        }
+                        _ => Work {
+                            pc: registers[1],
+                            x0: 0,
+                            x8: (registers[3] != 0).then_some(registers[3]),
+                            x20: Some(registers[2]),
+                            block: 0,
+                        },
+                    };
+                    let barrier = name.contains("barrier");
+                    let return_pc = registers[30];
+                    if queue == synthetic_globals["__dispatch_main_q"]
+                        || !dispatcher.is_queue(queue)
+                    {
+                        if current_tid == 0 {
+                            return Err(
+                                "dispatch_sync onto the main queue from the main thread deadlocks."
+                                    .into(),
+                            );
+                        }
+                        dispatch_queue.push(MainWork {
+                            deadline: 0,
+                            work,
+                            group: None,
+                            waiter: Some(current_tid),
+                        });
+                        if matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. }) {
+                            threads[0].state = ThreadState::Runnable;
+                        }
+                        threads[current_tid].state = ThreadState::BlockedOnDispatch { return_pc };
+                        yield_to_next_thread!();
+                        continue;
+                    }
+                    let qos = threads[current_tid].qos;
+                    match dispatcher.sync(current_tid, queue, work, barrier, return_pc, qos)? {
+                        SyncStart::Run { qos } => {
+                            threads[current_tid].qos = qos;
+                            set_work_registers(&mut registers, work, DISPATCH_SYNC_RETURN);
+                            pc = work.pc;
+                        }
+                        SyncStart::Wait => {
+                            threads[current_tid].state =
+                                ThreadState::BlockedOnDispatch { return_pc };
+                            yield_to_next_thread!();
+                        }
+                    }
+                    continue;
                 }
                 "_dispatch_data_create" => {
                     let src = registers[0];
@@ -15006,11 +15406,42 @@ fn execute_with_io(
                 "_dispatch_async"
                 | "_dispatch_after"
                 | "_dispatch_group_async"
-                | "_dispatch_group_notify" => {
-                    let (deadline, block) = match name.as_str() {
-                        "_dispatch_after" => (registers[0], registers[2]),
-                        "_dispatch_group_async" | "_dispatch_group_notify" => (0, registers[2]),
-                        _ => (0, registers[1]),
+                | "_dispatch_group_notify"
+                | "_dispatch_barrier_async"
+                | "$ycode_dispatch_group_barrier_async" => {
+                    let (request, block) = match name.as_str() {
+                        "_dispatch_after" => (
+                            DispatchRequest {
+                                queue: registers[1],
+                                deadline: registers[0],
+                                barrier: false,
+                                group: None,
+                                notify: false,
+                            },
+                            registers[2],
+                        ),
+                        "_dispatch_group_async"
+                        | "_dispatch_group_notify"
+                        | "$ycode_dispatch_group_barrier_async" => (
+                            DispatchRequest {
+                                queue: registers[1],
+                                deadline: 0,
+                                barrier: name.contains("barrier"),
+                                group: Some(registers[0]),
+                                notify: name == "_dispatch_group_notify",
+                            },
+                            registers[2],
+                        ),
+                        _ => (
+                            DispatchRequest {
+                                queue: registers[0],
+                                deadline: 0,
+                                barrier: name == "_dispatch_barrier_async",
+                                group: None,
+                                notify: false,
+                            },
+                            registers[1],
+                        ),
                     };
                     if block != 0 {
                         let copied = if let Some(count) = block_references.get_mut(&block) {
@@ -15069,7 +15500,7 @@ fn execute_with_io(
                                         registers[30],
                                         BlockHelperResult::DispatchAsync {
                                             block: address,
-                                            deadline,
+                                            request,
                                         },
                                     ));
                                     registers[0] = address;
@@ -15082,12 +15513,21 @@ fn execute_with_io(
                             }
                         };
                         if let Some(copied_block) = copied {
-                            dispatch_queue.push((deadline, copied_block));
-                            if deadline <= guest_time_ns
-                                && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
-                            {
-                                threads[0].state = ThreadState::Runnable;
-                            }
+                            let invoke = guest_bytes_at(
+                                copied_block,
+                                readable_regions(&text, &threads, &heap, &data),
+                            )
+                            .ok_or_else(|| "Unmapped dispatched guest block.".to_owned())
+                            .and_then(|bytes| u64_at(bytes, 16))?;
+                            submit_dispatch(
+                                request,
+                                Work::copied_block(copied_block, invoke),
+                                synthetic_globals["__dispatch_main_q"],
+                                &mut dispatcher,
+                                &mut dispatch_queue,
+                                &mut threads,
+                                guest_time_ns,
+                            )?;
                         }
                     }
                     0

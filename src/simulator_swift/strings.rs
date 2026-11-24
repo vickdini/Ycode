@@ -37,6 +37,8 @@ const HAS_PREFIX: &str = "_$sSS9hasPrefixySbSSF";
 // which flutter_secure_storage uses on its method channel arguments.
 const EQUALS: &str = "_$sSS2eeoiySbSS_SStFZ";
 const CONCATENATE: &str = "_$sSS1poiyS2S_SStFZ";
+/// `static func += (lhs: inout String, rhs: String)`.
+const APPEND_ASSIGN: &str = "_$sSS2peoiyySSz_SStFZ";
 const IS_EMPTY: &str = "_$sSS7isEmptySbvg";
 const BOOL_FROM_STRING: &str = "_$sSbySbSgSScfC";
 
@@ -416,6 +418,13 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             let other = [call.x[0], call.x[1]];
             abi::read_string(call.host, other)
                 .and_then(|bytes| append_bytes(call.host, call.x[20], &bytes))
+                .map(|()| Outcome::Return)
+        }
+        // The inout target's address in x0, then the borrowed String.
+        APPEND_ASSIGN => {
+            let other = [call.x[1], call.x[2]];
+            abi::read_string(call.host, other)
+                .and_then(|bytes| append_bytes(call.host, call.x[0], &bytes))
                 .map(|()| Outcome::Return)
         }
         // DefaultStringInterpolation is a struct around one String.
@@ -1985,6 +1994,14 @@ mod tests {
         let (result, x, _, host) = run(CONCATENATE, &[short[0], short[1], long[0], long[1]], |_, _| {});
         result.unwrap();
         assert_eq!(abi::read_string(&host, [x[0], x[1]]).unwrap(), b"fss.wrapped");
+        // `+=` appends to the String at the inout address.
+        const TARGET: u64 = 0x5800_0000;
+        let bytes: Vec<u8> = short.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let (result, _, _, host) = run(APPEND_ASSIGN, &[TARGET, long[0], long[1]], |_, host| {
+            host.map(TARGET, &bytes);
+        });
+        result.unwrap();
+        assert_eq!(load_string(&host, TARGET).unwrap(), b"fss.wrapped");
         for (left, right, equal) in [(&b"read"[..], &b"read"[..], 1), (b"read", b"write", 0)] {
             let (a, b) = (small_string_words(left), small_string_words(right));
             let (result, x, ..) = run(EQUALS, &[a[0], a[1], b[0], b[1]], |_, _| {});

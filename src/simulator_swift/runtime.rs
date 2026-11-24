@@ -344,6 +344,13 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         // Dynamic exclusivity checks in debug builds. The simulator does not
         // enforce exclusivity; the access record buffer stays untouched.
         "_swift_beginAccess" | "_swift_endAccess" => Ok(Outcome::Return),
+        // Debug builds check that a non-escaping closure (for example the one
+        // `DispatchQueue.sync` takes) did not escape. The simulator does not track
+        // that, so it reports no escape.
+        "_swift_isEscapingClosureAtFileLocation" => {
+            call.x[0] = 0;
+            Ok(Outcome::Return)
+        }
         // Objective-C classes are realized when the simulator loads them.
         "_swift_getInitializedObjCClass" => Ok(Outcome::Return),
         "_swift_once" => once(state, call),

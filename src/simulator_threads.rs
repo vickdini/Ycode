@@ -86,6 +86,12 @@ pub enum ThreadState {
         retval_out: u64,
         return_pc: u64,
     },
+    /// Waiting in `dispatch_sync` for its queue or in `dispatch_group_wait`.
+    BlockedOnDispatch {
+        return_pc: u64,
+    },
+    /// A dispatch worker with no work item to run.
+    IdleDispatchWorker,
     Exited(u64),
 }
 
@@ -238,6 +244,8 @@ pub struct GuestThread {
     pub name: String,
     pub run_loop: Option<u64>,
     pub state: ThreadState,
+    /// The `qos_class_t` that `qos_class_self` reports.
+    pub qos: u32,
 }
 
 impl GuestThread {
@@ -279,6 +287,13 @@ impl GuestThread {
             },
             run_loop: None,
             state: ThreadState::Runnable,
+            // The main thread runs at user-interactive QoS; other threads start
+            // unspecified until dispatch runs work on them.
+            qos: if id == 0 {
+                crate::simulator_dispatch::QOS_USER_INTERACTIVE
+            } else {
+                crate::simulator_dispatch::QOS_UNSPECIFIED
+            },
         }
     }
 }

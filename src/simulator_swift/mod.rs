@@ -213,6 +213,20 @@ pub trait SwiftHost {
         self.read_c_string(self.read_u64(read_only + 24)?)
     }
 
+    /// The `protocol_t` pointers a class adopts in its `class_ro_t`.
+    fn class_protocols(&self, class: u64) -> Result<Vec<u64>, String> {
+        let read_only = self.read_u64(class + 32)? & 0x0000_7fff_ffff_fff8;
+        // A protocol_list_t: a count, then the pointers.
+        let list = self.read_u64(read_only + 40)?;
+        if list == 0 {
+            return Ok(Vec::new());
+        }
+        let count = self.read_u64(list)?.min(1024);
+        (0..count)
+            .map(|index| self.read_u64(list + 8 + 8 * index))
+            .collect()
+    }
+
     /// The class object with an Objective-C name, if the simulator knows one.
     fn class_named(&self, _name: &[u8]) -> Option<u64> {
         None
@@ -505,6 +519,8 @@ pub mod test_support {
         pub freed: Vec<u64>,
         /// Fake Foundation objects by address, with their reference counts.
         pub objc: BTreeMap<u64, (FakeObject, i64)>,
+        /// Objective-C classes that `class_named` finds.
+        pub named_classes: BTreeMap<Vec<u8>, u64>,
     }
 
     pub const TEST_OBJC_BASE: u64 = 0x6000_0000;
@@ -531,6 +547,7 @@ pub mod test_support {
                 heap_used: 0,
                 freed: Vec::new(),
                 objc: BTreeMap::new(),
+                named_classes: BTreeMap::new(),
             }
         }
 
@@ -678,6 +695,10 @@ pub mod test_support {
 
         fn make_nsurl(&mut self, text: &[u8]) -> Result<u64, String> {
             Ok(self.object(FakeObject::Url(text.to_vec())))
+        }
+
+        fn class_named(&self, name: &[u8]) -> Option<u64> {
+            self.named_classes.get(name).copied()
         }
 
         fn nsarray_elements(&self, object: u64) -> Result<Vec<u64>, String> {
