@@ -31,6 +31,8 @@
 
 use std::collections::HashMap;
 
+mod native;
+
 use super::casts::{self, Finish, Step};
 use super::strings::string_hash;
 use super::{Outcome, SwiftCall, SwiftData, SwiftHost, SwiftState, abi};
@@ -122,6 +124,8 @@ pub struct State {
     iterators: HashMap<(u64, u64), u64>,
     keys: HashMap<(u64, u64), u64>,
     key_iterators: HashMap<(u64, u64), u64>,
+    /// `_NativeDictionary<Key, Value>` metadata by (Key, Value).
+    natives: HashMap<(u64, u64), u64>,
     /// `Set<Element>` metadata by Element.
     sets: HashMap<u64, u64>,
     jobs: HashMap<u64, Job>,
@@ -138,6 +142,7 @@ struct Layout {
     iterator_descriptor: u64,
     keys_descriptor: u64,
     keys_iterator_descriptor: u64,
+    native_descriptor: u64,
     set_descriptor: u64,
     empty_set: u64,
     retain: u64,
@@ -255,6 +260,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         keys_table,
     );
     let set_descriptor = generic_descriptor(data, SET_DESCRIPTOR, module, b"Set", SET_ACCESSOR, 1);
+    let native_descriptor = native::install(data, dictionary_descriptor);
 
     let iterator_vwt = data.anonymous(VWT_BYTES);
     for (index, name) in ITERATOR_WITNESSES.into_iter().enumerate() {
@@ -275,6 +281,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         iterator_descriptor,
         keys_descriptor,
         keys_iterator_descriptor,
+        native_descriptor,
         set_descriptor,
         empty_set,
         retain: data.stub(SWIFT_RETAIN),
@@ -311,6 +318,9 @@ fn generic_descriptor(
 }
 
 pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<Outcome, String>> {
+    if let Some(result) = native::call(state, call) {
+        return Some(result);
+    }
     Some(match call.name {
         DICTIONARY_ACCESSOR | ITERATOR_ACCESSOR => {
             let iterator = call.name == ITERATOR_ACCESSOR;
@@ -390,6 +400,7 @@ enum DictionaryKind {
     Iterator,
     Keys,
     KeyIterator,
+    Native,
 }
 
 fn dictionary_metadata(
@@ -424,6 +435,11 @@ fn dictionary_metadata(
             &mut hashed.key_iterators,
             layout.iterator_vwt,
             layout.keys_iterator_descriptor,
+        ),
+        DictionaryKind::Native => (
+            &mut hashed.natives,
+            layout.dictionary_vwt,
+            layout.native_descriptor,
         ),
     };
     if let Some(&metadata) = cache.get(&(key, value)) {
@@ -1943,5 +1959,73 @@ mod tests {
         .unwrap();
         assert_eq!(f.host.read_u64(result).unwrap(), 7);
         assert_eq!(f.host.read(result + 8, 1).unwrap()[0], 0);
+    }
+
+    /// What Swift 6.2's inlined `Dictionary.filter` does: build a table with
+    /// `_NativeDictionary(capacity:)` and `_unsafeInsertNew`, grow a shared one with
+    /// `insertNew`, and read it through `_keys` and `_values`.
+    #[test]
+    fn native_dictionary_internals_build_tables() {
+        let mut f = fixture();
+        let (string, int) = (f.string, f.int);
+        let empty = f
+            .run("_$ss17_NativeDictionaryVAByxq_GycfC", &[string, int, 0], &mut no_guest)
+            .unwrap()[0];
+        assert_eq!(empty, f.state.hashed.layout.empty);
+        let zero = f
+            .run(
+                "_$ss17_NativeDictionaryV8capacityAByxq_GSi_tcfC",
+                &[0, string, int, 0],
+                &mut no_guest,
+            )
+            .unwrap()[0];
+        assert_eq!(zero, empty);
+        let storage = f
+            .run(
+                "_$ss17_NativeDictionaryV8capacityAByxq_GSi_tcfC",
+                &[2, string, int, 0],
+                &mut no_guest,
+            )
+            .unwrap()[0];
+        for (key, value) in [("a", 1), ("b", 2)] {
+            let key = self::words_of(&mut f, key);
+            let value = f.words(&[value]);
+            f.run(
+                "_$ss17_NativeDictionaryV16_unsafeInsertNew3key5valueyxn_q_ntF",
+                &[key, value, storage, string, int, 0],
+                &mut no_guest,
+            )
+            .unwrap();
+        }
+        assert_eq!(f.contents(storage), [("a".into(), 1), ("b".into(), 2)]);
+        let keys = f
+            .run("_$ss17_NativeDictionaryV5_keysSpyxGvg", &[storage, string, int, 0], &mut no_guest)
+            .unwrap()[0];
+        assert_eq!(keys, f.host.read_u64(storage + RAW_KEYS).unwrap());
+
+        // `insertNew` into the empty singleton allocates a table.
+        let target = f.words(&[empty]);
+        let key = self::words_of(&mut f, "c");
+        let value = f.words(&[3]);
+        let mut x = [0; 32];
+        x[..5].copy_from_slice(&[key, value, string, int, 0]);
+        x[20] = target;
+        run_guest(
+            &mut f.state,
+            &mut f.host,
+            "_$ss17_NativeDictionaryV9insertNew3key5valueyxn_q_ntF",
+            &mut x,
+            &mut no_guest,
+        )
+        .unwrap();
+        let grown = f.host.read_u64(target).unwrap();
+        assert_ne!(grown, empty);
+        assert_eq!(f.contents(grown), [("c".into(), 3)]);
+    }
+
+    /// A String stored in fresh memory, as an owned argument passed by address.
+    fn words_of(f: &mut Fixture, text: &str) -> u64 {
+        let string = f.string(text);
+        f.words(&string)
     }
 }

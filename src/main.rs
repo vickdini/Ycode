@@ -18,6 +18,7 @@ mod simulator_keychain;
 mod simulator_location;
 mod simulator_neon;
 mod simulator_nib;
+mod simulator_objc;
 mod simulator_presentation;
 mod simulator_privacy;
 mod simulator_preview;

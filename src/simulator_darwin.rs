@@ -9,7 +9,7 @@ use crate::simulator_container::{
     normalize_guest_path, write_dirent,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -115,13 +115,20 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_NSMutableString" => Some(Self::NsMutableString),
             "_OBJC_CLASS_$_NSFileManager" => Some(Self::NsFileManager),
             "_OBJC_CLASS_$_NSURL" => Some(Self::NsUrl),
-            "_OBJC_CLASS_$_NSNumber" => Some(Self::NsNumber),
+            // Clang emits constant `@(n)`, `@[…]`, and `@{…}` literals as statically
+            // initialized instances of these classes (see `register_constant_literals`).
+            "_OBJC_CLASS_$_NSNumber"
+            | "_OBJC_CLASS_$_NSConstantIntegerNumber"
+            | "_OBJC_CLASS_$_NSConstantFloatNumber"
+            | "_OBJC_CLASS_$_NSConstantDoubleNumber" => Some(Self::NsNumber),
             "_OBJC_CLASS_$_NSBundle" => Some(Self::NsBundle),
-            "_OBJC_CLASS_$_NSDictionary" => Some(Self::NsDictionary),
+            "_OBJC_CLASS_$_NSDictionary" | "_OBJC_CLASS_$_NSConstantDictionary" => {
+                Some(Self::NsDictionary)
+            }
             "_OBJC_CLASS_$_NSNotificationCenter" => Some(Self::NsNotificationCenter),
             "_OBJC_CLASS_$_NSPointerArray" => Some(Self::NsPointerArray),
             "_OBJC_CLASS_$_UIApplication" => Some(Self::UiApplication),
-            "_OBJC_CLASS_$_NSArray" => Some(Self::NsArray),
+            "_OBJC_CLASS_$_NSArray" | "_OBJC_CLASS_$_NSConstantArray" => Some(Self::NsArray),
             "_OBJC_CLASS_$_UIViewController" => Some(Self::UiViewController),
             "_OBJC_CLASS_$_UIView" => Some(Self::UiView),
             "_OBJC_CLASS_$_UIWindow" => Some(Self::UiWindow),
@@ -672,6 +679,10 @@ pub struct FoundationState {
     pub window_scene: Option<u64>,
     pub status_bar_manager: Option<u64>,
     pub standard_user_defaults: Option<u64>,
+    /// The canonical selector for each name: the string the first loaded image's
+    /// selector references point to, which every image's references now share, as
+    /// the Objective-C runtime uniques them.
+    pub selectors: HashMap<Vec<u8>, u64>,
 }
 
 impl FoundationState {
@@ -700,6 +711,7 @@ impl FoundationState {
             window_scene: None,
             status_bar_manager: None,
             standard_user_defaults: None,
+            selectors: HashMap::new(),
         }
     }
 

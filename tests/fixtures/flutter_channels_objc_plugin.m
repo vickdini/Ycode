@@ -1,6 +1,7 @@
 // Objective-C plugin for the Flutter channels fixture. It registers through
-// GeneratedPluginRegistrant, answers a method call, and streams two events
-// from an NSTimer before ending the stream.
+// GeneratedPluginRegistrant, answers a method call, reports what constant
+// collection and number literals hold, and streams two events from an NSTimer
+// before ending the stream.
 //
 // Create the plugin with
 //   flutter create --template=plugin --platforms=ios -i objc ycode_objc_probe
@@ -31,9 +32,58 @@
 - (void)handleMethodCall:(FlutterMethodCall *)call result:(FlutterResult)result {
   if ([@"hello" isEqualToString:call.method]) {
     result([@"objc " stringByAppendingString:call.arguments]);
+  } else if ([@"literals" isEqualToString:call.method]) {
+    result([self literals]);
   } else {
     result(FlutterMethodNotImplemented);
   }
+}
+
+// Literals whose elements are all constants. Current clang emits them as
+// statically initialized NSConstantArray, NSConstantDictionary, and
+// NSConstantIntegerNumber, NSConstantFloatNumber, and NSConstantDoubleNumber
+// objects instead of calls to NSArray, NSDictionary, and NSNumber. The reply
+// sends the collections themselves through the codec, then what messages and
+// Core Foundation calls on them return.
+- (NSArray *)literals {
+  NSArray *array = @[ @"a", @"b", @3 ];
+  NSDictionary *dictionary = @{@"k1" : @1, @"k2" : @"v", @"k0" : @[ @1, @2.5 ]};
+  NSNumber *big = @(1234567890123LL);
+  NSNumber *half = @0.5;
+  NSNumber *single = @1.5f;
+  NSInteger sum = 0;
+  for (NSNumber *number in @[ @1, @2, @3 ]) {
+    sum += number.integerValue;
+  }
+  NSMutableArray *grown = [array mutableCopy];
+  [grown addObject:@"c"];
+  return @[
+    array,
+    dictionary,
+    @(array.count),
+    array[1],
+    [array objectAtIndex:2],
+    @([array containsObject:@"b"]),
+    @([array indexOfObject:@3]),
+    @(dictionary.count),
+    dictionary[@"k2"],
+    [dictionary objectForKey:@"k0"],
+    @(dictionary.allKeys.count),
+    @([array copy] == array),
+    @([dictionary copy] == dictionary),
+    big,
+    @(half.doubleValue * 4),
+    @(single.floatValue * 2),
+    @(big.longLongValue == 1234567890123LL),
+    @(sum),
+    @(CFArrayGetCount((__bridge CFArrayRef)array)),
+    (__bridge id)CFDictionaryGetValue((__bridge CFDictionaryRef)dictionary, @"k1"),
+    @(grown.count),
+    @(array.count),
+    @([array isKindOfClass:[NSArray class]]),
+    @([dictionary isKindOfClass:[NSDictionary class]]),
+    @([big isKindOfClass:[NSNumber class]]),
+  ];
 }
 
 - (FlutterError *)onListenWithArguments:(id)arguments eventSink:(FlutterEventSink)events {

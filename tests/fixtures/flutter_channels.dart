@@ -15,6 +15,9 @@ const expected = <String, String>{
   'endless': '1, 2, cancelled',
   'objc events': '10, 20, done',
   'objc': 'objc hi',
+  'objc literals': '[a, b, 3]; {k0: [1, 2.5], k1: 1, k2: v}; '
+      '3, b, 3, true, 2, 3, v, [1, 2.5], 3, 1, 1, 1234567890123, 2.0, 3.0, 1, '
+      '6, 3, 1, 4, 3, true, true, true',
   'swift': 'swift hi',
   'ping': '42',
   'native': 'reply=42 listens=3 cancels=1 handlers=2',
@@ -110,6 +113,13 @@ class _ChannelsProbeState extends State<ChannelsProbe> {
       cancelAfterTwo(),
       answerNative(),
       objc.invokeMethod<String>('hello', 'hi').then((v) => record('objc', '$v')),
+      objc.invokeMethod<List<Object?>>('literals').then((v) {
+        // The dictionary's keys in order, as NSDictionary does not keep one.
+        final map = v![1]! as Map<Object?, Object?>;
+        final keys = map.keys.map((key) => '$key').toList()..sort();
+        final sorted = keys.map((key) => '$key: ${map[key]}').join(', ');
+        record('objc literals', '${v[0]}; {$sorted}; ${v.skip(2).join(', ')}');
+      }),
       swift.invokeMethod<String>('hello', 'hi').then((v) => record('swift', '$v')),
       calls.invokeMethod<String>('dispatch').then((v) => record('dispatch', '$v')),
       calls.invokeMethod<String>('protocols').then((v) => record('protocols', '$v')),
