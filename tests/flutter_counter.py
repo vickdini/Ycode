@@ -11,15 +11,34 @@ WIDTH, HEIGHT = 1170, 2532
 # Frame size in pixels, scale, and the counter's floating action button in
 # points. The button sits 16 points from the safe area's bottom-right corner.
 DEVICE_PROFILES = {
-    "iphone": (WIDTH, HEIGHT, 3, "346,800"),
+    "iphone": (WIDTH, HEIGHT, 3, "346,766"),
     "iphone-se": (750, 1334, 2, "331,623"),
+    "iphone-16": (1179, 2556, 3, "349,774"),
+    "iphone-16-plus": (1290, 2796, 3, "386,854"),
+    "iphone-16e": (WIDTH, HEIGHT, 3, "346,766"),
     "iphone-16-pro": (1206, 2622, 3, "358,796"),
     "iphone-16-pro-max": (1320, 2868, 3, "396,878"),
     "ipad-pro-11": (1668, 2420, 2, "790,1146"),
+    "ipad-air-11": (1640, 2360, 2, "776,1116"),
+    "ipad-air-13": (2048, 2732, 2, "980,1302"),
+    "ipad-mini": (1488, 2266, 2, "700,1069"),
     "ipad-9th-gen": (1620, 2160, 2, "766,1036"),
 }
 # Portrait top safe-area insets in points; the AppBar starts below them.
-TOP_INSETS = {"iphone-16-pro": 62, "iphone-16-pro-max": 62, "ipad-pro-11": 24, "ipad-9th-gen": 20}
+TOP_INSETS = {
+    "iphone": 47,
+    "iphone-se": 20,
+    "iphone-16": 59,
+    "iphone-16-plus": 59,
+    "iphone-16e": 47,
+    "iphone-16-pro": 62,
+    "iphone-16-pro-max": 62,
+    "ipad-pro-11": 24,
+    "ipad-air-11": 24,
+    "ipad-air-13": 24,
+    "ipad-mini": 24,
+    "ipad-9th-gen": 20,
+}
 
 
 def top_inset(profile):
@@ -110,20 +129,32 @@ def verify_counter(path, digit, profile):
             raise ValueError(f"{path}: missing AppBar title ink at x={left}–{right}")
 
     # The counter is centered in the body. Scale and recenter the same sample
-    # grid for each device profile. Allow a few edge pixels to vary.
-    rows = []
-    for y in range(1352, 1410, 4):
-        screen_y = round(y * ratio + center_y)
-        rows.append(
-            "".join(
-                "#" if dark_pixel(round(x * ratio + center_x), screen_y) else "."
-                for x in range(560, 611, 3)
+    # grid for each device profile. Allow a few edge pixels to vary, and allow
+    # the grid to shift by a pixel, since centering on screens with an odd
+    # width or inset rounds the glyph's position differently.
+    def mask(dx, dy):
+        rows = []
+        for y in range(1352, 1410, 4):
+            screen_y = round(y * ratio + center_y) + dy
+            rows.append(
+                "".join(
+                    "#" if dark_pixel(round(x * ratio + center_x) + dx, screen_y) else "."
+                    for x in range(560, 611, 3)
+                )
             )
-        )
-    actual = "\n".join(rows)
-    expected = COUNTER_MASKS[digit].strip()
-    errors = sum(a != b for a, b in zip(actual, expected))
-    if errors > 8:
+        return "\n".join(rows)
+
+    def errors(candidate, wanted):
+        return sum(a != b for a, b in zip(candidate, COUNTER_MASKS[wanted].strip()))
+
+    error_count, actual = min(
+        (errors(candidate, digit), candidate)
+        for candidate in (mask(dx, dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1))
+    )
+    # The two digits differ in about 90 cells. Glyph edges rasterize a little
+    # differently at fractional positions, so allow up to 16 cells to differ as
+    # long as the mask is still far from the other digit.
+    if error_count > 16 or error_count * 3 > errors(actual, 1 - digit):
         raise ValueError(f"{path}: expected counter {digit}, got mask:\n{actual}")
 
 

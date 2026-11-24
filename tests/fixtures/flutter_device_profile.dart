@@ -63,7 +63,7 @@ class _DeviceProfileProbeState extends State<DeviceProfileProbe> {
     const labels = [
       'size', 'padding', 'viewPadding', 'trait idiom', 'device idiom', 'width class',
       'height class', 'model', 'name', 'uname', 'hw.machine', 'model id', 'device name',
-      'status bar',
+      'status bar', 'status bar manager',
     ];
     final description = [
       for (var i = 0; i < rows.length; i++) '${labels[i]}: ${rows[i]}',

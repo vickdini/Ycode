@@ -9,13 +9,24 @@
 //!   That table still lists the earlier 834×1194 iPad Pro 11-inch. The M4
 //!   model's 2420×1668 px panel at 2× comes from Apple's iPad Pro tech specs.
 //!   <https://www.apple.com/ipad-pro/specs/>
-//! - iPhone 16 Pro and Pro Max safe areas and status bar heights: "iPhone 16
-//!   Screen Sizes", Use Your Loaf (measured in the Xcode 16 simulator).
+//! - iPhone 16 family safe areas and status bar heights: "iPhone 16 Screen
+//!   Sizes", Use Your Loaf (measured in the Xcode 16 simulator).
 //!   <https://useyourloaf.com/blog/iphone-16-screen-sizes/>
+//! - iPhone 14 safe areas and status bar height: "iPhone 14 Screen Sizes", Use
+//!   Your Loaf. The iPhone 16e has the same 390×844 notched screen; no source
+//!   measures it separately, so it reuses the iPhone 14 values.
+//!   <https://useyourloaf.com/blog/iphone-14-screen-sizes/>
+//!   <https://useyourloaf.com/blog/iphone-17-screen-sizes/>
+//! - iPhone SE (2nd and 3rd generation): a 20 pt status bar and no other
+//!   insets in portrait; landscape hides the status bar.
 //! - iPad status bar heights and home-indicator insets: "Supporting New iPad
 //!   Pro Models" and "iPad 2021 Screen Sizes", Use Your Loaf.
 //!   <https://useyourloaf.com/blog/supporting-new-ipad-pro-models/>
 //!   <https://useyourloaf.com/blog/ipad-2021-screen-sizes/>
+//!   iPad Air and iPad mini point sizes: "iPad 2024 Screen Sizes", Use Your
+//!   Loaf. Like the iPad Pro and iPad mini, the iPad Air has no home button,
+//!   so it shares their 24 pt status bar and 20 pt home indicator.
+//!   <https://useyourloaf.com/blog/ipad-2024-screen-sizes/>
 
 use crate::simulator_canvas::RenderedFrame;
 
@@ -95,25 +106,35 @@ struct DeviceSpec {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DeviceProfile {
-    /// A 390×844 iPhone at 3× without system insets. The default profile and
-    /// the SE profile keep zero insets and no status bar so the existing
-    /// fixtures' pixel checks stay stable.
+    /// The default profile: a 390×844 iPhone 14 at 3×.
     #[default]
     StandardPhone,
     IphoneSe,
+    Iphone16,
+    Iphone16Plus,
+    Iphone16e,
     Iphone16Pro,
     Iphone16ProMax,
     IpadPro11M4,
+    IpadAir11M3,
+    IpadAir13M3,
+    IpadMiniA17Pro,
     Ipad9thGeneration,
 }
 
 impl DeviceProfile {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 12] = [
         Self::StandardPhone,
         Self::IphoneSe,
+        Self::Iphone16,
+        Self::Iphone16Plus,
+        Self::Iphone16e,
         Self::Iphone16Pro,
         Self::Iphone16ProMax,
         Self::IpadPro11M4,
+        Self::IpadAir11M3,
+        Self::IpadAir13M3,
+        Self::IpadMiniA17Pro,
         Self::Ipad9thGeneration,
     ];
 
@@ -121,10 +142,20 @@ impl DeviceProfile {
         const NO_INSETS: [f64; 4] = [0.0; 4];
         const PHONE_SIZE_CLASSES: [u64; 2] = [COMPACT, REGULAR];
         const PAD_SIZE_CLASSES: [u64; 2] = [REGULAR, REGULAR];
-        // Dynamic Island iPhones: 62 pt above, 34 pt home indicator; landscape
-        // hides the status bar and keeps 62 pt on both sides.
+        // Dynamic Island iPhones: 62 pt above (59 pt on the iPhone 16 and 16
+        // Plus) and a 34 pt home indicator; landscape hides the status bar and
+        // keeps the top inset on both sides.
         const DYNAMIC_ISLAND_PORTRAIT: [f64; 4] = [62.0, 0.0, 34.0, 0.0];
         const DYNAMIC_ISLAND_LANDSCAPE: [f64; 4] = [0.0, 62.0, 21.0, 62.0];
+        const IPHONE_16_PORTRAIT: [f64; 4] = [59.0, 0.0, 34.0, 0.0];
+        const IPHONE_16_LANDSCAPE: [f64; 4] = [0.0, 59.0, 21.0, 59.0];
+        // iPads without a home button: a 24 pt status bar and a 20 pt home
+        // indicator in both orientations; no side insets without a notch.
+        const PAD_INSETS: [f64; 4] = [24.0, 0.0, 20.0, 0.0];
+        // Notched 390×844 iPhones (iPhone 12 through 14): a 47 pt status bar
+        // and home indicator; landscape keeps 47 pt on both sides.
+        const NOTCH_PORTRAIT: [f64; 4] = [47.0, 0.0, 34.0, 0.0];
+        const NOTCH_LANDSCAPE: [f64; 4] = [0.0, 47.0, 21.0, 47.0];
         match self {
             Self::StandardPhone => &DeviceSpec {
                 option: "iphone",
@@ -135,9 +166,9 @@ impl DeviceProfile {
                 portrait_size: [390.0, 844.0],
                 scale: 3.0,
                 idiom: IDIOM_PHONE,
-                portrait_insets: NO_INSETS,
-                landscape_insets: NO_INSETS,
-                status_bar: [0.0, 0.0],
+                portrait_insets: NOTCH_PORTRAIT,
+                landscape_insets: NOTCH_LANDSCAPE,
+                status_bar: [47.0, 0.0],
                 portrait_size_classes: PHONE_SIZE_CLASSES,
                 landscape_size_classes: [COMPACT, COMPACT],
             },
@@ -150,9 +181,57 @@ impl DeviceProfile {
                 portrait_size: [375.0, 667.0],
                 scale: 2.0,
                 idiom: IDIOM_PHONE,
-                portrait_insets: NO_INSETS,
+                // Home button: only the 20 pt status bar, which landscape
+                // hides.
+                portrait_insets: [20.0, 0.0, 0.0, 0.0],
                 landscape_insets: NO_INSETS,
-                status_bar: [0.0, 0.0],
+                status_bar: [20.0, 0.0],
+                portrait_size_classes: PHONE_SIZE_CLASSES,
+                landscape_size_classes: [COMPACT, COMPACT],
+            },
+            Self::Iphone16 => &DeviceSpec {
+                option: "iphone-16",
+                label: "iPhone 16",
+                device_name: "iPhone 16",
+                model: "iPhone",
+                identifier: "iPhone17,3",
+                portrait_size: [393.0, 852.0],
+                scale: 3.0,
+                idiom: IDIOM_PHONE,
+                portrait_insets: IPHONE_16_PORTRAIT,
+                landscape_insets: IPHONE_16_LANDSCAPE,
+                status_bar: [54.0, 0.0],
+                portrait_size_classes: PHONE_SIZE_CLASSES,
+                landscape_size_classes: [COMPACT, COMPACT],
+            },
+            Self::Iphone16Plus => &DeviceSpec {
+                option: "iphone-16-plus",
+                label: "iPhone 16 Plus",
+                device_name: "iPhone 16 Plus",
+                model: "iPhone",
+                identifier: "iPhone17,4",
+                portrait_size: [430.0, 932.0],
+                scale: 3.0,
+                idiom: IDIOM_PHONE,
+                portrait_insets: IPHONE_16_PORTRAIT,
+                landscape_insets: IPHONE_16_LANDSCAPE,
+                status_bar: [54.0, 0.0],
+                portrait_size_classes: PHONE_SIZE_CLASSES,
+                // Plus and Max iPhones are regular width in landscape.
+                landscape_size_classes: [REGULAR, COMPACT],
+            },
+            Self::Iphone16e => &DeviceSpec {
+                option: "iphone-16e",
+                label: "iPhone 16e",
+                device_name: "iPhone 16e",
+                model: "iPhone",
+                identifier: "iPhone17,5",
+                portrait_size: [390.0, 844.0],
+                scale: 3.0,
+                idiom: IDIOM_PHONE,
+                portrait_insets: NOTCH_PORTRAIT,
+                landscape_insets: NOTCH_LANDSCAPE,
+                status_bar: [47.0, 0.0],
                 portrait_size_classes: PHONE_SIZE_CLASSES,
                 landscape_size_classes: [COMPACT, COMPACT],
             },
@@ -196,10 +275,53 @@ impl DeviceProfile {
                 portrait_size: [834.0, 1210.0],
                 scale: 2.0,
                 idiom: IDIOM_PAD,
-                // A 24 pt status bar and a 20 pt home indicator in both
-                // orientations; no side insets without a notch.
-                portrait_insets: [24.0, 0.0, 20.0, 0.0],
-                landscape_insets: [24.0, 0.0, 20.0, 0.0],
+                portrait_insets: PAD_INSETS,
+                landscape_insets: PAD_INSETS,
+                status_bar: [24.0, 24.0],
+                portrait_size_classes: PAD_SIZE_CLASSES,
+                landscape_size_classes: PAD_SIZE_CLASSES,
+            },
+            Self::IpadAir11M3 => &DeviceSpec {
+                option: "ipad-air-11",
+                label: "iPad Air 11-inch (M3)",
+                device_name: "iPad Air 11-inch (M3)",
+                model: "iPad",
+                identifier: "iPad15,3",
+                portrait_size: [820.0, 1180.0],
+                scale: 2.0,
+                idiom: IDIOM_PAD,
+                portrait_insets: PAD_INSETS,
+                landscape_insets: PAD_INSETS,
+                status_bar: [24.0, 24.0],
+                portrait_size_classes: PAD_SIZE_CLASSES,
+                landscape_size_classes: PAD_SIZE_CLASSES,
+            },
+            Self::IpadAir13M3 => &DeviceSpec {
+                option: "ipad-air-13",
+                label: "iPad Air 13-inch (M3)",
+                device_name: "iPad Air 13-inch (M3)",
+                model: "iPad",
+                identifier: "iPad15,5",
+                portrait_size: [1024.0, 1366.0],
+                scale: 2.0,
+                idiom: IDIOM_PAD,
+                portrait_insets: PAD_INSETS,
+                landscape_insets: PAD_INSETS,
+                status_bar: [24.0, 24.0],
+                portrait_size_classes: PAD_SIZE_CLASSES,
+                landscape_size_classes: PAD_SIZE_CLASSES,
+            },
+            Self::IpadMiniA17Pro => &DeviceSpec {
+                option: "ipad-mini",
+                label: "iPad mini (A17 Pro)",
+                device_name: "iPad mini (A17 Pro)",
+                model: "iPad",
+                identifier: "iPad16,1",
+                portrait_size: [744.0, 1133.0],
+                scale: 2.0,
+                idiom: IDIOM_PAD,
+                portrait_insets: PAD_INSETS,
+                landscape_insets: PAD_INSETS,
                 status_bar: [24.0, 24.0],
                 portrait_size_classes: PAD_SIZE_CLASSES,
                 landscape_size_classes: PAD_SIZE_CLASSES,
@@ -289,6 +411,17 @@ impl DeviceProfile {
         self.spec().status_bar[usize::from(orientation == DeviceOrientation::Landscape)]
     }
 
+    /// Whether the device has a home indicator instead of a home button.
+    pub fn has_home_indicator(self) -> bool {
+        self.spec().portrait_insets[2] > 0.0
+    }
+
+    /// Whether the device is an iPhone with a Dynamic Island, whose 54 pt
+    /// status bar sits beside the island.
+    pub fn has_dynamic_island(self) -> bool {
+        self.idiom() == IDIOM_PHONE && self.spec().status_bar[0] == 54.0
+    }
+
     /// Horizontal and vertical `UIUserInterfaceSizeClass` values.
     pub(crate) fn size_classes(self, orientation: DeviceOrientation) -> [u64; 2] {
         match orientation {
@@ -335,6 +468,21 @@ mod tests {
                 assert!(top >= profile.status_bar_height(orientation), "{profile:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_default_iphone_and_se_report_their_system_insets() {
+        use DeviceOrientation::{Landscape, Portrait};
+        let phone = DeviceProfile::default();
+        assert_eq!(phone.safe_area_insets(Portrait), [47.0, 0.0, 34.0, 0.0]);
+        assert_eq!(phone.safe_area_insets(Landscape), [0.0, 47.0, 21.0, 47.0]);
+        assert_eq!(phone.status_bar_height(Portrait), 47.0);
+        assert_eq!(phone.status_bar_height(Landscape), 0.0);
+        let se = DeviceProfile::IphoneSe;
+        assert_eq!(se.safe_area_insets(Portrait), [20.0, 0.0, 0.0, 0.0]);
+        assert_eq!(se.safe_area_insets(Landscape), [0.0; 4]);
+        assert_eq!(se.status_bar_height(Portrait), 20.0);
+        assert_eq!(se.status_bar_height(Landscape), 0.0);
     }
 
     #[test]
