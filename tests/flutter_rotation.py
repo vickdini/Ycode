@@ -30,7 +30,7 @@ def main():
     final = args.frames.resolve() / "rotation-landscape-tapped.ppm"
     for path in (first, final):
         path.unlink(missing_ok=True)
-    env = {key: value for key, value in os.environ.items() if not key.startswith("YCODE_") or key == "YCODE_JIT"}
+    env = {key: value for key, value in os.environ.items() if not key.startswith("YCODE_") or key.startswith("YCODE_JIT")}
     env.update(
         YCODE_DEVICE_PROFILE="iphone",
         YCODE_ROTATE_AFTER_FIRST_FRAME="landscape",

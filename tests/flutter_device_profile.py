@@ -193,7 +193,7 @@ def main():
     png = args.frames.resolve() / f"device-profile-{profile}.png"
     for path in (portrait, landscape, png):
         path.unlink(missing_ok=True)
-    env = {key: value for key, value in os.environ.items() if not key.startswith("YCODE_") or key == "YCODE_JIT"}
+    env = {key: value for key, value in os.environ.items() if not key.startswith("YCODE_") or key.startswith("YCODE_JIT")}
     env.update(YCODE_DEVICE_PROFILE=profile)
     if args.landscape:
         # Frame 1 is portrait, frame 2 the landscape relayout, and frame 3 adds
