@@ -279,7 +279,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          for profile in iphone iphone-se iphone-16-pro iphone-16-pro-max ipad-pro-11 ipad-9th-gen; do
+          for profile in iphone iphone-se iphone-16 iphone-16-plus iphone-16e iphone-16-pro iphone-16-pro-max ipad-pro-11 ipad-air-11 ipad-air-13 ipad-mini ipad-9th-gen; do
             python tests/flutter_device_profile.py target/${{ matrix.target }}/release/${{ matrix.executable }} device-profile-fixture/Runner.app frames/device-profile --device-profile "$profile" --landscape
           done
       - name: Check out the timing baseline

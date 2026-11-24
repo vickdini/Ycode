@@ -2295,6 +2295,7 @@ fn synthetic_class_name(class: SyntheticClass) -> &'static str {
         SyntheticClass::NsUserDefaults => "NSUserDefaults",
         SyntheticClass::UiNavigationController => "UINavigationController",
         SyntheticClass::UiTabBarController => "UITabBarController",
+        SyntheticClass::UiStatusBarManager => "UIStatusBarManager",
     }
 }
 
@@ -8902,10 +8903,23 @@ fn execute_with_io(
                                     &mut object_strings,
                                     &mut data,
                                 )?,
-                                (SyntheticObjectKind::Application, b"isStatusBarHidden") => {
-                                    u64::from(device_profile.status_bar_height(orientation) == 0.0)
-                                }
-                                (SyntheticObjectKind::Application, b"statusBarFrame") => {
+                                (
+                                    SyntheticObjectKind::Application
+                                    | SyntheticObjectKind::StatusBarManager,
+                                    b"isStatusBarHidden",
+                                ) => u64::from(device_profile.status_bar_height(orientation) == 0.0),
+                                // `UIStatusBarStyleDefault`: dark content on
+                                // the light appearance Ycode reports.
+                                (
+                                    SyntheticObjectKind::Application
+                                    | SyntheticObjectKind::StatusBarManager,
+                                    b"statusBarStyle",
+                                ) => 0,
+                                (
+                                    SyntheticObjectKind::Application
+                                    | SyntheticObjectKind::StatusBarManager,
+                                    b"statusBarFrame",
+                                ) => {
                                     let height = device_profile.status_bar_height(orientation);
                                     let width = if height == 0.0 {
                                         0.0
@@ -9073,6 +9087,11 @@ fn execute_with_io(
                                 }
                                 (SyntheticObjectKind::Window, b"isKeyWindow") => 1,
                                 (SyntheticObjectKind::WindowScene, b"activationState") => 0,
+                                (SyntheticObjectKind::WindowScene, b"statusBarManager") => foundation
+                                    .singleton(
+                                        |s| &mut s.status_bar_manager,
+                                        SyntheticObjectKind::StatusBarManager,
+                                    )?,
                                 (SyntheticObjectKind::WindowScene, b"interfaceOrientation") => orientation.interface_orientation(),
                                 (SyntheticObjectKind::WindowScene, b"windows") => {
                                     let win = foundation.singleton(
@@ -10556,6 +10575,7 @@ fn execute_with_io(
                                             | SyntheticObjectKind::ViewController { .. }
                                             | SyntheticObjectKind::Application
                                             | SyntheticObjectKind::WindowScene
+                                            | SyntheticObjectKind::StatusBarManager
                                             | SyntheticObjectKind::Screen
                                             | SyntheticObjectKind::Device
                                             | SyntheticObjectKind::GestureRecognizer
@@ -22797,6 +22817,21 @@ mod tests {
             assert_eq!(class.superclass(), Some(SyntheticClass::UiViewController));
             assert_eq!(synthetic_class_name(class), name);
         }
+    }
+
+    #[test]
+    fn the_status_bar_manager_is_a_uikit_class() {
+        let class = SyntheticClass::from_symbol("_OBJC_CLASS_$_UIStatusBarManager").unwrap();
+        assert_eq!(class, SyntheticObjectKind::StatusBarManager.class());
+        assert_eq!(
+            SyntheticClass::from_address(
+                class.address(GUEST_SYNTHETIC_CLASS_BASE),
+                GUEST_SYNTHETIC_CLASS_BASE
+            ),
+            Some(class)
+        );
+        assert_eq!(class.superclass(), Some(SyntheticClass::NsObject));
+        assert_eq!(synthetic_class_name(class), "UIStatusBarManager");
     }
 
     /// Encodes `adr`, `ldr` (literal), and `bl` relative to `at`.

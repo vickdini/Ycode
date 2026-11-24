@@ -23,19 +23,37 @@ PHONE_CLASSES = (("compact", "regular"), ("compact", "compact"))
 PAD_CLASSES = (("regular", "regular"), ("regular", "regular"))
 NO_INSETS = (0, 0, 0, 0)
 ISLAND_INSETS = ((62, 0, 34, 0), (0, 62, 21, 62))
+NOTCH_INSETS = ((47, 0, 34, 0), (0, 47, 21, 47))
+IPHONE_16_INSETS = ((59, 0, 34, 0), (0, 59, 21, 59))
+PAD_INSETS = ((24, 0, 20, 0), (24, 0, 20, 0))
 
 # Insets are UIEdgeInsets order (top, left, bottom, right), in points; the
 # second entry of each pair is landscape. Sources are in src/simulator_device.rs.
 PROFILES = {
     "iphone": dict(
-        size=(390, 844), scale=3, insets=(NO_INSETS, NO_INSETS), status_bar=(0, 0),
+        size=(390, 844), scale=3, insets=NOTCH_INSETS, status_bar=(47, 0),
         idiom="phone", classes=PHONE_CLASSES, model="iPhone",
         identifier="iPhone14,7", name="iPhone 14",
     ),
     "iphone-se": dict(
-        size=(375, 667), scale=2, insets=(NO_INSETS, NO_INSETS), status_bar=(0, 0),
+        size=(375, 667), scale=2, insets=((20, 0, 0, 0), NO_INSETS), status_bar=(20, 0),
         idiom="phone", classes=PHONE_CLASSES, model="iPhone",
         identifier="iPhone14,6", name="iPhone SE (3rd generation)",
+    ),
+    "iphone-16": dict(
+        size=(393, 852), scale=3, insets=IPHONE_16_INSETS, status_bar=(54, 0),
+        idiom="phone", classes=PHONE_CLASSES, model="iPhone",
+        identifier="iPhone17,3", name="iPhone 16",
+    ),
+    "iphone-16-plus": dict(
+        size=(430, 932), scale=3, insets=IPHONE_16_INSETS, status_bar=(54, 0),
+        idiom="phone", classes=(("compact", "regular"), ("regular", "compact")),
+        model="iPhone", identifier="iPhone17,4", name="iPhone 16 Plus",
+    ),
+    "iphone-16e": dict(
+        size=(390, 844), scale=3, insets=NOTCH_INSETS, status_bar=(47, 0),
+        idiom="phone", classes=PHONE_CLASSES, model="iPhone",
+        identifier="iPhone17,5", name="iPhone 16e",
     ),
     "iphone-16-pro": dict(
         size=(402, 874), scale=3, insets=ISLAND_INSETS, status_bar=(54, 0),
@@ -48,9 +66,24 @@ PROFILES = {
         model="iPhone", identifier="iPhone17,2", name="iPhone 16 Pro Max",
     ),
     "ipad-pro-11": dict(
-        size=(834, 1210), scale=2, insets=((24, 0, 20, 0), (24, 0, 20, 0)),
+        size=(834, 1210), scale=2, insets=PAD_INSETS,
         status_bar=(24, 24), idiom="pad", classes=PAD_CLASSES, model="iPad",
         identifier="iPad16,3", name="iPad Pro 11-inch (M4)",
+    ),
+    "ipad-air-11": dict(
+        size=(820, 1180), scale=2, insets=PAD_INSETS,
+        status_bar=(24, 24), idiom="pad", classes=PAD_CLASSES, model="iPad",
+        identifier="iPad15,3", name="iPad Air 11-inch (M3)",
+    ),
+    "ipad-air-13": dict(
+        size=(1024, 1366), scale=2, insets=PAD_INSETS,
+        status_bar=(24, 24), idiom="pad", classes=PAD_CLASSES, model="iPad",
+        identifier="iPad15,5", name="iPad Air 13-inch (M3)",
+    ),
+    "ipad-mini": dict(
+        size=(744, 1133), scale=2, insets=PAD_INSETS,
+        status_bar=(24, 24), idiom="pad", classes=PAD_CLASSES, model="iPad",
+        identifier="iPad16,1", name="iPad mini (A17 Pro)",
     ),
     "ipad-9th-gen": dict(
         size=(810, 1080), scale=2, insets=((20, 0, 0, 0), (20, 0, 0, 0)),
@@ -82,6 +115,9 @@ def expected_rows(profile, landscape):
         spec["identifier"],
         spec["name"],
         str(spec["status_bar"][landscape]),
+        # UIWindowScene.statusBarManager: frame height, isStatusBarHidden, and
+        # statusBarStyle (default).
+        f"s{spec['status_bar'][landscape]},{int(not spec['status_bar'][landscape])},0",
     ]
 
 

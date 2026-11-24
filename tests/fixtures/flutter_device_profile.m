@@ -75,6 +75,13 @@ static NSString *CString(const char *value) {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     CGRect statusBar = [[UIApplication sharedApplication] statusBarFrame];
 #pragma clang diagnostic pop
+    UIWindowScene *scene =
+        (UIWindowScene *)[[[UIApplication sharedApplication] connectedScenes] anyObject];
+    UIStatusBarManager *manager = [scene statusBarManager];
+    NSString *managerRow = [NSString
+        stringWithFormat:@"s%@,%@,%@", Integer((int)[manager statusBarFrame].size.height),
+                         Integer([manager isStatusBarHidden] ? 1 : 0),
+                         Integer((int)[manager statusBarStyle])];
     result(@[
       IdiomName([traits userInterfaceIdiom]),
       IdiomName([device userInterfaceIdiom]),
@@ -87,6 +94,7 @@ static NSString *CString(const char *value) {
       CString(getenv("SIMULATOR_MODEL_IDENTIFIER")),
       CString(getenv("SIMULATOR_DEVICE_NAME")),
       Integer((int)statusBar.size.height),
+      managerRow,
     ]);
   }];
 }

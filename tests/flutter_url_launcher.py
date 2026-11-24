@@ -10,9 +10,10 @@ from flutter_counter import DEVICE_PROFILES, read_frame, top_inset
 from flutter_path_provider import ink_bands
 
 
-# The plugin calls finish before Ycode's first frame, so the FutureBuilder already
-# shows the result.
-DEFAULT_FRAMES = 1
+# The plugin calls usually finish before Ycode's first frame, so the FutureBuilder
+# already shows the result. When they finish after it, the result arrives in frame
+# 2; when they finish before it, the app goes idle after frame 1.
+DEFAULT_FRAMES = 2
 OPENED_URL = "https://example.com/ycode"
 
 
@@ -98,7 +99,14 @@ def main():
     )
     sys.stderr.write(run.stderr)
     if run.returncode != 0:
-        raise SystemExit(f"ycode exited with status {run.returncode}")
+        if not (
+            args.target_frames == DEFAULT_FRAMES
+            and first.is_file()
+            and not final.exists()
+            and "The app went idle without rendering frame 2" in run.stderr
+        ):
+            raise SystemExit(f"ycode exited with status {run.returncode}")
+        final = first
     log = run.stderr.splitlines()
     if f"Guest opened URL: {OPENED_URL}" not in log:
         raise ValueError(f"ycode did not report opening {OPENED_URL}")

@@ -80,6 +80,7 @@ pub enum SyntheticClass {
     /// `url_launcher`'s top view controller search casts to.
     UiNavigationController = 53,
     UiTabBarController = 54,
+    UiStatusBarManager = 55,
 }
 
 impl SyntheticClass {
@@ -139,6 +140,7 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_NSUserDefaults" => Some(Self::NsUserDefaults),
             "_OBJC_CLASS_$_UINavigationController" => Some(Self::UiNavigationController),
             "_OBJC_CLASS_$_UITabBarController" => Some(Self::UiTabBarController),
+            "_OBJC_CLASS_$_UIStatusBarManager" => Some(Self::UiStatusBarManager),
             "_OBJC_CLASS_$_UIFont" => Some(Self::CtFont),
             "_OBJC_CLASS_$_NSSet" => Some(Self::NsMutableSet),
             "_OBJC_CLASS_$_NSAttributedString" | "_OBJC_CLASS_$_NSMutableAttributedString" => {
@@ -251,6 +253,7 @@ impl SyntheticClass {
             52 => Some(Self::NsUserDefaults),
             53 => Some(Self::UiNavigationController),
             54 => Some(Self::UiTabBarController),
+            55 => Some(Self::UiStatusBarManager),
             _ => None,
         }
     }
@@ -392,6 +395,7 @@ pub enum SyntheticObjectKind {
     TraitCollection,
     Window,
     WindowScene,
+    StatusBarManager,
     Touch {
         x: f64,
         y: f64,
@@ -457,6 +461,7 @@ impl SyntheticObjectKind {
             Self::TraitCollection => SyntheticClass::UiTraitCollection,
             Self::Window => SyntheticClass::UiWindow,
             Self::WindowScene => SyntheticClass::UiWindowScene,
+            Self::StatusBarManager => SyntheticClass::UiStatusBarManager,
             Self::Touch { .. } => SyntheticClass::UiTouch,
             Self::Event { .. } => SyntheticClass::UiEvent,
             Self::PlainObject => SyntheticClass::NsObject,
@@ -585,6 +590,7 @@ pub struct FoundationState {
     pub trait_collection: Option<u64>,
     pub key_window: Option<u64>,
     pub window_scene: Option<u64>,
+    pub status_bar_manager: Option<u64>,
     pub standard_user_defaults: Option<u64>,
 }
 
@@ -611,6 +617,7 @@ impl FoundationState {
             trait_collection: None,
             key_window: None,
             window_scene: None,
+            status_bar_manager: None,
             standard_user_defaults: None,
         }
     }

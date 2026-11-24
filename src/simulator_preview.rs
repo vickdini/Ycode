@@ -80,6 +80,8 @@ struct AppSimulatorWindow {
     cancelled: Arc<AtomicBool>,
     requested_orientation: Option<DeviceOrientation>,
     restart_profile: Option<DeviceProfile>,
+    /// Draw the status bar and home indicator over the app's frame.
+    show_system_ui: bool,
     finished: bool,
 }
 
@@ -122,6 +124,7 @@ impl AppSimulatorWindow {
             cancelled,
             requested_orientation: None,
             restart_profile: None,
+            show_system_ui: true,
             finished: false,
         }
     }
@@ -172,7 +175,9 @@ impl AppSimulatorWindow {
         if let Some(profile) = self.restart_profile
             && self.finished
         {
+            let show_system_ui = self.show_system_ui;
             *self = Self::spawn(self.app_path.clone(), profile);
+            self.show_system_ui = show_system_ui;
         }
     }
 
@@ -236,6 +241,175 @@ fn screen_point_to_logical(
     let x = ((f64::from(pos.x - rect.left()) / w) * width).clamp(0.0, width);
     let y = ((f64::from(pos.y - rect.top()) / h) * height).clamp(0.0, height);
     (x, y)
+}
+
+/// Where the preview draws the system UI over the app, in logical points.
+#[derive(Debug, PartialEq)]
+struct SystemOverlay {
+    status_bar: Option<egui::Rect>,
+    /// The Dynamic Island, which sits at the top in portrait and on the left
+    /// in landscape (the device rotated with its top to the left).
+    island: Option<egui::Rect>,
+    home_indicator: Option<egui::Rect>,
+}
+
+impl SystemOverlay {
+    fn layout(profile: DeviceProfile, orientation: DeviceOrientation) -> Self {
+        let [width, height] = orientation.logical_size(profile).map(|value| value as f32);
+        let bar = profile.status_bar_height(orientation) as f32;
+        let status_bar =
+            (bar > 0.0).then(|| egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, bar)));
+        // The island is 126 × 37 points, 11 points from the top edge.
+        let island = profile.has_dynamic_island().then(|| match orientation {
+            DeviceOrientation::Portrait => {
+                egui::Rect::from_center_size(egui::pos2(width / 2.0, 29.5), Vec2::new(126.0, 37.0))
+            }
+            DeviceOrientation::Landscape => {
+                egui::Rect::from_center_size(egui::pos2(29.5, height / 2.0), Vec2::new(37.0, 126.0))
+            }
+        });
+        // An approximation of the home indicator: 5 points tall, 8 points
+        // above the bottom edge, and wider in landscape and on iPad.
+        let home_indicator = profile.has_home_indicator().then(|| {
+            let length = if profile.idiom() == crate::simulator_device::IDIOM_PAD {
+                315.0
+            } else if orientation == DeviceOrientation::Landscape {
+                214.0
+            } else {
+                134.0
+            };
+            egui::Rect::from_center_size(
+                egui::pos2(width / 2.0, height - 10.5),
+                Vec2::new(length, 5.0),
+            )
+        });
+        Self {
+            status_bar,
+            island,
+            home_indicator,
+        }
+    }
+
+    /// Paints the status bar, island, and home indicator over the app's frame
+    /// in `screen`, which shows the whole logical screen.
+    fn paint(
+        &self,
+        painter: &egui::Painter,
+        screen: egui::Rect,
+        profile: DeviceProfile,
+        orientation: DeviceOrientation,
+    ) {
+        // Screen pixels per logical point.
+        let k = screen.width() / orientation.logical_size(profile)[0] as f32;
+        let to_screen = |rect: egui::Rect| {
+            egui::Rect::from_min_max(
+                screen.min + rect.min.to_vec2() * k,
+                screen.min + rect.max.to_vec2() * k,
+            )
+        };
+        // Dark content, the default style on the light appearance Ycode reports.
+        let ink = Color32::from_rgb(10, 10, 12);
+        if let Some(island) = self.island {
+            let island = to_screen(island);
+            let radius = island.width().min(island.height()) / 2.0;
+            painter.rect_filled(island, radius, Color32::BLACK);
+        }
+        if let Some(bar) = self.status_bar {
+            let center_y = if self.island.is_some() {
+                29.5
+            } else {
+                bar.height() / 2.0
+            };
+            let pad = profile.idiom() == crate::simulator_device::IDIOM_PAD;
+            // The time and indicators sit in the "ears" beside the island or
+            // notch, centered on a home-button iPhone, and at the edges of an
+            // iPad's status bar.
+            let notched = bar.height() > 40.0;
+            let font = (bar.height() * 0.6).min(17.0);
+            let (time_pos, time_align, right_edge) = if pad {
+                (
+                    egui::pos2(20.0, center_y),
+                    egui::Align2::LEFT_CENTER,
+                    bar.width() - 20.0,
+                )
+            } else if notched {
+                let ear = (bar.width() / 2.0 - 63.0) / 2.0;
+                (
+                    egui::pos2(ear, center_y),
+                    egui::Align2::CENTER_CENTER,
+                    bar.width() - ear + 36.0,
+                )
+            } else {
+                (
+                    egui::pos2(bar.width() / 2.0, center_y),
+                    egui::Align2::CENTER_CENTER,
+                    bar.width() - 6.0,
+                )
+            };
+            painter.text(
+                screen.min + time_pos.to_vec2() * k,
+                time_align,
+                "9:41",
+                egui::FontId::proportional(font * k),
+                ink,
+            );
+            let scale = font / 17.0;
+            // Battery: a rounded outline with a full charge and a nub.
+            let battery = egui::Rect::from_min_size(
+                egui::pos2(right_edge - 27.0 * scale, center_y - 6.5 * scale),
+                Vec2::new(25.0 * scale, 13.0 * scale),
+            );
+            painter.rect_stroke(
+                to_screen(battery),
+                4.0 * scale * k,
+                egui::Stroke::new(scale * k, ink.gamma_multiply(0.45)),
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_filled(to_screen(battery.shrink(2.0 * scale)), 2.5 * scale * k, ink);
+            painter.rect_filled(
+                to_screen(egui::Rect::from_min_size(
+                    egui::pos2(battery.max.x + scale, center_y - 2.0 * scale),
+                    Vec2::new(1.5 * scale, 4.0 * scale),
+                )),
+                0.75 * scale * k,
+                ink.gamma_multiply(0.45),
+            );
+            // Wi-Fi: three arcs above a dot, opening upward.
+            let wifi = egui::pos2(battery.min.x - 13.0 * scale, center_y + 5.0 * scale);
+            painter.circle_filled(screen.min + wifi.to_vec2() * k, 1.6 * scale * k, ink);
+            for ring in 1..=3 {
+                let radius = (1.6 + 3.3 * ring as f32) * scale;
+                let points: Vec<egui::Pos2> = (0..=12)
+                    .map(|step| {
+                        let angle = std::f32::consts::PI * (1.25 + 0.5 * step as f32 / 12.0);
+                        let point = wifi + Vec2::angled(angle) * radius;
+                        screen.min + point.to_vec2() * k
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(
+                    points,
+                    egui::Stroke::new(2.0 * scale * k, ink),
+                ));
+            }
+            // Cellular signal: four bars of increasing height. iPads show
+            // only Wi-Fi.
+            if !pad {
+                for bar_index in 0..4 {
+                    let bar_height = (4.0 + 2.6 * bar_index as f32) * scale;
+                    let x = wifi.x - 30.0 * scale + 4.8 * scale * bar_index as f32;
+                    let rect = egui::Rect::from_min_max(
+                        egui::pos2(x, center_y + 5.5 * scale - bar_height),
+                        egui::pos2(x + 3.2 * scale, center_y + 5.5 * scale),
+                    );
+                    painter.rect_filled(to_screen(rect), 1.0 * scale * k, ink);
+                }
+            }
+        }
+        if let Some(indicator) = self.home_indicator {
+            let indicator = to_screen(indicator);
+            painter.rect_filled(indicator, indicator.height() / 2.0, ink);
+        }
+    }
 }
 
 impl eframe::App for AppSimulatorWindow {
@@ -326,6 +500,8 @@ impl eframe::App for AppSimulatorWindow {
                     ui.spinner();
                     ui.small("Rotating…");
                 }
+                ui.checkbox(&mut self.show_system_ui, "Status bar")
+                    .on_hover_text("Draw the status bar and home indicator over the app. Screenshots show only the app.");
             });
             if let Some(url) = &self.opened_url {
                 ui.add(egui::Label::new(RichText::new(format!("Opened URL: {url}")).small()).truncate())
@@ -375,6 +551,15 @@ impl eframe::App for AppSimulatorWindow {
                                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                                 Color32::WHITE,
                             );
+                            if self.show_system_ui {
+                                let orientation = self.orientation();
+                                SystemOverlay::layout(self.device_profile, orientation).paint(
+                                    ui.painter(),
+                                    rect,
+                                    self.device_profile,
+                                    orientation,
+                                );
+                            }
                         } else {
                             ui.painter().rect_filled(rect, 18.0, Color32::from_rgb(24, 30, 38));
                             ui.painter().text(
@@ -579,6 +764,50 @@ mod tests {
             assert_eq!(preview.count, expected);
             assert!(preview.error.is_none());
         }
+    }
+
+    #[test]
+    fn lays_out_the_system_overlay_from_the_profile() {
+        use DeviceOrientation::{Landscape, Portrait};
+        let phone = SystemOverlay::layout(DeviceProfile::StandardPhone, Portrait);
+        assert_eq!(
+            phone.status_bar,
+            Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(390.0, 47.0)))
+        );
+        assert_eq!(phone.island, None);
+        let indicator = phone.home_indicator.unwrap();
+        assert_eq!((indicator.center().x, indicator.width()), (195.0, 134.0));
+        // The home indicator stays inside the bottom safe-area inset.
+        assert!(indicator.min.y >= 844.0 - 34.0 && indicator.max.y <= 844.0);
+        let landscape = SystemOverlay::layout(DeviceProfile::StandardPhone, Landscape);
+        assert_eq!(landscape.status_bar, None);
+        assert!(landscape.home_indicator.unwrap().min.y >= 390.0 - 21.0);
+        let se = SystemOverlay::layout(DeviceProfile::IphoneSe, Portrait);
+        assert_eq!(se.status_bar.unwrap().height(), 20.0);
+        assert_eq!(se.home_indicator, None);
+        assert_eq!(
+            SystemOverlay::layout(DeviceProfile::IphoneSe, Landscape),
+            SystemOverlay {
+                status_bar: None,
+                island: None,
+                home_indicator: None
+            }
+        );
+        let island = SystemOverlay::layout(DeviceProfile::Iphone16Pro, Portrait)
+            .island
+            .unwrap();
+        assert!(island.max.y < 62.0 && (island.center().x - 201.0).abs() < 0.001);
+        let island = SystemOverlay::layout(DeviceProfile::Iphone16Pro, Landscape)
+            .island
+            .unwrap();
+        assert!(island.max.x < 62.0);
+        assert_eq!(
+            SystemOverlay::layout(DeviceProfile::IpadPro11M4, Landscape)
+                .home_indicator
+                .unwrap()
+                .width(),
+            315.0
+        );
     }
 
     #[test]

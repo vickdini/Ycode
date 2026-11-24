@@ -26,14 +26,22 @@ Use **Device** to choose the simulated device. Changing the device restarts the 
 
 | Device | `YCODE_DEVICE_PROFILE` | Points (portrait) | Scale | Safe area, portrait (top, bottom) | Safe area, landscape | Status bar | Idiom and size classes |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| iPhone (390 × 844), default | `iphone` | 390 × 844 | 3× | none | none | hidden | phone; compact width, regular height; compact in landscape |
-| iPhone SE (3rd generation) | `iphone-se` | 375 × 667 | 2× | none | none | hidden | phone; compact width, regular height; compact in landscape |
+| iPhone (390 × 844), default; an iPhone 14 | `iphone` | 390 × 844 | 3× | 47, 34 | 47 left and right, 21 bottom | 47 pt; hidden in landscape | phone; compact width, regular height; compact in landscape |
+| iPhone SE (3rd generation) | `iphone-se` | 375 × 667 | 2× | 20, 0 | none | 20 pt; hidden in landscape | phone; compact width, regular height; compact in landscape |
+| iPhone 16 | `iphone-16` | 393 × 852 | 3× | 59, 34 | 59 left and right, 21 bottom | 54 pt; hidden in landscape | phone; compact width, regular height; compact in landscape |
+| iPhone 16 Plus | `iphone-16-plus` | 430 × 932 | 3× | 59, 34 | 59 left and right, 21 bottom | 54 pt; hidden in landscape | phone; compact width, regular height; regular width, compact height in landscape |
+| iPhone 16e | `iphone-16e` | 390 × 844 | 3× | 47, 34 | 47 left and right, 21 bottom | 47 pt; hidden in landscape | phone; compact width, regular height; compact in landscape |
 | iPhone 16 Pro | `iphone-16-pro` | 402 × 874 | 3× | 62, 34 | 62 left and right, 21 bottom | 54 pt; hidden in landscape | phone; compact width, regular height; compact in landscape |
 | iPhone 16 Pro Max | `iphone-16-pro-max` | 440 × 956 | 3× | 62, 34 | 62 left and right, 21 bottom | 54 pt; hidden in landscape | phone; compact width, regular height; regular width, compact height in landscape |
 | iPad Pro 11-inch (M4) | `ipad-pro-11` | 834 × 1210 | 2× | 24, 20 | 24 top, 20 bottom | 24 pt | pad; regular width and height |
+| iPad Air 11-inch (M3) | `ipad-air-11` | 820 × 1180 | 2× | 24, 20 | 24 top, 20 bottom | 24 pt | pad; regular width and height |
+| iPad Air 13-inch (M3) | `ipad-air-13` | 1024 × 1366 | 2× | 24, 20 | 24 top, 20 bottom | 24 pt | pad; regular width and height |
+| iPad mini (A17 Pro) | `ipad-mini` | 744 × 1133 | 2× | 24, 20 | 24 top, 20 bottom | 24 pt | pad; regular width and height |
 | iPad (9th generation) | `ipad-9th-gen` | 810 × 1080 | 2× | 20, 0 | 20 top | 20 pt | pad; regular width and height |
 
-The `iphone` and `iphone-se` devices have no status bar or home indicator, so apps can use the whole screen. Choose one of the other devices to see your app's safe-area layout. `UIDevice.model` and `UIDevice.name` report `iPhone` or `iPad`, as iOS 16 and later do for apps without the device name entitlement. As in Xcode's simulator, `uname` and `hw.machine` report `arm64`. `SIMULATOR_MODEL_IDENTIFIER` holds the device's model identifier, such as `iPhone17,1`, and `SIMULATOR_DEVICE_NAME` holds the device name. The screen sizes come from [Apple's Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines/layout) and [iPad Pro specifications](https://www.apple.com/ipad-pro/specs/). The safe areas come from measurements of Xcode's simulator by [Use Your Loaf](https://useyourloaf.com/blog/iphone-16-screen-sizes/).
+`UIApplication` and `UIWindowScene.statusBarManager` report each device's status bar frame and whether it is hidden. The status bar style is always the default. `UIDevice.model` and `UIDevice.name` report `iPhone` or `iPad`, as iOS 16 and later do for apps without the device name entitlement. As in Xcode's simulator, `uname` and `hw.machine` report `arm64`. `SIMULATOR_MODEL_IDENTIFIER` holds the device's model identifier, such as `iPhone17,1`, and `SIMULATOR_DEVICE_NAME` holds the device name. The screen sizes come from [Apple's Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines/layout) and [iPad Pro specifications](https://www.apple.com/ipad-pro/specs/). The safe areas come from measurements of Xcode's simulator by [Use Your Loaf](https://useyourloaf.com/blog/iphone-16-screen-sizes/), including the [iPhone 14](https://useyourloaf.com/blog/iphone-14-screen-sizes/). The iPhone 16e has the iPhone 14's screen, and no published measurement covers it separately, so it uses the iPhone 14's safe areas.
+
+The preview window draws a status bar with the time, signal, Wi-Fi, and battery, the Dynamic Island, and the home indicator over the app, where the device has them. They show where the system covers your app. Clear **Status bar** to hide them. Saved screenshots, from the preview or from `simulate`, contain only the app's frame.
 
 Use **Rotate to landscape** or **Rotate to portrait** to relayout a running Flutter preview. Wait for the resized frame before interacting again. This preview supports one landscape direction and applies the new size immediately.
 
