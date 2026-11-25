@@ -65,6 +65,8 @@ python tests\run_fixtures.py target\release\ycode.exe --zips target\fixtures-zip
 python tests\run_fixtures.py target\release\ycode.exe --only counter traits
 ```
 
+Runs go side by side, half the CPU cores at a time (at most 8), which cuts a full run from hours to under an hour. Use `--jobs 1` to run one at a time.
+
 ## Day-to-day workflow
 
 1. Work on a branch on the PC. Build, run the unit tests and clippy, and run the affected fixture tests on Windows and in WSL.

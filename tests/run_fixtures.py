@@ -12,11 +12,18 @@ Examples:
     python tests/run_fixtures.py target/release/ycode --only counter traits
     python tests/run_fixtures.py target/release/ycode.exe --zips fixtures-zips
     python tests/run_fixtures.py target/release/ycode --bundle channels=target/fixtures/channels-x27/Runner.app
+    python tests/run_fixtures.py target/release/ycode --jobs 1
+
+Runs go side by side, half the CPU cores at a time by default; each is its
+own simulator process with its own app container and frames folder.
 """
 
 import argparse
+import concurrent.futures
+import os
 import subprocess
 import sys
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -60,6 +67,14 @@ STEPS = [
     ("network", "network", "network", [["frames/network", "--device-profile", p] for p in BOTH_PHONES]),
 ]
 
+# Rough relative run times, so the slowest runs start first.
+SLOW = {"permissions": 6, "location": 6, "lifecycle": 4, "network": 4, "deep_links": 3,
+        "shared_preferences": 2, "shared_preferences_async": 2, "secure_storage": 2, "traits": 2}
+
+
+def default_jobs() -> int:
+    return max(1, min(8, (os.cpu_count() or 2) // 2))
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -72,6 +87,8 @@ def main() -> int:
     parser.add_argument("--bundle", action="append", default=[], metavar="NAME=PATH",
                         help="use PATH as the bundle for fixture NAME")
     parser.add_argument("--only", nargs="+", metavar="STEP", help="run only these steps, by step or fixture name")
+    parser.add_argument("--jobs", type=int, default=default_jobs(), metavar="N",
+                        help="how many runs to run side by side (default: half the CPU cores, at most 8)")
     args = parser.parse_args()
 
     ycode = args.ycode.resolve()
@@ -85,6 +102,7 @@ def main() -> int:
         if name not in known:
             parser.error(f"unknown step or fixture: {name}")
 
+    jobs = []
     results = []
     for step, fixture, script, runs in STEPS:
         if args.only and step not in args.only and fixture not in args.only:
@@ -94,21 +112,37 @@ def main() -> int:
             print(f"SKIP {step}: no {fixture} fixture", flush=True)
             results.append("SKIP")
             continue
-        for run in runs:
-            frames = work / step / run[0]
+        for index, run in enumerate(runs):
+            # Runs side by side each get their own frames folder, since some
+            # runs of one step write the same file names.
+            base = work / step / str(index) if args.jobs > 1 else work / step
+            frames = base / run[0]
             (frames.parent if frames.suffix else frames).mkdir(parents=True, exist_ok=True)
             command = [sys.executable, str(REPO / "tests" / f"flutter_{script}.py"), str(ycode), str(bundle), str(frames), *run[1:]]
-            label = " ".join([step, *run[1:]])
-            start = time.monotonic()
-            proc = subprocess.run(command, cwd=REPO, capture_output=True, text=True, encoding="utf-8", errors="replace")
-            output = (proc.stdout + proc.stderr).strip().splitlines()
-            status = "PASS" if proc.returncode == 0 else "FAIL"
-            summary = output[-1][:140] if output else ""
+            jobs.append((" ".join([step, *run[1:]]), command, SLOW.get(step, 1)))
+
+    # Start the slowest runs first so they don't finish last on their own.
+    if args.jobs > 1:
+        jobs.sort(key=lambda job: -job[2])
+    lock = threading.Lock()
+
+    def run_job(job):
+        label, command, _ = job
+        start = time.monotonic()
+        proc = subprocess.run(command, cwd=REPO, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        output = (proc.stdout + proc.stderr).strip().splitlines()
+        status = "PASS" if proc.returncode == 0 else "FAIL"
+        summary = output[-1][:140] if output else ""
+        with lock:
             print(f"{status} {label} ({time.monotonic() - start:.0f}s): {summary}", flush=True)
             if proc.returncode:
                 print("\n".join("    " + line for line in output[-25:]), flush=True)
-            results.append(status)
+        return status
 
+    started = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        results += list(pool.map(run_job, jobs))
+    print(f"Ran {len(jobs)} runs in {time.monotonic() - started:.0f}s with {args.jobs} at a time.")
     print(f"{results.count('PASS')} passed, {results.count('FAIL')} failed, {results.count('SKIP')} skipped")
     return 1 if "FAIL" in results else 0
 
