@@ -90,6 +90,8 @@ def run(args, frames, env, extra=(), check=True, screenshot=None):
         env=environment,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=900,
     )
     if check and result.returncode != 0:

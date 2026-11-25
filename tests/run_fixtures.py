@@ -100,7 +100,7 @@ def main() -> int:
             command = [sys.executable, str(REPO / "tests" / f"flutter_{script}.py"), str(ycode), str(bundle), str(frames), *run[1:]]
             label = " ".join([step, *run[1:]])
             start = time.monotonic()
-            proc = subprocess.run(command, cwd=REPO, capture_output=True, text=True)
+            proc = subprocess.run(command, cwd=REPO, capture_output=True, text=True, encoding="utf-8", errors="replace")
             output = (proc.stdout + proc.stderr).strip().splitlines()
             status = "PASS" if proc.returncode == 0 else "FAIL"
             summary = output[-1][:140] if output else ""

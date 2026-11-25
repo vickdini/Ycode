@@ -119,6 +119,8 @@ def wait_for_window(process):
             ["xdotool", "search", "--onlyvisible", "--name", "^Ycode Simulator"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
         )
         if search.returncode == 0 and search.stdout.strip():

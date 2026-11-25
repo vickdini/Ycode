@@ -204,6 +204,7 @@ def main():
             env=env,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
             errors="replace",
             timeout=900,
         )
