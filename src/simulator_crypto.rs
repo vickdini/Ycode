@@ -1,7 +1,10 @@
-//! ARMv8 Cryptographic Extension instructions: AES, SHA-1, and SHA-256.
+//! ARMv8 Cryptographic Extension instructions: AES, SHA-1, SHA-256, and the
+//! ARMv8.2 SHA-512 instructions.
 //!
 //! BoringSSL, which the Flutter engine bundles for `dart:io` TLS, assumes
-//! these instructions on Apple arm64 hardware. The definitions follow the Arm
+//! these instructions on Apple arm64 hardware: the simulator build targets
+//! Apple silicon, so it hashes SHA-384 and SHA-512 with the SHA-512
+//! instructions without checking for them. The definitions follow the Arm
 //! Architecture Reference Manual's pseudocode.
 
 type Vectors = [[u8; 16]; 32];
@@ -126,11 +129,79 @@ fn sha256_hash(mut x: [u32; 4], mut y: [u32; 4], w: [u32; 4], part1: bool) -> [u
     if part1 { x } else { y }
 }
 
+fn dwords(v: &[u8; 16]) -> [u64; 2] {
+    std::array::from_fn(|i| u64::from_le_bytes(v[i * 8..i * 8 + 8].try_into().unwrap()))
+}
+
+fn dvector(words: [u64; 2]) -> [u8; 16] {
+    let mut out = [0_u8; 16];
+    out[..8].copy_from_slice(&words[0].to_le_bytes());
+    out[8..].copy_from_slice(&words[1].to_le_bytes());
+    out
+}
+
+/// SHA512H, SHA512H2, SHA512SU0, and SHA512SU1, following the Arm
+/// Architecture Reference Manual. Element 0 is bits 63:0 and element 1 is
+/// bits 127:64.
+fn sha512(instruction: u32, v: &mut Vectors) -> bool {
+    let rd = (instruction & 31) as usize;
+    let rn = ((instruction >> 5) & 31) as usize;
+    let rm = ((instruction >> 16) & 31) as usize;
+    let sigma1 = |x: u64| x.rotate_right(14) ^ x.rotate_right(18) ^ x.rotate_right(41);
+    let sigma0 = |x: u64| x.rotate_right(28) ^ x.rotate_right(34) ^ x.rotate_right(39);
+    let w = dwords(&v[rd]);
+    let x = dwords(&v[rn]);
+    let result = if instruction & 0xffff_fc00 == 0xcec0_8000 {
+        // SHA512SU0 Vd.2D, Vn.2D
+        let s0 = |e: u64| e.rotate_right(1) ^ e.rotate_right(8) ^ (e >> 7);
+        [w[0].wrapping_add(s0(w[1])), w[1].wrapping_add(s0(x[0]))]
+    } else {
+        let y = dwords(&v[rm]);
+        match instruction & 0xffe0_fc00 {
+            // SHA512H Qd, Qn, Vm.2D
+            0xce60_8000 => {
+                let hi = ((y[1] & x[0]) ^ (!y[1] & x[1]))
+                    .wrapping_add(sigma1(y[1]))
+                    .wrapping_add(w[1]);
+                let tmp = hi.wrapping_add(y[0]);
+                let lo = ((tmp & y[1]) ^ (!tmp & x[0]))
+                    .wrapping_add(sigma1(tmp))
+                    .wrapping_add(w[0]);
+                [lo, hi]
+            }
+            // SHA512H2 Qd, Qn, Vm.2D
+            0xce60_8400 => {
+                let hi = ((x[0] & y[1]) ^ (x[0] & y[0]) ^ (y[1] & y[0]))
+                    .wrapping_add(sigma0(y[0]))
+                    .wrapping_add(w[1]);
+                let lo = ((hi & y[0]) ^ (hi & y[1]) ^ (y[1] & y[0]))
+                    .wrapping_add(sigma0(hi))
+                    .wrapping_add(w[0]);
+                [lo, hi]
+            }
+            // SHA512SU1 Vd.2D, Vn.2D, Vm.2D
+            0xce60_8800 => {
+                let s1 = |e: u64| e.rotate_right(19) ^ e.rotate_right(61) ^ (e >> 6);
+                [
+                    w[0].wrapping_add(s1(x[0])).wrapping_add(y[0]),
+                    w[1].wrapping_add(s1(x[1])).wrapping_add(y[1]),
+                ]
+            }
+            _ => return false,
+        }
+    };
+    v[rd] = dvector(result);
+    true
+}
+
 /// Executes a cryptographic extension instruction, or returns false.
 pub fn execute(instruction: u32, v: &mut Vectors) -> bool {
     let rd = (instruction & 31) as usize;
     let rn = ((instruction >> 5) & 31) as usize;
     let rm = ((instruction >> 16) & 31) as usize;
+    if instruction >> 24 == 0xce {
+        return sha512(instruction, v);
+    }
     match instruction & 0xffff_fc00 {
         // AESE, AESD, AESMC, AESIMC.
         0x4e28_4800 | 0x4e28_5800 => {
@@ -440,5 +511,97 @@ mod tests {
             digest,
             [0xa9993e36, 0x4706816a, 0xba3e2571, 0x7850c26c, 0x9cd0d89d]
         );
+    }
+    /// Compares the SHA-512 instructions with this CPU's own on random
+    /// inputs, where the host is an arm64 Mac that has them.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn sha512_instructions_match_the_host_cpu() {
+        use std::arch::aarch64::*;
+        if !std::arch::is_aarch64_feature_detected!("sha3") {
+            return;
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..2000 {
+            let (d, n, m) = ([next(), next()], [next(), next()], [next(), next()]);
+            // SHA512H q0, q1, v2.2d; SHA512H2; SHA512SU1 v0, v1, v2; SHA512SU0 v0, v1.
+            for (instruction, op) in [
+                (0xce62_8020_u32, 0),
+                (0xce62_8420, 1),
+                (0xce62_8820, 2),
+                (0xcec0_8020, 3),
+            ] {
+                let mut v: Vectors = [[0; 16]; 32];
+                v[0] = dvector(d);
+                v[1] = dvector(n);
+                v[2] = dvector(m);
+                assert!(execute(instruction, &mut v));
+                // SAFETY: the sha3 feature was detected above.
+                let expected = unsafe {
+                    let (vd, vn, vm) = (
+                        vld1q_u64(d.as_ptr()),
+                        vld1q_u64(n.as_ptr()),
+                        vld1q_u64(m.as_ptr()),
+                    );
+                    let r = match op {
+                        0 => sha512_h(vd, vn, vm),
+                        1 => sha512_h2(vd, vn, vm),
+                        2 => sha512_su1(vd, vn, vm),
+                        _ => sha512_su0(vd, vn),
+                    };
+                    [vgetq_lane_u64::<0>(r), vgetq_lane_u64::<1>(r)]
+                };
+                assert_eq!(
+                    dwords(&v[0]),
+                    expected,
+                    "instruction {instruction:#x} with {d:x?} {n:x?} {m:x?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[target_feature(enable = "sha3")]
+    unsafe fn sha512_h(
+        d: std::arch::aarch64::uint64x2_t,
+        n: std::arch::aarch64::uint64x2_t,
+        m: std::arch::aarch64::uint64x2_t,
+    ) -> std::arch::aarch64::uint64x2_t {
+        std::arch::aarch64::vsha512hq_u64(d, n, m)
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[target_feature(enable = "sha3")]
+    unsafe fn sha512_h2(
+        d: std::arch::aarch64::uint64x2_t,
+        n: std::arch::aarch64::uint64x2_t,
+        m: std::arch::aarch64::uint64x2_t,
+    ) -> std::arch::aarch64::uint64x2_t {
+        std::arch::aarch64::vsha512h2q_u64(d, n, m)
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[target_feature(enable = "sha3")]
+    unsafe fn sha512_su1(
+        d: std::arch::aarch64::uint64x2_t,
+        n: std::arch::aarch64::uint64x2_t,
+        m: std::arch::aarch64::uint64x2_t,
+    ) -> std::arch::aarch64::uint64x2_t {
+        std::arch::aarch64::vsha512su1q_u64(d, n, m)
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[target_feature(enable = "sha3")]
+    unsafe fn sha512_su0(
+        d: std::arch::aarch64::uint64x2_t,
+        n: std::arch::aarch64::uint64x2_t,
+    ) -> std::arch::aarch64::uint64x2_t {
+        std::arch::aarch64::vsha512su0q_u64(d, n)
     }
 }
