@@ -798,13 +798,36 @@ enum Target {
     Dynamic(Value),
 }
 
-/// A way out of the block. Registers and flags are already in memory.
+/// A way out of the block, with the guest registers and flags it must store
+/// first: those the block changed before reaching it.
 struct Exit {
     block: Block,
     pc: Target,
     count: u64,
     /// Whether the exit may continue straight into the next translated block.
     chain: bool,
+    state: Vec<(i32, Value)>,
+    /// The flags to store, if the block changed them.
+    flags: Option<Nzcv>,
+}
+
+/// The guest's NZCV flags within a block. A flag-setting instruction only
+/// records its operands; conditions test them directly, and the four flags
+/// are computed only where the block leaves.
+#[derive(Clone, Copy)]
+enum Nzcv {
+    /// Each flag as 0 or 1, or `None` while it is still only in memory.
+    Bits([Option<Value>; 4]),
+    /// The flags of `left + right` or `left - right`, with operands and
+    /// result at the operation's width.
+    Arith {
+        left: Value,
+        right: Value,
+        result: Value,
+        subtract: bool,
+    },
+    /// N and Z of a logical result at its width; C and V are clear.
+    Logic { result: Value },
 }
 
 pub(super) struct Translator {
@@ -918,7 +941,8 @@ impl Translator {
             executed,
             cache: self.cache,
             regs: [None; 33],
-            flags: [None; 4],
+            flags: Nzcv::Bits([None; 4]),
+            dirty: 0,
             exits: Vec::new(),
             exit_before: None,
             vectors: None,
@@ -987,8 +1011,12 @@ struct Emit<'a> {
     /// The current value of each guest register: x0 to x30, the raw `x[31]`
     /// slot, and the stack pointer.
     regs: [Option<Value>; 33],
-    /// N, Z, C, and V as 0 or 1.
-    flags: [Option<Value>; 4],
+    /// N, Z, C, and V.
+    flags: Nzcv,
+    /// Registers (bits 0 to 32) and flags (bits 33 to 36) the block changed
+    /// and has not stored yet. Guest state stays in host registers within a
+    /// block and is stored only on the way out.
+    dirty: u64,
     exits: Vec<Exit>,
     /// The exit that leaves the current instruction to the interpreter.
     exit_before: Option<Block>,
@@ -1038,38 +1066,90 @@ impl Emit<'_> {
         self.reg(SP)
     }
 
-    /// Sets a register. Guest state is written through to memory at once, so
-    /// exits only set the program counter and no value has to stay live
-    /// until the end of the block.
+    /// Sets a register. Exits store it if the block leaves after this.
     fn set(&mut self, index: usize, value: Value) {
         self.regs[index] = Some(value);
-        self.b
-            .ins()
-            .store(Self::trusted(), value, self.cpu, register_offset(index));
+        self.dirty |= 1 << index;
     }
 
-    fn flag(&mut self, index: usize) -> Value {
-        if let Some(value) = self.flags[index] {
-            return value;
+    /// The changed registers and flags, with where each belongs in [`Cpu`].
+    fn dirty_state(&self) -> Vec<(i32, Value)> {
+        let mut state = Vec::new();
+        for index in 0..33 {
+            if self.dirty & (1 << index) != 0 {
+                state.push((register_offset(index), self.regs[index].unwrap()));
+            }
         }
-        let value = self
-            .b
-            .ins()
-            .load(I8, Self::trusted(), self.cpu, FLAGS_OFFSET + index as i32);
-        self.flags[index] = Some(value);
-        value
+        state
+    }
+
+    /// The flags an exit must store, if the block changed them.
+    fn dirty_flags(&self) -> Option<Nzcv> {
+        (self.dirty & (0xf << 33) != 0).then_some(self.flags)
+    }
+
+    /// Flag `index` (N, Z, C, or V) as 0 or 1, computed here from the
+    /// recorded operation, or loaded and kept if it is only in memory.
+    fn flag(&mut self, index: usize) -> Value {
+        match self.flags {
+            Nzcv::Bits(bits) => {
+                if let Some(value) = bits[index] {
+                    return value;
+                }
+                let value =
+                    self.b
+                        .ins()
+                        .load(I8, Self::trusted(), self.cpu, FLAGS_OFFSET + index as i32);
+                if let Nzcv::Bits(bits) = &mut self.flags {
+                    bits[index] = Some(value);
+                }
+                value
+            }
+            Nzcv::Arith {
+                left,
+                right,
+                result,
+                subtract,
+            } => match index {
+                0 => self.b.ins().icmp_imm_s(IntCC::SignedLessThan, result, 0),
+                1 => self.b.ins().icmp_imm_s(IntCC::Equal, result, 0),
+                2 if subtract => self
+                    .b
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, left, right),
+                2 => self.b.ins().icmp(IntCC::UnsignedLessThan, result, left),
+                _ => {
+                    let operands = self.b.ins().bxor(left, right);
+                    let operands = if subtract {
+                        operands
+                    } else {
+                        self.b.ins().bnot(operands)
+                    };
+                    let changed = self.b.ins().bxor(left, result);
+                    let overflow = self.b.ins().band(operands, changed);
+                    self.b.ins().icmp_imm_s(IntCC::SignedLessThan, overflow, 0)
+                }
+            },
+            Nzcv::Logic { result } => match index {
+                0 => self.b.ins().icmp_imm_s(IntCC::SignedLessThan, result, 0),
+                1 => self.b.ins().icmp_imm_s(IntCC::Equal, result, 0),
+                _ => self.b.ins().iconst(I8, 0),
+            },
+        }
+    }
+
+    /// All four flags, computed at the current position.
+    fn materialize(&mut self) -> [Value; 4] {
+        std::array::from_fn(|index| self.flag(index))
     }
 
     fn set_flags(&mut self, flags: [Value; 4]) {
-        self.flags = flags.map(Some);
-        for (index, value) in flags.into_iter().enumerate() {
-            self.b.ins().store(
-                Self::trusted(),
-                value,
-                self.cpu,
-                FLAGS_OFFSET + index as i32,
-            );
-        }
+        self.set_nzcv(Nzcv::Bits(flags.map(Some)));
+    }
+
+    fn set_nzcv(&mut self, flags: Nzcv) {
+        self.flags = flags;
+        self.dirty |= 0xf << 33;
     }
 
     fn iconst(&mut self, value: u64) -> Value {
@@ -1094,14 +1174,14 @@ impl Emit<'_> {
     }
 
     /// Mirrors `Flags::arithmetic`, returning the zero-extended result and
-    /// the N, Z, C, and V flags.
+    /// the flags it would set.
     fn arithmetic(
         &mut self,
         left: Value,
         right: Value,
         subtract: bool,
         wide: bool,
-    ) -> (Value, [Value; 4]) {
+    ) -> (Value, Nzcv) {
         let (left, right) = if wide {
             (left, right)
         } else {
@@ -1113,31 +1193,61 @@ impl Emit<'_> {
         } else {
             ins.iadd(left, right)
         };
-        let negative = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, result, 0);
-        let zero = self.b.ins().icmp_imm_s(IntCC::Equal, result, 0);
-        let carry = if subtract {
-            self.b
-                .ins()
-                .icmp(IntCC::UnsignedGreaterThanOrEqual, left, right)
-        } else {
-            self.b.ins().icmp(IntCC::UnsignedLessThan, result, left)
+        let flags = Nzcv::Arith {
+            left,
+            right,
+            result,
+            subtract,
         };
-        let operands = self.b.ins().bxor(left, right);
-        let operands = if subtract {
-            operands
-        } else {
-            self.b.ins().bnot(operands)
-        };
-        let changed = self.b.ins().bxor(left, result);
-        let overflow = self.b.ins().band(operands, changed);
-        let overflow = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, overflow, 0);
         let result = if wide { result } else { self.zext(result) };
-        (result, [negative, zero, carry, overflow])
+        (result, flags)
     }
 
     /// Mirrors `Flags::matches`; `None` means always.
     fn condition(&mut self, condition: u32) -> Option<Value> {
-        let satisfied = match condition >> 1 {
+        if condition >> 1 == 7 {
+            return None;
+        }
+        let satisfied = match (self.flags, condition >> 1) {
+            // After a subtraction (CMP), test the operands directly.
+            (
+                Nzcv::Arith {
+                    left,
+                    right,
+                    subtract: true,
+                    ..
+                },
+                base @ (0 | 4 | 5 | 6),
+            ) => {
+                let cc = match base {
+                    0 => IntCC::Equal,
+                    4 => IntCC::UnsignedGreaterThan,
+                    5 => IntCC::SignedGreaterThanOrEqual,
+                    _ => IntCC::SignedGreaterThan,
+                };
+                self.b.ins().icmp(cc, left, right)
+            }
+            // After a logical operation (TST), V is clear and C too.
+            (Nzcv::Logic { result }, base @ (1 | 3 | 4 | 5 | 6)) => match base {
+                1 | 3 | 4 => self.b.ins().iconst(I8, 0),
+                5 => self
+                    .b
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, result, 0),
+                _ => self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, result, 0),
+            },
+            _ => self.condition_from_flags(condition)?,
+        };
+        Some(if condition & 1 != 0 {
+            self.b.ins().bxor_imm_u(satisfied, 1)
+        } else {
+            satisfied
+        })
+    }
+
+    /// The condition's base test (before inverting) from the flags.
+    fn condition_from_flags(&mut self, condition: u32) -> Option<Value> {
+        Some(match condition >> 1 {
             0 => self.flag(1),
             1 => self.flag(2),
             2 => self.flag(0),
@@ -1162,11 +1272,6 @@ impl Emit<'_> {
                 self.b.ins().band(same, not_zero)
             }
             _ => return None,
-        };
-        Some(if condition & 1 != 0 {
-            self.b.ins().bxor_imm_u(satisfied, 1)
-        } else {
-            satisfied
         })
     }
 
@@ -1188,11 +1293,15 @@ impl Emit<'_> {
     }
 
     fn capture(&mut self, block: Block, pc: Target, count: u64, chain: bool) {
+        let state = self.dirty_state();
+        let flags = self.dirty_flags();
         self.exits.push(Exit {
             chain,
             block,
             pc,
             count,
+            state,
+            flags,
         });
     }
 
@@ -1306,6 +1415,21 @@ impl Emit<'_> {
     fn finish(mut self) {
         for exit in std::mem::take(&mut self.exits) {
             self.b.switch_to_block(exit.block);
+            for (offset, value) in exit.state {
+                self.b.ins().store(Self::trusted(), value, self.cpu, offset);
+            }
+            if let Some(flags) = exit.flags {
+                // Computed in the exit block, so only this path pays for it.
+                self.flags = flags;
+                for (index, value) in self.materialize().into_iter().enumerate() {
+                    self.b.ins().store(
+                        Self::trusted(),
+                        value,
+                        self.cpu,
+                        FLAGS_OFFSET + index as i32,
+                    );
+                }
+            }
             let total = self.b.ins().iadd_imm_s(self.executed, exit.count as i64);
             if exit.chain {
                 self.chain(exit.pc, total);
@@ -1382,14 +1506,16 @@ impl Emit<'_> {
         let offset = self.b.ins().ishl_imm_u(slot, 4);
         let entry = self.b.ins().iadd(table, offset);
         let tag = self.b.ins().load(I64, Self::trusted(), entry, 0);
-        let other = self.b.ins().icmp(IntCC::NotEqual, tag, page);
+        // Entries sit in the slot of their own page, so a hit on the page of
+        // the access's last byte also means it starts in that page.
+        let last_page = if size == 1 {
+            page
+        } else {
+            let last = self.b.ins().iadd_imm_s(address, i64::from(size - 1));
+            self.b.ins().ushr_imm_u(last, 12)
+        };
+        let other = self.b.ins().icmp(IntCC::NotEqual, tag, last_page);
         self.bail_if(other, index, pc);
-        let low = self.b.ins().band_imm_u(address, 0xfff);
-        let crosses =
-            self.b
-                .ins()
-                .icmp_imm_s(IntCC::UnsignedGreaterThan, low, i64::from(4096 - size));
-        self.bail_if(crosses, index, pc);
         self.host_address(address, entry)
     }
 
@@ -1502,7 +1628,7 @@ impl Emit<'_> {
                 let immediate = self.iconst(immediate);
                 let (value, flags) = self.arithmetic(base, immediate, word & (1 << 30) != 0, wide);
                 if set_flags {
-                    self.set_flags(flags);
+                    self.set_nzcv(flags);
                 }
                 if rd != 31 {
                     self.set(rd, value);
@@ -1749,20 +1875,20 @@ impl Emit<'_> {
                     self.xz(rm)
                 };
                 let (_, computed) = self.arithmetic(lhs, rhs, word & (1 << 30) != 0, wide);
-                let flags = match condition {
-                    None => computed,
+                match condition {
+                    None => self.set_nzcv(computed),
                     Some(condition) => {
+                        self.flags = computed;
+                        let mut flags = self.materialize();
                         let nzcv = word & 15;
-                        let mut flags = computed;
                         for (bit, flag) in flags.iter_mut().enumerate() {
                             let constant =
                                 self.b.ins().iconst(I8, i64::from((nzcv >> (3 - bit)) & 1));
                             *flag = self.b.ins().select(condition, *flag, constant);
                         }
-                        flags
+                        self.set_flags(flags);
                     }
-                };
-                self.set_flags(flags);
+                }
             }
             Opcode::ExtractRegister => {
                 let lsb = i64::from((word >> 10) & 63);
@@ -1869,7 +1995,7 @@ impl Emit<'_> {
                 let rhs = self.b.ins().ishl_imm_u(rhs, shift);
                 let (value, flags) = self.arithmetic(lhs, rhs, word & (1 << 30) != 0, wide);
                 if set_flags {
-                    self.set_flags(flags);
+                    self.set_nzcv(flags);
                 }
                 if rd != 31 {
                     self.set(rd, value);
@@ -1884,7 +2010,7 @@ impl Emit<'_> {
                 let lhs = self.x(rn);
                 let (value, flags) = self.arithmetic(lhs, shifted, word & (1 << 30) != 0, wide);
                 if word & (1 << 29) != 0 {
-                    self.set_flags(flags);
+                    self.set_nzcv(flags);
                 }
                 if rd != 31 {
                     self.set(rd, value);
@@ -2173,12 +2299,8 @@ impl Emit<'_> {
     }
 
     fn logical_flags(&mut self, value: Value, wide: bool) {
-        let sign = if wide { 1_u64 << 63 } else { 1 << 31 };
-        let top = self.b.ins().band_imm_u(value, sign as i64);
-        let negative = self.b.ins().icmp_imm_s(IntCC::NotEqual, top, 0);
-        let zero = self.b.ins().icmp_imm_s(IntCC::Equal, value, 0);
-        let clear = self.b.ins().iconst(I8, 0);
-        self.set_flags([negative, zero, clear, clear]);
+        let result = if wide { value } else { self.low32(value) };
+        self.set_nzcv(Nzcv::Logic { result });
     }
 
     /// The shifted operand of the logical and arithmetic shifted-register
