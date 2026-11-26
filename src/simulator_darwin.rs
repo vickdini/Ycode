@@ -111,6 +111,22 @@ pub enum SyntheticClass {
     NsUrlResponse = 87,
     // Lifecycle notifications (simulator_lifecycle.rs).
     NsNotification = 88,
+    // Photo pickers, images, alerts, and operations (simulator_photos.rs).
+    PhPickerConfiguration = 89,
+    PhPickerFilter = 90,
+    PhPickerViewController = 91,
+    PhPickerResult = 92,
+    NsItemProvider = 93,
+    UtType = 94,
+    UiImage = 95,
+    UiImagePickerController = 96,
+    UiAlertController = 97,
+    UiAlertAction = 98,
+    NsOperation = 99,
+    NsBlockOperation = 100,
+    UiGraphicsImageRenderer = 101,
+    UiGraphicsImageRendererFormat = 102,
+    UiGraphicsImageRendererContext = 103,
 }
 
 impl SyntheticClass {
@@ -207,6 +223,21 @@ impl SyntheticClass {
                 Some(Self::NsUrlResponse)
             }
             "_OBJC_CLASS_$_NSNotification" => Some(Self::NsNotification),
+            "_OBJC_CLASS_$_PHPickerConfiguration" => Some(Self::PhPickerConfiguration),
+            "_OBJC_CLASS_$_PHPickerFilter" => Some(Self::PhPickerFilter),
+            "_OBJC_CLASS_$_PHPickerViewController" => Some(Self::PhPickerViewController),
+            "_OBJC_CLASS_$_PHPickerResult" => Some(Self::PhPickerResult),
+            "_OBJC_CLASS_$_NSItemProvider" => Some(Self::NsItemProvider),
+            "_OBJC_CLASS_$_UTType" => Some(Self::UtType),
+            "_OBJC_CLASS_$_UIImage" => Some(Self::UiImage),
+            "_OBJC_CLASS_$_UIImagePickerController" => Some(Self::UiImagePickerController),
+            "_OBJC_CLASS_$_UIAlertController" => Some(Self::UiAlertController),
+            "_OBJC_CLASS_$_UIAlertAction" => Some(Self::UiAlertAction),
+            "_OBJC_CLASS_$_NSOperation" => Some(Self::NsOperation),
+            "_OBJC_CLASS_$_NSBlockOperation" => Some(Self::NsBlockOperation),
+            "_OBJC_CLASS_$_UIGraphicsImageRenderer" => Some(Self::UiGraphicsImageRenderer),
+            "_OBJC_CLASS_$_UIGraphicsImageRendererFormat" => Some(Self::UiGraphicsImageRendererFormat),
+            "_OBJC_CLASS_$_UIGraphicsImageRendererContext" => Some(Self::UiGraphicsImageRendererContext),
             "_OBJC_CLASS_$_UNMutableNotificationContent" => Some(Self::UnNotificationContent),
             "_OBJC_CLASS_$_NSUserActivity" => Some(Self::NsUserActivity),
             "_OBJC_CLASS_$_NSTimeZone" => Some(Self::NsTimeZone),
@@ -240,8 +271,10 @@ impl SyntheticClass {
             | "_OBJC_CLASS_$_UICommand"
             | "_OBJC_CLASS_$_UIEditMenuConfiguration"
             | "_OBJC_CLASS_$_UIEditMenuInteraction"
-            | "_OBJC_CLASS_$_UIImage"
             | "_OBJC_CLASS_$_UIImpactFeedbackGenerator"
+            // Photo assets, which the library doesn't model yet.
+            | "_OBJC_CLASS_$_PHImageManager"
+            | "_OBJC_CLASS_$_PHAsset"
             | "_OBJC_CLASS_$_UIIndirectScribbleInteraction"
             | "_OBJC_CLASS_$_UIMenu"
             | "_OBJC_CLASS_$_UIScribbleInteraction"
@@ -349,6 +382,21 @@ impl SyntheticClass {
             86 => Some(Self::NsUrlSessionTask),
             87 => Some(Self::NsUrlResponse),
             88 => Some(Self::NsNotification),
+            89 => Some(Self::PhPickerConfiguration),
+            90 => Some(Self::PhPickerFilter),
+            91 => Some(Self::PhPickerViewController),
+            92 => Some(Self::PhPickerResult),
+            93 => Some(Self::NsItemProvider),
+            94 => Some(Self::UtType),
+            95 => Some(Self::UiImage),
+            96 => Some(Self::UiImagePickerController),
+            97 => Some(Self::UiAlertController),
+            98 => Some(Self::UiAlertAction),
+            99 => Some(Self::NsOperation),
+            100 => Some(Self::NsBlockOperation),
+            101 => Some(Self::UiGraphicsImageRenderer),
+            102 => Some(Self::UiGraphicsImageRendererFormat),
+            103 => Some(Self::UiGraphicsImageRendererContext),
             _ => None,
         }
     }
@@ -363,7 +411,11 @@ impl SyntheticClass {
             Self::CaMetalLayer => Some(Self::CaLayer),
             Self::SfSafariViewController
             | Self::UiNavigationController
-            | Self::UiTabBarController => Some(Self::UiViewController),
+            | Self::UiTabBarController
+            | Self::PhPickerViewController
+            | Self::UiAlertController => Some(Self::UiViewController),
+            Self::UiImagePickerController => Some(Self::UiNavigationController),
+            Self::NsBlockOperation => Some(Self::NsOperation),
             Self::UiView | Self::UiViewController | Self::UiApplication | Self::UiWindowScene => {
                 Some(Self::UiResponder)
             }

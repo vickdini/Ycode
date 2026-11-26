@@ -10,6 +10,8 @@ use crate::{
     simulator_lifecycle::{LifecycleEvent, Screen},
     simulator_preview_home::{Show, Springboard},
     simulator_preview_location::LocationControls,
+    simulator_preview_photos::PhotoSheet,
+    simulator_photos::{self, PhotoCommand},
     simulator_services::{self, ServiceCommand},
     simulator_settings::{Appearance, CONTENT_SIZES, GuestSettings},
     simulator_urls,
@@ -125,6 +127,8 @@ struct AppSimulatorWindow {
     springboard: Springboard,
     /// When a restart that asked the app to terminate stops waiting for it.
     terminate_by: Option<std::time::Instant>,
+    /// The photo picker or alert the app waits on.
+    photo_sheet: PhotoSheet,
 }
 
 impl AppSimulatorWindow {
@@ -188,6 +192,7 @@ impl AppSimulatorWindow {
             location: LocationControls::default(),
             springboard: Springboard::new(&app_path_for_home, device_profile),
             terminate_by: None,
+            photo_sheet: PhotoSheet::default(),
         }
     }
 
@@ -1167,7 +1172,11 @@ impl AppSimulatorWindow {
     /// takes the pointer, so touches don't reach the app.
     fn paint_over_screen(&mut self, ui: &mut egui::Ui, screen: egui::Rect) -> bool {
         if self.springboard.shows_app() {
-            return false;
+            if self.finished {
+                return false;
+            }
+            let logical_width = self.orientation().logical_size(self.device_profile)[0];
+            return self.photo_sheet.paint(ui, screen, logical_width, &self.commands);
         }
         // The home screen and lock screen take the pointer: a click on the
         // app's icon opens it.
@@ -1408,14 +1417,34 @@ impl eframe::App for AppSimulatorWindow {
                     .filter(|action| input.consume_shortcut(&action.shortcut()))
                     .collect()
             };
-            let dropped = input.raw.dropped_files.iter().find_map(|file| file.path.clone());
+            let dropped: Vec<PathBuf> = input.raw.dropped_files.iter().filter_map(|file| file.path.clone()).collect();
             (actions, dropped, !input.raw.hovered_files.is_empty())
         });
         for action in actions {
             self.perform(action);
         }
-        if let Some(path) = dropped {
-            self.open_app(&path);
+        // Images join the photo library, as in the reference simulator; an
+        // app opens.
+        let (images, others): (Vec<PathBuf>, Vec<PathBuf>) =
+            dropped.into_iter().partition(|path| path.is_file() && simulator_photos::is_image_path(path));
+        if !images.is_empty() {
+            if self.running() {
+                for path in &images {
+                    let _ = self
+                        .commands
+                        .send(SimulatorCommand::Service(ServiceCommand::Photo(PhotoCommand::Add(path.clone()))));
+                }
+                let names: Vec<String> = images
+                    .iter()
+                    .filter_map(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+                    .collect();
+                self.show_toast(Ok(format!("Added {} to Photos", names.join(", "))));
+            } else {
+                self.show_toast(Err("Start an app to add photos to its library.".into()));
+            }
+        }
+        if let Some(path) = others.first() {
+            self.open_app(path);
         }
         let menu_bar = egui::TopBottomPanel::top("simulator-menu-bar").show(ctx, |ui| self.menu_bar(ui));
         let title_bar = egui::TopBottomPanel::top("simulator-title-bar")
@@ -1456,7 +1485,7 @@ fn paint_drop_target(ctx: &egui::Context) {
     painter.text(
         screen.center(),
         egui::Align2::CENTER_CENTER,
-        "Drop an app to open it",
+        "Drop an app to open it, or images to add them to Photos",
         egui::FontId::proportional(18.0),
         Color32::WHITE,
     );

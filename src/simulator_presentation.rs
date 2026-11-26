@@ -104,6 +104,21 @@ impl Presentations {
         dismissed.reverse();
         dismissed
     }
+
+    /// Takes `controller` out of the chain, leaving whatever it presents
+    /// presented by its presenter, as when the user dismisses an alert that a
+    /// picker was presented over. Returns whether it was presented.
+    pub fn remove(&mut self, controller: u64) -> bool {
+        let Some(presenter) = self.presenting.remove(&controller) else {
+            return false;
+        };
+        self.presented.remove(&presenter);
+        if let Some(above) = self.presented.remove(&controller) {
+            self.presented.insert(presenter, above);
+            self.presenting.insert(above, presenter);
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -174,5 +189,20 @@ mod tests {
         assert_eq!(chain.presenting(A), 0);
         assert!(chain.dismiss(ROOT).is_empty());
         assert!(chain.dismiss(C).is_empty());
+    }
+
+    #[test]
+    fn removes_a_controller_from_the_middle_of_the_chain() {
+        let mut chain = Presentations::default();
+        chain.present(ROOT, A, Some(ROOT)).unwrap();
+        chain.present(A, B, Some(ROOT)).unwrap();
+        assert!(chain.remove(A));
+        assert_eq!(chain.presented(ROOT), B);
+        assert_eq!(chain.presenting(B), ROOT);
+        assert_eq!(chain.presenting(A), 0);
+        assert_eq!(chain.presented(A), 0);
+        assert!(!chain.remove(A));
+        assert!(chain.remove(B));
+        assert_eq!(chain.presented(ROOT), 0);
     }
 }

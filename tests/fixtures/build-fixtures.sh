@@ -225,6 +225,33 @@ build_network() {
   echo "built network"
 }
 
+# The photos fixture picks images with image_picker, which presents
+# PHPickerViewController for the gallery and UIImagePickerController for the
+# camera. It builds normally with Xcode 27.2 outside ~/Desktop.
+build_photos() {
+  local work=$(mktemp -d ${TMPDIR:-/private/tmp}/ycode-photos.XXXXXX)
+  cd $work && flutter create --platforms=ios --project-name ycode_photos_fixture app >/dev/null
+  cd $work/app
+  cp $REPO/tests/fixtures/flutter_photos.dart lib/main.dart
+  flutter pub add image_picker:1.2.1 image_picker_ios:0.8.13 >/dev/null
+  /usr/libexec/PlistBuddy \
+    -c "Add :NSPhotoLibraryUsageDescription string 'Shows the photos you pick.'" \
+    -c "Add :NSCameraUsageDescription string 'Takes photos to show.'" ios/Runner/Info.plist
+  flutter build ios --simulator --debug --config-only >/dev/null
+  xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
+    -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+    -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+    CODE_SIGN_IDENTITY=- >$work/xcodebuild.log 2>&1 \
+    || { tail -20 $work/xcodebuild.log >&2; return 1; }
+  cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
+  rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
+  cd $work && ditto -c -k --keepParent Runner.app flutter-photos.zip
+  rm -rf $OUT/photos && mkdir -p $OUT/photos
+  cp -R Runner.app flutter-photos.zip $OUT/photos/
+  cd / && rm -rf $work
+  echo "built photos"
+}
+
 build_fixture() {
   case $1 in
     network) build_network ;;
@@ -239,11 +266,12 @@ build_fixture() {
     permissions) build_permissions ;;
     location) build_location ;;
     lifecycle) build_lifecycle ;;
+    photos) build_photos ;;
     *) echo "Unknown fixture: $1" >&2; return 2 ;;
   esac
 }
 
-all=(counter path-provider swift-lifetimes url-launcher shared-preferences secure-storage traits deep-links permissions location lifecycle network)
+all=(counter path-provider swift-lifetimes url-launcher shared-preferences secure-storage traits deep-links permissions location lifecycle network photos)
 for fixture in ${@:-$all}; do
   (build_fixture $fixture)
 done
