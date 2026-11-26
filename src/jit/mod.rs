@@ -206,7 +206,20 @@ impl MemCache {
                 (None, None) => break,
             }
         }
+        // Pages of a segment that is new can not be cached: no other region
+        // held them. Only segments that went away, moved, or shrank matter.
+        let gone = changed.iter().any(|segment| {
+            self.segments
+                .binary_search_by_key(&segment.address, |s| s.address)
+                .is_ok_and(|index| self.segments[index] == *segment)
+        });
         self.segments = segments;
+        // A refused page may now lie in one segment.
+        self.refused_read.fill(NO_PAGE);
+        self.refused_write.fill(NO_PAGE);
+        if !gone {
+            return;
+        }
         if changed.len() > 64 {
             self.clear();
             return;
@@ -223,9 +236,6 @@ impl MemCache {
                 entry.tag = NO_PAGE;
             }
         }
-        // A refused page may now lie in one segment.
-        self.refused_read.fill(NO_PAGE);
-        self.refused_write.fill(NO_PAGE);
     }
 
     /// Clears the tables unless every cached page is still where it was.
@@ -506,7 +516,12 @@ pub(super) struct Jit {
     verify_counts: HashMap<u64, u32, PcHash>,
     /// Per-instruction-form counts for `YCODE_JIT_STATS=2`.
     forms: Option<Box<Forms>>,
+    /// Import addresses and whether each is a thread-local variable's
+    /// descriptor.
+    descriptors: Box<[(u64, bool)]>,
 }
+
+const DESCRIPTOR_ENTRIES: usize = 1024;
 
 /// What the dispatcher leaves to the full loop and what it interprets
 /// itself, by instruction form (the word without its Rd and Rn fields).
@@ -652,6 +667,7 @@ impl Jit {
             verify: 0,
             verify_counts: HashMap::default(),
             forms: None,
+            descriptors: vec![(u64::MAX, false); DESCRIPTOR_ENTRIES].into_boxed_slice(),
         })
     }
 
@@ -708,9 +724,30 @@ impl Jit {
         Some(())
     }
 
+    /// Whether a call to `pc` goes to `__tlv_bootstrap` through a
+    /// thread-local variable's descriptor: a callable pointer import of that
+    /// name that is not also a call import, which the full loop looks up
+    /// first. The import tables only change with a flush, so the answer is
+    /// kept per address.
+    fn is_thread_local_descriptor(
+        &mut self,
+        pc: u64,
+        imports: &std::collections::BTreeMap<u64, String>,
+        memory: &Memory<'_, '_>,
+    ) -> bool {
+        let entry = &mut self.descriptors[(pc >> 3) as usize & (DESCRIPTOR_ENTRIES - 1)];
+        if entry.0 != pc {
+            let descriptor = !imports.contains_key(&pc)
+                && memory.pointer_imports.get(&pc).map(String::as_str) == Some("__tlv_bootstrap");
+            *entry = (pc, descriptor);
+        }
+        entry.1
+    }
+
     /// Discards every translation and cached page, for example when the
     /// import filters change.
     pub(super) fn flush(&mut self) {
+        self.descriptors.fill((u64::MAX, false));
         if let Some(worker) = &mut self.worker {
             worker.generation += 1;
             worker.pending.clear();
@@ -1047,8 +1084,8 @@ impl Drop for Jit {
                 self.stats.stretches
             );
             eprintln!(
-                "Ycode JIT: thread-local variable lookups {}",
-                self.stats.tlv
+                "Ycode JIT: thread-local variable lookups {}, guarded block runs {}",
+                self.stats.tlv, self.stats.guarded_runs
             );
             if self.verify > 0 {
                 eprintln!("Ycode JIT: verified {} block runs", self.stats.verified);
@@ -1336,22 +1373,13 @@ pub(super) unsafe extern "C" fn vector_instruction(
 }
 
 /// Answers a call to `__tlv_bootstrap` through a thread-local variable's
-/// descriptor at `pc`, as the full loop's import handler does when the
-/// variable already has storage on this thread: `x0` becomes that address
-/// and the call returns to `x30`. Returns the next address, or `None`,
-/// without changing anything, for every other case: another import, a first
-/// access, which allocates, or a return to the host.
-fn thread_local_address(
-    pc: u64,
-    cpu: &mut Cpu,
-    imports: &std::collections::BTreeMap<u64, String>,
-    memory: &Memory<'_, '_>,
-) -> Option<u64> {
-    // The full loop looks up call imports first.
-    if imports.contains_key(&pc)
-        || memory.pointer_imports.get(&pc).map(String::as_str) != Some("__tlv_bootstrap")
-        || cpu.x[30] == HOST_RETURN
-    {
+/// descriptor, as the full loop's import handler does when the variable
+/// already has storage on this thread: `x0` becomes that address and the
+/// call returns to `x30`. Returns the next address, or `None`, without
+/// changing anything, for a first access, which allocates, or a return to
+/// the host.
+fn thread_local_address(cpu: &mut Cpu, memory: &Memory<'_, '_>) -> Option<u64> {
+    if cpu.x[30] == HOST_RETURN {
         return None;
     }
     let slot = *memory.threads[memory.current_tid]
@@ -1415,7 +1443,9 @@ pub(super) fn run(
         }
         if current_pc >> 12 != cleared_page {
             if import_bloom.may_contain(current_pc) {
-                if let Some(next) = thread_local_address(current_pc, &mut cpu, imports, memory) {
+                if jit.is_thread_local_descriptor(current_pc, imports, memory)
+                    && let Some(next) = thread_local_address(&mut cpu, memory)
+                {
                     // The import ran as one instruction, as in the full loop.
                     jit.stats.tlv += 1;
                     cpu.pc = next;
@@ -1429,7 +1459,19 @@ pub(super) fn run(
             }
             cleared_page = current_pc >> 12;
         }
-        let slot = *jit.slot(current_pc);
+        // Blocks are entered at block heads only: the lookup table is large,
+        // and within a stretch of interpreted instructions the next branch
+        // target is a head again.
+        let slot = if head {
+            *jit.slot(current_pc)
+        } else {
+            // Sentinel addresses never get here.
+            CacheSlot {
+                pc: u64::MAX,
+                func: 0,
+                len: 0,
+            }
+        };
         let len = u64::from(slot.len & !GUARDED);
         // Why the dispatcher interprets this instruction, if it does.
         let why = if slot.pc == current_pc {
@@ -1518,7 +1560,12 @@ pub(super) fn run(
             }
         };
         let opcode = opcode_cache.decode(current_pc, instruction);
-        let before = (cpu.x, cpu.sp);
+        // The address a block left to the dispatcher accesses, for statistics.
+        let left_access = if jit.forms.is_some() && why == 1 {
+            translate::access(opcode, instruction, &cpu.x, cpu.sp)
+        } else {
+            None
+        };
         let next = execute(
             &mut jit.mem,
             opcode,
@@ -1529,9 +1576,7 @@ pub(super) fn run(
             memory,
         )?;
         if let Some(forms) = &mut jit.forms
-            && why == 1
-            && let Some((address, _, _)) =
-                translate::access(opcode, instruction, &before.0, before.1)
+            && let Some((address, _, _)) = left_access
         {
             let special = memory.special_load(address);
             *forms

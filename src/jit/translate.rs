@@ -177,7 +177,7 @@ pub(super) fn supported(opcode: Opcode, insn: u32) -> bool {
         AddSubImmediate | BranchConditional | CompareBranch | BranchImmediate | HintOrBarrier
         | ConditionalCompare | BranchRegister | ConditionalSelect | TestBitBranch | Address
         | Return | StoreByte | LoadByte | LoadStoreHalfword | LoadSignedWord | LoadStoreRcpc
-        | AtomicMemory | CompareAndSwap => true,
+        | AtomicMemory | CompareAndSwap | AddSubCarry => true,
         SimdLoadStore | SimdLoadStorePair => vector_op(opcode, insn).is_some(),
         SimdMoveImmediate => move_immediate_masks(insn).is_some(),
         _ if super::super::vector::covers(opcode) => vector_supported(opcode, insn),
@@ -974,8 +974,18 @@ impl Translator {
                 },
             )
             .ok()?;
-        // The x86-64 backend's tail calls rely on frame pointers.
-        flags.set("preserve_frame_pointers", "true").ok()?;
+        // The x86-64 backend's tail calls rely on frame pointers. Blocks on
+        // arm64 leave them out, which saves about 1% of host instructions,
+        // unless `YCODE_JIT_FRAMES=1` asks for them, as profilers that walk
+        // frame pointers need.
+        let frames = !builder.triple().to_string().starts_with("aarch64")
+            || std::env::var_os("YCODE_JIT_FRAMES").is_some_and(|value| value == "1");
+        flags
+            .set(
+                "preserve_frame_pointers",
+                if frames { "true" } else { "false" },
+            )
+            .ok()?;
         let isa = builder.finish(settings::Flags::new(flags)).ok()?;
         Some(Self {
             isa,
@@ -2096,6 +2106,59 @@ impl Emit<'_> {
                 }
             }
             Opcode::Bitfield => self.bitfield(word, wide),
+            // ADC, ADCS, SBC, and SBCS, as the fast loop computes them from
+            // the raw register slots.
+            Opcode::AddSubCarry => {
+                let left = self.x(rn);
+                let right = self.x(rm);
+                let right = if word & (1 << 30) != 0 {
+                    self.b.ins().bnot(right)
+                } else {
+                    right
+                };
+                let carry = self.flag(2);
+                let carry = self.b.ins().uextend(I64, carry);
+                let (left, right) = if wide {
+                    (left, right)
+                } else {
+                    (
+                        self.b.ins().band_imm_u(left, 0xffff_ffff),
+                        self.b.ins().band_imm_u(right, 0xffff_ffff),
+                    )
+                };
+                let partial = self.b.ins().iadd(left, right);
+                let sum = self.b.ins().iadd(partial, carry);
+                let result = self.sized(sum, wide);
+                if word & (1 << 29) != 0 {
+                    let carry_out = if wide {
+                        let first = self.b.ins().icmp(IntCC::UnsignedLessThan, partial, left);
+                        let second = self.b.ins().icmp(IntCC::UnsignedLessThan, sum, partial);
+                        self.b.ins().bor(first, second)
+                    } else {
+                        let high = self.b.ins().ushr_imm_u(sum, 32);
+                        self.b.ins().icmp_imm_s(IntCC::NotEqual, high, 0)
+                    };
+                    let narrow = |emit: &mut Self, value: Value| {
+                        if wide { value } else { emit.low32(value) }
+                    };
+                    let (l, r, res) = (
+                        narrow(self, left),
+                        narrow(self, right),
+                        narrow(self, result),
+                    );
+                    let negative = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, res, 0);
+                    let zero = self.b.ins().icmp_imm_s(IntCC::Equal, res, 0);
+                    let operands = self.b.ins().bxor(l, r);
+                    let operands = self.b.ins().bnot(operands);
+                    let changed = self.b.ins().bxor(l, res);
+                    let overflow = self.b.ins().band(operands, changed);
+                    let overflow = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, overflow, 0);
+                    self.set_flags([negative, zero, carry_out, overflow]);
+                }
+                if rd != 31 {
+                    self.set(rd, result);
+                }
+            }
             Opcode::AddSubExtendedRegister => {
                 let set_flags = word & (1 << 29) != 0;
                 let option = (word >> 13) & 7;

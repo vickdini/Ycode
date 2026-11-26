@@ -321,6 +321,7 @@ const PATTERNS: &[(Opcode, u32, u32)] = &[
     (Opcode::Bitfield, 0x7f80_0000, 0x5300_0000),
     (Opcode::AddSubExtendedRegister, 0x1fe0_0000, 0x0b20_0000),
     (Opcode::AddSubShiftedRegister, 0x1f20_0000, 0x0b00_0000),
+    (Opcode::AddSubCarry, 0x1fe0_fc00, 0x1a00_0000),
     (Opcode::HintOrBarrier, 0xffff_ffff, 0xd503_201f),
     (Opcode::LoadStore, 0xbf80_0000, 0xb900_0000),
     (Opcode::LoadStore, 0xbfa0_0c00, 0xb800_0000),
