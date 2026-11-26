@@ -69,6 +69,44 @@ pub fn composed_range(value: &str, location: usize, length: usize) -> (usize, us
     (start, edge - start)
 }
 
+/// `-[NSString getBytes:maxLength:usedLength:encoding:options:range:remainingRange:]`:
+/// the characters of `text` in the UTF-16 `location` and `length`, encoded
+/// as `encoding` (an `NSStringEncoding`) without exceeding `max_length` bytes,
+/// and how many UTF-16 units they cover. Only whole characters are written.
+pub fn encode_utf16_range(
+    text: &str,
+    location: usize,
+    length: usize,
+    encoding: u64,
+    max_length: usize,
+) -> (Vec<u8>, usize) {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let end = location.saturating_add(length).min(units.len());
+    let slice = units.get(location.min(end)..end).unwrap_or_default();
+    let mut output = Vec::new();
+    let mut consumed = 0;
+    for character in char::decode_utf16(slice.iter().copied()) {
+        let character = character.unwrap_or(char::REPLACEMENT_CHARACTER);
+        let encoded: Vec<u8> = match encoding {
+            // NSUTF16StringEncoding and the little- and big-endian forms.
+            10 | 0x9400_0100 => character.encode_utf16(&mut [0; 2]).iter().flat_map(|unit| unit.to_le_bytes()).collect(),
+            0x9000_0100 => character.encode_utf16(&mut [0; 2]).iter().flat_map(|unit| unit.to_be_bytes()).collect(),
+            // NSUTF32StringEncoding and the little- and big-endian forms.
+            0x8c00_0100 | 0x9c00_0100 => u32::from(character).to_le_bytes().to_vec(),
+            0x9800_0100 => u32::from(character).to_be_bytes().to_vec(),
+            // NSASCIIStringEncoding stops at the first character it can't encode.
+            1 if !character.is_ascii() => break,
+            _ => character.to_string().into_bytes(),
+        };
+        if output.len() + encoded.len() > max_length {
+            break;
+        }
+        output.extend(encoded);
+        consumed += character.len_utf16();
+    }
+    (output, consumed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,5 +128,13 @@ mod tests {
         assert_eq!(composed_range(value, 2, 2), (1, 4));
         assert_eq!(composed_range(value, 6, 0), (6, 0));
         assert_eq!(composed_range("", 0, 0), (0, 0));
+    }
+
+    #[test]
+    fn encodes_utf16_ranges() {
+        assert_eq!(encode_utf16_range("a😀b", 1, 2, 0x8c00_0100, 4), (0x1f600_u32.to_le_bytes().to_vec(), 2));
+        assert_eq!(encode_utf16_range("a😀b", 0, 4, 4, 3), (b"a".to_vec(), 1));
+        assert_eq!(encode_utf16_range("ab", 1, 5, 10, 8), (vec![b'b', 0], 1));
+        assert_eq!(encode_utf16_range("ab", 3, 1, 4, 8), (Vec::new(), 0));
     }
 }

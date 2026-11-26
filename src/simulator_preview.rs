@@ -1,14 +1,16 @@
 use crate::{
     simulator::{
-        DeviceOrientation, DeviceProfile, SimulatorCommand, TextInputEvent, TouchEvent, TouchPhase,
+        DeviceOrientation, DeviceProfile, SimulatorCommand, TouchEvent, TouchPhase,
         run_app_with_channels, run_preview_event,
     },
     simulator_bezel::{self, FrameLayout, LayerStyle, WindowScale},
     simulator_canvas::RenderedFrame,
     simulator_device::IOS_VERSION,
     simulator_fixture::counter_fixture,
+    simulator_keyboard, simulator_pasteboard,
     simulator_lifecycle::{LifecycleEvent, Screen},
     simulator_preview_home::{Show, Springboard},
+    simulator_preview_keyboard::KeyboardBridge,
     simulator_preview_location::LocationControls,
     simulator_services::{self, ServiceCommand},
     simulator_settings::{Appearance, CONTENT_SIZES, GuestSettings},
@@ -52,6 +54,9 @@ pub fn launch_app(app_path: PathBuf) -> Result<ExitCode, String> {
         .and_then(|name| name.to_str())
         .map(|name| format!("Ycode Simulator — {name}"))
         .unwrap_or_else(|| "Ycode Simulator".to_owned());
+    // Like Xcode's Simulator, the preview shares the pasteboard with the
+    // host clipboard unless YCODE_PREVIEW_PASTEBOARD_SYNC is off.
+    simulator_pasteboard::set_host_sync(simulator_bezel::env_switch("YCODE_PREVIEW_PASTEBOARD_SYNC"));
     let app = AppSimulatorWindow::spawn(app_path, DeviceProfile::from_env()?, GuestSettings::from_env()?);
     let size = initial_window_size(app.device_profile, app.view);
     eframe::run_native(
@@ -125,6 +130,10 @@ struct AppSimulatorWindow {
     springboard: Springboard,
     /// When a restart that asked the app to terminate stops waiting for it.
     terminate_by: Option<std::time::Instant>,
+    /// The keys and modifiers the app has seen from the window.
+    keyboard: KeyboardBridge,
+    /// The screen's widget, which holds the keyboard focus for the app.
+    screen_id: Option<egui::Id>,
 }
 
 impl AppSimulatorWindow {
@@ -188,6 +197,8 @@ impl AppSimulatorWindow {
             location: LocationControls::default(),
             springboard: Springboard::new(&app_path_for_home, device_profile),
             terminate_by: None,
+            keyboard: KeyboardBridge::default(),
+            screen_id: None,
         }
     }
 
@@ -502,6 +513,17 @@ impl MenuAction {
         self.shortcut_for(cfg!(target_os = "macos"))
     }
 
+    /// Whether a text field in the app uses this shortcut: ⌘← and ⌘→ move
+    /// to the start and end of the line, and Ctrl+Shift+Z is Redo where Ctrl
+    /// is Command.
+    fn edits_text(self, mac: bool) -> bool {
+        match self {
+            Self::RotateLeft | Self::RotateRight => true,
+            Self::Shake => !mac,
+            Self::SaveScreenshot | Self::Home | Self::Lock => false,
+        }
+    }
+
     /// Apple's simulator: ⌘S, ⇧⌘H, ⌘L, ⌘←, ⌘→, and ⌃⌘Z. Without a separate
     /// Command key, shake is Ctrl+Shift+Z, because Ctrl+Alt is AltGr on many
     /// keyboard layouts.
@@ -699,11 +721,21 @@ impl AppSimulatorWindow {
         }
     }
 
-    /// The File, Device, Features, and View menus, modeled on Apple's
+    /// The File, Edit, Device, Features, and View menus, modeled on Apple's
     /// simulator.
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| self.file_menu(ui));
+            ui.menu_button("Edit", |ui| {
+                let mut sync = simulator_pasteboard::host_sync();
+                if ui
+                    .checkbox(&mut sync, "Automatically Sync Pasteboard")
+                    .on_hover_text("Share the app's pasteboard with this computer's clipboard.")
+                    .changed()
+                {
+                    simulator_pasteboard::set_host_sync(sync);
+                }
+            });
             ui.menu_button("Device", |ui| self.device_menu(ui));
             ui.menu_button("Features", |ui| self.features_menu(ui));
             ui.menu_button("View", |ui| {
@@ -1329,36 +1361,44 @@ impl AppSimulatorWindow {
                     send(TouchEvent::Ended { x, y });
                 }
             }
-            // Ask before `ctx.input`: it holds the context lock that
-            // `wants_keyboard_input` needs, and calling it inside deadlocks.
-            let text_field_focused = ctx.wants_keyboard_input();
-            let text_events: Vec<TextInputEvent> = ctx.input(|input| {
-                if !input.focused || text_field_focused {
-                    return Vec::new();
-                }
-                input
-                    .events
-                    .iter()
-                    .filter_map(|event| match event {
-                        egui::Event::Text(text) if !text.is_empty() => {
-                            Some(TextInputEvent::Insert(text.clone()))
-                        }
-                        egui::Event::Key {
-                            key: egui::Key::Backspace,
-                            pressed: true,
-                            ..
-                        } => Some(TextInputEvent::DeleteBackward),
-                        egui::Event::Key {
-                            key: egui::Key::Enter,
-                            pressed: true,
-                            ..
-                        } => Some(TextInputEvent::Insert("\n".to_owned())),
-                        _ => None,
-                    })
-                    .collect()
+            // The screen holds the keyboard focus unless a field in the
+            // window, such as Open URL, has it. Tab, the arrows, and Escape
+            // go to the app instead of moving egui's focus.
+            let focused_widget = ctx.memory(|memory| memory.focused());
+            if focused_widget.is_none() || response.clicked() || response.drag_started() {
+                response.request_focus();
+            }
+            ctx.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    response.id,
+                    egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    },
+                );
             });
-            for event in text_events {
-                let _ = self.commands.send(SimulatorCommand::Text(event));
+            let screen_keys = focused_widget.is_none_or(|id| id == response.id);
+            self.screen_id = Some(response.id);
+            // Read the input first: `ctx.input` holds the context lock, and
+            // calling other context methods inside it deadlocks.
+            let (events, modifiers, window_focused) =
+                ctx.input(|input| (input.events.clone(), input.modifiers, input.focused));
+            let inputs = if window_focused && screen_keys {
+                self.keyboard.translate(&events, modifiers, cfg!(target_os = "macos"))
+            } else {
+                self.keyboard.release_all()
+            };
+            for input in inputs {
+                let _ = self.commands.send(SimulatorCommand::Keyboard(input));
+            }
+            // Input methods compose text for the app's focused text field.
+            if window_focused && screen_keys && simulator_keyboard::text_input_focused() {
+                let cursor = egui::Rect::from_center_size(rect.center(), Vec2::new(1.0, 20.0));
+                ctx.output_mut(|output| {
+                    output.ime = Some(egui::output::IMEOutput { rect, cursor_rect: cursor });
+                });
             }
         }
     }
@@ -1397,14 +1437,20 @@ impl eframe::App for AppSimulatorWindow {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
         // Ask before `ctx.input_mut`: it holds the context lock that
-        // `wants_keyboard_input` needs, and calling it inside deadlocks.
-        let text_field_focused = ctx.wants_keyboard_input();
+        // `memory` needs, and calling it inside deadlocks.
+        let focused_widget = ctx.memory(|memory| memory.focused());
+        let text_field_focused = focused_widget.is_some() && focused_widget != self.screen_id;
+        // While a text field in the app has focus, shortcuts that edit text
+        // there go to the app.
+        let app_text_focused = !text_field_focused && simulator_keyboard::text_input_focused();
+        let mac = cfg!(target_os = "macos");
         let (actions, dropped, hovering) = ctx.input_mut(|input| {
             let actions: Vec<MenuAction> = if text_field_focused {
                 Vec::new()
             } else {
                 MenuAction::ALL
                     .into_iter()
+                    .filter(|action| !(app_text_focused && action.edits_text(mac)))
                     .filter(|action| input.consume_shortcut(&action.shortcut()))
                     .collect()
             };
