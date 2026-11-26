@@ -20917,6 +20917,7 @@ fn execute_with_io(
                     &mut opcode_cache,
                     &mut last_fetch,
                     &import_bloom,
+                    &imports,
                     &mut memory,
                 )?
             } else {

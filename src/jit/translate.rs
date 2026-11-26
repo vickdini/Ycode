@@ -29,6 +29,80 @@ pub(super) struct Insn {
     pub pc: u64,
     pub word: u32,
     pub opcode: Opcode,
+    /// For a load whose address is fixed and which the full loop answers
+    /// with a fixed value (a callable pointer import or the stack guard),
+    /// that value.
+    pub fixed: Option<u64>,
+}
+
+/// Finds 64-bit loads whose address the block fixes, and records the value
+/// `resolve` gives for that address, if any: the answer the dispatcher's
+/// `special_load` gives for a callable pointer import, the stack guard
+/// import, or the stack guard. Import stubs, calls through the GOT, and
+/// stack protector checks load this way.
+///
+/// Register values are tracked through ADRP, ADD and SUB immediate, MOVZ,
+/// MOVK, MOV, and resolved loads. Any other instruction forgets every
+/// register it may write: Rd or Rt, Rt2, the base, and Rs, so a value is
+/// only known while nothing else can have changed it.
+pub(super) fn resolve_fixed_loads(block: &mut [Insn], resolve: impl Fn(u64) -> Option<u64>) {
+    let mut known = [None::<u64>; 32];
+    for insn in block.iter_mut() {
+        let word = insn.word;
+        let rd = (word & 31) as usize;
+        let rn = ((word >> 5) & 31) as usize;
+        let rm = ((word >> 16) & 31) as usize;
+        let value = match insn.opcode {
+            // ADRP.
+            Opcode::Address if word >> 31 == 1 => {
+                let immediate = ((word >> 5) & 0x7ffff) << 2 | ((word >> 29) & 3);
+                let displacement = i64::from((immediate as i32) << 11 >> 11);
+                Some((insn.pc & !0xfff).wrapping_add_signed(displacement << 12))
+            }
+            // 64-bit ADD or SUB immediate without flags, from a register.
+            Opcode::AddSubImmediate if word & 0xa000_0000 == 0x8000_0000 && rn != 31 => {
+                let immediate = u64::from((word >> 10) & 0xfff) << (((word >> 22) & 1) * 12);
+                known[rn].map(|base| {
+                    if word & (1 << 30) != 0 {
+                        base.wrapping_sub(immediate)
+                    } else {
+                        base.wrapping_add(immediate)
+                    }
+                })
+            }
+            // 64-bit MOVZ and MOVK.
+            Opcode::MoveWide if word >> 29 == 0b110 || word >> 29 == 0b111 => {
+                let shift = ((word >> 21) & 3) * 16;
+                let immediate = u64::from((word >> 5) & 0xffff) << shift;
+                if word >> 29 == 0b110 {
+                    Some(immediate)
+                } else {
+                    known[rd].map(|old| (old & !(0xffff << shift)) | immediate)
+                }
+            }
+            // MOV Xd, Xm (ORR Xd, XZR, Xm).
+            Opcode::LogicalShiftedRegister if word & 0xffe0_ffe0 == 0xaa00_03e0 => {
+                if rm == 31 {
+                    Some(0)
+                } else {
+                    known[rm]
+                }
+            }
+            // LDR Xt, [Xn, #imm]: 64-bit, unsigned scaled offset.
+            Opcode::LoadStore if word & 0xffc0_0000 == 0xf940_0000 && rn != 31 => {
+                let offset = u64::from((word >> 10) & 0xfff) * 8;
+                insn.fixed = known[rn].and_then(|base| resolve(base.wrapping_add(offset)));
+                insn.fixed
+            }
+            _ => None,
+        };
+        for field in [rd, rn, ((word >> 10) & 31) as usize, rm] {
+            known[field] = None;
+        }
+        if rd != 31 {
+            known[rd] = value;
+        }
+    }
 }
 
 /// Collects the block starting at `pc`: instructions the translator covers,
@@ -61,6 +135,7 @@ pub(super) fn scan(
             pc: address,
             word,
             opcode,
+            fixed: None,
         });
         if ends_block(opcode, word) {
             break;
@@ -76,6 +151,15 @@ fn ends_block(opcode: Opcode, word: u32) -> bool {
     use Opcode::*;
     matches!(opcode, BranchImmediate | BranchRegister | Return)
         || (opcode == BranchConditional && word & 0xe == 0xe)
+}
+
+/// Whether a block may end at this instruction whatever follows it.
+pub(super) fn ends_block_opcode(opcode: Opcode) -> bool {
+    use Opcode::*;
+    matches!(
+        opcode,
+        BranchImmediate | BranchRegister | Return | BranchConditional
+    )
 }
 
 fn is_conditional_branch(opcode: Opcode) -> bool {
@@ -2024,6 +2108,13 @@ impl Emit<'_> {
                     .icmp_imm_s(IntCC::Equal, target, HOST_RETURN as i64);
                 self.bail_if(host, index, pc);
                 self.leave(Target::Dynamic(target), index as u64 + 1);
+            }
+            Opcode::LoadStore if insn.fixed.is_some() => {
+                let op = MemOp::load_store(word);
+                if op.rt != 31 {
+                    let value = self.iconst(insn.fixed.unwrap());
+                    self.set(op.rt, value);
+                }
             }
             Opcode::LoadStore => {
                 let op = MemOp::load_store(word);

@@ -35,6 +35,13 @@ impl CodeBuffer {
         self.used
     }
 
+    /// The code so far and its address, for `YCODE_JIT_DUMP`.
+    pub(super) fn contents(&self) -> (usize, &[u8]) {
+        (self.base.as_ptr() as usize, unsafe {
+            std::slice::from_raw_parts(self.base.as_ptr(), self.used)
+        })
+    }
+
     /// Copies `code` into the buffer and returns its executable address, or
     /// `None` when the buffer is full.
     pub(super) fn append(&mut self, code: &[u8]) -> Option<*const u8> {

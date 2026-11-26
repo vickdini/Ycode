@@ -364,6 +364,7 @@ fn run_reference(parts: &mut Parts, state: &State, budget: u64, extras: bool) ->
             &mut opcode_cache,
             &mut last_fetch,
             &import_bloom,
+            &BTreeMap::new(),
             &mut parts.memory(),
         )
         .unwrap();
@@ -569,6 +570,7 @@ fn every_covered_class_translates() {
                 pc: TEXT,
                 word,
                 opcode,
+                fixed: None,
             }];
             assert!(
                 jit.translator.compile(&block).is_some(),
@@ -647,6 +649,7 @@ fn dispatcher_matches_the_fast_loop_across_budgets() {
                     &mut opcode_cache,
                     &mut last_fetch,
                     &import_bloom,
+                    &BTreeMap::new(),
                     &mut translated.memory(),
                 )
                 .unwrap();
@@ -694,6 +697,7 @@ fn show_typical_block() {
             pc: TEXT + index as u64 * 4,
             word,
             opcode: decode(word),
+            fixed: None,
         })
         .collect();
     jit.translator.disassemble = true;
@@ -731,6 +735,109 @@ fn x86_64_backends_compile_random_blocks() {
                 "{triple}\n{}",
                 disassemble(&block)
             );
+        }
+    }
+}
+
+/// Loads from a GOT slot or the stack guard whose address the block fixes
+/// take the dispatcher's fixed answer; an instruction that may change the
+/// base register in between keeps the load a real one.
+#[test]
+fn fixed_loads_resolve_only_from_known_addresses() {
+    let page = TEXT + 0x4000;
+    let slot = page + 0x18;
+    // adrp x16, page; ldr x16, [x16, #0x18]; adrp x8, page; add x8, x8, #8;
+    // ldr x9, [x8, #0x10]; adrp x10, page; add x10, x10, x1; ldr x11, [x10, #0x18]
+    let adrp = |rd: u32| 0x9000_0000 | (1 << 5) | rd;
+    let words = [
+        adrp(16),
+        0xf940_0e10,
+        adrp(8),
+        0x9100_2108,
+        0xf940_0909,
+        adrp(10),
+        0x8b01_014a,
+        0xf940_0d4b,
+    ];
+    let mut block: Vec<Insn> = words
+        .iter()
+        .enumerate()
+        .map(|(index, &word)| Insn {
+            pc: TEXT + index as u64 * 4,
+            word,
+            opcode: decode(word),
+            fixed: None,
+        })
+        .collect();
+    translate::resolve_fixed_loads(&mut block, |address| (address == slot).then_some(slot));
+    let fixed: Vec<_> = block.iter().map(|insn| insn.fixed).collect();
+    assert_eq!(
+        fixed,
+        [None, Some(slot), None, None, Some(slot), None, None, None]
+    );
+    // The translated block sets the registers the dispatcher would.
+    let mut jit = Jit::new(1).unwrap();
+    let mut world = World::new(&mut Rng(3), &words);
+    world.text.resize(0x5000, 0);
+    let mut parts = world.parts();
+    let mut state = State::random(&mut Rng(4));
+    state.x[1] = 0;
+    let mut cut = block.clone();
+    cut.truncate(5);
+    let (ran, after) = run_translated(&mut jit, &cut, &mut parts, &state, false);
+    assert_eq!(ran, 5);
+    assert_eq!(after.x[16], slot);
+    assert_eq!(after.x[9], slot);
+    assert_eq!(after.x[8], page + 8);
+}
+
+/// The dispatcher answers `__tlv_bootstrap` through a descriptor whose
+/// variable already has storage, as one instruction, and leaves a first
+/// access to the full loop.
+#[test]
+fn dispatcher_answers_thread_local_lookups() {
+    let descriptor = DATA + 0x3100;
+    // nop; add x0, x0, #1
+    let world = World::new(&mut Rng(5), &[0xd503_201f, 0x9100_0400]);
+    for (stored, expected) in [(true, 2), (false, 0)] {
+        let mut parts = world.parts();
+        parts
+            .imports
+            .insert(descriptor, "__tlv_bootstrap".to_owned());
+        parts.bloom.mark(descriptor);
+        if stored {
+            parts.threads[0].tlv_storage.insert(descriptor, HEAP + 0x40);
+        }
+        let mut import_bloom = PageBloom::default();
+        import_bloom.mark(descriptor);
+        let mut jit = Jit::new(u32::MAX).unwrap();
+        let mut cpu = State::random(&mut Rng(6)).cpu();
+        cpu.pc = descriptor;
+        cpu.x[0] = descriptor;
+        cpu.x[30] = TEXT + 4;
+        let mut v = [[0; 16]; 32];
+        let ran = super::run(
+            &mut jit,
+            2,
+            [u64::MAX; 3],
+            &mut cpu.pc,
+            &mut cpu.sp,
+            &mut cpu.x,
+            &mut cpu.flags,
+            &mut v,
+            &mut OpcodeCache::new(),
+            &mut (true, 0),
+            &import_bloom,
+            &BTreeMap::new(),
+            &mut parts.memory(),
+        )
+        .unwrap();
+        assert_eq!(ran, expected);
+        if stored {
+            assert_eq!(cpu.x[0], HEAP + 0x41);
+            assert_eq!(cpu.pc, TEXT + 8);
+        } else {
+            assert_eq!((cpu.x[0], cpu.pc), (descriptor, descriptor));
         }
     }
 }
