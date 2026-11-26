@@ -30,6 +30,13 @@ impl Bitmap {
         limits.max_alloc = Some(MAX_BITMAP_BYTES as u64);
         reader.limits(limits);
         let decoded = reader.decode().ok()?.into_rgba8();
+        // Skia's codec draws a JPEG upright, as its EXIF orientation says.
+        let decoded = match crate::simulator_imageio::jpeg_orientation(encoded) {
+            Some(orientation) if orientation != 1 => {
+                crate::simulator_imageio::apply_orientation(&decoded, orientation)
+            }
+            _ => decoded,
+        };
         let (width, height) = decoded.dimensions();
         let mut rgba = decoded.into_raw();
         for [r, g, b, a] in rgba.as_chunks_mut::<4>().0 {
@@ -174,5 +181,21 @@ mod tests {
         {
             assert!((actual * 255.0 - expected).abs() < 4.0);
         }
+    }
+
+    #[test]
+    fn turns_jpegs_upright_by_their_exif_orientation() {
+        // Stored 32 × 16, left half red; orientation 6 turns it a quarter
+        // clockwise, so the red half ends up on top.
+        let stored = image::RgbaImage::from_fn(32, 16, |x, _| {
+            if x < 16 { image::Rgba([220, 20, 20, 255]) } else { image::Rgba([20, 20, 220, 255]) }
+        });
+        let jpeg = crate::simulator_imageio::encode_jpeg(&stored, 0.95, 6).unwrap();
+        let bitmap = Bitmap::decode(&jpeg).unwrap();
+        assert_eq!((bitmap.width, bitmap.height), (16, 32));
+        let top = bitmap.sample(8.0, 4.0, false, bitmap.bounds());
+        let bottom = bitmap.sample(8.0, 28.0, false, bitmap.bounds());
+        assert!(top.r > 0.7 && top.b < 0.3, "{top:?}");
+        assert!(bottom.b > 0.7 && bottom.r < 0.3, "{bottom:?}");
     }
 }

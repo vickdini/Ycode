@@ -23,6 +23,7 @@ use crate::{
     simulator_container::Container,
     simulator_darwin::SyntheticClass,
     simulator_location::{self, Authorization, Event, Fix, LocationScript, Locations, Scenario},
+    simulator_photos::{self, PhotoCommand, PhotoObject, Photos},
     simulator_privacy::{self, Access, Outcome, Privacy, Request, Service},
     simulator_urlsession::{self, UrlObject, UrlSessions},
 };
@@ -92,6 +93,7 @@ pub fn is_service_class(class: SyntheticClass) -> bool {
             | SyntheticClass::NsError
             | SyntheticClass::NsNotification
     ) || simulator_urlsession::is_url_class(class)
+        || simulator_photos::is_photo_class(class)
 }
 
 /// `UNNotificationContent`'s properties.
@@ -175,6 +177,8 @@ pub enum ServiceObject {
     },
     /// URL loading objects.
     Url(UrlObject),
+    /// Photo pickers, images, and operation queues.
+    Photo(PhotoObject),
 }
 
 impl ServiceObject {
@@ -200,6 +204,7 @@ impl ServiceObject {
             Self::Error { .. } => SyntheticClass::NsError,
             Self::AppNotification { .. } => SyntheticClass::NsNotification,
             Self::Url(object) => object.class(),
+            Self::Photo(object) => object.class(),
         }
     }
 }
@@ -250,6 +255,22 @@ pub trait ServicesGuest {
     fn url(&mut self, text: &[u8]) -> Result<u64, String>;
     /// The bytes of an `NSData`.
     fn data_bytes(&self, object: u64) -> Option<Vec<u8>>;
+    /// A new service object that the app releases like other objects.
+    fn alloc_counted(&mut self, object: ServiceObject) -> Result<u64, String> {
+        self.alloc(object)
+    }
+    /// A new `NSMutableDictionary` with string keys.
+    fn dictionary(&mut self, _entries: Vec<(Vec<u8>, u64)>) -> Result<u64, String> {
+        Err("Dictionaries are unavailable here.".into())
+    }
+    /// Replaces the bytes of an `NSMutableData`; returns whether it is one.
+    fn set_data_bytes(&mut self, _object: u64, _bytes: &[u8]) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// The address of a synthetic class object.
+    fn class_address(&self, _class: SyntheticClass) -> u64 {
+        0
+    }
 }
 
 /// Work for the main thread: a completion handler or a delegate message.
@@ -265,6 +286,9 @@ pub enum Call {
         candidates: Vec<(&'static [u8], Vec<u64>)>,
         on_missing: Option<String>,
     },
+    /// Dismiss a presented view controller, as UIKit does after the user
+    /// answers an alert.
+    Dismiss { controller: u64 },
 }
 
 impl Call {
@@ -323,6 +347,8 @@ pub enum ServiceCommand {
     TapNotification(String),
     /// Move the simulated device (Features → Location).
     SetLocation(Scenario),
+    /// Answer a photo picker or an alert, or add a photo to the library.
+    Photo(PhotoCommand),
 }
 
 /// Host events for a run (`--push`, `--tap-notification`, `--privacy`, and
@@ -498,6 +524,8 @@ pub struct Services {
     now: u64,
     /// `NSURLSession` data tasks.
     url: UrlSessions,
+    /// The photo library, pickers, alerts, and operation queues.
+    pub photos: Photos,
 }
 
 /// How long the simulated user takes to tap a banner.
@@ -542,6 +570,7 @@ impl Services {
             taps: Vec::new(),
             now: 0,
             url: UrlSessions::default(),
+            photos: Photos::new(preview)?,
         })
     }
 
@@ -549,6 +578,7 @@ impl Services {
     pub fn has_work(&self, now: u64, host_events: bool) -> bool {
         !self.calls.is_empty()
             || self.url.has_results()
+            || self.photos.has_work(host_events)
             || self
                 .locations
                 .has_work(now, host_events, self.location_access())
@@ -590,12 +620,16 @@ impl Services {
         now: u64,
         host_events: bool,
         guest: &mut dyn ServicesGuest,
+        container: &mut Container,
     ) -> Result<Option<Call>, String> {
         self.now = self.now.max(now);
         if let Some(call) = self.calls.pop_front() {
             return Ok(Some(call));
         }
         if let Some(call) = self.url.next_call(guest)? {
+            return Ok(Some(call));
+        }
+        if let Some(call) = self.photos.next_call(host_events, guest, container)? {
             return Ok(Some(call));
         }
         let access = self.location_access();
@@ -786,6 +820,7 @@ impl Services {
                 self.tap(identifier.as_bytes(), guest)?;
             }
             ServiceCommand::SetLocation(scenario) => self.locations.set(scenario, self.now),
+            ServiceCommand::Photo(command) => self.photos.command(command, guest, container)?,
         }
         Ok(())
     }
@@ -1128,6 +1163,12 @@ impl Services {
         {
             return Ok(Some(reply));
         }
+        if (simulator_photos::is_photo_class(class)
+            || (class == SyntheticClass::PhPhotoLibrary && selector == b"sharedPhotoLibrary"))
+            && let Some(reply) = self.photos.class_message(class, selector, args, guest, container)?
+        {
+            return Ok(Some(reply));
+        }
         let value = match (class, selector) {
             (_, b"class" | b"self") => return Ok(Some(Reply::Value(x[0]))),
             (SyntheticClass::NsDate, b"alloc" | b"allocWithZone:" | b"new") => {
@@ -1291,6 +1332,9 @@ impl Services {
         guest: &mut dyn ServicesGuest,
         container: &mut Container,
     ) -> Result<Option<Reply>, String> {
+        if matches!(guest.object(receiver), Some(ServiceObject::Photo(_))) {
+            return self.photos.instance_message(receiver, selector, args, guest, container);
+        }
         let Some(object) = guest.object(receiver).cloned() else {
             return Ok(None);
         };
@@ -2146,12 +2190,18 @@ pub enum Reply {
     /// A structure of two doubles, such as `CLLocationCoordinate2D`, returned
     /// in d0 and d1.
     Pair(f64, f64),
+    /// Invoke `block` with `args` now, on the caller's thread, then finish the
+    /// call with [`Photos::block_returned`] for `token`.
+    CallBlock { block: u64, args: [u64; 3], token: u64 },
 }
 
 /// The argument register that holds a block the call keeps, which the caller
 /// copies before the services see it.
 pub fn block_argument(selector: &[u8]) -> Option<usize> {
     if let Some(index) = simulator_urlsession::block_argument(selector) {
+        return Some(index);
+    }
+    if let Some(index) = simulator_photos::block_argument(selector) {
         return Some(index);
     }
     Some(match selector {
@@ -2203,8 +2253,17 @@ fn new_instance(class: SyntheticClass) -> Option<ServiceObject> {
         },
         SyntheticClass::CnContactStore => ServiceObject::ContactStore,
         SyntheticClass::EkEventStore => ServiceObject::EventStore,
-        _ => return simulator_urlsession::new_instance(class),
+        _ => {
+            return simulator_urlsession::new_instance(class)
+                .or_else(|| simulator_photos::new_instance(class).map(ServiceObject::Photo));
+        }
     })
+}
+
+/// Whether an `objc_alloc` instance is released like other objects rather
+/// than living as long as the app.
+pub fn is_counted(object: &ServiceObject) -> bool {
+    matches!(object, ServiceObject::Photo(PhotoObject::Image { .. }))
 }
 
 /// The new instance for `objc_alloc` of a service class.
@@ -2479,7 +2538,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            services.next_call(0, false, &mut guest).unwrap(),
+            services.next_call(0, false, &mut guest, &mut container).unwrap(),
             Some(Call::Block {
                 block: 0xb10c,
                 args: [1, 0, 0]
@@ -2550,13 +2609,13 @@ mod tests {
             .unwrap();
         assert_eq!(services.next_deadline(0), Some(2_000_001_000));
         assert!(!services.has_work(2_000_000_999, false));
-        assert_eq!(services.next_call(1_000, false, &mut guest).unwrap(), None);
+        assert_eq!(services.next_call(1_000, false, &mut guest, &mut container).unwrap(), None);
         let Some(Call::Message {
             receiver,
             candidates,
             ..
         }) = services
-            .next_call(2_000_001_000, false, &mut guest)
+            .next_call(2_000_001_000, false, &mut guest, &mut container)
             .unwrap()
         else {
             panic!("expected the delegate to hear about the notification");
@@ -2576,13 +2635,13 @@ mod tests {
         assert_eq!(display().badge, 3);
         assert_eq!(
             services
-                .next_call(2_000_001_000, false, &mut guest)
+                .next_call(2_000_001_000, false, &mut guest, &mut container)
                 .unwrap(),
             None
         );
         assert_eq!(services.next_deadline(0), Some(2_500_001_000));
         let Some(Call::Message { candidates, .. }) = services
-            .next_call(2_500_001_000, false, &mut guest)
+            .next_call(2_500_001_000, false, &mut guest, &mut container)
             .unwrap()
         else {
             panic!("expected the tap");
@@ -2634,7 +2693,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            services.next_call(0, false, &mut guest).unwrap(),
+            services.next_call(0, false, &mut guest, &mut container).unwrap(),
             Some(Call::Block {
                 block: 0xb10c,
                 args: [0, 0, 0]
@@ -2663,7 +2722,7 @@ mod tests {
             .unwrap();
         let Some(Call::Block {
             args: [error, ..], ..
-        }) = services.next_call(0, false, &mut guest).unwrap()
+        }) = services.next_call(0, false, &mut guest, &mut container).unwrap()
         else {
             panic!("expected the completion handler");
         };
@@ -2699,7 +2758,7 @@ mod tests {
                 &mut container,
             )
             .unwrap();
-        let first = services.next_call(0, false, &mut guest).unwrap().unwrap();
+        let first = services.next_call(0, false, &mut guest, &mut container).unwrap().unwrap();
         let Call::Message { receiver, .. } = &first else {
             panic!("expected a delegate message");
         };
@@ -2714,7 +2773,7 @@ mod tests {
                 &mut container,
             )
             .unwrap();
-        assert_eq!(services.next_call(0, false, &mut guest).unwrap(), None);
+        assert_eq!(services.next_call(0, false, &mut guest, &mut container).unwrap(), None);
     }
 
     #[test]
@@ -2742,16 +2801,16 @@ mod tests {
             receiver,
             candidates,
             ..
-        }) = services.next_call(0, false, &mut guest).unwrap()
+        }) = services.next_call(0, false, &mut guest, &mut container).unwrap()
         else {
             panic!("expected the device token");
         };
         assert_eq!(receiver, APP_DELEGATE);
         assert_eq!(guest.string_bytes(candidates[0].1[1]).unwrap().len(), 32);
         assert!(services.has_work(0, true));
-        assert_eq!(services.next_call(0, false, &mut guest).unwrap(), None);
+        assert_eq!(services.next_call(0, false, &mut guest, &mut container).unwrap(), None);
         let Some(Call::Message { candidates, .. }) =
-            services.next_call(0, true, &mut guest).unwrap()
+            services.next_call(0, true, &mut guest, &mut container).unwrap()
         else {
             panic!("expected the background delivery");
         };
@@ -2760,7 +2819,7 @@ mod tests {
             b"application:didReceiveRemoteNotification:fetchCompletionHandler:"
         );
         // No delegate: the visible part isn't shown in the foreground.
-        assert_eq!(services.next_call(0, true, &mut guest).unwrap(), None);
+        assert_eq!(services.next_call(0, true, &mut guest, &mut container).unwrap(), None);
         assert!(parse_payload("[]").is_err());
         assert!(parse_payload(r#"{"probe": 1}"#).is_err());
     }

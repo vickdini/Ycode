@@ -95,6 +95,10 @@ on:
         description: With network, also fetch https://example.com from the app (needs Internet access)
         default: false
         type: boolean
+      photos:
+        description: Also test picking photos with image_picker from the simulated photo library
+        default: false
+        type: boolean
       benchmark_baseline:
         description: Optional timing-enabled Git ref to benchmark against on both hosts
         type: string
@@ -431,6 +435,23 @@ jobs:
           set -e
           for profile in iphone iphone-se; do
             python tests/flutter_network.py target/${{ matrix.target }}/release/${{ matrix.executable }} network-fixture/Runner.app frames/network --device-profile "$profile"
+          done
+      - name: Download the photos fixture
+        if: inputs.photos
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_TAG: ${{ inputs.fixture_tag }}
+        shell: bash
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern flutter-photos.zip -- "$FIXTURE_TAG"
+          python -m zipfile -e flutter-photos.zip photos-fixture
+      - name: Pick photos, several photos, and a cancelled pick
+        if: inputs.photos
+        shell: bash
+        run: |
+          set -e
+          for profile in iphone iphone-se; do
+            python tests/flutter_photos.py target/${{ matrix.target }}/release/${{ matrix.executable }} photos-fixture/Runner.app frames/photos --device-profile "$profile"
           done
       - name: Check out the timing baseline
         if: inputs.benchmark_baseline != ''

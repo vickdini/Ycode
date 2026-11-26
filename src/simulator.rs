@@ -24,6 +24,7 @@ use crate::{
     simulator_nib, simulator_objc,
     simulator_presentation::{PresentError, Presentations},
     simulator_rebase,
+    simulator_photos,
     simulator_services::{
         self, Call as ServiceCall, Reply as ServiceReply, ServiceCommand, ServiceObject,
         ServiceScript, Services, ServicesGuest,
@@ -107,7 +108,8 @@ const GUEST_DEFAULT_RUNE_LOCALE: u64 = GUEST_MAIN_THREAD + (MAX_GUEST_THREADS as
 const GUEST_SYNTHETIC_CLASS_BASE: u64 =
     (GUEST_DEFAULT_RUNE_LOCALE + RUNE_LOCALE_SIZE as u64 + 0xfff) & !0xfff;
 const GUEST_SYNTHETIC_GLOBAL_BASE: u64 = GUEST_SYNTHETIC_CLASS_BASE + 0x1000;
-const GUEST_SYNTHETIC_OBJECT_BASE: u64 = GUEST_SYNTHETIC_GLOBAL_BASE + 0x1000;
+/// The synthetic globals take two pages.
+const GUEST_SYNTHETIC_OBJECT_BASE: u64 = GUEST_SYNTHETIC_GLOBAL_BASE + 0x2000;
 const GUEST_SEMAPHORE_BASE: u64 =
     GUEST_SYNTHETIC_OBJECT_BASE + (simulator_darwin::MAX_SYNTHETIC_OBJECTS + 1) * 16;
 const GUEST_HEAP_BASE: u64 = GUEST_SEMAPHORE_BASE + 0x10000;
@@ -237,6 +239,9 @@ struct NestedRunLoop {
     seconds: [u8; 16],
     deadline: Option<u64>,
 }
+/// A block that a host call runs before it returns, such as
+/// `imageWithActions:` or `enumerateObjectsUsingBlock:`, returns here.
+const SYNC_BLOCK_RETURN: u64 = u64::MAX - 42;
 const DL_OP_TRAP_COUNT: u64 = 54;
 const DL_OP_TRAP_BASE: u64 = u64::MAX - 512;
 const DL_PATH_TRAP_COUNT: u64 = 12;
@@ -2381,6 +2386,47 @@ impl ServicesGuest for ServicesHost<'_, '_> {
             _ => None,
         }
     }
+
+    fn alloc_counted(&mut self, object: ServiceObject) -> Result<u64, String> {
+        self.guest
+            .foundation
+            .alloc(SyntheticObjectKind::Service(object), false)
+    }
+
+    fn dictionary(&mut self, entries: Vec<(Vec<u8>, u64)>) -> Result<u64, String> {
+        self.guest.foundation.alloc(
+            SyntheticObjectKind::MutableDictionary {
+                entries: entries.into_iter().collect(),
+            },
+            false,
+        )
+    }
+
+    fn set_data_bytes(&mut self, object: u64, bytes: &[u8]) -> Result<bool, String> {
+        let Some(&SyntheticObjectKind::Data { address, length }) =
+            self.guest.foundation.objects.get(&object).map(|object| &object.kind)
+        else {
+            return Ok(false);
+        };
+        let heap = &mut *self.guest.heap;
+        let new_address = heap.alloc(bytes.len(), 16, false)?;
+        let offset = (new_address - heap.base()) as usize;
+        heap.bytes_mut()[offset..offset + bytes.len()].copy_from_slice(bytes);
+        if address != 0 && length > 0 && heap.size(address) > 0 {
+            heap.free(address)?;
+        }
+        if let Some(entry) = self.guest.foundation.objects.get_mut(&object) {
+            entry.kind = SyntheticObjectKind::Data {
+                address: new_address,
+                length: bytes.len(),
+            };
+        }
+        Ok(true)
+    }
+
+    fn class_address(&self, class: SyntheticClass) -> u64 {
+        class.address(GUEST_SYNTHETIC_CLASS_BASE)
+    }
 }
 
 /// The entitlements a simulator build of the executable at `path` embeds.
@@ -2809,6 +2855,11 @@ fn present_or_dismiss(
             {
                 simulator_urls::close_in_app(url);
             }
+            if let Some(SyntheticObjectKind::Service(ServiceObject::Photo(object))) =
+                foundation.objects.get_mut(&dismissed).map(|object| &mut object.kind)
+            {
+                object.set_presented(false);
+            }
             foundation.release(dismissed);
         }
         return Ok(block);
@@ -2827,6 +2878,14 @@ fn present_or_dismiss(
         }
     }
     foundation.retain(controller);
+    // Photo pickers and alerts wait for the simulated user.
+    if let Some(SyntheticObjectKind::Service(ServiceObject::Photo(object))) =
+        foundation.objects.get_mut(&controller).map(|object| &mut object.kind)
+        && object.is_controller()
+    {
+        object.set_presented(true);
+        simulator_photos::note_presented(controller);
+    }
     if let Some(SyntheticObjectKind::SafariViewController { url, delegate }) =
         foundation.objects.get(&controller).map(|object| &object.kind)
     {
@@ -3077,6 +3136,21 @@ fn synthetic_class_name(class: SyntheticClass) -> &'static str {
         SyntheticClass::UiKey => "UIKey",
         SyntheticClass::UiPress => "UIPress",
         SyntheticClass::UiPressesEvent => "UIPressesEvent",
+        SyntheticClass::PhPickerConfiguration => "PHPickerConfiguration",
+        SyntheticClass::PhPickerFilter => "PHPickerFilter",
+        SyntheticClass::PhPickerViewController => "PHPickerViewController",
+        SyntheticClass::PhPickerResult => "PHPickerResult",
+        SyntheticClass::NsItemProvider => "NSItemProvider",
+        SyntheticClass::UtType => "UTType",
+        SyntheticClass::UiImage => "UIImage",
+        SyntheticClass::UiImagePickerController => "UIImagePickerController",
+        SyntheticClass::UiAlertController => "UIAlertController",
+        SyntheticClass::UiAlertAction => "UIAlertAction",
+        SyntheticClass::NsOperation => "NSOperation",
+        SyntheticClass::NsBlockOperation => "NSBlockOperation",
+        SyntheticClass::UiGraphicsImageRenderer => "UIGraphicsImageRenderer",
+        SyntheticClass::UiGraphicsImageRendererFormat => "UIGraphicsImageRendererFormat",
+        SyntheticClass::UiGraphicsImageRendererContext => "UIGraphicsImageRendererContext",
         SyntheticClass::NsUrlSession => "NSURLSession",
         SyntheticClass::NsUrlSessionConfiguration => "NSURLSessionConfiguration",
         SyntheticClass::NsUrlRequest => "NSMutableURLRequest",
@@ -4197,6 +4271,25 @@ fn dict_key_bytes<'a>(
     }
 }
 
+/// A host call waiting for a block it invoked to return.
+struct SyncBlockFrame {
+    return_pc: u64,
+    kind: SyncBlockKind,
+}
+
+enum SyncBlockKind {
+    /// The photo services finish the call (see `ServiceReply::CallBlock`).
+    Photos(u64),
+    /// `enumerateObjectsUsingBlock:`: the items, the next index, and the
+    /// guest's `BOOL *stop`.
+    Enumerate {
+        block: u64,
+        items: Vec<u64>,
+        next: usize,
+        stop: u64,
+    },
+}
+
 /// A pending `CFArrayApplyFunction` or `CFDictionaryApplyFunction`: the callback gets
 /// each item (or key and value) and the context.
 struct CfArrayCallback {
@@ -5061,6 +5154,7 @@ fn execute_with_io(
         })
         .unwrap_or_else(|| DEFAULT_BUNDLE_IDENTIFIER.to_owned());
     let mut array_callbacks = BTreeMap::<usize, Vec<CfArrayCallback>>::new();
+    let mut sync_blocks = BTreeMap::<usize, Vec<SyncBlockFrame>>::new();
     let mut fonts = None;
     let mut logs = Vec::new();
     let mut object_strings = BTreeMap::<u64, Vec<u8>>::new();
@@ -5071,6 +5165,7 @@ fn execute_with_io(
         .chain(simulator_keychain::SECURITY_STRING_GLOBALS)
         .chain(simulator_services::SERVICE_STRING_GLOBALS)
         .chain(simulator_pasteboard::PASTEBOARD_STRING_GLOBALS)
+        .chain(simulator_photos::PHOTO_STRING_GLOBALS)
     {
         let string_address = intern_nsstring(text_bytes, &mut object_strings, &mut data)?;
         let cell_address = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
@@ -5160,6 +5255,20 @@ fn execute_with_io(
     synthetic_globals.insert("__dispatch_main_q", dispatch_main_q_address);
     let mut foundation = FoundationState::new(GUEST_SYNTHETIC_OBJECT_BASE);
     foundation.selectors = selectors;
+    // `UTType` constants are objects.
+    for &(symbol, identifier) in simulator_photos::TYPE_GLOBALS {
+        let object = foundation.alloc(
+            SyntheticObjectKind::Service(ServiceObject::Photo(
+                simulator_photos::PhotoObject::Type {
+                    identifier: identifier.as_bytes().to_vec(),
+                },
+            )),
+            true,
+        )?;
+        let slot = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
+        global_bytes.extend_from_slice(&object.to_le_bytes());
+        synthetic_globals.insert(symbol, slot);
+    }
     let empty_array_obj =
         foundation.alloc(SyntheticObjectKind::Array { items: Vec::new() }, true)?;
     let empty_array_slot = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
@@ -5228,8 +5337,8 @@ fn execute_with_io(
         global_bytes.extend_from_slice(&(DL_IMAGE_TRAP_BASE + slot * 8).to_le_bytes());
     }
     assert!(
-        global_bytes.len() <= 0x1000,
-        "Synthetic global table overflowed its 4 KiB page."
+        global_bytes.len() <= 0x2000,
+        "Synthetic global table overflowed its 8 KiB."
     );
     data.push(MappedData {
         address: GUEST_SYNTHETIC_GLOBAL_BASE,
@@ -6957,6 +7066,68 @@ fn execute_with_io(
             }
             continue;
         }
+        if pc == SYNC_BLOCK_RETURN {
+            let frame = sync_blocks
+                .get_mut(&current_tid)
+                .and_then(Vec::pop)
+                .ok_or("Unexpected block return.")?;
+            match frame.kind {
+                SyncBlockKind::Photos(token) => {
+                    let mut host = ServicesHost {
+                        guest: SwiftGuest {
+                            text: &text,
+                            threads: &mut threads,
+                            heap: &mut heap,
+                            data: &mut data,
+                            object_strings: &mut object_strings,
+                            pointer_imports: &pointer_imports,
+                            classes: &classes,
+                            foundation: &mut foundation,
+                        },
+                        global_block_isa: synthetic_globals["__NSConcreteGlobalBlock"],
+                        stub: services_stub,
+                    };
+                    registers[0] = services.photos.block_returned(token, &mut host)?;
+                    pc = frame.return_pc;
+                }
+                SyncBlockKind::Enumerate {
+                    block,
+                    items,
+                    next,
+                    stop,
+                } => {
+                    let stopped = guest_bytes_at(stop, readable_regions(&text, &threads, &heap, &data))
+                        .and_then(|bytes| bytes.first().copied())
+                        .ok_or("Unmapped enumeration stop flag.")?
+                        != 0;
+                    if !stopped && next < items.len() {
+                        let invoke = guest_bytes_at(block, readable_regions(&text, &threads, &heap, &data))
+                            .ok_or_else(|| "Unmapped enumeration block.".to_owned())
+                            .and_then(|bytes| u64_at(bytes, 16))?;
+                        registers[0] = block;
+                        registers[1] = items[next];
+                        registers[2] = next as u64;
+                        registers[3] = stop;
+                        registers[30] = SYNC_BLOCK_RETURN;
+                        sync_blocks.entry(current_tid).or_default().push(SyncBlockFrame {
+                            return_pc: frame.return_pc,
+                            kind: SyncBlockKind::Enumerate {
+                                block,
+                                items,
+                                next: next + 1,
+                                stop,
+                            },
+                        });
+                        pc = invoke;
+                    } else {
+                        heap.free(stop)?;
+                        registers[0] = 0;
+                        pc = frame.return_pc;
+                    }
+                }
+            }
+            continue;
+        }
         if pc == SERVICE_CALL_RETURN {
             let block = service_blocks
                 .pop()
@@ -7677,12 +7848,35 @@ fn execute_with_io(
                             services.command(command, &mut host, &mut vfs.container)?;
                         }
                     }
-                    services.next_call(guest_time_ns, host_events, &mut host)?
+                    services.next_call(guest_time_ns, host_events, &mut host, &mut vfs.container)?
                 }
             {
                 // A completion handler or delegate callback from the
                 // notification and privacy services.
                 match call {
+                    ServiceCall::Dismiss { controller } if presentations.presented(controller) != 0 => {
+                        // The app presented something over the alert; it stays.
+                        if presentations.remove(controller) {
+                            if let Some(SyntheticObjectKind::Service(ServiceObject::Photo(object))) =
+                                foundation.objects.get_mut(&controller).map(|object| &mut object.kind)
+                            {
+                                object.set_presented(false);
+                            }
+                            foundation.release(controller);
+                        }
+                    }
+                    ServiceCall::Dismiss { controller } => {
+                        present_or_dismiss(
+                            &mut foundation,
+                            &mut presentations,
+                            root_view_controller,
+                            controller,
+                            None,
+                            0,
+                            false,
+                            |object| objects.live.contains_key(&object),
+                        )?;
+                    }
                     ServiceCall::Block { block, args } => {
                         let invoke = guest_bytes_at(
                             block,
@@ -8518,6 +8712,12 @@ fn execute_with_io(
                     }
                     0
                 }
+                // The app container's tmp folder, with a trailing slash as on iOS.
+                "_NSTemporaryDirectory" => intern_nsstring(
+                    &GUEST_TMPDIR_PATH[..GUEST_TMPDIR_PATH.len() - 1],
+                    &mut object_strings,
+                    &mut data,
+                )?,
                 "_NSLog" => {
                     if trace_flutter
                         && let Ok(fmt) = read_nsstring(
@@ -9442,8 +9642,10 @@ fn execute_with_io(
                                 false,
                             )?,
                             _ => match simulator_services::alloc_instance(synth) {
-                                Some(object) => foundation
-                                    .alloc(SyntheticObjectKind::Service(object), true)?,
+                                Some(object) => {
+                                    let immortal = !simulator_services::is_counted(&object);
+                                    foundation.alloc(SyntheticObjectKind::Service(object), immortal)?
+                                }
                                 None => {
                                     return Err(format!(
                                         "Unsupported {name} on synthetic class {synth:?}."
@@ -9517,6 +9719,7 @@ fn execute_with_io(
                         let service_kind = foundation.objects.get(&receiver).map(|object| match object.kind {
                             SyntheticObjectKind::Service(_) => 1,
                             SyntheticObjectKind::Application => 2,
+                            SyntheticObjectKind::OperationQueue => 3,
                             _ => 0,
                         });
                         let service_reply = if service_class
@@ -9524,12 +9727,16 @@ fn execute_with_io(
                             || service_kind == Some(1)
                             || (service_kind == Some(2)
                                 && simulator_services::is_application_selector(&selector))
+                            || (service_kind == Some(3)
+                                && simulator_photos::is_queue_selector(&selector))
                         {
                             let mut x = [0_u64; 8];
                             x.copy_from_slice(&registers[..8]);
                             let mut helper = None;
                             if let Some(index) = simulator_services::block_argument(&selector)
                                 && x[index] != 0
+                                // A global block in the image needs no copy.
+                                && pointer_imports.get(&x[index]).is_none_or(|s| s != "__NSConcreteGlobalBlock")
                             {
                                 // The services keep the completion handler.
                                 let block = x[index];
@@ -9588,6 +9795,9 @@ fn execute_with_io(
                                 (_, Some(2)) => {
                                     services.application_message(&selector, &args, &mut host)?
                                 }
+                                (_, Some(3)) => {
+                                    services.photos.queue_message(&selector, &args, &mut host)?
+                                }
                                 _ => services.instance_message(
                                     receiver,
                                     &selector,
@@ -9609,6 +9819,25 @@ fn execute_with_io(
                                         vector[..8].copy_from_slice(&value.to_le_bytes());
                                     }
                                     Some(0)
+                                }
+                                Some(ServiceReply::CallBlock { block, args, token }) => {
+                                    // Run the block now; the services finish the
+                                    // call when it returns.
+                                    let invoke = guest_bytes_at(
+                                        block,
+                                        readable_regions(&text, &threads, &heap, &data),
+                                    )
+                                    .ok_or_else(|| "Unmapped block argument.".to_owned())
+                                    .and_then(|bytes| u64_at(bytes, 16))?;
+                                    sync_blocks.entry(current_tid).or_default().push(SyncBlockFrame {
+                                        return_pc: registers[30],
+                                        kind: SyncBlockKind::Photos(token),
+                                    });
+                                    registers[0] = block;
+                                    registers[1..4].copy_from_slice(&args);
+                                    registers[30] = SYNC_BLOCK_RETURN;
+                                    pc = invoke;
+                                    continue;
                                 }
                                 None => None,
                             };
@@ -11067,8 +11296,23 @@ fn execute_with_io(
                                             )
                                         },
                                     )?;
-                                    foundation.virtual_files.insert(path);
-                                    1
+                                    let guest_path = String::from_utf8_lossy(&path).into_owned();
+                                    if crate::simulator_container::is_container_path(&guest_path) {
+                                        // A real file in the app container.
+                                        let contents = match foundation.objects.get(&registers[3]).map(|o| &o.kind) {
+                                            Some(&SyntheticObjectKind::Data { address, length }) if length > 0 => {
+                                                guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                                                    .and_then(|bytes| bytes.get(..length))
+                                                    .ok_or("Unmapped NSData contents.")?
+                                                    .to_vec()
+                                            }
+                                            _ => Vec::new(),
+                                        };
+                                        u64::from(vfs.container.write_file(&guest_path, &contents).is_ok())
+                                    } else {
+                                        foundation.virtual_files.insert(path);
+                                        1
+                                    }
                                 }
                                 (SyntheticObjectKind::FileManager, b"URLsForDirectory:inDomains:") => {
                                     let mut items = Vec::new();
@@ -11414,6 +11658,16 @@ fn execute_with_io(
                                         0
                                     }
                                 }
+                                // Ycode reads no string tables: the value, or else the key.
+                                (SyntheticObjectKind::Bundle { .. }, b"localizedStringForKey:value:table:") => {
+                                    let value = registers[3];
+                                    let empty = value == 0
+                                        || read_nsstring(value, &object_strings, &pointer_imports, |addr| {
+                                            guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                                        })
+                                        .map_or(true, |text| text.is_empty());
+                                    if empty { registers[2] } else { value }
+                                }
                                 (SyntheticObjectKind::Bundle { info, .. }, b"bundleIdentifier") => {
                                     if let Some(id) = info
                                         .as_ref()
@@ -11594,6 +11848,13 @@ fn execute_with_io(
                                     SyntheticObjectKind::ProcessInfo,
                                     b"processorCount" | b"activeProcessorCount",
                                 ) => 4,
+                                (SyntheticObjectKind::ProcessInfo, b"globallyUniqueString") => {
+                                    intern_nsstring(
+                                        simulator_photos::globally_unique_string().as_bytes(),
+                                        &mut object_strings,
+                                        &mut data,
+                                    )?
+                                }
                                 (SyntheticObjectKind::ProcessInfo, b"processName") => {
                                     intern_nsstring(
                                         argument.as_bytes(),
@@ -11738,6 +11999,30 @@ fn execute_with_io(
                                     b"presentViewController:animated:completion:"
                                     | b"dismissViewControllerAnimated:completion:",
                                 ) => {
+                                    match present_or_dismiss_controller!(
+                                        selector, receiver, registers, text, threads, heap, data, object_strings,
+                                        imports, objects, foundation, presentations, root_view_controller
+                                    ) {
+                                        Some(next) => {
+                                            pc = next;
+                                            continue;
+                                        }
+                                        None => 0,
+                                    }
+                                }
+                                (
+                                    SyntheticObjectKind::Service(ServiceObject::Photo(controller)),
+                                    b"presentedViewController",
+                                ) if controller.is_controller() => presentations.presented(receiver),
+                                (
+                                    SyntheticObjectKind::Service(ServiceObject::Photo(controller)),
+                                    b"presentingViewController",
+                                ) if controller.is_controller() => presentations.presenting(receiver),
+                                (
+                                    SyntheticObjectKind::Service(ServiceObject::Photo(controller)),
+                                    b"presentViewController:animated:completion:"
+                                    | b"dismissViewControllerAnimated:completion:",
+                                ) if controller.is_controller() => {
                                     match present_or_dismiss_controller!(
                                         selector, receiver, registers, text, threads, heap, data, object_strings,
                                         imports, objects, foundation, presentations, root_view_controller
@@ -12263,6 +12548,40 @@ fn execute_with_io(
                                 }
                                 (SyntheticObjectKind::Array { items }, b"count") => {
                                     items.len() as u64
+                                }
+                                (SyntheticObjectKind::Array { items }, b"enumerateObjectsUsingBlock:") => {
+                                    let block = registers[2];
+                                    if items.is_empty() || block == 0 {
+                                        0
+                                    } else {
+                                        let invoke = guest_bytes_at(
+                                            block,
+                                            readable_regions(&text, &threads, &heap, &data),
+                                        )
+                                        .ok_or_else(|| "Unmapped enumeration block.".to_owned())
+                                        .and_then(|bytes| u64_at(bytes, 16))?;
+                                        // The block's `BOOL *stop`.
+                                        let stop = heap.alloc(8, 16, true)?;
+                                        let offset = (stop - heap.base()) as usize;
+                                        heap.bytes_mut()[offset..offset + 8].fill(0);
+                                        let first = items[0];
+                                        sync_blocks.entry(current_tid).or_default().push(SyncBlockFrame {
+                                            return_pc: registers[30],
+                                            kind: SyncBlockKind::Enumerate {
+                                                block,
+                                                items,
+                                                next: 1,
+                                                stop,
+                                            },
+                                        });
+                                        registers[0] = block;
+                                        registers[1] = first;
+                                        registers[2] = 0;
+                                        registers[3] = stop;
+                                        registers[30] = SYNC_BLOCK_RETURN;
+                                        pc = invoke;
+                                        continue;
+                                    }
                                 }
                                 (
                                     SyntheticObjectKind::Array { items },
@@ -14696,6 +15015,26 @@ fn execute_with_io(
                                     &mut object_strings,
                                     &mut data,
                                 )?,
+                                // The app's NSOperation subclasses: dependencies,
+                                // and the isFinished change that ends them.
+                                _ if synthetic_super == Some(SyntheticClass::NsOperation)
+                                    && simulator_photos::is_operation_selector(&selector) =>
+                                {
+                                    let key = (selector == b"didChangeValueForKey:")
+                                        .then(|| {
+                                            read_nsstring(registers[2], &object_strings, &pointer_imports, |addr| {
+                                                guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                                            })
+                                            .ok()
+                                        })
+                                        .flatten();
+                                    services.photos.guest_operation_message(
+                                        receiver,
+                                        &selector,
+                                        registers[2],
+                                        key.as_deref(),
+                                    )
+                                }
                                 _ => 0,
                             }
                         }
@@ -15637,6 +15976,47 @@ fn execute_with_io(
                         ty => return Err(format!("Unsupported CFNumber type {ty}.")),
                     };
                     foundation.alloc(number, false)?
+                }
+                name if simulator_photos::PHOTO_FUNCTIONS.contains(&name) => {
+                    let mut x = [0_u64; 8];
+                    x.copy_from_slice(&registers[..8]);
+                    let mut d = [0.0; 8];
+                    for (value, vector) in d.iter_mut().zip(&vectors) {
+                        *value = f64::from_bits(u64_at(vector, 0)?);
+                    }
+                    let args = simulator_services::Args {
+                        x,
+                        d0: d[0],
+                        d,
+                        now: guest_time_ns,
+                    };
+                    let mut host = ServicesHost {
+                        guest: SwiftGuest {
+                            text: &text,
+                            threads: &mut threads,
+                            heap: &mut heap,
+                            data: &mut data,
+                            object_strings: &mut object_strings,
+                            pointer_imports: &pointer_imports,
+                            classes: &classes,
+                            foundation: &mut foundation,
+                        },
+                        global_block_isa: synthetic_globals["__NSConcreteGlobalBlock"],
+                        stub: services_stub,
+                    };
+                    match services.photos.function(name, &args, &mut host, &mut vfs.container)? {
+                        Some(ServiceReply::Value(value)) => value,
+                        Some(_) => return Err(format!("Unexpected reply from {name}.")),
+                        // Flutter's own image and drawing objects keep their stubs.
+                        None if matches!(
+                            name,
+                            "_CGImageSourceCopyPropertiesAtIndex" | "_CGImageSourceCreateImageAtIndex"
+                        ) =>
+                        {
+                            foundation.alloc(SyntheticObjectKind::PlainObject, false)?
+                        }
+                        None => 0,
+                    }
                 }
                 name if simulator_keychain::SECURITY_FUNCTIONS.contains(&name) => {
                     let keychain = keychain.get_or_insert_with(|| {

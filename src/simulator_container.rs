@@ -571,6 +571,11 @@ impl Container {
         self.private.get(name).map(Vec::as_slice)
     }
 
+    /// The names of the private files.
+    pub fn private_names(&self) -> Vec<String> {
+        self.private.keys().cloned().collect()
+    }
+
     /// Replaces a private file and, with a host mirror, writes it to
     /// `<host folder>/.ycode/<name>`, which the guest's file APIs never reach.
     pub fn write_private(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
