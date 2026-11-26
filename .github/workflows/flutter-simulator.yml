@@ -83,6 +83,10 @@ on:
         description: Also test Home, the home screen, lock and unlock, and the app lifecycle callbacks
         default: false
         type: boolean
+      keyboard:
+        description: Also test hardware keyboard input, text editing shortcuts, and the pasteboard
+        default: false
+        type: boolean
       network:
         description: Also test sockets, DNS, HTTP, HTTPS, NSURLSession, and offline mode against local servers
         default: false
@@ -391,6 +395,23 @@ jobs:
           set -e
           for profile in iphone iphone-se; do
             python tests/flutter_lifecycle.py target/${{ matrix.target }}/release/${{ matrix.executable }} lifecycle-fixture/Runner.app frames/lifecycle --device-profile "$profile"
+          done
+      - name: Download the keyboard fixture
+        if: inputs.keyboard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FIXTURE_TAG: ${{ inputs.fixture_tag }}
+        shell: bash
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern flutter-keyboard.zip -- "$FIXTURE_TAG"
+          python -m zipfile -e flutter-keyboard.zip keyboard-fixture
+      - name: Type, edit, copy, and paste with a hardware keyboard
+        if: inputs.keyboard
+        shell: bash
+        run: |
+          set -e
+          for profile in iphone iphone-se; do
+            python tests/flutter_keyboard.py target/${{ matrix.target }}/release/${{ matrix.executable }} keyboard-fixture/Runner.app frames/keyboard --device-profile "$profile"
           done
       - name: Download the network fixture
         if: inputs.network

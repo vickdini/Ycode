@@ -111,6 +111,10 @@ pub enum SyntheticClass {
     NsUrlResponse = 87,
     // Lifecycle notifications (simulator_lifecycle.rs).
     NsNotification = 88,
+    // Hardware keyboard (simulator_keyboard.rs).
+    UiKey = 100,
+    UiPress = 101,
+    UiPressesEvent = 102,
 }
 
 impl SyntheticClass {
@@ -349,6 +353,9 @@ impl SyntheticClass {
             86 => Some(Self::NsUrlSessionTask),
             87 => Some(Self::NsUrlResponse),
             88 => Some(Self::NsNotification),
+            100 => Some(Self::UiKey),
+            101 => Some(Self::UiPress),
+            102 => Some(Self::UiPressesEvent),
             _ => None,
         }
     }
@@ -368,6 +375,7 @@ impl SyntheticClass {
                 Some(Self::UiResponder)
             }
             Self::UiResponder => Some(Self::NsObject),
+            Self::UiPressesEvent => Some(Self::UiEvent),
             _ => Some(Self::NsObject),
         }
     }
@@ -383,7 +391,19 @@ pub struct ScrollViewProperties {
 /// Payload for a synthetic Foundation/UIKit object instance.
 #[derive(Clone, Debug)]
 pub enum SyntheticObjectKind {
-    Pasteboard { string: u64 },
+    /// A hardware keyboard key (`UIKey`); the strings are guest NSStrings.
+    KeyboardKey { code: u16, modifiers: u64, characters: u64, unmodified: u64 },
+    /// A key press (`UIPress`) with its `UIKey`.
+    Press {
+        phase: u64,
+        key: u64,
+        timestamp_s: f64,
+        event: crate::simulator_keyboard::KeyEvent,
+    },
+    /// A `UIPressesEvent`.
+    PressesEvent { timestamp_s: f64, presses: Vec<u64>, modifiers: u64 },
+    /// A `UIPasteboard`, by index into `simulator_pasteboard::Pasteboards`.
+    Pasteboard { index: usize },
     FileManager,
     Url {
         path: Vec<u8>,
@@ -574,6 +594,9 @@ impl SyntheticObjectKind {
             Self::UserActivity { .. } => SyntheticClass::NsUserActivity,
             Self::Touch { .. } => SyntheticClass::UiTouch,
             Self::Event { .. } => SyntheticClass::UiEvent,
+            Self::KeyboardKey { .. } => SyntheticClass::UiKey,
+            Self::Press { .. } => SyntheticClass::UiPress,
+            Self::PressesEvent { .. } => SyntheticClass::UiPressesEvent,
             Self::PlainObject => SyntheticClass::NsObject,
             Self::SwiftValue { .. } => SyntheticClass::SwiftValue,
             Self::UserDefaults { .. } => SyntheticClass::NsUserDefaults,

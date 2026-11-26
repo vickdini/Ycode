@@ -16,6 +16,8 @@ use crate::{
     },
     simulator_defaults::UserDefaults,
     simulator_chained, simulator_exports, simulator_json,
+    simulator_keyboard::{self, KeyInput, KeyboardIo},
+    simulator_pasteboard,
     simulator_keychain::{self, Keychain, SecurityGuest},
     simulator_lifecycle::{Argument as LifecycleArgument, Lifecycle, LifecycleEvent, LifecycleIo, Receiver as LifecycleReceiver, Screen, Subject},
     simulator_location, simulator_net,
@@ -219,6 +221,22 @@ const DISPATCH_SYNC_RETURN: u64 = u64::MAX - 23;
 const SERVICE_CALL_RETURN: u64 = u64::MAX - 40;
 /// `forwardingTargetForSelector:` returns here for a service delegate message.
 const SERVICE_FORWARD_RETURN: u64 = u64::MAX - 41;
+/// Each pass of a `CFRunLoopRunInMode` call without `returnAfterSourceHandled`
+/// returns here; the call goes on until the run loop stops or times out.
+const RUN_LOOP_REENTER_RETURN: u64 = u64::MAX - 48;
+
+/// A `CFRunLoopRunInMode` call without `returnAfterSourceHandled`, such as the
+/// nested run loop `FlutterKeyboardManager` waits in for Dart to handle a key.
+#[derive(Clone, Copy)]
+struct NestedRunLoop {
+    /// The caller's return address.
+    return_pc: u64,
+    /// The `CFRunLoopRunInMode` stub, entered again for each pass.
+    entry: u64,
+    /// The `seconds` argument in d0.
+    seconds: [u8; 16],
+    deadline: Option<u64>,
+}
 const DL_OP_TRAP_COUNT: u64 = 54;
 const DL_OP_TRAP_BASE: u64 = u64::MAX - 512;
 const DL_PATH_TRAP_COUNT: u64 = 12;
@@ -285,12 +303,20 @@ impl TouchPhase {
 pub enum TextInputEvent {
     Insert(String),
     DeleteBackward,
+    /// Forward Delete, performed with the text input's `UITextInput` methods.
+    DeleteForward,
+    /// Input method text still being composed (`setMarkedText:selectedRange:`),
+    /// with the selected range inside it as location and length in UTF-16 units.
+    SetMarked { text: String, selection: (usize, usize) },
+    /// The input method ended its composition (`unmarkText`).
+    Unmark,
 }
 
 #[derive(Clone, Debug)]
 pub enum SimulatorCommand {
     Touch(TouchEvent),
-    Text(TextInputEvent),
+    /// A hardware keyboard key or input method text (simulator_keyboard.rs).
+    Keyboard(KeyInput),
     Rotate(DeviceOrientation),
     /// Open a URL from outside the app, as tapping a link in another app does.
     OpenUrl(String),
@@ -388,6 +414,8 @@ struct InteractiveIo<'a> {
     pending_motion: VecDeque<bool>,
     /// Scripted and preview lifecycle events.
     lifecycle: LifecycleIo,
+    /// Hardware keyboard input.
+    keyboard: KeyboardIo,
 }
 
 impl InteractiveIo<'_> {
@@ -399,7 +427,7 @@ impl InteractiveIo<'_> {
         loop {
             match commands.try_recv() {
                 Ok(SimulatorCommand::Touch(touch)) => self.pending_taps.push_back(touch),
-                Ok(SimulatorCommand::Text(text)) => self.pending_text.push_back(text),
+                Ok(SimulatorCommand::Keyboard(input)) => self.keyboard.push(input),
                 Ok(SimulatorCommand::Rotate(orientation)) => {
                     self.pending_orientation = Some(orientation);
                 }
@@ -414,6 +442,16 @@ impl InteractiveIo<'_> {
                 Err(mpsc::TryRecvError::Empty) => return true,
             }
         }
+    }
+}
+
+/// Types a key no responder handled into the focused text input, as UIKit does.
+fn queue_default_key_action(io: &mut InteractiveIo, action: simulator_keyboard::DefaultAction) {
+    use simulator_keyboard::DefaultAction;
+    match action {
+        DefaultAction::Insert(typed) => io.pending_text.push_back(TextInputEvent::Insert(typed)),
+        DefaultAction::DeleteBackward => io.pending_text.push_back(TextInputEvent::DeleteBackward),
+        DefaultAction::DeleteForward => io.pending_text.push_back(TextInputEvent::DeleteForward),
     }
 }
 
@@ -560,6 +598,12 @@ pub fn run(
     let pinch_spec = std::env::var("YCODE_PINCH").ok();
     let device_profile = DeviceProfile::from_env()?;
     let text_spec = std::env::var("YCODE_TEXT").ok().filter(|s| !s.is_empty());
+    let key_steps = match std::env::var("YCODE_KEYS").ok().filter(|s| !s.is_empty()) {
+        Some(spec) => simulator_keyboard::parse_script(&spec)
+            .map_err(|error| format!("YCODE_KEYS: {error}"))?,
+        None => Vec::new(),
+    };
+    let scripted_keys = !key_steps.is_empty();
     let screenshot_path = std::env::var("YCODE_SCREENSHOT_PPM").ok();
     let frame1_screenshot_path = std::env::var("YCODE_SCREENSHOT_FRAME1_PPM").ok();
     let scripted_orientation = match std::env::var_os("YCODE_ROTATE_AFTER_FIRST_FRAME").as_deref() {
@@ -612,6 +656,7 @@ pub fn run(
         queued_text.push_back(TextInputEvent::Insert(spec.clone()));
         target_frames += 1;
     }
+    target_frames += u64::from(scripted_keys);
     target_frames += u64::from(scripted_orientation.is_some());
     let scripted_links = !links.open.is_empty();
     target_frames += u64::from(scripted_links);
@@ -655,6 +700,7 @@ pub fn run(
                     && ((drag_spec.is_none()
                         && pinch_spec.is_none()
                         && text_spec.is_none()
+                        && !scripted_keys
                         && scripted_orientation.is_none()
                         && !scripted_links
                         && !scripted_lifecycle
@@ -678,6 +724,7 @@ pub fn run(
                 commands: VecDeque::new(),
                 home_screenshot: links.home_screenshot.clone(),
             },
+            keyboard: KeyboardIo::scripted(key_steps),
         };
         execute_with_io(
             &loaded,
@@ -755,6 +802,7 @@ pub fn run_app_with_channels(
         service_commands: VecDeque::new(),
         pending_motion: VecDeque::new(),
         lifecycle: LifecycleIo::default(),
+        keyboard: KeyboardIo::default(),
     };
     let _ = execute_with_io(
         &loaded,
@@ -807,6 +855,7 @@ pub fn run_app_capture_frames(
             service_commands: VecDeque::new(),
             pending_motion: VecDeque::new(),
             lifecycle: LifecycleIo::default(),
+            keyboard: KeyboardIo::default(),
         };
         let _ = execute_with_io(
             &loaded,
@@ -2195,6 +2244,19 @@ struct ServicesHost<'a, 'b> {
     stub: u64,
 }
 
+impl simulator_pasteboard::PasteboardGuest for SwiftGuest<'_, '_> {
+    fn value(&self, object: u64) -> Option<plist::Value> {
+        if object == 0 {
+            return None;
+        }
+        self.plist_value(object, 0).ok()
+    }
+
+    fn object(&mut self, value: &plist::Value) -> Result<u64, String> {
+        self.plist_object(value)
+    }
+}
+
 impl ServicesGuest for ServicesHost<'_, '_> {
     fn string(&mut self, bytes: &[u8]) -> Result<u64, String> {
         self.guest.make_nsstring(bytes)
@@ -3012,6 +3074,9 @@ fn synthetic_class_name(class: SyntheticClass) -> &'static str {
         SyntheticClass::NsDate => "NSDate",
         SyntheticClass::ClLocation => "CLLocation",
         SyntheticClass::NsNotification => "NSNotification",
+        SyntheticClass::UiKey => "UIKey",
+        SyntheticClass::UiPress => "UIPress",
+        SyntheticClass::UiPressesEvent => "UIPressesEvent",
         SyntheticClass::NsUrlSession => "NSURLSession",
         SyntheticClass::NsUrlSessionConfiguration => "NSURLSessionConfiguration",
         SyntheticClass::NsUrlRequest => "NSMutableURLRequest",
@@ -5005,6 +5070,7 @@ fn execute_with_io(
         .iter()
         .chain(simulator_keychain::SECURITY_STRING_GLOBALS)
         .chain(simulator_services::SERVICE_STRING_GLOBALS)
+        .chain(simulator_pasteboard::PASTEBOARD_STRING_GLOBALS)
     {
         let string_address = intern_nsstring(text_bytes, &mut object_strings, &mut data)?;
         let cell_address = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
@@ -5233,7 +5299,10 @@ fn execute_with_io(
     let mut app_launched = false;
     let mut root_controller_view: u64 = 0;
     let mut first_responder: Option<u64> = None;
-    let mut guest_pasteboard: Option<u64> = None;
+    let mut nested_run_loops: BTreeMap<usize, Vec<NestedRunLoop>> = BTreeMap::new();
+    let mut forward_delete: Option<simulator_keyboard::ForwardDelete> = None;
+    let mut pasteboards = simulator_pasteboard::Pasteboards::from_env();
+    let mut pasteboard_objects = BTreeMap::<usize, u64>::new();
     let mut root_view_lifecycle = ROOT_VIEW_LIFECYCLE.iter();
     let mut guest_views = BTreeMap::<u64, GuestViewProperties>::new();
     let mut view_hierarchy = ViewHierarchy::default();
@@ -5376,10 +5445,16 @@ fn execute_with_io(
                 let has_text = io.pending_taps.is_empty()
                     && !io.pending_text.is_empty()
                     && first_responder.is_some();
+                // A key waits while the main thread runs a nested run loop for
+                // the previous one.
+                let has_keys = io.pending_taps.is_empty()
+                    && io.keyboard.has_input(rendered_frame_count)
+                    && nested_run_loops.get(&0).is_none_or(Vec::is_empty);
                 if rendered_frame_count >= 1
                     && !waiting_for_orientation_frame
                     && (has_touch
                         || has_text
+                        || has_keys
                         || !io.pending_motion.is_empty()
                         || io.pending_orientation.is_some()
                         || !io.pending_links.is_empty()
@@ -5430,6 +5505,7 @@ fn execute_with_io(
                 && rendered_frame_count >= 1
                 && io.pending_taps.is_empty()
                 && (io.pending_text.is_empty() || first_responder.is_none())
+                && !io.keyboard.has_input(rendered_frame_count)
                 && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
             {
                 std::thread::sleep(std::time::Duration::from_millis(4));
@@ -5444,6 +5520,7 @@ fn execute_with_io(
                         || (app_launched && !io.lifecycle.commands.is_empty())
                         || !io.pending_taps.is_empty()
                         || !io.pending_motion.is_empty()
+                        || io.keyboard.has_input(rendered_frame_count)
                         || (!io.pending_text.is_empty() && first_responder.is_some()))
                 {
                     threads[0].state = ThreadState::Runnable;
@@ -6007,6 +6084,7 @@ fn execute_with_io(
                             frame,
                             io.pending_taps.is_empty()
                                 && io.pending_text.is_empty()
+                                && io.keyboard.idle(rendered_frame_count)
                                 && io.pending_motion.is_empty()
                                 && io.pending_orientation.is_none()
                                 && io.pending_links.is_empty()
@@ -6991,6 +7069,23 @@ fn execute_with_io(
             }
             continue;
         }
+        if pc == RUN_LOOP_REENTER_RETURN {
+            let frames = nested_run_loops.entry(current_tid).or_default();
+            let frame = *frames.last().ok_or("Unexpected nested run loop return.")?;
+            // Run again after a handled source; return once stopped or timed out.
+            if registers[0] == 4 {
+                registers[1] = 0;
+                registers[30] = RUN_LOOP_REENTER_RETURN;
+                vectors[0] = frame.seconds;
+                threads[current_tid].run_loop_deadline = frame.deadline;
+                pc = frame.entry;
+            } else {
+                frames.pop();
+                registers[30] = frame.return_pc;
+                pc = frame.return_pc;
+            }
+            continue;
+        }
         if pc == HOST_CONTINUATION_RETURN {
             let (object, mut remaining, return_pc) = cxx_frames
                 .pop()
@@ -7286,6 +7381,8 @@ fn execute_with_io(
             }
         }
         if pc == MAIN_EVENT_LOOP_RETURN {
+            // The preview lets text editing shortcuts through to a focused text field.
+            simulator_keyboard::set_text_input_focused(first_responder.is_some());
             let rl = if let Some(rl) = threads[current_tid].run_loop {
                 rl
             } else {
@@ -7300,6 +7397,34 @@ fn execute_with_io(
             if rec.stopped {
                 rec.stopped = false;
                 return Ok(0);
+            } else if current_tid == 0 && let Some(delete) = forward_delete.as_mut() {
+                // The previous message of a Forward Delete returned here.
+                match delete.advance(registers[0]) {
+                    Some(message) => {
+                        registers[0] = message.receiver;
+                        registers[1] = guest_selector(
+                            message.selector,
+                            &mut foundation,
+                            &mut object_strings,
+                            &mut data,
+                        )?;
+                        for (index, argument) in message.arguments.iter().enumerate() {
+                            registers[2 + index] = match *argument {
+                                simulator_keyboard::Argument::Object(object) => object,
+                                simulator_keyboard::Argument::Integer(value) => value as u64,
+                                simulator_keyboard::Argument::EmptyString => {
+                                    intern_nsstring(b"", &mut object_strings, &mut data)?
+                                }
+                            };
+                        }
+                        registers[30] = MAIN_EVENT_LOOP_RETURN;
+                        pc = imports
+                            .iter()
+                            .find_map(|(&address, name)| (name == "_objc_msgSend").then_some(address))
+                            .ok_or("Forward Delete needs objc_msgSend.")?;
+                    }
+                    None => forward_delete = None,
+                }
             } else if current_tid == 0
                 && let Some((receiver, selector, method)) = settings_calls.pop_front()
             {
@@ -7987,12 +8112,26 @@ fn execute_with_io(
                     .filter(|io| io.pending_taps.is_empty())
                     .and_then(|io| io.pending_text.pop_front())
             {
+                let mut range = None;
+                if matches!(text_event, TextInputEvent::DeleteForward) {
+                    forward_delete = Some(simulator_keyboard::ForwardDelete::new(responder));
+                    continue;
+                }
                 let (selector_name, arg) = match text_event {
+                    TextInputEvent::DeleteForward => unreachable!(),
                     TextInputEvent::Insert(text) => (
                         b"insertText:".as_slice(),
                         Some(intern_nsstring(text.as_bytes(), &mut object_strings, &mut data)?),
                     ),
                     TextInputEvent::DeleteBackward => (b"deleteBackward".as_slice(), None),
+                    TextInputEvent::SetMarked { text, selection } => {
+                        range = Some(selection);
+                        (
+                            b"setMarkedText:selectedRange:".as_slice(),
+                            Some(intern_nsstring(text.as_bytes(), &mut object_strings, &mut data)?),
+                        )
+                    }
+                    TextInputEvent::Unmark => (b"unmarkText".as_slice(), None),
                 };
                 let memory = |address| {
                     guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
@@ -8037,8 +8176,113 @@ fn execute_with_io(
                     if let Some(arg) = arg {
                         registers[2] = arg;
                     }
+                    if let Some((location, length)) = range {
+                        registers[3] = location as u64;
+                        registers[4] = length as u64;
+                    }
                     registers[30] = MAIN_EVENT_LOOP_RETURN;
                     pc = method;
+                }
+            } else if rendered_frame_count >= 1
+                && !waiting_for_orientation_frame
+                && active_touch.is_none()
+                && let Some(io) = interactive
+                    .as_deref_mut()
+                    .filter(|io| io.pending_taps.is_empty() && io.pending_text.is_empty())
+                && let Some(input) = io.keyboard.next(rendered_frame_count)
+            {
+                let event = match input {
+                    KeyInput::Key(event) => event,
+                    KeyInput::Text(typed) => {
+                        io.pending_text.push_back(TextInputEvent::Insert(typed));
+                        continue;
+                    }
+                    KeyInput::Marked { text: typed, selection } => {
+                        io.pending_text
+                            .push_back(TextInputEvent::SetMarked { text: typed, selection });
+                        continue;
+                    }
+                    KeyInput::Unmark => {
+                        io.pending_text.push_back(TextInputEvent::Unmark);
+                        continue;
+                    }
+                    KeyInput::Repeat(key) => {
+                        let down = simulator_keyboard::KeyEvent::Down(key);
+                        if let Some(action) = simulator_keyboard::default_action(&down) {
+                            queue_default_key_action(io, action);
+                        }
+                        continue;
+                    }
+                };
+                // UIKit sends a press to the first responder, or to the root
+                // view controller when nothing has focus.
+                let memory = |address| {
+                    guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                };
+                let parent_lookup = |class| {
+                    guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+                };
+                let mut target = None;
+                for responder in first_responder.into_iter().chain(root_view_controller) {
+                    let Some(&(class, _)) = objects.live.get(&responder) else {
+                        continue;
+                    };
+                    if let Some(found) =
+                        inherited_guest_method(class, event.selector(), &classes, memory, parent_lookup)?
+                    {
+                        target = Some((responder, found));
+                        break;
+                    }
+                }
+                if let Some((responder, (selector, method))) = target {
+                    let key = event.key();
+                    let characters =
+                        intern_nsstring(key.characters.as_bytes(), &mut object_strings, &mut data)?;
+                    let unmodified =
+                        intern_nsstring(key.unmodified.as_bytes(), &mut object_strings, &mut data)?;
+                    guest_time_ns = guest_time_ns.saturating_add(1_000_000);
+                    let timestamp_s = guest_time_ns as f64 / 1_000_000_000.0;
+                    let key_object = foundation.alloc(
+                        SyntheticObjectKind::KeyboardKey {
+                            code: key.code,
+                            modifiers: key.modifiers,
+                            characters,
+                            unmodified,
+                        },
+                        false,
+                    )?;
+                    let press = foundation.alloc(
+                        SyntheticObjectKind::Press {
+                            phase: event.phase(),
+                            key: key_object,
+                            timestamp_s,
+                            event: event.clone(),
+                        },
+                        false,
+                    )?;
+                    let presses = foundation
+                        .alloc(SyntheticObjectKind::MutableSet { items: vec![press] }, false)?;
+                    let event_object = foundation.alloc(
+                        SyntheticObjectKind::PressesEvent {
+                            timestamp_s,
+                            presses: vec![press],
+                            modifiers: key.modifiers,
+                        },
+                        false,
+                    )?;
+                    if trace_flutter && trace_budget > 0 {
+                        trace_budget -= 1;
+                        eprintln!("[ycode-trace] Key {event:?} responder={responder:#x}");
+                    }
+                    registers[0] = responder;
+                    registers[1] = selector;
+                    registers[2] = presses;
+                    registers[3] = event_object;
+                    registers[30] = MAIN_EVENT_LOOP_RETURN;
+                    pc = method;
+                } else if let Some(action) = simulator_keyboard::default_action(&event) {
+                    // No responder handles presses, so UIKit types the key.
+                    queue_default_key_action(io, action);
                 }
             } else if let Some((tick_time, display)) = next_dl
                 && (tick_time <= guest_time_ns || last_touch_frame >= 1)
@@ -10471,16 +10715,51 @@ fn execute_with_io(
                                         .timers.push(timer);
                                     timer
                                 }
-                                (SyntheticClass::UiPasteboard, b"generalPasteboard") => {
-                                    if let Some(address) = guest_pasteboard {
-                                        address
+                                // UITextInteraction, which Flutter's text input view adds.
+                                (SyntheticClass::NsObject, b"textInteractionForMode:") => {
+                                    foundation.alloc(SyntheticObjectKind::PlainObject, false)?
+                                }
+                                (
+                                    SyntheticClass::UiPasteboard,
+                                    b"generalPasteboard"
+                                    | b"pasteboardWithName:create:"
+                                    | b"pasteboardWithUniqueName"
+                                    | b"removePasteboardWithName:",
+                                ) => {
+                                    let name = if registers[2] != 0 && selector != b"generalPasteboard" {
+                                        String::from_utf8_lossy(&read_nsstring(
+                                            registers[2],
+                                            &object_strings,
+                                            &pointer_imports,
+                                            |addr| guest_bytes_at(
+                                                addr, readable_regions(&text, &threads, &heap, &data),
+                                            ),
+                                        )?)
+                                        .into_owned()
                                     } else {
-                                        let address = foundation.alloc(
-                                            SyntheticObjectKind::Pasteboard { string: 0 },
-                                            true,
-                                        )?;
-                                        guest_pasteboard = Some(address);
-                                        address
+                                        simulator_pasteboard::GENERAL_NAME.to_owned()
+                                    };
+                                    let index = match selector.as_slice() {
+                                        b"pasteboardWithUniqueName" => Some(pasteboards.unique()),
+                                        b"pasteboardWithName:create:" => {
+                                            pasteboards.named(&name, registers[3] & 0xff != 0)
+                                        }
+                                        b"removePasteboardWithName:" => None,
+                                        _ => Some(0),
+                                    };
+                                    match index {
+                                        Some(index) => match pasteboard_objects.get(&index) {
+                                            Some(&address) => address,
+                                            None => {
+                                                let address = foundation.alloc(
+                                                    SyntheticObjectKind::Pasteboard { index },
+                                                    true,
+                                                )?;
+                                                pasteboard_objects.insert(index, address);
+                                                address
+                                            }
+                                        },
+                                        None => 0,
                                     }
                                 }
                                 (SyntheticClass::NsData, b"dataWithData:") => {
@@ -10636,30 +10915,63 @@ fn execute_with_io(
                                     }
                                     0
                                 }
-                                (SyntheticObjectKind::Pasteboard { string }, b"string") => string,
-                                (SyntheticObjectKind::Pasteboard { string }, b"hasStrings") => {
-                                    u64::from(string != 0
-                                        && object_strings.get(&string)
-                                            .is_some_and(|value| !value.is_empty()))
-                                }
-                                (SyntheticObjectKind::Pasteboard { .. }, b"setString:") => {
-                                    let string = if registers[2] == 0 {
-                                        0
-                                    } else {
-                                        let bytes = read_nsstring(
-                                            registers[2],
-                                            &object_strings,
-                                            &pointer_imports,
-                                            |addr| guest_bytes_at(
-                                                addr, readable_regions(&text, &threads, &heap, &data),
-                                            ),
-                                        )?;
-                                        intern_nsstring(&bytes, &mut object_strings, &mut data)?
+                                (SyntheticObjectKind::Pasteboard { index }, selector)
+                                    if !matches!(selector, b"retain" | b"release" | b"autorelease" | b"self" | b"class" | b"isKindOfClass:" | b"respondsToSelector:" | b"isEqual:" | b"hash" | b"description") =>
+                                {
+                                    let mut guest = SwiftGuest {
+                                        text: &text,
+                                        threads: &mut threads,
+                                        heap: &mut heap,
+                                        data: &mut data,
+                                        object_strings: &mut object_strings,
+                                        pointer_imports: &pointer_imports,
+                                        classes: &classes,
+                                        foundation: &mut foundation,
                                     };
-                                    if let Some(object) = foundation.objects.get_mut(&receiver) {
-                                        object.kind = SyntheticObjectKind::Pasteboard { string };
+                                    let reply = simulator_pasteboard::message(
+                                        &mut pasteboards,
+                                        index,
+                                        selector,
+                                        [registers[2], registers[3], registers[4]],
+                                        &mut guest,
+                                    )?
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "Unimplemented synthetic instance method -[UIPasteboard {}].",
+                                            String::from_utf8_lossy(selector)
+                                        )
+                                    })?;
+                                    if reply.changed {
+                                        // UIPasteboardChangedNotification reaches
+                                        // observers that registered a selector.
+                                        let memory = |address| {
+                                            guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                                        };
+                                        let parent_lookup = |class| {
+                                            guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+                                        };
+                                        for observer in &foundation.observers {
+                                            if observer.name != b"UIPasteboardChangedNotification"
+                                                || observer.selector.is_empty()
+                                                || (observer.object != 0 && observer.object != receiver)
+                                            {
+                                                continue;
+                                            }
+                                            let Some(&(class, _)) = objects.live.get(&observer.observer) else {
+                                                continue;
+                                            };
+                                            if let Some((selector, method)) = inherited_guest_method(
+                                                class,
+                                                &observer.selector,
+                                                &classes,
+                                                memory,
+                                                parent_lookup,
+                                            )? {
+                                                settings_calls.push_back((observer.observer, selector, method));
+                                            }
+                                        }
                                     }
-                                    0
+                                    reply.value
                                 }
                                 (SyntheticObjectKind::FileManager, b"fileExistsAtPath:") => {
                                     if registers[2] == 0 {
@@ -11875,6 +12187,47 @@ fn execute_with_io(
                                 (SyntheticObjectKind::Touch { .. }, b"window") => {
                                     foundation.alloc(SyntheticObjectKind::Window, true)?
                                 }
+                                (SyntheticObjectKind::KeyboardKey { code, .. }, b"keyCode") => {
+                                    u64::from(code)
+                                }
+                                (
+                                    SyntheticObjectKind::KeyboardKey { modifiers, .. }
+                                    | SyntheticObjectKind::PressesEvent { modifiers, .. },
+                                    b"modifierFlags",
+                                ) => modifiers,
+                                (SyntheticObjectKind::KeyboardKey { characters, .. }, b"characters") => {
+                                    characters
+                                }
+                                (
+                                    SyntheticObjectKind::KeyboardKey { unmodified, .. },
+                                    b"charactersIgnoringModifiers",
+                                ) => unmodified,
+                                (SyntheticObjectKind::Press { phase, .. }, b"phase") => phase,
+                                (SyntheticObjectKind::Press { key, .. }, b"key") => key,
+                                (
+                                    SyntheticObjectKind::Press { timestamp_s, .. }
+                                    | SyntheticObjectKind::PressesEvent { timestamp_s, .. },
+                                    b"timestamp",
+                                ) => {
+                                    vectors[0][..8].copy_from_slice(&timestamp_s.to_le_bytes());
+                                    0
+                                }
+                                (SyntheticObjectKind::Press { .. }, b"force") => {
+                                    vectors[0][..8].copy_from_slice(&0.0_f64.to_le_bytes());
+                                    0
+                                }
+                                (
+                                    SyntheticObjectKind::Press { .. },
+                                    b"type" | b"responder" | b"window" | b"gestureRecognizers",
+                                ) => 0,
+                                // UIEventTypePresses.
+                                (SyntheticObjectKind::PressesEvent { .. }, b"type") => 3,
+                                (SyntheticObjectKind::PressesEvent { .. }, b"subtype") => 0,
+                                (
+                                    SyntheticObjectKind::PressesEvent { presses, .. },
+                                    b"allPresses" | b"pressesForGestureRecognizer:",
+                                ) => foundation
+                                    .alloc(SyntheticObjectKind::MutableSet { items: presses }, false)?,
                                 (SyntheticObjectKind::Event { timestamp_s, .. }, b"timestamp") => {
                                     vectors[0][..8].copy_from_slice(&timestamp_s.to_le_bytes());
                                     0
@@ -11932,8 +12285,12 @@ fn execute_with_io(
                                     let obj = registers[2];
                                     // The array keeps a heap block alive, as
                                     // geolocator's pending completion handlers
-                                    // need. Arrays don't release their items.
+                                    // need, and guest objects, such as
+                                    // FlutterKeyboardManager's key responders.
+                                    // Arrays don't release their items.
                                     if let Some(count) = block_references.get_mut(&obj) {
+                                        *count += 1;
+                                    } else if let Some((_, count)) = objects.live.get_mut(&obj) {
                                         *count += 1;
                                     }
                                     if let Some(SyntheticObjectKind::Array { items }) =
@@ -13320,6 +13677,46 @@ fn execute_with_io(
                                         intern_nsstring(&bytes, &mut object_strings, &mut data)?
                                     }
                                 }
+                                b"getBytes:maxLength:usedLength:encoding:options:range:remainingRange:" => {
+                                    let bytes = read_nsstring(
+                                        receiver,
+                                        &object_strings,
+                                        &pointer_imports,
+                                        |addr| guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data)),
+                                    )?;
+                                    // The range and the remaining range pointer
+                                    // don't fit in registers, so they're on the stack.
+                                    let stack = guest_bytes_at(sp, readable_regions(&text, &threads, &heap, &data))
+                                        .ok_or("Unmapped stack for getBytes:maxLength:….")?;
+                                    let (location, length, remaining) =
+                                        (u64_at(stack, 0)?, u64_at(stack, 8)?, u64_at(stack, 16)?);
+                                    let converted = simulator_strings::encode_utf16_range(
+                                        &String::from_utf8_lossy(&bytes),
+                                        location as usize,
+                                        length as usize,
+                                        registers[5],
+                                        registers[3] as usize,
+                                    );
+                                    let (buffer, used_slot) = (registers[2], registers[4]);
+                                    let (output, consumed) = converted;
+                                    if buffer != 0 && !output.is_empty() {
+                                        writable_slice(buffer, output.len(), &mut threads, &mut heap, &mut data)
+                                            .ok_or("getBytes:maxLength:… writes outside writable memory.")?
+                                            .copy_from_slice(&output);
+                                    }
+                                    if used_slot != 0 {
+                                        writable_slice(used_slot, 8, &mut threads, &mut heap, &mut data)
+                                            .ok_or("getBytes:maxLength:… writes outside writable memory.")?
+                                            .copy_from_slice(&(output.len() as u64).to_le_bytes());
+                                    }
+                                    if remaining != 0 {
+                                        let slot = writable_slice(remaining, 16, &mut threads, &mut heap, &mut data)
+                                            .ok_or("getBytes:maxLength:… writes outside writable memory.")?;
+                                        slot[..8].copy_from_slice(&(location + consumed as u64).to_le_bytes());
+                                        slot[8..].copy_from_slice(&(length - consumed as u64).to_le_bytes());
+                                    }
+                                    u64::from(consumed > 0)
+                                }
                                 b"lengthOfBytesUsingEncoding:" => {
                                     let bytes = read_nsstring(
                                         receiver,
@@ -14452,6 +14849,29 @@ fn execute_with_io(
                             pc = registers[30];
                             continue;
                         }
+                        if selector == b"pressesBegan:withEvent:" {
+                            // The press reached UIKit unhandled: type it into
+                            // the focused text input.
+                            let action = match foundation.objects.get(&registers[3]).map(|o| &o.kind) {
+                                Some(SyntheticObjectKind::PressesEvent { presses, .. }) => presses
+                                    .first()
+                                    .and_then(|press| match foundation.objects.get(press).map(|o| &o.kind) {
+                                        Some(SyntheticObjectKind::Press { event, .. }) => {
+                                            simulator_keyboard::default_action(event)
+                                        }
+                                        _ => None,
+                                    }),
+                                _ => None,
+                            };
+                            if let Some(action) = action
+                                && let Some(io) = interactive.as_deref_mut()
+                            {
+                                queue_default_key_action(io, action);
+                            }
+                            registers[0] = 0;
+                            pc = registers[30];
+                            continue;
+                        }
                         if selector == b"presentViewController:animated:completion:"
                             || selector == b"dismissViewControllerAnimated:completion:"
                         {
@@ -14911,6 +15331,18 @@ fn execute_with_io(
                 }
                 "_CFRunLoopRunInMode" => {
                     let seconds = f64::from_le_bytes(vectors[0][..8].try_into().unwrap());
+                    if registers[1] & 0xff == 0 && registers[30] != RUN_LOOP_REENTER_RETURN {
+                        let deadline = duration_ns(seconds)
+                            .and_then(|duration| guest_time_ns.checked_add(duration));
+                        nested_run_loops.entry(current_tid).or_default().push(NestedRunLoop {
+                            return_pc: registers[30],
+                            entry: pc,
+                            seconds: vectors[0],
+                            deadline,
+                        });
+                        registers[30] = RUN_LOOP_REENTER_RETURN;
+                        threads[current_tid].run_loop_deadline = deadline;
+                    }
                     let rl = if let Some(rl) = threads[current_tid].run_loop {
                         rl
                     } else {
@@ -24173,6 +24605,7 @@ mod tests {
             service_commands: VecDeque::new(),
             pending_motion: VecDeque::new(),
             lifecycle: LifecycleIo::default(),
+            keyboard: KeyboardIo::default(),
         };
         assert_eq!(
             execute_with_io(
@@ -24221,6 +24654,7 @@ mod tests {
             service_commands: VecDeque::new(),
             pending_motion: VecDeque::new(),
             lifecycle: LifecycleIo::default(),
+            keyboard: KeyboardIo::default(),
         };
         let error = execute_with_io(&image, [0, 0], |_, _| Ok(0), None, 100_000, Some(&mut io))
             .unwrap_err();

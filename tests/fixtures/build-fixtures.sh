@@ -225,9 +225,32 @@ build_network() {
   echo "built network"
 }
 
+# The keyboard fixture has no plugins; it builds for iOS 15 outside synced
+# folders like the others.
+build_keyboard() {
+  local work=$(mktemp -d ${TMPDIR:-/private/tmp}/ycode-keyboard.XXXXXX)
+  cd $work && flutter create --platforms=ios --project-name ycode_keyboard_fixture app >/dev/null
+  cd $work/app
+  cp $REPO/tests/fixtures/flutter_keyboard.dart lib/main.dart
+  flutter build ios --simulator --debug --config-only >/dev/null
+  xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
+    -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+    -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+    CODE_SIGN_IDENTITY=- >$work/xcodebuild.log 2>&1 \
+    || { tail -20 $work/xcodebuild.log >&2; return 1; }
+  cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
+  rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
+  cd $work && ditto -c -k --keepParent Runner.app flutter-keyboard.zip
+  rm -rf $OUT/keyboard && mkdir -p $OUT/keyboard
+  cp -R Runner.app flutter-keyboard.zip $OUT/keyboard/
+  cd / && rm -rf $work
+  echo "built keyboard"
+}
+
 build_fixture() {
   case $1 in
     network) build_network ;;
+    keyboard) build_keyboard ;;
     counter) build counter counter ;;
     path-provider) build path-provider path_provider ;;
     swift-lifetimes) build swift-lifetimes lifetimes ;;
@@ -243,7 +266,7 @@ build_fixture() {
   esac
 }
 
-all=(counter path-provider swift-lifetimes url-launcher shared-preferences secure-storage traits deep-links permissions location lifecycle network)
+all=(counter path-provider swift-lifetimes url-launcher shared-preferences secure-storage traits deep-links permissions location lifecycle network keyboard)
 for fixture in ${@:-$all}; do
   (build_fixture $fixture)
 done
