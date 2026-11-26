@@ -163,6 +163,11 @@ impl State {
         for byte in v.as_flattened_mut() {
             *byte = rng.next() as u8;
         }
+        for vector in &mut v {
+            if rng.chance(60) {
+                *vector = special_vector(rng);
+            }
+        }
         Self {
             x,
             sp,
@@ -207,6 +212,75 @@ impl State {
     }
 }
 
+/// Single- and double-precision values where floating-point results differ
+/// most easily: NaNs (quiet and signaling, either sign, with payloads),
+/// infinities, signed zeros, subnormals, the extremes, and halfway values.
+#[rustfmt::skip]
+const SPECIAL_F32: &[u32] = &[
+    0x7fc0_0000, 0xffc0_0000, 0x7fa0_0001, 0xff80_0001, 0x7fc1_2345, 0x7f80_0000, 0xff80_0000,
+    0x0000_0000, 0x8000_0000, 0x0000_0001, 0x8000_0001, 0x007f_ffff, 0x0080_0000, 0x7f7f_ffff,
+    0xff7f_ffff, 0x3f80_0000, 0xbf80_0000, 0x3f00_0000, 0x3fc0_0000, 0x4040_0000, 0x4f00_0000,
+    0x5f00_0000, 0xcf00_0001, 0x4b80_0000,
+];
+#[rustfmt::skip]
+const SPECIAL_F64: &[u64] = &[
+    0x7ff8_0000_0000_0000, 0xfff8_0000_0000_0000, 0x7ff4_0000_0000_0001, 0xfff0_0000_0000_0001,
+    0x7ff8_0000_1234_5678, 0x7ff0_0000_0000_0000, 0xfff0_0000_0000_0000, 0, 0x8000_0000_0000_0000,
+    1, 0x8000_0000_0000_0001, 0x000f_ffff_ffff_ffff, 0x0010_0000_0000_0000, 0x7fef_ffff_ffff_ffff,
+    0x3ff0_0000_0000_0000, 0xbff0_0000_0000_0000, 0x3fe0_0000_0000_0000, 0x3ff8_0000_0000_0000,
+    0x4004_0000_0000_0000, 0x43e0_0000_0000_0000, 0xc3e0_0000_0000_0001, 0x41e0_0000_0000_0000,
+    0x4330_0000_0000_0000, 0x3810_0000_0000_0000, 0x47ef_ffff_e000_0000, 0x36a0_0000_0000_0000,
+];
+
+/// A vector register of special values, as four singles or two doubles.
+fn special_vector(rng: &mut Rng) -> [u8; 16] {
+    let mut vector = [0; 16];
+    if rng.chance(50) {
+        for lane in vector.as_chunks_mut::<4>().0 {
+            let value = SPECIAL_F32[rng.below(SPECIAL_F32.len() as u64) as usize];
+            *lane = value.to_le_bytes();
+        }
+    } else {
+        for lane in vector.as_chunks_mut::<8>().0 {
+            let value = SPECIAL_F64[rng.below(SPECIAL_F64.len() as u64) as usize];
+            *lane = value.to_le_bytes();
+        }
+    }
+    vector
+}
+
+/// The scalar floating-point classes the translator compiles to host
+/// floating-point code, any precision.
+const FLOATS: &[(Opcode, u32, u32)] = &[
+    (Opcode::Float2Source, 0x5f20_0c00, 0x1e20_0800),
+    (Opcode::Float1Source, 0x5f20_7c00, 0x1e20_4000),
+    (Opcode::FloatCompare, 0x5f20_fc07, 0x1e20_2000),
+    (Opcode::FloatConditionalCompare, 0x5f20_0c00, 0x1e20_0400),
+    (Opcode::FloatConditionalSelect, 0x5f20_0c00, 0x1e20_0c00),
+    (Opcode::FloatIntegerConvert, 0x5f20_fc00, 0x1e20_0000),
+    (Opcode::FloatFusedMultiplyAdd, 0x5f00_0000, 0x1f00_0000),
+    (Opcode::FloatMoveImmediate, 0x5f20_1fe0, 0x1e20_1000),
+];
+
+/// A floating-point or SIMD register instruction the translator covers:
+/// half the time a scalar FP class it compiles itself, otherwise anything
+/// from the scalar FP and Advanced SIMD encoding space.
+fn vector_instruction(rng: &mut Rng) -> u32 {
+    if rng.chance(50) {
+        return random_instruction(rng, FLOATS);
+    }
+    loop {
+        let word = (rng.next() as u32 & !(0b111 << 25)) | (0b111 << 25);
+        let opcode = decode(word);
+        if super::super::vector::covers(opcode)
+            && opcode != Opcode::SimdMoveImmediate
+            && translate::supported(opcode, word)
+        {
+            return word;
+        }
+    }
+}
+
 /// Register values that make memory accesses land in mapped memory most of
 /// the time, with small and arbitrary integers for arithmetic.
 fn random_value(rng: &mut Rng) -> u64 {
@@ -247,6 +321,7 @@ const PATTERNS: &[(Opcode, u32, u32)] = &[
     (Opcode::Bitfield, 0x7f80_0000, 0x5300_0000),
     (Opcode::AddSubExtendedRegister, 0x1fe0_0000, 0x0b20_0000),
     (Opcode::AddSubShiftedRegister, 0x1f20_0000, 0x0b00_0000),
+    (Opcode::AddSubCarry, 0x1fe0_fc00, 0x1a00_0000),
     (Opcode::HintOrBarrier, 0xffff_ffff, 0xd503_201f),
     (Opcode::LoadStore, 0xbf80_0000, 0xb900_0000),
     (Opcode::LoadStore, 0xbfa0_0c00, 0xb800_0000),
@@ -364,6 +439,7 @@ fn run_reference(parts: &mut Parts, state: &State, budget: u64, extras: bool) ->
             &mut opcode_cache,
             &mut last_fetch,
             &import_bloom,
+            &BTreeMap::new(),
             &mut parts.memory(),
         )
         .unwrap();
@@ -455,6 +531,20 @@ fn disassemble(block: &[Insn]) -> String {
 /// Runs `cases` random blocks of up to `length` instructions twice each, so
 /// the second run takes the inline memory paths the first one cached.
 fn differential(seed: u64, cases: usize, length: u64, with_branch: bool, extras: bool) {
+    differential_with(seed, cases, length, with_branch, extras, 0);
+}
+
+/// [`differential`], with `vectors` percent of the instructions floating-
+/// point and SIMD register instructions, which need the dispatcher as the
+/// reference.
+fn differential_with(
+    seed: u64,
+    cases: usize,
+    length: u64,
+    with_branch: bool,
+    extras: bool,
+    vectors: u64,
+) {
     let mut rng = Rng(seed);
     let mut jit = Jit::new(1).expect("translator starts");
     let mut complete = 0;
@@ -464,6 +554,8 @@ fn differential(seed: u64, cases: usize, length: u64, with_branch: bool, extras:
             .map(|_| {
                 if rng.chance(8) {
                     conditional_branch(&mut rng)
+                } else if rng.chance(vectors) {
+                    vector_instruction(&mut rng)
                 } else if extras && rng.chance(25) {
                     random_instruction(&mut rng, EXTRAS)
                 } else {
@@ -556,6 +648,11 @@ fn random_blocks_with_halfword_and_rcpc_accesses_match_the_interpreter() {
 }
 
 #[test]
+fn random_floating_point_and_simd_blocks_match_the_interpreter() {
+    differential_with(0x3c6e_f372_fe94_f82b, 3000, 10, true, true, 60);
+}
+
+#[test]
 fn every_covered_class_translates() {
     let mut rng = Rng(7);
     let mut jit = Jit::new(1).unwrap();
@@ -569,6 +666,7 @@ fn every_covered_class_translates() {
                 pc: TEXT,
                 word,
                 opcode,
+                fixed: None,
             }];
             assert!(
                 jit.translator.compile(&block).is_some(),
@@ -647,6 +745,7 @@ fn dispatcher_matches_the_fast_loop_across_budgets() {
                     &mut opcode_cache,
                     &mut last_fetch,
                     &import_bloom,
+                    &BTreeMap::new(),
                     &mut translated.memory(),
                 )
                 .unwrap();
@@ -694,6 +793,7 @@ fn show_typical_block() {
             pc: TEXT + index as u64 * 4,
             word,
             opcode: decode(word),
+            fixed: None,
         })
         .collect();
     jit.translator.disassemble = true;
@@ -716,7 +816,9 @@ fn x86_64_backends_compile_random_blocks() {
             let count = 1 + rng.below(12);
             let mut code: Vec<u32> = (0..count)
                 .map(|_| {
-                    if rng.chance(30) {
+                    if rng.chance(20) {
+                        vector_instruction(&mut rng)
+                    } else if rng.chance(30) {
                         random_instruction(&mut rng, EXTRAS)
                     } else {
                         random_instruction(&mut rng, PATTERNS)
@@ -733,4 +835,235 @@ fn x86_64_backends_compile_random_blocks() {
             );
         }
     }
+}
+
+/// Loads from a GOT slot or the stack guard whose address the block fixes
+/// take the dispatcher's fixed answer; an instruction that may change the
+/// base register in between keeps the load a real one.
+#[test]
+fn fixed_loads_resolve_only_from_known_addresses() {
+    let page = TEXT + 0x4000;
+    let slot = page + 0x18;
+    // adrp x16, page; ldr x16, [x16, #0x18]; adrp x8, page; add x8, x8, #8;
+    // ldr x9, [x8, #0x10]; adrp x10, page; add x10, x10, x1; ldr x11, [x10, #0x18]
+    let adrp = |rd: u32| 0x9000_0000 | (1 << 5) | rd;
+    let words = [
+        adrp(16),
+        0xf940_0e10,
+        adrp(8),
+        0x9100_2108,
+        0xf940_0909,
+        adrp(10),
+        0x8b01_014a,
+        0xf940_0d4b,
+    ];
+    let mut block: Vec<Insn> = words
+        .iter()
+        .enumerate()
+        .map(|(index, &word)| Insn {
+            pc: TEXT + index as u64 * 4,
+            word,
+            opcode: decode(word),
+            fixed: None,
+        })
+        .collect();
+    translate::resolve_fixed_loads(&mut block, |address| (address == slot).then_some(slot));
+    let fixed: Vec<_> = block.iter().map(|insn| insn.fixed).collect();
+    assert_eq!(
+        fixed,
+        [None, Some(slot), None, None, Some(slot), None, None, None]
+    );
+    // The translated block sets the registers the dispatcher would.
+    let mut jit = Jit::new(1).unwrap();
+    let mut world = World::new(&mut Rng(3), &words);
+    world.text.resize(0x5000, 0);
+    let mut parts = world.parts();
+    let mut state = State::random(&mut Rng(4));
+    state.x[1] = 0;
+    let mut cut = block.clone();
+    cut.truncate(5);
+    let (ran, after) = run_translated(&mut jit, &cut, &mut parts, &state, false);
+    assert_eq!(ran, 5);
+    assert_eq!(after.x[16], slot);
+    assert_eq!(after.x[9], slot);
+    assert_eq!(after.x[8], page + 8);
+}
+
+/// The dispatcher answers `__tlv_bootstrap` through a descriptor whose
+/// variable already has storage, as one instruction, and leaves a first
+/// access to the full loop.
+#[test]
+fn dispatcher_answers_thread_local_lookups() {
+    let descriptor = DATA + 0x3100;
+    // nop; add x0, x0, #1
+    let world = World::new(&mut Rng(5), &[0xd503_201f, 0x9100_0400]);
+    for (stored, expected) in [(true, 2), (false, 0)] {
+        let mut parts = world.parts();
+        parts
+            .imports
+            .insert(descriptor, "__tlv_bootstrap".to_owned());
+        parts.bloom.mark(descriptor);
+        if stored {
+            parts.threads[0].tlv_storage.insert(descriptor, HEAP + 0x40);
+        }
+        let mut import_bloom = PageBloom::default();
+        import_bloom.mark(descriptor);
+        let mut jit = Jit::new(u32::MAX).unwrap();
+        let mut cpu = State::random(&mut Rng(6)).cpu();
+        cpu.pc = descriptor;
+        cpu.x[0] = descriptor;
+        cpu.x[30] = TEXT + 4;
+        let mut v = [[0; 16]; 32];
+        let ran = super::run(
+            &mut jit,
+            2,
+            [u64::MAX; 3],
+            &mut cpu.pc,
+            &mut cpu.sp,
+            &mut cpu.x,
+            &mut cpu.flags,
+            &mut v,
+            &mut OpcodeCache::new(),
+            &mut (true, 0),
+            &import_bloom,
+            &BTreeMap::new(),
+            &mut parts.memory(),
+        )
+        .unwrap();
+        assert_eq!(ran, expected);
+        if stored {
+            assert_eq!(cpu.x[0], HEAP + 0x41);
+            assert_eq!(cpu.pc, TEXT + 8);
+        } else {
+            assert_eq!((cpu.x[0], cpu.pc), (descriptor, descriptor));
+        }
+    }
+}
+
+/// Every pair (or, for fused multiply-adds, many triples) of special
+/// floating-point values through each scalar form the translator compiles
+/// itself, in both precisions, gives the full loop handler's bits.
+#[test]
+fn special_floating_point_values_match_the_handler() {
+    // Rd = v0, Rn = v1, Rm = v2, Ra = v3; general registers x4 and x5.
+    let mut words = Vec::new();
+    for ftype in [0_u32, 1] {
+        let scalar = 0x1e20_0000 | (ftype << 22);
+        // FMUL, FDIV, FADD, FSUB, FMAX, FMIN, FMAXNM, FMINNM, FNMUL.
+        for opcode in 0..=8 {
+            words.push(scalar | 0x0800 | (2 << 16) | (opcode << 12) | (1 << 5));
+        }
+        // FMOV, FABS, FNEG, FSQRT, FCVT, FRINTN, FRINTP, FRINTM, FRINTZ, FRINTA.
+        for opcode in [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12] {
+            words.push(scalar | 0x4000 | (opcode << 15) | (1 << 5));
+        }
+        // FCMP, FCMP with zero, FCCMP (eq), FCSEL (ne).
+        words.push(scalar | 0x2000 | (2 << 16) | (1 << 5));
+        words.push(scalar | 0x2008 | (1 << 5));
+        words.push(scalar | 0x0400 | (2 << 16) | (1 << 5) | 0b0110);
+        words.push(scalar | 0x0c00 | (2 << 16) | (1 << 12) | (1 << 5));
+        // FCVT{N,P,M,Z}{S,U} and FCVTA{S,U} to W4 and X4, SCVTF and UCVTF from W5 and X5.
+        for sf in [0_u32, 1 << 31] {
+            for (rmode, opcode) in [
+                (0, 0),
+                (0, 1),
+                (1, 0),
+                (2, 1),
+                (3, 0),
+                (3, 1),
+                (0, 4),
+                (0, 5),
+            ] {
+                words.push(sf | scalar | (rmode << 19) | (opcode << 16) | (1 << 5) | 4);
+            }
+            for opcode in [2, 3] {
+                words.push(sf | scalar | (opcode << 16) | (5 << 5));
+            }
+        }
+        // FMADD, FMSUB, FNMADD, FNMSUB.
+        for (o1, o0) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            words.push(
+                0x1f00_0000
+                    | (ftype << 22)
+                    | (o1 << 21)
+                    | (2 << 16)
+                    | (o0 << 15)
+                    | (3 << 10)
+                    | (1 << 5),
+            );
+        }
+    }
+    let values = |double: bool| -> Vec<[u8; 16]> {
+        let mut values: Vec<[u8; 16]> = Vec::new();
+        if double {
+            for &value in SPECIAL_F64 {
+                let mut vector = [0xa5; 16];
+                vector[..8].copy_from_slice(&value.to_le_bytes());
+                values.push(vector);
+            }
+        } else {
+            for &value in SPECIAL_F32 {
+                let mut vector = [0xa5; 16];
+                vector[..4].copy_from_slice(&value.to_le_bytes());
+                values.push(vector);
+            }
+        }
+        values
+    };
+    let mut rng = Rng(0x0dd_ba11);
+    let mut jit = Jit::new(1).unwrap();
+    let mut checked = 0;
+    for &word in &words {
+        let opcode = decode(word);
+        if !translate::supported(opcode, word) {
+            continue;
+        }
+        let double = (word >> 22) & 3 == 1;
+        let world = World::new(&mut rng, &[word]);
+        let block = scan(&world);
+        assert_eq!(block.len(), 1, "{word:08x} is covered");
+        let code = jit.translator.compile(&block).expect("block compiles");
+        let func = jit.code.append(&code).expect("code buffer space") as usize;
+        let values = values(double);
+        let fused = opcode == Opcode::FloatFusedMultiplyAdd;
+        let cases = if fused {
+            3000
+        } else {
+            values.len() * values.len()
+        };
+        for case in 0..cases {
+            let mut state = State::random(&mut rng);
+            let pick = |rng: &mut Rng| values[rng.below(values.len() as u64) as usize];
+            if fused {
+                state.v[1] = pick(&mut rng);
+                state.v[2] = pick(&mut rng);
+                state.v[3] = pick(&mut rng);
+            } else {
+                state.v[1] = values[case / values.len()];
+                state.v[2] = values[case % values.len()];
+            }
+            state.x[5] = SPECIAL_F64[case % SPECIAL_F64.len()] ^ (rng.next() & 0xff);
+            let mut parts = world.parts();
+            let (count, expected) = run_reference(&mut parts, &state, 1, true);
+            assert_eq!(count, 1, "{word:08x} runs in the dispatcher");
+            let mut cpu = state.cpu();
+            let mut v = state.v;
+            let mut ctx = Ctx {
+                budget: 1,
+                read_tlb: jit.mem.read.as_ptr(),
+                write_tlb: jit.mem.write.as_ptr(),
+                vectors: &mut v,
+            };
+            let ran = unsafe { (jit.trampoline)(func, &mut cpu, &mut ctx) };
+            let actual = State::from_cpu(&cpu, v);
+            assert_eq!(ran, 1);
+            assert_eq!(
+                actual, expected,
+                "{word:08x} {opcode:?} from v1={:02x?} v2={:02x?} v3={:02x?}",
+                state.v[1], state.v[2], state.v[3]
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 40_000, "checked {checked} cases");
 }

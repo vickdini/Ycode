@@ -45,7 +45,7 @@ type Trampoline = unsafe extern "C" fn(usize, *mut Cpu, *mut Ctx) -> u64;
 const TLB_BITS: u32 = 10;
 const TLB_ENTRIES: usize = 1 << TLB_BITS;
 const CACHE_BITS: u32 = 17;
-const COUNTER_BITS: u32 = 14;
+const COUNTER_BITS: u32 = 18;
 const CODE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 /// An invalid tag; guest page numbers stay below 2^52.
 const NO_PAGE: u64 = u64::MAX;
@@ -57,6 +57,15 @@ const NO_PAGE: u64 = u64::MAX;
 pub(super) struct TlbEntry {
     pub tag: u64,
     pub addend: u64,
+}
+
+/// A data segment's place in guest and host memory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Segment {
+    address: u64,
+    len: usize,
+    host: usize,
+    writable: bool,
 }
 
 /// A guest stack or the heap, whose host buffer a host-pointer table entry
@@ -80,7 +89,7 @@ struct Region {
 /// Host-pointer tables for guest pages. The dispatcher fills an entry after
 /// it runs a load or store, from the same lookups the fast loop uses, only
 /// for pages that lie entirely in one region and hold no pointer import (nor
-/// does the page before, since an import check covers the 7 bytes below an
+/// do the 7 bytes before, since an import check covers the 7 bytes below an
 /// access), and
 /// never for the stack guard page. The fast loop would therefore answer any
 /// access in a cached page from the same bytes.
@@ -107,6 +116,11 @@ pub(super) struct MemCache {
     /// Slow paths on pages that cannot be cached: import or guard pages, and
     /// pages not inside one region.
     uncacheable: [u64; 2],
+    /// Why the tables cleared: segment layout, text, threads, a stack, the heap.
+    reasons: [u64; 5],
+    /// The data segments when the tables were last checked.
+    segments: Vec<Segment>,
+    partial_flushes: u64,
 }
 
 impl MemCache {
@@ -127,6 +141,9 @@ impl MemCache {
             misses: 0,
             flushes: 0,
             uncacheable: [0; 2],
+            reasons: [0; 5],
+            segments: Vec::new(),
+            partial_flushes: 0,
         }
     }
 
@@ -140,30 +157,127 @@ impl MemCache {
         self.flushes += 1;
     }
 
+    /// The data segments as page lookups see them, sorted by address.
+    fn segments(memory: &Memory<'_, '_>) -> Vec<Segment> {
+        let mut segments: Vec<Segment> = memory
+            .data
+            .iter()
+            .map(|segment| Segment {
+                address: segment.address,
+                len: segment.bytes.len(),
+                host: segment.bytes.as_ptr() as usize,
+                writable: segment.writable,
+            })
+            .collect();
+        segments.sort_unstable_by_key(|segment| segment.address);
+        segments
+    }
+
+    /// Drops the entries for pages that a data segment created, removed,
+    /// moved, or resized since the last check overlaps. Every other page is
+    /// still answered from the same bytes: segments never overlap, so the
+    /// lookup that found its bytes finds them again.
+    fn segments_changed(&mut self, memory: &Memory<'_, '_>) {
+        let segments = Self::segments(memory);
+        let mut changed = Vec::new();
+        let (mut old, mut new) = (self.segments.iter().peekable(), segments.iter().peekable());
+        loop {
+            match (old.peek(), new.peek()) {
+                (Some(a), Some(b)) if a == b => {
+                    old.next();
+                    new.next();
+                }
+                (Some(a), Some(b)) if a.address <= b.address => {
+                    changed.push(**a);
+                    old.next();
+                }
+                (Some(_), Some(b)) => {
+                    changed.push(**b);
+                    new.next();
+                }
+                (Some(a), None) => {
+                    changed.push(**a);
+                    old.next();
+                }
+                (None, Some(b)) => {
+                    changed.push(**b);
+                    new.next();
+                }
+                (None, None) => break,
+            }
+        }
+        // Pages of a segment that is new can not be cached: no other region
+        // held them. Only segments that went away, moved, or shrank matter.
+        let gone = changed.iter().any(|segment| {
+            self.segments
+                .binary_search_by_key(&segment.address, |s| s.address)
+                .is_ok_and(|index| self.segments[index] == *segment)
+        });
+        self.segments = segments;
+        // A refused page may now lie in one segment.
+        self.refused_read.fill(NO_PAGE);
+        self.refused_write.fill(NO_PAGE);
+        if !gone {
+            return;
+        }
+        if changed.len() > 64 {
+            self.clear();
+            return;
+        }
+        self.partial_flushes += 1;
+        let overlaps = |page: u64| {
+            let (start, end) = (page << 12, (page << 12) + 0x1000);
+            changed.iter().any(|segment| {
+                segment.address < end && start < segment.address.saturating_add(segment.len as u64)
+            })
+        };
+        for entry in self.read.iter_mut().chain(self.write.iter_mut()) {
+            if entry.tag != NO_PAGE && overlaps(entry.tag) {
+                entry.tag = NO_PAGE;
+            }
+        }
+    }
+
     /// Clears the tables unless every cached page is still where it was.
     fn validate(&mut self, memory: &Memory<'_, '_>) {
         let layout = super::segment_layout();
-        let valid = self.layout == layout
-            && self.text_len == memory.text.len()
-            && self.thread_count == memory.threads.len()
-            && self.regions.iter().all(|region| match region.kind {
-                RegionKind::Stack(tid) => memory.threads.get(tid).is_some_and(|thread| {
-                    thread.stack_base == region.base
-                        && thread.stack.as_ptr() as usize == region.host
-                        && thread.stack.len() == region.len
-                }),
-                RegionKind::Heap => {
-                    let bytes = memory.heap.bytes();
-                    memory.heap.base() == region.base
-                        && bytes.as_ptr() as usize == region.host
-                        && bytes.len() >= region.len
-                }
-            });
-        if !valid {
+        if self.text_len != memory.text.len() || self.thread_count != memory.threads.len() {
+            self.reasons[if self.text_len != memory.text.len() {
+                1
+            } else {
+                2
+            }] += 1;
             self.clear();
             self.layout = layout;
+            self.segments = Self::segments(memory);
             self.text_len = memory.text.len();
             self.thread_count = memory.threads.len();
+            return;
+        }
+        if self.layout != layout {
+            self.reasons[0] += 1;
+            self.layout = layout;
+            self.segments_changed(memory);
+        }
+        if let Some(region) = self.regions.iter().find(|region| match region.kind {
+            RegionKind::Stack(tid) => memory.threads.get(tid).is_none_or(|thread| {
+                thread.stack_base != region.base
+                    || thread.stack.as_ptr() as usize != region.host
+                    || thread.stack.len() != region.len
+            }),
+            RegionKind::Heap => {
+                let bytes = memory.heap.bytes();
+                memory.heap.base() != region.base
+                    || bytes.as_ptr() as usize != region.host
+                    || bytes.len() < region.len
+            }
+        }) {
+            self.reasons[if region.kind == RegionKind::Heap {
+                4
+            } else {
+                3
+            }] += 1;
+            self.clear();
         }
     }
 
@@ -194,10 +308,12 @@ impl MemCache {
         let Some(end) = page.checked_add(0x1000) else {
             return;
         };
-        if memory.pointer_import_bloom.may_contain(page)
-            || memory
-                .pointer_import_bloom
-                .may_contain(page.wrapping_sub(1))
+        // An import check covers the 7 bytes below an access.
+        if memory
+            .pointer_imports
+            .range(page.saturating_sub(7)..end)
+            .next()
+            .is_some()
             || (page..end).contains(&super::STACK_GUARD_ADDRESS)
         {
             self.uncacheable[0] += 1;
@@ -365,6 +481,18 @@ struct Stats {
     /// that left its first instruction to the interpreter, inside a block
     /// whose rest is interpreted, and at a head not yet translated.
     why: [u64; 4],
+    /// Dispatcher runs, and why they ended: the budget ran out, a sentinel
+    /// or hook address, an import page, an unfetchable address, or an
+    /// instruction for the full loop.
+    calls: u64,
+    ends: [u64; 5],
+    /// `__tlv_bootstrap` calls the dispatcher answered.
+    tlv: u64,
+    /// Interpreted instructions by how the stretch they belong to started:
+    /// a block too long for the budget, a block that left its first
+    /// instruction, a cold head, a rejected head, a head being compiled, a
+    /// cold head after a block left an instruction, and a head being compiled.
+    stretches: [u64; 7],
 }
 
 pub(super) struct Jit {
@@ -386,6 +514,54 @@ pub(super) struct Jit {
     /// How many runs of each block `YCODE_JIT_VERIFY` still checks.
     verify: u32,
     verify_counts: HashMap<u64, u32, PcHash>,
+    /// Per-instruction-form counts for `YCODE_JIT_STATS=2`.
+    forms: Option<Box<Forms>>,
+    /// Import addresses and whether each is a thread-local variable's
+    /// descriptor.
+    descriptors: Box<[(u64, bool)]>,
+}
+
+const DESCRIPTOR_ENTRIES: usize = 1024;
+
+/// What the dispatcher leaves to the full loop and what it interprets
+/// itself, by instruction form (the word without its Rd and Rn fields).
+#[derive(Default)]
+struct Forms {
+    full_loop: HashMap<u32, u64>,
+    interpreted: HashMap<u32, u64>,
+    /// Where a block's scan stopped before an instruction, by that form.
+    scan_stops: HashMap<u32, u64>,
+    /// Instructions the dispatcher ran after a block left them to it.
+    left: HashMap<u32, u64>,
+    /// The addresses those accessed, by page, with whether that was a
+    /// special load.
+    left_pages: HashMap<(u64, bool), u64>,
+}
+
+impl Forms {
+    fn print(title: &str, counts: &HashMap<u32, u64>) {
+        let total: u64 = counts.values().sum();
+        let mut by_opcode: HashMap<String, u64> = HashMap::new();
+        for (&form, &count) in counts {
+            *by_opcode
+                .entry(format!("{:?}", crate::simulator_arm64::decode(form)))
+                .or_default() += count;
+        }
+        let mut opcodes: Vec<_> = by_opcode.into_iter().collect();
+        opcodes.sort_by_key(|a| std::cmp::Reverse(a.1));
+        eprintln!("Ycode JIT: {title}: {total} in total");
+        for (opcode, count) in opcodes.iter().take(25) {
+            eprintln!("  {count:>12} {opcode}");
+        }
+        let mut forms: Vec<_> = counts.iter().collect();
+        forms.sort_by(|a, b| b.1.cmp(a.1));
+        for (form, count) in forms.iter().take(40) {
+            eprintln!(
+                "  {count:>12} {form:08x} {:?}",
+                crate::simulator_arm64::decode(**form)
+            );
+        }
+    }
 }
 
 /// Hashes guest addresses for the block tables.
@@ -452,6 +628,9 @@ impl Jit {
         }
         jit.map(|mut jit| {
             jit.report = std::env::var_os("YCODE_JIT_STATS").is_some();
+            if std::env::var_os("YCODE_JIT_STATS").is_some_and(|value| value == "2") {
+                jit.forms = Some(Box::default());
+            }
             jit.verify = std::env::var("YCODE_JIT_VERIFY")
                 .ok()
                 .and_then(|value| value.parse().ok())
@@ -487,6 +666,8 @@ impl Jit {
             worker: None,
             verify: 0,
             verify_counts: HashMap::default(),
+            forms: None,
+            descriptors: vec![(u64::MAX, false); DESCRIPTOR_ENTRIES].into_boxed_slice(),
         })
     }
 
@@ -494,29 +675,46 @@ impl Jit {
     /// change what the guest computes, so the dispatcher interprets a block
     /// until its code arrives.
     fn start_worker(&mut self) -> Option<()> {
-        let mut translator = translate::Translator::new(self.cache.as_ptr() as u64)?;
-        let (requests, inbox) = std::sync::mpsc::channel::<Request>();
-        let (outbox, results) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("ycode-jit".to_owned())
-            .spawn(move || {
-                for request in inbox {
-                    let start = Instant::now();
-                    let code = translator.compile(&request.instructions);
-                    let result = Compiled {
-                        generation: request.generation,
-                        pc: request.instructions[0].pc,
-                        code,
-                        len: request.instructions.len() as u32,
-                        words: request.words,
-                        time: start.elapsed(),
-                    };
-                    if outbox.send(result).is_err() {
-                        break;
-                    }
-                }
+        // Two compiler threads keep up with a Flutter app's startup on hosts
+        // with cores to spare; blocks wait for compilation less.
+        let threads = std::env::var("YCODE_JIT_THREADS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map_or(1, |cores| if cores.get() >= 4 { 2 } else { 1 })
             })
-            .ok()?;
+            .clamp(1, 8);
+        let (requests, inbox) = std::sync::mpsc::channel::<Request>();
+        let inbox = std::sync::Arc::new(std::sync::Mutex::new(inbox));
+        let (outbox, results) = std::sync::mpsc::channel();
+        for _ in 0..threads {
+            let mut translator = translate::Translator::new(self.cache.as_ptr() as u64)?;
+            let inbox = inbox.clone();
+            let outbox = outbox.clone();
+            std::thread::Builder::new()
+                .name("ycode-jit".to_owned())
+                .spawn(move || {
+                    // The lock is held only while waiting for the next block.
+                    let next = || inbox.lock().ok()?.recv().ok();
+                    while let Some(request) = next() {
+                        let start = Instant::now();
+                        let code = translator.compile(&request.instructions);
+                        let result = Compiled {
+                            generation: request.generation,
+                            pc: request.instructions[0].pc,
+                            code,
+                            len: request.instructions.len() as u32,
+                            words: request.words,
+                            time: start.elapsed(),
+                        };
+                        if outbox.send(result).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .ok()?;
+        }
         self.worker = Some(Worker {
             requests,
             results,
@@ -526,9 +724,30 @@ impl Jit {
         Some(())
     }
 
+    /// Whether a call to `pc` goes to `__tlv_bootstrap` through a
+    /// thread-local variable's descriptor: a callable pointer import of that
+    /// name that is not also a call import, which the full loop looks up
+    /// first. The import tables only change with a flush, so the answer is
+    /// kept per address.
+    fn is_thread_local_descriptor(
+        &mut self,
+        pc: u64,
+        imports: &std::collections::BTreeMap<u64, String>,
+        memory: &Memory<'_, '_>,
+    ) -> bool {
+        let entry = &mut self.descriptors[(pc >> 3) as usize & (DESCRIPTOR_ENTRIES - 1)];
+        if entry.0 != pc {
+            let descriptor = !imports.contains_key(&pc)
+                && memory.pointer_imports.get(&pc).map(String::as_str) == Some("__tlv_bootstrap");
+            *entry = (pc, descriptor);
+        }
+        entry.1
+    }
+
     /// Discards every translation and cached page, for example when the
     /// import filters change.
     pub(super) fn flush(&mut self) {
+        self.descriptors.fill((u64::MAX, false));
         if let Some(worker) = &mut self.worker {
             worker.generation += 1;
             worker.pending.clear();
@@ -585,6 +804,7 @@ impl Jit {
         pc: u64,
         text: &[(u64, std::borrow::Cow<'_, [u8]>)],
         data: &[MappedData],
+        pointer_imports: &std::collections::BTreeMap<u64, String>,
     ) {
         if self.rejected.contains(&pc) {
             return;
@@ -597,10 +817,21 @@ impl Jit {
             {
                 return;
             }
-            let Some((instructions, words)) = self.scan(pc, text, data) else {
+            let Some((mut instructions, words)) = self.scan(pc, text, data) else {
                 self.rejected.insert(pc);
                 return;
             };
+            // The import table only changes with a flush.
+            translate::resolve_fixed_loads(&mut instructions, |address| {
+                match pointer_imports.get(&address) {
+                    Some(name) if super::is_callable_pointer(name) => Some(address),
+                    Some(name) if name == "___stack_chk_guard" => Some(super::STACK_GUARD_ADDRESS),
+                    Some(_) => None,
+                    None => {
+                        (address == super::STACK_GUARD_ADDRESS).then_some(super::STACK_GUARD_VALUE)
+                    }
+                }
+            });
             if let Some(worker) = &mut self.worker {
                 let request = Request {
                     generation: worker.generation,
@@ -702,6 +933,17 @@ impl Jit {
             }
             Some(word)
         });
+        if let Some(forms) = &mut self.forms {
+            let end = pc + instructions.len() as u64 * 4;
+            let last = instructions.last().map(|insn| insn.opcode);
+            if end & 0xfff != 0
+                && instructions.len() < translate::MAX_BLOCK
+                && !last.is_some_and(translate::ends_block_opcode)
+                && let Some(word) = fastpath::fetch(end, &mut last_fetch, text, data)
+            {
+                *forms.scan_stops.entry(word & !0x3ff).or_default() += 1;
+            }
+        }
         if instructions.is_empty() {
             return None;
         }
@@ -750,9 +992,44 @@ impl Jit {
     }
 }
 
+/// Instructions and cycles this thread has run, where the host reports them.
+fn thread_counts() -> Option<[u64; 2]> {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn thread_selfcounts(kind: i32, buffer: *mut u64, size: usize) -> i32;
+        }
+        let mut counts = [0_u64; 2];
+        // Kind 1 reports instructions and cycles.
+        let status = unsafe { thread_selfcounts(1, counts.as_mut_ptr(), 16) };
+        (status == 0).then_some(counts)
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 impl Drop for Jit {
     fn drop(&mut self) {
+        if let Some(path) = std::env::var_os("YCODE_JIT_DUMP") {
+            // The code buffer and where each block starts, to disassemble.
+            let (base, code) = self.code.contents();
+            let mut map: Vec<String> = self
+                .blocks
+                .iter()
+                .map(|(pc, block)| format!("{:#x} {pc:#x} {}", block.func, block.len))
+                .collect();
+            map.sort();
+            map.insert(0, format!("{base:#x} base"));
+            let path = std::path::PathBuf::from(path);
+            let _ = std::fs::write(&path, code);
+            let _ = std::fs::write(path.with_extension("map"), map.join("\n"));
+        }
         if self.report {
+            if let Some([instructions, cycles]) = thread_counts() {
+                eprintln!(
+                    "Ycode JIT: the guest thread ran {instructions} host instructions in {cycles} cycles"
+                );
+            }
             let stats = &self.stats;
             let total = stats.block_instructions + stats.interpreted;
             eprintln!(
@@ -777,14 +1054,52 @@ impl Drop for Jit {
                  because they span regions {}",
                 self.mem.uncacheable[0], self.mem.uncacheable[1]
             );
-            eprintln!("{}", cranelift_codegen::timing::take_current());
+            eprintln!(
+                "Ycode JIT: page tables cleared for the segment layout {}, text {}, threads {}, \
+                 a stack {}, the heap {} ({} only in part)",
+                self.mem.reasons[0],
+                self.mem.reasons[1],
+                self.mem.reasons[2],
+                self.mem.reasons[3],
+                self.mem.reasons[4],
+                self.mem.partial_flushes
+            );
             eprintln!(
                 "Ycode JIT: interpreted at the budget's end {}, after leaving a block {}, \
                  inside a block {}, at a cold block head {}",
                 self.stats.why[0], self.stats.why[1], self.stats.why[2], self.stats.why[3]
             );
+            eprintln!(
+                "Ycode JIT: {} dispatcher runs ending at the budget {}, a stop {}, an import \
+                 page {}, a fetch failure {}, a full-loop instruction {}",
+                self.stats.calls,
+                self.stats.ends[0],
+                self.stats.ends[1],
+                self.stats.ends[2],
+                self.stats.ends[3],
+                self.stats.ends[4]
+            );
+            eprintln!(
+                "Ycode JIT: interpreted stretches {:?}",
+                self.stats.stretches
+            );
+            eprintln!(
+                "Ycode JIT: thread-local variable lookups {}, guarded block runs {}",
+                self.stats.tlv, self.stats.guarded_runs
+            );
             if self.verify > 0 {
                 eprintln!("Ycode JIT: verified {} block runs", self.stats.verified);
+            }
+            if let Some(forms) = &self.forms {
+                Forms::print("left to the full loop", &forms.full_loop);
+                Forms::print("interpreted by the dispatcher", &forms.interpreted);
+                Forms::print("block scans stopped before", &forms.scan_stops);
+                Forms::print("left by blocks to the dispatcher", &forms.left);
+                let mut pages: Vec<_> = forms.left_pages.iter().collect();
+                pages.sort_by(|a, b| b.1.cmp(a.1));
+                for ((page, special), count) in pages.iter().take(30) {
+                    eprintln!("  {count:>12} page {page:#x} special {special}");
+                }
             }
         }
     }
@@ -820,6 +1135,19 @@ fn execute(
             Opcode::Return => {
                 let target = cpu.x[((instruction >> 5) & 31) as usize];
                 (target != HOST_RETURN).then_some(target)
+            }
+            // Floating-point and SIMD register instructions, through the full
+            // loop's own handler; an error is left to the full loop to report.
+            _ if opcode != Opcode::SimdMoveImmediate && super::vector::covers(opcode) => {
+                let done = super::vector::execute(
+                    opcode,
+                    instruction,
+                    current_pc,
+                    vectors,
+                    &mut cpu.x,
+                    &mut cpu.flags,
+                );
+                matches!(done, Ok(true)).then_some(current_pc + 4)
             }
             _ => {
                 let access = translate::access(opcode, instruction, &cpu.x, cpu.sp);
@@ -1027,6 +1355,40 @@ fn special_load(word: u32, cpu: &mut Cpu, memory: &Memory<'_, '_>) -> Option<()>
     Some(())
 }
 
+/// Runs a floating-point or SIMD register instruction for a translated
+/// block through the full loop's handler, from the guest registers and flags
+/// in `cpu`. Returns 1, or 0 where the full loop must report an error.
+pub(super) unsafe extern "C" fn vector_instruction(
+    cpu: *mut Cpu,
+    vectors: *mut [[u8; 16]; 32],
+    word: u64,
+    pc: u64,
+) -> u64 {
+    // Translated code holds no other reference to this state during the call.
+    let (cpu, vectors) = unsafe { (&mut *cpu, &mut *vectors) };
+    let word = word as u32;
+    let opcode = crate::simulator_arm64::decode(word);
+    let done = super::vector::execute(opcode, word, pc, vectors, &mut cpu.x, &mut cpu.flags);
+    u64::from(matches!(done, Ok(true)))
+}
+
+/// Answers a call to `__tlv_bootstrap` through a thread-local variable's
+/// descriptor, as the full loop's import handler does when the variable
+/// already has storage on this thread: `x0` becomes that address and the
+/// call returns to `x30`. Returns the next address, or `None`, without
+/// changing anything, for a first access, which allocates, or a return to
+/// the host.
+fn thread_local_address(cpu: &mut Cpu, memory: &Memory<'_, '_>) -> Option<u64> {
+    if cpu.x[30] == HOST_RETURN {
+        return None;
+    }
+    let slot = *memory.threads[memory.current_tid]
+        .tlv_storage
+        .get(&cpu.x[0])?;
+    cpu.x[0] = slot;
+    Some(cpu.x[30])
+}
+
 /// The fast loop of `simulator_fastpath.rs` with translated blocks: runs at
 /// most `budget` guest instructions from `pc` and returns how many ran,
 /// stopping exactly where the fast loop would.
@@ -1044,6 +1406,7 @@ pub(super) fn run(
     opcode_cache: &mut OpcodeCache,
     last_fetch: &mut (bool, usize),
     import_bloom: &PageBloom,
+    imports: &std::collections::BTreeMap<u64, String>,
     memory: &mut Memory<'_, '_>,
 ) -> Result<u64, String> {
     if stops != jit.stops {
@@ -1068,18 +1431,47 @@ pub(super) fn run(
     let mut head = true;
     // Whether the last instruction ran in a translated block.
     let mut resumed = false;
+    let mut stretch = 0;
+    jit.stats.calls += 1;
+    // Why the run ends, for the statistics.
+    let mut end = 0;
     while executed < budget {
         let current_pc = cpu.pc;
         if current_pc >= SENTINEL_PC_MIN || stops.contains(&current_pc) {
+            end = 1;
             break;
         }
         if current_pc >> 12 != cleared_page {
             if import_bloom.may_contain(current_pc) {
+                if jit.is_thread_local_descriptor(current_pc, imports, memory)
+                    && let Some(next) = thread_local_address(&mut cpu, memory)
+                {
+                    // The import ran as one instruction, as in the full loop.
+                    jit.stats.tlv += 1;
+                    cpu.pc = next;
+                    executed += 1;
+                    head = true;
+                    resumed = false;
+                    continue;
+                }
+                end = 2;
                 break;
             }
             cleared_page = current_pc >> 12;
         }
-        let slot = *jit.slot(current_pc);
+        // Blocks are entered at block heads only: the lookup table is large,
+        // and within a stretch of interpreted instructions the next branch
+        // target is a head again.
+        let slot = if head {
+            *jit.slot(current_pc)
+        } else {
+            // Sentinel addresses never get here.
+            CacheSlot {
+                pc: u64::MAX,
+                func: 0,
+                len: 0,
+            }
+        };
         let len = u64::from(slot.len & !GUARDED);
         // Why the dispatcher interprets this instruction, if it does.
         let why = if slot.pc == current_pc {
@@ -1126,18 +1518,37 @@ pub(super) fn run(
                 jit.show(current_pc);
                 continue;
             }
+            stretch = if resumed { 5 } else { 2 };
+            if jit.report
+                && jit
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.pending.contains(&current_pc))
+            {
+                stretch = 6;
+            }
             if jit.hot(current_pc) {
                 head = false;
-                jit.install(current_pc, text, memory.data);
+                stretch = if jit.rejected.contains(&current_pc) {
+                    3
+                } else {
+                    4
+                };
+                jit.install(current_pc, text, memory.data, memory.pointer_imports);
                 continue;
             }
         }
+        if why < 2 {
+            stretch = why;
+        }
+        jit.stats.stretches[stretch] += 1;
         let instruction = match guest_offset(current_pc, code_base, code.len(), 4) {
             Some(offset) if offset.is_multiple_of(4) => {
                 u32::from_le_bytes(code[offset..offset + 4].try_into().unwrap())
             }
             _ => {
                 let Some(word) = fastpath::fetch(current_pc, last_fetch, text, memory.data) else {
+                    end = 3;
                     break;
                 };
                 if last_fetch.0 {
@@ -1149,6 +1560,12 @@ pub(super) fn run(
             }
         };
         let opcode = opcode_cache.decode(current_pc, instruction);
+        // The address a block left to the dispatcher accesses, for statistics.
+        let left_access = if jit.forms.is_some() && why == 1 {
+            translate::access(opcode, instruction, &cpu.x, cpu.sp)
+        } else {
+            None
+        };
         let next = execute(
             &mut jit.mem,
             opcode,
@@ -1158,7 +1575,28 @@ pub(super) fn run(
             vectors,
             memory,
         )?;
+        if let Some(forms) = &mut jit.forms
+            && let Some((address, _, _)) = left_access
+        {
+            let special = memory.special_load(address);
+            *forms
+                .left_pages
+                .entry((address & !0xfff, special))
+                .or_default() += 1;
+        }
+        if let Some(forms) = &mut jit.forms {
+            let form = instruction & !0x3ff;
+            let counts = if next.is_some() && why == 1 {
+                &mut forms.left
+            } else if next.is_some() {
+                &mut forms.interpreted
+            } else {
+                &mut forms.full_loop
+            };
+            *counts.entry(form).or_default() += 1;
+        }
         let Some(next) = next else {
+            end = 4;
             break;
         };
         // A block that stopped before an instruction it could not run
@@ -1170,6 +1608,7 @@ pub(super) fn run(
         executed += 1;
         jit.stats.interpreted += 1;
     }
+    jit.stats.ends[end] += 1;
     *registers = cpu.x;
     *sp = cpu.sp;
     *pc = cpu.pc;

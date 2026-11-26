@@ -9,8 +9,9 @@
 use super::super::{HOST_RETURN, SENTINEL_PC_MIN, decode_bitmask};
 use super::{CACHE_MASK, CacheSlot, Ctx, TLB_ENTRIES};
 use crate::simulator_arm64::{Opcode, decode};
+use cranelift_codegen::ir::condcodes::FloatCC;
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::types::{I8, I16, I32, I64};
+use cranelift_codegen::ir::types::{F32, F64, I8, I16, I32, I64};
 use cranelift_codegen::ir::{
     AbiParam, Block, Function, InstBuilder, MemFlagsData, SigRef, Signature, Type, UserFuncName,
     Value,
@@ -29,6 +30,80 @@ pub(super) struct Insn {
     pub pc: u64,
     pub word: u32,
     pub opcode: Opcode,
+    /// For a load whose address is fixed and which the full loop answers
+    /// with a fixed value (a callable pointer import or the stack guard),
+    /// that value.
+    pub fixed: Option<u64>,
+}
+
+/// Finds 64-bit loads whose address the block fixes, and records the value
+/// `resolve` gives for that address, if any: the answer the dispatcher's
+/// `special_load` gives for a callable pointer import, the stack guard
+/// import, or the stack guard. Import stubs, calls through the GOT, and
+/// stack protector checks load this way.
+///
+/// Register values are tracked through ADRP, ADD and SUB immediate, MOVZ,
+/// MOVK, MOV, and resolved loads. Any other instruction forgets every
+/// register it may write: Rd or Rt, Rt2, the base, and Rs, so a value is
+/// only known while nothing else can have changed it.
+pub(super) fn resolve_fixed_loads(block: &mut [Insn], resolve: impl Fn(u64) -> Option<u64>) {
+    let mut known = [None::<u64>; 32];
+    for insn in block.iter_mut() {
+        let word = insn.word;
+        let rd = (word & 31) as usize;
+        let rn = ((word >> 5) & 31) as usize;
+        let rm = ((word >> 16) & 31) as usize;
+        let value = match insn.opcode {
+            // ADRP.
+            Opcode::Address if word >> 31 == 1 => {
+                let immediate = ((word >> 5) & 0x7ffff) << 2 | ((word >> 29) & 3);
+                let displacement = i64::from((immediate as i32) << 11 >> 11);
+                Some((insn.pc & !0xfff).wrapping_add_signed(displacement << 12))
+            }
+            // 64-bit ADD or SUB immediate without flags, from a register.
+            Opcode::AddSubImmediate if word & 0xa000_0000 == 0x8000_0000 && rn != 31 => {
+                let immediate = u64::from((word >> 10) & 0xfff) << (((word >> 22) & 1) * 12);
+                known[rn].map(|base| {
+                    if word & (1 << 30) != 0 {
+                        base.wrapping_sub(immediate)
+                    } else {
+                        base.wrapping_add(immediate)
+                    }
+                })
+            }
+            // 64-bit MOVZ and MOVK.
+            Opcode::MoveWide if word >> 29 == 0b110 || word >> 29 == 0b111 => {
+                let shift = ((word >> 21) & 3) * 16;
+                let immediate = u64::from((word >> 5) & 0xffff) << shift;
+                if word >> 29 == 0b110 {
+                    Some(immediate)
+                } else {
+                    known[rd].map(|old| (old & !(0xffff << shift)) | immediate)
+                }
+            }
+            // MOV Xd, Xm (ORR Xd, XZR, Xm).
+            Opcode::LogicalShiftedRegister if word & 0xffe0_ffe0 == 0xaa00_03e0 => {
+                if rm == 31 {
+                    Some(0)
+                } else {
+                    known[rm]
+                }
+            }
+            // LDR Xt, [Xn, #imm]: 64-bit, unsigned scaled offset.
+            Opcode::LoadStore if word & 0xffc0_0000 == 0xf940_0000 && rn != 31 => {
+                let offset = u64::from((word >> 10) & 0xfff) * 8;
+                insn.fixed = known[rn].and_then(|base| resolve(base.wrapping_add(offset)));
+                insn.fixed
+            }
+            _ => None,
+        };
+        for field in [rd, rn, ((word >> 10) & 31) as usize, rm] {
+            known[field] = None;
+        }
+        if rd != 31 {
+            known[rd] = value;
+        }
+    }
 }
 
 /// Collects the block starting at `pc`: instructions the translator covers,
@@ -61,6 +136,7 @@ pub(super) fn scan(
             pc: address,
             word,
             opcode,
+            fixed: None,
         });
         if ends_block(opcode, word) {
             break;
@@ -78,6 +154,15 @@ fn ends_block(opcode: Opcode, word: u32) -> bool {
         || (opcode == BranchConditional && word & 0xe == 0xe)
 }
 
+/// Whether a block may end at this instruction whatever follows it.
+pub(super) fn ends_block_opcode(opcode: Opcode) -> bool {
+    use Opcode::*;
+    matches!(
+        opcode,
+        BranchImmediate | BranchRegister | Return | BranchConditional
+    )
+}
+
 fn is_conditional_branch(opcode: Opcode) -> bool {
     use Opcode::*;
     matches!(opcode, BranchConditional | CompareBranch | TestBitBranch)
@@ -92,9 +177,10 @@ pub(super) fn supported(opcode: Opcode, insn: u32) -> bool {
         AddSubImmediate | BranchConditional | CompareBranch | BranchImmediate | HintOrBarrier
         | ConditionalCompare | BranchRegister | ConditionalSelect | TestBitBranch | Address
         | Return | StoreByte | LoadByte | LoadStoreHalfword | LoadSignedWord | LoadStoreRcpc
-        | AtomicMemory | CompareAndSwap => true,
+        | AtomicMemory | CompareAndSwap | AddSubCarry => true,
         SimdLoadStore | SimdLoadStorePair => vector_op(opcode, insn).is_some(),
         SimdMoveImmediate => move_immediate_masks(insn).is_some(),
+        _ if super::super::vector::covers(opcode) => vector_supported(opcode, insn),
         LogicalImmediate => decode_bitmask(
             (insn >> 22) & 1,
             (insn >> 10) & 0x3f,
@@ -139,6 +225,21 @@ pub(super) fn supported(opcode: Opcode, insn: u32) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether the full loop's floating-point and SIMD handler runs `word`
+/// without an error. Errors depend only on the instruction's fields, so two
+/// sample states settle it.
+fn vector_supported(opcode: Opcode, word: u32) -> bool {
+    [0_u8, 0x5a].iter().all(|&fill| {
+        let mut vectors = [[fill; 16]; 32];
+        let mut x = [u64::from(fill) * 0x0101_0101_0101_0101; 32];
+        let mut flags = crate::simulator_threads::Flags::default();
+        matches!(
+            super::super::vector::execute(opcode, word, 0, &mut vectors, &mut x, &mut flags),
+            Ok(true)
+        )
+    })
 }
 
 /// The address, size, and direction of the memory access a covered load or
@@ -798,13 +899,36 @@ enum Target {
     Dynamic(Value),
 }
 
-/// A way out of the block. Registers and flags are already in memory.
+/// A way out of the block, with the guest registers and flags it must store
+/// first: those the block changed before reaching it.
 struct Exit {
     block: Block,
     pc: Target,
     count: u64,
     /// Whether the exit may continue straight into the next translated block.
     chain: bool,
+    state: Vec<(i32, Value)>,
+    /// The flags to store, if the block changed them.
+    flags: Option<Nzcv>,
+}
+
+/// The guest's NZCV flags within a block. A flag-setting instruction only
+/// records its operands; conditions test them directly, and the four flags
+/// are computed only where the block leaves.
+#[derive(Clone, Copy)]
+enum Nzcv {
+    /// Each flag as 0 or 1, or `None` while it is still only in memory.
+    Bits([Option<Value>; 4]),
+    /// The flags of `left + right` or `left - right`, with operands and
+    /// result at the operation's width.
+    Arith {
+        left: Value,
+        right: Value,
+        result: Value,
+        subtract: bool,
+    },
+    /// N and Z of a logical result at its width; C and V are clear.
+    Logic { result: Value },
 }
 
 pub(super) struct Translator {
@@ -850,8 +974,18 @@ impl Translator {
                 },
             )
             .ok()?;
-        // The x86-64 backend's tail calls rely on frame pointers.
-        flags.set("preserve_frame_pointers", "true").ok()?;
+        // The x86-64 backend's tail calls rely on frame pointers. Blocks on
+        // arm64 leave them out, which saves about 1% of host instructions,
+        // unless `YCODE_JIT_FRAMES=1` asks for them, as profilers that walk
+        // frame pointers need.
+        let frames = !builder.triple().to_string().starts_with("aarch64")
+            || std::env::var_os("YCODE_JIT_FRAMES").is_some_and(|value| value == "1");
+        flags
+            .set(
+                "preserve_frame_pointers",
+                if frames { "true" } else { "false" },
+            )
+            .ok()?;
         let isa = builder.finish(settings::Flags::new(flags)).ok()?;
         Some(Self {
             isa,
@@ -918,7 +1052,8 @@ impl Translator {
             executed,
             cache: self.cache,
             regs: [None; 33],
-            flags: [None; 4],
+            flags: Nzcv::Bits([None; 4]),
+            dirty: 0,
             exits: Vec::new(),
             exit_before: None,
             vectors: None,
@@ -926,6 +1061,9 @@ impl Translator {
             write_table: None,
             last: false,
             block_sig,
+            vector_sig: None,
+            native_call: self.isa.default_call_conv(),
+            native_rounding: self.isa.name() == "aarch64",
             frontend: self.isa.frontend_config(),
         };
         let mut ended = false;
@@ -987,8 +1125,12 @@ struct Emit<'a> {
     /// The current value of each guest register: x0 to x30, the raw `x[31]`
     /// slot, and the stack pointer.
     regs: [Option<Value>; 33],
-    /// N, Z, C, and V as 0 or 1.
-    flags: [Option<Value>; 4],
+    /// N, Z, C, and V.
+    flags: Nzcv,
+    /// Registers (bits 0 to 32) and flags (bits 33 to 36) the block changed
+    /// and has not stored yet. Guest state stays in host registers within a
+    /// block and is stored only on the way out.
+    dirty: u64,
     exits: Vec<Exit>,
     /// The exit that leaves the current instruction to the interpreter.
     exit_before: Option<Block>,
@@ -1000,6 +1142,13 @@ struct Emit<'a> {
     /// Whether the current instruction is the block's last.
     last: bool,
     block_sig: SigRef,
+    /// The signature of [`super::vector_instruction`], once imported.
+    vector_sig: Option<SigRef>,
+    native_call: CallConv,
+    /// Whether the host rounds to integral values and fuses multiply-adds
+    /// in single instructions that Rust's `f64` methods also compile to
+    /// (arm64); elsewhere those go through the full loop's handler.
+    native_rounding: bool,
     frontend: TargetFrontendConfig,
 }
 
@@ -1038,38 +1187,90 @@ impl Emit<'_> {
         self.reg(SP)
     }
 
-    /// Sets a register. Guest state is written through to memory at once, so
-    /// exits only set the program counter and no value has to stay live
-    /// until the end of the block.
+    /// Sets a register. Exits store it if the block leaves after this.
     fn set(&mut self, index: usize, value: Value) {
         self.regs[index] = Some(value);
-        self.b
-            .ins()
-            .store(Self::trusted(), value, self.cpu, register_offset(index));
+        self.dirty |= 1 << index;
     }
 
-    fn flag(&mut self, index: usize) -> Value {
-        if let Some(value) = self.flags[index] {
-            return value;
+    /// The changed registers and flags, with where each belongs in [`Cpu`].
+    fn dirty_state(&self) -> Vec<(i32, Value)> {
+        let mut state = Vec::new();
+        for index in 0..33 {
+            if self.dirty & (1 << index) != 0 {
+                state.push((register_offset(index), self.regs[index].unwrap()));
+            }
         }
-        let value = self
-            .b
-            .ins()
-            .load(I8, Self::trusted(), self.cpu, FLAGS_OFFSET + index as i32);
-        self.flags[index] = Some(value);
-        value
+        state
+    }
+
+    /// The flags an exit must store, if the block changed them.
+    fn dirty_flags(&self) -> Option<Nzcv> {
+        (self.dirty & (0xf << 33) != 0).then_some(self.flags)
+    }
+
+    /// Flag `index` (N, Z, C, or V) as 0 or 1, computed here from the
+    /// recorded operation, or loaded and kept if it is only in memory.
+    fn flag(&mut self, index: usize) -> Value {
+        match self.flags {
+            Nzcv::Bits(bits) => {
+                if let Some(value) = bits[index] {
+                    return value;
+                }
+                let value =
+                    self.b
+                        .ins()
+                        .load(I8, Self::trusted(), self.cpu, FLAGS_OFFSET + index as i32);
+                if let Nzcv::Bits(bits) = &mut self.flags {
+                    bits[index] = Some(value);
+                }
+                value
+            }
+            Nzcv::Arith {
+                left,
+                right,
+                result,
+                subtract,
+            } => match index {
+                0 => self.b.ins().icmp_imm_s(IntCC::SignedLessThan, result, 0),
+                1 => self.b.ins().icmp_imm_s(IntCC::Equal, result, 0),
+                2 if subtract => self
+                    .b
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, left, right),
+                2 => self.b.ins().icmp(IntCC::UnsignedLessThan, result, left),
+                _ => {
+                    let operands = self.b.ins().bxor(left, right);
+                    let operands = if subtract {
+                        operands
+                    } else {
+                        self.b.ins().bnot(operands)
+                    };
+                    let changed = self.b.ins().bxor(left, result);
+                    let overflow = self.b.ins().band(operands, changed);
+                    self.b.ins().icmp_imm_s(IntCC::SignedLessThan, overflow, 0)
+                }
+            },
+            Nzcv::Logic { result } => match index {
+                0 => self.b.ins().icmp_imm_s(IntCC::SignedLessThan, result, 0),
+                1 => self.b.ins().icmp_imm_s(IntCC::Equal, result, 0),
+                _ => self.b.ins().iconst(I8, 0),
+            },
+        }
+    }
+
+    /// All four flags, computed at the current position.
+    fn materialize(&mut self) -> [Value; 4] {
+        std::array::from_fn(|index| self.flag(index))
     }
 
     fn set_flags(&mut self, flags: [Value; 4]) {
-        self.flags = flags.map(Some);
-        for (index, value) in flags.into_iter().enumerate() {
-            self.b.ins().store(
-                Self::trusted(),
-                value,
-                self.cpu,
-                FLAGS_OFFSET + index as i32,
-            );
-        }
+        self.set_nzcv(Nzcv::Bits(flags.map(Some)));
+    }
+
+    fn set_nzcv(&mut self, flags: Nzcv) {
+        self.flags = flags;
+        self.dirty |= 0xf << 33;
     }
 
     fn iconst(&mut self, value: u64) -> Value {
@@ -1094,14 +1295,14 @@ impl Emit<'_> {
     }
 
     /// Mirrors `Flags::arithmetic`, returning the zero-extended result and
-    /// the N, Z, C, and V flags.
+    /// the flags it would set.
     fn arithmetic(
         &mut self,
         left: Value,
         right: Value,
         subtract: bool,
         wide: bool,
-    ) -> (Value, [Value; 4]) {
+    ) -> (Value, Nzcv) {
         let (left, right) = if wide {
             (left, right)
         } else {
@@ -1113,31 +1314,61 @@ impl Emit<'_> {
         } else {
             ins.iadd(left, right)
         };
-        let negative = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, result, 0);
-        let zero = self.b.ins().icmp_imm_s(IntCC::Equal, result, 0);
-        let carry = if subtract {
-            self.b
-                .ins()
-                .icmp(IntCC::UnsignedGreaterThanOrEqual, left, right)
-        } else {
-            self.b.ins().icmp(IntCC::UnsignedLessThan, result, left)
+        let flags = Nzcv::Arith {
+            left,
+            right,
+            result,
+            subtract,
         };
-        let operands = self.b.ins().bxor(left, right);
-        let operands = if subtract {
-            operands
-        } else {
-            self.b.ins().bnot(operands)
-        };
-        let changed = self.b.ins().bxor(left, result);
-        let overflow = self.b.ins().band(operands, changed);
-        let overflow = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, overflow, 0);
         let result = if wide { result } else { self.zext(result) };
-        (result, [negative, zero, carry, overflow])
+        (result, flags)
     }
 
     /// Mirrors `Flags::matches`; `None` means always.
     fn condition(&mut self, condition: u32) -> Option<Value> {
-        let satisfied = match condition >> 1 {
+        if condition >> 1 == 7 {
+            return None;
+        }
+        let satisfied = match (self.flags, condition >> 1) {
+            // After a subtraction (CMP), test the operands directly.
+            (
+                Nzcv::Arith {
+                    left,
+                    right,
+                    subtract: true,
+                    ..
+                },
+                base @ (0 | 4 | 5 | 6),
+            ) => {
+                let cc = match base {
+                    0 => IntCC::Equal,
+                    4 => IntCC::UnsignedGreaterThan,
+                    5 => IntCC::SignedGreaterThanOrEqual,
+                    _ => IntCC::SignedGreaterThan,
+                };
+                self.b.ins().icmp(cc, left, right)
+            }
+            // After a logical operation (TST), V is clear and C too.
+            (Nzcv::Logic { result }, base @ (1 | 3 | 4 | 5 | 6)) => match base {
+                1 | 3 | 4 => self.b.ins().iconst(I8, 0),
+                5 => self
+                    .b
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, result, 0),
+                _ => self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, result, 0),
+            },
+            _ => self.condition_from_flags(condition)?,
+        };
+        Some(if condition & 1 != 0 {
+            self.b.ins().bxor_imm_u(satisfied, 1)
+        } else {
+            satisfied
+        })
+    }
+
+    /// The condition's base test (before inverting) from the flags.
+    fn condition_from_flags(&mut self, condition: u32) -> Option<Value> {
+        Some(match condition >> 1 {
             0 => self.flag(1),
             1 => self.flag(2),
             2 => self.flag(0),
@@ -1162,11 +1393,6 @@ impl Emit<'_> {
                 self.b.ins().band(same, not_zero)
             }
             _ => return None,
-        };
-        Some(if condition & 1 != 0 {
-            self.b.ins().bxor_imm_u(satisfied, 1)
-        } else {
-            satisfied
         })
     }
 
@@ -1188,11 +1414,15 @@ impl Emit<'_> {
     }
 
     fn capture(&mut self, block: Block, pc: Target, count: u64, chain: bool) {
+        let state = self.dirty_state();
+        let flags = self.dirty_flags();
         self.exits.push(Exit {
             chain,
             block,
             pc,
             count,
+            state,
+            flags,
         });
     }
 
@@ -1306,6 +1536,21 @@ impl Emit<'_> {
     fn finish(mut self) {
         for exit in std::mem::take(&mut self.exits) {
             self.b.switch_to_block(exit.block);
+            for (offset, value) in exit.state {
+                self.b.ins().store(Self::trusted(), value, self.cpu, offset);
+            }
+            if let Some(flags) = exit.flags {
+                // Computed in the exit block, so only this path pays for it.
+                self.flags = flags;
+                for (index, value) in self.materialize().into_iter().enumerate() {
+                    self.b.ins().store(
+                        Self::trusted(),
+                        value,
+                        self.cpu,
+                        FLAGS_OFFSET + index as i32,
+                    );
+                }
+            }
             let total = self.b.ins().iadd_imm_s(self.executed, exit.count as i64);
             if exit.chain {
                 self.chain(exit.pc, total);
@@ -1382,14 +1627,16 @@ impl Emit<'_> {
         let offset = self.b.ins().ishl_imm_u(slot, 4);
         let entry = self.b.ins().iadd(table, offset);
         let tag = self.b.ins().load(I64, Self::trusted(), entry, 0);
-        let other = self.b.ins().icmp(IntCC::NotEqual, tag, page);
+        // Entries sit in the slot of their own page, so a hit on the page of
+        // the access's last byte also means it starts in that page.
+        let last_page = if size == 1 {
+            page
+        } else {
+            let last = self.b.ins().iadd_imm_s(address, i64::from(size - 1));
+            self.b.ins().ushr_imm_u(last, 12)
+        };
+        let other = self.b.ins().icmp(IntCC::NotEqual, tag, last_page);
         self.bail_if(other, index, pc);
-        let low = self.b.ins().band_imm_u(address, 0xfff);
-        let crosses =
-            self.b
-                .ins()
-                .icmp_imm_s(IntCC::UnsignedGreaterThan, low, i64::from(4096 - size));
-        self.bail_if(crosses, index, pc);
         self.host_address(address, entry)
     }
 
@@ -1502,7 +1749,7 @@ impl Emit<'_> {
                 let immediate = self.iconst(immediate);
                 let (value, flags) = self.arithmetic(base, immediate, word & (1 << 30) != 0, wide);
                 if set_flags {
-                    self.set_flags(flags);
+                    self.set_nzcv(flags);
                 }
                 if rd != 31 {
                     self.set(rd, value);
@@ -1749,20 +1996,20 @@ impl Emit<'_> {
                     self.xz(rm)
                 };
                 let (_, computed) = self.arithmetic(lhs, rhs, word & (1 << 30) != 0, wide);
-                let flags = match condition {
-                    None => computed,
+                match condition {
+                    None => self.set_nzcv(computed),
                     Some(condition) => {
+                        self.flags = computed;
+                        let mut flags = self.materialize();
                         let nzcv = word & 15;
-                        let mut flags = computed;
                         for (bit, flag) in flags.iter_mut().enumerate() {
                             let constant =
                                 self.b.ins().iconst(I8, i64::from((nzcv >> (3 - bit)) & 1));
                             *flag = self.b.ins().select(condition, *flag, constant);
                         }
-                        flags
+                        self.set_flags(flags);
                     }
-                };
-                self.set_flags(flags);
+                }
             }
             Opcode::ExtractRegister => {
                 let lsb = i64::from((word >> 10) & 63);
@@ -1859,6 +2106,59 @@ impl Emit<'_> {
                 }
             }
             Opcode::Bitfield => self.bitfield(word, wide),
+            // ADC, ADCS, SBC, and SBCS, as the fast loop computes them from
+            // the raw register slots.
+            Opcode::AddSubCarry => {
+                let left = self.x(rn);
+                let right = self.x(rm);
+                let right = if word & (1 << 30) != 0 {
+                    self.b.ins().bnot(right)
+                } else {
+                    right
+                };
+                let carry = self.flag(2);
+                let carry = self.b.ins().uextend(I64, carry);
+                let (left, right) = if wide {
+                    (left, right)
+                } else {
+                    (
+                        self.b.ins().band_imm_u(left, 0xffff_ffff),
+                        self.b.ins().band_imm_u(right, 0xffff_ffff),
+                    )
+                };
+                let partial = self.b.ins().iadd(left, right);
+                let sum = self.b.ins().iadd(partial, carry);
+                let result = self.sized(sum, wide);
+                if word & (1 << 29) != 0 {
+                    let carry_out = if wide {
+                        let first = self.b.ins().icmp(IntCC::UnsignedLessThan, partial, left);
+                        let second = self.b.ins().icmp(IntCC::UnsignedLessThan, sum, partial);
+                        self.b.ins().bor(first, second)
+                    } else {
+                        let high = self.b.ins().ushr_imm_u(sum, 32);
+                        self.b.ins().icmp_imm_s(IntCC::NotEqual, high, 0)
+                    };
+                    let narrow = |emit: &mut Self, value: Value| {
+                        if wide { value } else { emit.low32(value) }
+                    };
+                    let (l, r, res) = (
+                        narrow(self, left),
+                        narrow(self, right),
+                        narrow(self, result),
+                    );
+                    let negative = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, res, 0);
+                    let zero = self.b.ins().icmp_imm_s(IntCC::Equal, res, 0);
+                    let operands = self.b.ins().bxor(l, r);
+                    let operands = self.b.ins().bnot(operands);
+                    let changed = self.b.ins().bxor(l, res);
+                    let overflow = self.b.ins().band(operands, changed);
+                    let overflow = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, overflow, 0);
+                    self.set_flags([negative, zero, carry_out, overflow]);
+                }
+                if rd != 31 {
+                    self.set(rd, result);
+                }
+            }
             Opcode::AddSubExtendedRegister => {
                 let set_flags = word & (1 << 29) != 0;
                 let option = (word >> 13) & 7;
@@ -1869,7 +2169,7 @@ impl Emit<'_> {
                 let rhs = self.b.ins().ishl_imm_u(rhs, shift);
                 let (value, flags) = self.arithmetic(lhs, rhs, word & (1 << 30) != 0, wide);
                 if set_flags {
-                    self.set_flags(flags);
+                    self.set_nzcv(flags);
                 }
                 if rd != 31 {
                     self.set(rd, value);
@@ -1884,7 +2184,7 @@ impl Emit<'_> {
                 let lhs = self.x(rn);
                 let (value, flags) = self.arithmetic(lhs, shifted, word & (1 << 30) != 0, wide);
                 if word & (1 << 29) != 0 {
-                    self.set_flags(flags);
+                    self.set_nzcv(flags);
                 }
                 if rd != 31 {
                     self.set(rd, value);
@@ -1898,6 +2198,13 @@ impl Emit<'_> {
                     .icmp_imm_s(IntCC::Equal, target, HOST_RETURN as i64);
                 self.bail_if(host, index, pc);
                 self.leave(Target::Dynamic(target), index as u64 + 1);
+            }
+            Opcode::LoadStore if insn.fixed.is_some() => {
+                let op = MemOp::load_store(word);
+                if op.rt != 31 {
+                    let value = self.iconst(insn.fixed.unwrap());
+                    self.set(op.rt, value);
+                }
             }
             Opcode::LoadStore => {
                 let op = MemOp::load_store(word);
@@ -2061,6 +2368,11 @@ impl Emit<'_> {
                         .store(Self::guest_flags(), value, vector, offset);
                 }
             }
+            opcode if super::super::vector::covers(opcode) => {
+                if !self.native_float(insn) {
+                    self.vector_call(index, insn);
+                }
+            }
             Opcode::LoadStoreHalfword | Opcode::LoadSignedWord | Opcode::LoadStoreRcpc => {
                 let (op, extend) = extra(insn.opcode, word)?;
                 let (address, updated) = self.address(&op, index, pc);
@@ -2079,6 +2391,374 @@ impl Emit<'_> {
             _ => return None,
         }
         Some(())
+    }
+
+    /// A scalar floating-point register: the low `width` bytes of vector
+    /// register `index` as `F32` or `F64`.
+    fn float(&mut self, index: usize, double: bool) -> Value {
+        let vector = self.vector(index);
+        let ty = if double { F64 } else { F32 };
+        self.b.ins().load(ty, Self::guest_flags(), vector, 0)
+    }
+
+    /// `value` (4 or 8 bytes) in the low bytes of vector register `index`,
+    /// with the rest cleared, as the full loop writes scalar results.
+    fn set_scalar(&mut self, index: usize, value: Value) {
+        let vector = self.vector(index);
+        let narrow = self.b.func.dfg.value_type(value).bytes() == 4;
+        self.b.ins().store(Self::guest_flags(), value, vector, 0);
+        if narrow {
+            let zero = self.b.ins().iconst(I32, 0);
+            self.b.ins().store(Self::guest_flags(), zero, vector, 4);
+        }
+        let zero = self.iconst(0);
+        self.b.ins().store(Self::guest_flags(), zero, vector, 8);
+    }
+
+    /// A scalar floating-point operand widened to `f64`, as the full loop
+    /// reads single-precision operands.
+    fn float_f64(&mut self, index: usize, double: bool) -> Value {
+        let value = self.float(index, double);
+        if double {
+            value
+        } else {
+            self.b.ins().fpromote(F64, value)
+        }
+    }
+
+    /// Stores an `f64` result as the full loop does: as is, or narrowed to
+    /// single precision.
+    fn set_float_f64(&mut self, index: usize, value: Value, double: bool) {
+        let value = if double {
+            value
+        } else {
+            self.b.ins().fdemote(F32, value)
+        };
+        self.set_scalar(index, value);
+    }
+
+    /// NZCV after the full loop's FCMP of two `f64` values: unordered
+    /// 0011, equal 0110, less 1000, greater 0010.
+    fn float_compare_flags(&mut self, a: Value, b: Value) -> [Value; 4] {
+        let less = self.b.ins().fcmp(FloatCC::LessThan, a, b);
+        let equal = self.b.ins().fcmp(FloatCC::Equal, a, b);
+        let unordered = self.b.ins().fcmp(FloatCC::Unordered, a, b);
+        let carry = self.b.ins().bxor_imm_u(less, 1);
+        [less, equal, carry, unordered]
+    }
+
+    /// Translates the common scalar floating-point instructions to host
+    /// floating-point code that computes what the full loop's handler does,
+    /// operation for operation. Returns `false`, having emitted nothing, for
+    /// any other form, which then calls the handler.
+    fn native_float(&mut self, insn: &Insn) -> bool {
+        let word = insn.word;
+        let rd = (word & 31) as usize;
+        let rn = ((word >> 5) & 31) as usize;
+        let rm = ((word >> 16) & 31) as usize;
+        let ftype = (word >> 22) & 3;
+        let double = ftype == 1;
+        match insn.opcode {
+            // The result does not depend on any register: take it from the
+            // handler now.
+            Opcode::FloatMoveImmediate => {
+                let mut vectors = [[0_u8; 16]; 32];
+                let mut x = [0; 32];
+                let mut flags = crate::simulator_threads::Flags::default();
+                if !matches!(
+                    super::super::vector::execute(
+                        insn.opcode,
+                        word,
+                        insn.pc,
+                        &mut vectors,
+                        &mut x,
+                        &mut flags
+                    ),
+                    Ok(true)
+                ) {
+                    return false;
+                }
+                let vector = self.vector(rd);
+                for half in 0..2 {
+                    let bytes = vectors[rd][half * 8..half * 8 + 8].try_into().unwrap();
+                    let value = self.iconst(u64::from_le_bytes(bytes));
+                    self.b
+                        .ins()
+                        .store(Self::guest_flags(), value, vector, half as i32 * 8);
+                }
+            }
+            Opcode::FloatIntegerConvert if ftype <= 1 => {
+                let sf = word >> 31 == 1;
+                let rmode = (word >> 19) & 3;
+                let opcode = (word >> 16) & 7;
+                match (rmode, opcode) {
+                    // SCVTF and UCVTF, through f64 as the full loop does.
+                    (0, 2 | 3) => {
+                        let raw = self.xz(rn);
+                        let raw = if sf { raw } else { self.low32(raw) };
+                        let value = if opcode == 2 {
+                            self.b.ins().fcvt_from_sint(F64, raw)
+                        } else {
+                            self.b.ins().fcvt_from_uint(F64, raw)
+                        };
+                        self.set_float_f64(rd, value, double);
+                    }
+                    // FMOV general from FP register.
+                    (0, 6) => {
+                        if rd != 31 {
+                            let vector = self.vector(rn);
+                            let value = if double {
+                                self.b.ins().load(I64, Self::guest_flags(), vector, 0)
+                            } else {
+                                let low = self.b.ins().load(I32, Self::guest_flags(), vector, 0);
+                                self.zext(low)
+                            };
+                            self.set(rd, value);
+                        }
+                    }
+                    // FMOV FP register from general.
+                    (0, 7) => {
+                        let raw = self.xz(rn);
+                        let raw = if double { raw } else { self.low32(raw) };
+                        self.set_scalar(rd, raw);
+                    }
+                    // FCVTZS and FCVTZU: the saturating conversion truncates,
+                    // as the full loop's `trunc` then `as` do. The other
+                    // rounding modes round first, where the host has the
+                    // same single instructions; FCVTAS and FCVTAU (ties
+                    // away) go through the handler.
+                    (_, 0 | 1) => {
+                        if rmode != 3 && !self.native_rounding {
+                            return false;
+                        }
+                        let value = self.float_f64(rn, double);
+                        let rounded = match rmode {
+                            0 => self.b.ins().nearest(value),
+                            1 => self.b.ins().ceil(value),
+                            2 => self.b.ins().floor(value),
+                            _ => value,
+                        };
+                        let ty = if sf { I64 } else { I32 };
+                        let converted = if opcode == 0 {
+                            self.b.ins().fcvt_to_sint_sat(ty, rounded)
+                        } else {
+                            self.b.ins().fcvt_to_uint_sat(ty, rounded)
+                        };
+                        if rd != 31 {
+                            let value = if sf { converted } else { self.zext(converted) };
+                            self.set(rd, value);
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            Opcode::Float1Source if ftype <= 1 => {
+                let opcode = (word >> 15) & 0x3f;
+                let rounding = matches!(opcode, 8..=11);
+                if !matches!(opcode, 0..=5) && !(rounding && self.native_rounding) {
+                    return false;
+                }
+                let value = self.float_f64(rn, double);
+                // One double-precision operand passes through these
+                // unchanged or quieted; single precision may not go
+                // through double precision in the handler.
+                let inputs: &[Value] = if double || opcode == 5 { &[] } else { &[value] };
+                self.unless_nan(insn, inputs, |emit| match opcode {
+                    4 => {
+                        let narrow = emit.b.ins().fdemote(F32, value);
+                        emit.set_scalar(rd, narrow);
+                    }
+                    5 => emit.set_scalar(rd, value),
+                    _ => {
+                        let result = match opcode {
+                            0 => value,
+                            1 => emit.b.ins().fabs(value),
+                            2 => emit.b.ins().fneg(value),
+                            3 => emit.b.ins().sqrt(value),
+                            8 => emit.b.ins().nearest(value),
+                            9 => emit.b.ins().ceil(value),
+                            10 => emit.b.ins().floor(value),
+                            _ => emit.b.ins().trunc(value),
+                        };
+                        emit.set_float_f64(rd, result, double);
+                    }
+                });
+            }
+            Opcode::Float2Source if ftype <= 1 => {
+                let opcode = (word >> 12) & 15;
+                if !matches!(opcode, 0..=3 | 8) {
+                    return false;
+                }
+                let a = self.float_f64(rn, double);
+                let b = self.float_f64(rm, double);
+                self.unless_nan(insn, &[a, b], |emit| {
+                    let result = match opcode {
+                        0 => emit.b.ins().fmul(a, b),
+                        1 => emit.b.ins().fdiv(a, b),
+                        2 => emit.b.ins().fadd(a, b),
+                        3 => emit.b.ins().fsub(a, b),
+                        _ => {
+                            let product = emit.b.ins().fmul(a, b);
+                            emit.b.ins().fneg(product)
+                        }
+                    };
+                    emit.set_float_f64(rd, result, double);
+                });
+            }
+            Opcode::FloatCompare if ftype <= 1 => {
+                let a = self.float_f64(rn, double);
+                let b = if word & 8 != 0 {
+                    self.b.ins().f64const(0.0)
+                } else {
+                    self.float_f64(rm, double)
+                };
+                let flags = self.float_compare_flags(a, b);
+                self.set_flags(flags);
+            }
+            Opcode::FloatConditionalCompare if ftype <= 1 => {
+                let condition = self.condition((word >> 12) & 15);
+                let a = self.float_f64(rn, double);
+                let b = self.float_f64(rm, double);
+                let mut flags = self.float_compare_flags(a, b);
+                if let Some(condition) = condition {
+                    let nzcv = word & 15;
+                    for (bit, flag) in flags.iter_mut().enumerate() {
+                        let constant = self.b.ins().iconst(I8, i64::from((nzcv >> (3 - bit)) & 1));
+                        *flag = self.b.ins().select(condition, *flag, constant);
+                    }
+                }
+                self.set_flags(flags);
+            }
+            Opcode::FloatConditionalSelect => {
+                let condition = self.condition((word >> 12) & 15);
+                let ty = if double { I64 } else { I32 };
+                let chosen = self.vector(rn);
+                let chosen = self.b.ins().load(ty, Self::guest_flags(), chosen, 0);
+                let value = match condition {
+                    None => chosen,
+                    Some(condition) => {
+                        let other = self.vector(rm);
+                        let other = self.b.ins().load(ty, Self::guest_flags(), other, 0);
+                        self.b.ins().select(condition, chosen, other)
+                    }
+                };
+                self.set_scalar(rd, value);
+            }
+            Opcode::FloatFusedMultiplyAdd if ftype <= 1 && self.native_rounding => {
+                let ra = ((word >> 10) & 31) as usize;
+                let a = self.float(rn, double);
+                let b = self.float(rm, double);
+                let c = self.float(ra, double);
+                self.unless_nan(insn, &[a, b, c], |emit| {
+                    let (a, c) = match ((word >> 21) & 1, (word >> 15) & 1) {
+                        (0, 0) => (a, c),
+                        (0, 1) => (emit.b.ins().fneg(a), c),
+                        (1, 0) => (emit.b.ins().fneg(a), emit.b.ins().fneg(c)),
+                        _ => (a, emit.b.ins().fneg(c)),
+                    };
+                    let result = emit.b.ins().fma(a, b, c);
+                    emit.set_scalar(rd, result);
+                });
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Emits `native` for an instruction that writes only vector registers,
+    /// unless one of `inputs` is a NaN, in which case the full loop's
+    /// handler runs it instead. Which NaN an operation passes on, and
+    /// whether it is quieted, depends on how Rust compiled the handler (it
+    /// may swap the operands of a commutative operation or skip a round trip
+    /// through double precision), so only the handler reproduces it. Every
+    /// other result is fixed by IEEE 754 and the host's default NaN.
+    fn unless_nan(&mut self, insn: &Insn, inputs: &[Value], native: impl FnOnce(&mut Self)) {
+        if inputs.is_empty() {
+            native(self);
+            return;
+        }
+        let mut nan = None;
+        for &value in inputs {
+            let unordered = self.b.ins().fcmp(FloatCC::Unordered, value, value);
+            nan = Some(match nan {
+                None => unordered,
+                Some(any) => self.b.ins().bor(any, unordered),
+            });
+        }
+        // Both paths below use the vector registers' address.
+        self.vector(0);
+        let handler = self.b.create_block();
+        let inline = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.set_cold_block(handler);
+        self.b.ins().brif(nan.unwrap(), handler, &[], inline, &[]);
+        self.b.switch_to_block(inline);
+        native(self);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(handler);
+        // The handler reads no general register or flag for these.
+        self.call_handler(insn);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+    }
+
+    /// Calls the full loop's floating-point and SIMD handler for `insn` and
+    /// returns whether it ran.
+    fn call_handler(&mut self, insn: &Insn) -> Value {
+        let sig = match self.vector_sig {
+            Some(sig) => sig,
+            None => {
+                let mut signature = Signature::new(self.native_call);
+                signature.params.extend([AbiParam::new(I64); 4]);
+                signature.returns.push(AbiParam::new(I64));
+                let sig = self.b.import_signature(signature);
+                self.vector_sig = Some(sig);
+                sig
+            }
+        };
+        let vectors = self.vector(0);
+        let callee = self
+            .b
+            .ins()
+            .iconst(I64, super::vector_instruction as *const () as usize as i64);
+        let word = self.b.ins().iconst(I64, i64::from(insn.word));
+        let pc = self.b.ins().iconst(I64, insn.pc as i64);
+        let call = self
+            .b
+            .ins()
+            .call_indirect(sig, callee, &[self.cpu, vectors, word, pc]);
+        self.b.inst_results(call)[0]
+    }
+
+    /// Runs a floating-point or SIMD instruction through the full loop's
+    /// handler: stores the changed registers and flags, calls it, and reads
+    /// registers and flags from memory again afterwards.
+    fn vector_call(&mut self, index: usize, insn: &Insn) {
+        for (offset, value) in self.dirty_state() {
+            self.b.ins().store(Self::trusted(), value, self.cpu, offset);
+        }
+        if self.dirty_flags().is_some() {
+            for (flag, value) in self.materialize().into_iter().enumerate() {
+                self.b
+                    .ins()
+                    .store(Self::trusted(), value, self.cpu, FLAGS_OFFSET + flag as i32);
+            }
+        }
+        self.dirty = 0;
+        let done = self.call_handler(insn);
+        self.regs = [None; 33];
+        self.flags = Nzcv::Bits([None; 4]);
+        // The state is in memory already; the full loop reports the error.
+        let failed = self.b.create_block();
+        let next = self.b.create_block();
+        self.b.set_cold_block(failed);
+        self.b.ins().brif(done, next, &[], failed, &[]);
+        self.b.switch_to_block(failed);
+        let total = self.b.ins().iadd_imm_s(self.executed, index as i64);
+        let pc = self.b.ins().iconst(I64, insn.pc as i64);
+        self.b.ins().store(Self::trusted(), pc, self.cpu, PC_OFFSET);
+        self.b.ins().return_(&[total]);
+        self.b.switch_to_block(next);
     }
 
     /// The address of vector register `index`.
@@ -2173,12 +2853,8 @@ impl Emit<'_> {
     }
 
     fn logical_flags(&mut self, value: Value, wide: bool) {
-        let sign = if wide { 1_u64 << 63 } else { 1 << 31 };
-        let top = self.b.ins().band_imm_u(value, sign as i64);
-        let negative = self.b.ins().icmp_imm_s(IntCC::NotEqual, top, 0);
-        let zero = self.b.ins().icmp_imm_s(IntCC::Equal, value, 0);
-        let clear = self.b.ins().iconst(I8, 0);
-        self.set_flags([negative, zero, clear, clear]);
+        let result = if wide { value } else { self.low32(value) };
+        self.set_nzcv(Nzcv::Logic { result });
     }
 
     /// The shifted operand of the logical and arithmetic shifted-register

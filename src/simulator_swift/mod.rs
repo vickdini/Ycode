@@ -453,6 +453,11 @@ impl SwiftState {
     /// Runs the handler for `call.name`, or returns `None` when no group owns it.
     /// On success the executor continues at the returned pc with the registers set.
     pub fn call(&mut self, call: &mut SwiftCall<'_>) -> Option<Result<u64, String>> {
+        // No group claims the C library's names, which make up most import
+        // calls; skip the groups' name lookups for them.
+        if is_c_library(call.name) {
+            return None;
+        }
         let outcome = runtime::call(self, call)
             .or_else(|| strings::call(self, call))
             .or_else(|| collections::call(self, call))
@@ -861,6 +866,26 @@ pub mod test_support {
     }
 }
 
+/// C library functions that no Swift handler group claims, by name.
+fn is_c_library(name: &str) -> bool {
+    name.starts_with("_pthread_")
+        || matches!(
+            name,
+            "_free"
+                | "_malloc"
+                | "_calloc"
+                | "_realloc"
+                | "_memmove"
+                | "_memcpy"
+                | "_memset"
+                | "_memcmp"
+                | "_bzero"
+                | "_strlen"
+                | "_strcmp"
+                | "_clock_gettime_nsec_np"
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::test_support::*;
@@ -898,5 +923,55 @@ mod tests {
             host: &mut host,
         };
         assert!(state.call(&mut call).is_none());
+    }
+
+    /// The names `SwiftState::call` skips are ones no group claims.
+    #[test]
+    fn skipped_c_library_names_are_unclaimed() {
+        let (state, data) = SwiftState::install().unwrap();
+        let mut state = state;
+        let mut host = TestHost::new(data);
+        for name in [
+            "_pthread_mutex_lock",
+            "_pthread_mutex_unlock",
+            "_pthread_mutex_trylock",
+            "_pthread_self",
+            "_pthread_cond_broadcast",
+            "_pthread_getspecific",
+            "_free",
+            "_malloc",
+            "_calloc",
+            "_realloc",
+            "_memmove",
+            "_memcpy",
+            "_memset",
+            "_memcmp",
+            "_bzero",
+            "_strlen",
+            "_strcmp",
+            "_clock_gettime_nsec_np",
+        ] {
+            assert!(is_c_library(name), "{name}");
+            let mut x = [0; 32];
+            let mut v = [[0; 16]; 32];
+            let mut call = SwiftCall {
+                name,
+                x: &mut x,
+                v: &mut v,
+                sp: 0,
+                tid: 0,
+                host: &mut host,
+            };
+            let claimed = runtime::call(&mut state, &mut call).is_some()
+                || strings::call(&mut state, &mut call).is_some()
+                || collections::call(&mut state, &mut call).is_some()
+                || hashed::call(&mut state, &mut call).is_some()
+                || casts::call(&mut state, &mut call).is_some()
+                || foundation::call(&mut state, &mut call).is_some()
+                || metadata::call(&mut state, &mut call).is_some()
+                || dispatch::call(&mut state, &mut call).is_some()
+                || cryptokit::call(&mut state, &mut call).is_some();
+            assert!(!claimed, "{name}");
+        }
     }
 }
