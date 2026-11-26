@@ -431,6 +431,16 @@ impl KeyboardIo {
         self.queue.pop_front()
     }
 
+    /// Lets the next scripted step go without a frame, when the app went idle
+    /// after the last one without drawing. Returns whether a step was waiting.
+    pub fn release_stalled_step(&mut self, rendered_frames: u64) -> bool {
+        if self.queue.is_empty() && !self.steps.is_empty() && !self.step_ready(rendered_frames) {
+            self.last_dispatch_frame = None;
+            return true;
+        }
+        false
+    }
+
     /// Whether all scripted input has gone to the app and a frame has been
     /// drawn since.
     pub fn idle(&self, rendered_frames: u64) -> bool {
@@ -664,5 +674,19 @@ mod tests {
         io.next(2);
         assert!(!io.idle(2));
         assert!(io.idle(3));
+    }
+
+    #[test]
+    fn a_stalled_step_can_go_without_a_frame() {
+        let mut io = KeyboardIo::scripted(parse_script("a;b").unwrap());
+        assert!(!io.release_stalled_step(1));
+        io.next(1);
+        io.next(1);
+        assert!(!io.has_input(1));
+        assert!(io.release_stalled_step(1));
+        assert!(io.has_input(1));
+        io.next(1);
+        io.next(1);
+        assert!(!io.release_stalled_step(1));
     }
 }

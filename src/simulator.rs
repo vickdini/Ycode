@@ -87,6 +87,10 @@ const MAX_APP_STEPS: u64 = 10_000_000_000;
 /// Headless app runs stop when only timers keep firing for this much guest time
 /// after the last frame, instead of fast-forwarding until the step budget ends.
 const MAX_IDLE_GUEST_NS: u64 = 600_000_000_000;
+/// A scripted key step waits for a frame after the previous step; when the app
+/// goes idle this long after its last frame instead, a key that drew nothing is
+/// assumed and the next step goes anyway.
+const KEY_FRAME_WAIT_NS: u64 = 2_000_000_000;
 #[cfg(test)]
 const TEST_MAX_STEPS: u64 = 200_000;
 const STACK_SIZE: usize = THREAD_STACK_SIZE;
@@ -5685,46 +5689,57 @@ fn execute_with_io(
                     .min()
                     .or(listener_deadline)
             {
-                if headless_app && deadline.saturating_sub(last_frame_ns) > MAX_IDLE_GUEST_NS {
-                    return Err(format!(
-                        "The app went idle without rendering frame {} within {} seconds of guest time.",
-                        rendered_frame_count + 1,
-                        MAX_IDLE_GUEST_NS / 1_000_000_000
-                    ));
-                }
-                // While a host connection is open, or only a host socket can
-                // wake the app, idle guest time follows real time.
-                guest_time_ns = if network_deadline.is_some()
-                    || (listener_deadline.is_some() && Some(deadline) == listener_deadline)
-                {
-                    simulator_net::wait_for_host(&mut vfs, guest_time_ns, deadline, |vfs| {
-                        kqueue_waiter_ready(&threads, vfs) || services.network_results()
-                    })
-                } else {
-                    guest_time_ns.max(deadline)
-                };
-                wake_kqueue_waiters(&mut threads, &mut vfs, guest_time_ns);
-                wake_run_loop_deadlines(&mut threads, &sync, &foundation, guest_time_ns);
-                if matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
-                    && (dispatch_queue
-                        .iter()
-                        .any(|item| item.deadline <= guest_time_ns)
-                        || (app_launched
-                            && services.has_work(
-                        guest_time_ns,
-                        rendered_frame_count >= 1
-                            && !waiting_for_orientation_frame
-                            && active_touch.is_none(),
-                    ))
-                        || (app_launched && lifecycle.has_work(guest_time_ns, rendered_frame_count >= 1)))
+                if deadline.saturating_sub(last_frame_ns) > KEY_FRAME_WAIT_NS
+                    && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
+                    && nested_run_loops.get(&0).is_none_or(Vec::is_empty)
+                    && let Some(io) = interactive.as_deref_mut()
+                    && io.pending_taps.is_empty()
+                    && io.keyboard.release_stalled_step(rendered_frame_count)
                 {
                     threads[0].state = ThreadState::Runnable;
+                    next_tid = Some(0);
+                } else {
+                    if headless_app && deadline.saturating_sub(last_frame_ns) > MAX_IDLE_GUEST_NS {
+                        return Err(format!(
+                            "The app went idle without rendering frame {} within {} seconds of guest time.",
+                            rendered_frame_count + 1,
+                            MAX_IDLE_GUEST_NS / 1_000_000_000
+                        ));
+                    }
+                    // While a host connection is open, or only a host socket can
+                    // wake the app, idle guest time follows real time.
+                    guest_time_ns = if network_deadline.is_some()
+                        || (listener_deadline.is_some() && Some(deadline) == listener_deadline)
+                    {
+                        simulator_net::wait_for_host(&mut vfs, guest_time_ns, deadline, |vfs| {
+                            kqueue_waiter_ready(&threads, vfs) || services.network_results()
+                        })
+                    } else {
+                        guest_time_ns.max(deadline)
+                    };
+                    wake_kqueue_waiters(&mut threads, &mut vfs, guest_time_ns);
+                    wake_run_loop_deadlines(&mut threads, &sync, &foundation, guest_time_ns);
+                    if matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
+                        && (dispatch_queue
+                            .iter()
+                            .any(|item| item.deadline <= guest_time_ns)
+                            || (app_launched
+                                && services.has_work(
+                            guest_time_ns,
+                            rendered_frame_count >= 1
+                                && !waiting_for_orientation_frame
+                                && active_touch.is_none(),
+                        ))
+                            || (app_launched && lifecycle.has_work(guest_time_ns, rendered_frame_count >= 1)))
+                    {
+                        threads[0].state = ThreadState::Runnable;
+                    }
+                    let effects = dispatcher.promote(guest_time_ns);
+                    apply_dispatch_effects(effects, &mut dispatch_queue, &mut threads, guest_time_ns);
+                    wake_dispatch_timeouts(&mut threads, &mut dispatcher, guest_time_ns);
+                    run_dispatch(&mut dispatcher, &mut threads);
+                    next_tid = SyncState::next_runnable(&threads, current_tid);
                 }
-                let effects = dispatcher.promote(guest_time_ns);
-                apply_dispatch_effects(effects, &mut dispatch_queue, &mut threads, guest_time_ns);
-                wake_dispatch_timeouts(&mut threads, &mut dispatcher, guest_time_ns);
-                run_dispatch(&mut dispatcher, &mut threads);
-                next_tid = SyncState::next_runnable(&threads, current_tid);
             }
             let Some(next_tid) = next_tid else {
                 let summary: Vec<_> = threads
