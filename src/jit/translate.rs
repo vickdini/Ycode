@@ -2496,26 +2496,30 @@ impl Emit<'_> {
                     return false;
                 }
                 let value = self.float_f64(rn, double);
-                match opcode {
+                // One double-precision operand passes through these
+                // unchanged or quieted; single precision may not go
+                // through double precision in the handler.
+                let inputs: &[Value] = if double || opcode == 5 { &[] } else { &[value] };
+                self.unless_nan(insn, inputs, |emit| match opcode {
                     4 => {
-                        let narrow = self.b.ins().fdemote(F32, value);
-                        self.set_scalar(rd, narrow);
+                        let narrow = emit.b.ins().fdemote(F32, value);
+                        emit.set_scalar(rd, narrow);
                     }
-                    5 => self.set_scalar(rd, value),
+                    5 => emit.set_scalar(rd, value),
                     _ => {
                         let result = match opcode {
                             0 => value,
-                            1 => self.b.ins().fabs(value),
-                            2 => self.b.ins().fneg(value),
-                            3 => self.b.ins().sqrt(value),
-                            8 => self.b.ins().nearest(value),
-                            9 => self.b.ins().ceil(value),
-                            10 => self.b.ins().floor(value),
-                            _ => self.b.ins().trunc(value),
+                            1 => emit.b.ins().fabs(value),
+                            2 => emit.b.ins().fneg(value),
+                            3 => emit.b.ins().sqrt(value),
+                            8 => emit.b.ins().nearest(value),
+                            9 => emit.b.ins().ceil(value),
+                            10 => emit.b.ins().floor(value),
+                            _ => emit.b.ins().trunc(value),
                         };
-                        self.set_float_f64(rd, result, double);
+                        emit.set_float_f64(rd, result, double);
                     }
-                }
+                });
             }
             Opcode::Float2Source if ftype <= 1 => {
                 let opcode = (word >> 12) & 15;
@@ -2524,17 +2528,19 @@ impl Emit<'_> {
                 }
                 let a = self.float_f64(rn, double);
                 let b = self.float_f64(rm, double);
-                let result = match opcode {
-                    0 => self.b.ins().fmul(a, b),
-                    1 => self.b.ins().fdiv(a, b),
-                    2 => self.b.ins().fadd(a, b),
-                    3 => self.b.ins().fsub(a, b),
-                    _ => {
-                        let product = self.b.ins().fmul(a, b);
-                        self.b.ins().fneg(product)
-                    }
-                };
-                self.set_float_f64(rd, result, double);
+                self.unless_nan(insn, &[a, b], |emit| {
+                    let result = match opcode {
+                        0 => emit.b.ins().fmul(a, b),
+                        1 => emit.b.ins().fdiv(a, b),
+                        2 => emit.b.ins().fadd(a, b),
+                        3 => emit.b.ins().fsub(a, b),
+                        _ => {
+                            let product = emit.b.ins().fmul(a, b);
+                            emit.b.ins().fneg(product)
+                        }
+                    };
+                    emit.set_float_f64(rd, result, double);
+                });
             }
             Opcode::FloatCompare if ftype <= 1 => {
                 let a = self.float_f64(rn, double);
@@ -2580,35 +2586,62 @@ impl Emit<'_> {
                 let a = self.float(rn, double);
                 let b = self.float(rm, double);
                 let c = self.float(ra, double);
-                let (a, c) = match ((word >> 21) & 1, (word >> 15) & 1) {
-                    (0, 0) => (a, c),
-                    (0, 1) => (self.b.ins().fneg(a), c),
-                    (1, 0) => (self.b.ins().fneg(a), self.b.ins().fneg(c)),
-                    _ => (a, self.b.ins().fneg(c)),
-                };
-                let result = self.b.ins().fma(a, b, c);
-                self.set_scalar(rd, result);
+                self.unless_nan(insn, &[a, b, c], |emit| {
+                    let (a, c) = match ((word >> 21) & 1, (word >> 15) & 1) {
+                        (0, 0) => (a, c),
+                        (0, 1) => (emit.b.ins().fneg(a), c),
+                        (1, 0) => (emit.b.ins().fneg(a), emit.b.ins().fneg(c)),
+                        _ => (a, emit.b.ins().fneg(c)),
+                    };
+                    let result = emit.b.ins().fma(a, b, c);
+                    emit.set_scalar(rd, result);
+                });
             }
             _ => return false,
         }
         true
     }
 
-    /// Runs a floating-point or SIMD instruction through the full loop's
-    /// handler: stores the changed registers and flags, calls it, and reads
-    /// registers and flags from memory again afterwards.
-    fn vector_call(&mut self, index: usize, insn: &Insn) {
-        for (offset, value) in self.dirty_state() {
-            self.b.ins().store(Self::trusted(), value, self.cpu, offset);
+    /// Emits `native` for an instruction that writes only vector registers,
+    /// unless one of `inputs` is a NaN, in which case the full loop's
+    /// handler runs it instead. Which NaN an operation passes on, and
+    /// whether it is quieted, depends on how Rust compiled the handler (it
+    /// may swap the operands of a commutative operation or skip a round trip
+    /// through double precision), so only the handler reproduces it. Every
+    /// other result is fixed by IEEE 754 and the host's default NaN.
+    fn unless_nan(&mut self, insn: &Insn, inputs: &[Value], native: impl FnOnce(&mut Self)) {
+        if inputs.is_empty() {
+            native(self);
+            return;
         }
-        if self.dirty_flags().is_some() {
-            for (flag, value) in self.materialize().into_iter().enumerate() {
-                self.b
-                    .ins()
-                    .store(Self::trusted(), value, self.cpu, FLAGS_OFFSET + flag as i32);
-            }
+        let mut nan = None;
+        for &value in inputs {
+            let unordered = self.b.ins().fcmp(FloatCC::Unordered, value, value);
+            nan = Some(match nan {
+                None => unordered,
+                Some(any) => self.b.ins().bor(any, unordered),
+            });
         }
-        self.dirty = 0;
+        // Both paths below use the vector registers' address.
+        self.vector(0);
+        let handler = self.b.create_block();
+        let inline = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.set_cold_block(handler);
+        self.b.ins().brif(nan.unwrap(), handler, &[], inline, &[]);
+        self.b.switch_to_block(inline);
+        native(self);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(handler);
+        // The handler reads no general register or flag for these.
+        self.call_handler(insn);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+    }
+
+    /// Calls the full loop's floating-point and SIMD handler for `insn` and
+    /// returns whether it ran.
+    fn call_handler(&mut self, insn: &Insn) -> Value {
         let sig = match self.vector_sig {
             Some(sig) => sig,
             None => {
@@ -2631,7 +2664,25 @@ impl Emit<'_> {
             .b
             .ins()
             .call_indirect(sig, callee, &[self.cpu, vectors, word, pc]);
-        let done = self.b.inst_results(call)[0];
+        self.b.inst_results(call)[0]
+    }
+
+    /// Runs a floating-point or SIMD instruction through the full loop's
+    /// handler: stores the changed registers and flags, calls it, and reads
+    /// registers and flags from memory again afterwards.
+    fn vector_call(&mut self, index: usize, insn: &Insn) {
+        for (offset, value) in self.dirty_state() {
+            self.b.ins().store(Self::trusted(), value, self.cpu, offset);
+        }
+        if self.dirty_flags().is_some() {
+            for (flag, value) in self.materialize().into_iter().enumerate() {
+                self.b
+                    .ins()
+                    .store(Self::trusted(), value, self.cpu, FLAGS_OFFSET + flag as i32);
+            }
+        }
+        self.dirty = 0;
+        let done = self.call_handler(insn);
         self.regs = [None; 33];
         self.flags = Nzcv::Bits([None; 4]);
         // The state is in memory already; the full loop reports the error.
@@ -2641,6 +2692,7 @@ impl Emit<'_> {
         self.b.ins().brif(done, next, &[], failed, &[]);
         self.b.switch_to_block(failed);
         let total = self.b.ins().iadd_imm_s(self.executed, index as i64);
+        let pc = self.b.ins().iconst(I64, insn.pc as i64);
         self.b.ins().store(Self::trusted(), pc, self.cpu, PC_OFFSET);
         self.b.ins().return_(&[total]);
         self.b.switch_to_block(next);

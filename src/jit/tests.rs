@@ -938,3 +938,131 @@ fn dispatcher_answers_thread_local_lookups() {
         }
     }
 }
+
+/// Every pair (or, for fused multiply-adds, many triples) of special
+/// floating-point values through each scalar form the translator compiles
+/// itself, in both precisions, gives the full loop handler's bits.
+#[test]
+fn special_floating_point_values_match_the_handler() {
+    // Rd = v0, Rn = v1, Rm = v2, Ra = v3; general registers x4 and x5.
+    let mut words = Vec::new();
+    for ftype in [0_u32, 1] {
+        let scalar = 0x1e20_0000 | (ftype << 22);
+        // FMUL, FDIV, FADD, FSUB, FMAX, FMIN, FMAXNM, FMINNM, FNMUL.
+        for opcode in 0..=8 {
+            words.push(scalar | 0x0800 | (2 << 16) | (opcode << 12) | (1 << 5));
+        }
+        // FMOV, FABS, FNEG, FSQRT, FCVT, FRINTN, FRINTP, FRINTM, FRINTZ, FRINTA.
+        for opcode in [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12] {
+            words.push(scalar | 0x4000 | (opcode << 15) | (1 << 5));
+        }
+        // FCMP, FCMP with zero, FCCMP (eq), FCSEL (ne).
+        words.push(scalar | 0x2000 | (2 << 16) | (1 << 5));
+        words.push(scalar | 0x2008 | (1 << 5));
+        words.push(scalar | 0x0400 | (2 << 16) | (1 << 5) | 0b0110);
+        words.push(scalar | 0x0c00 | (2 << 16) | (1 << 12) | (1 << 5));
+        // FCVT{N,P,M,Z}{S,U} and FCVTA{S,U} to W4 and X4, SCVTF and UCVTF from W5 and X5.
+        for sf in [0_u32, 1 << 31] {
+            for (rmode, opcode) in [
+                (0, 0),
+                (0, 1),
+                (1, 0),
+                (2, 1),
+                (3, 0),
+                (3, 1),
+                (0, 4),
+                (0, 5),
+            ] {
+                words.push(sf | scalar | (rmode << 19) | (opcode << 16) | (1 << 5) | 4);
+            }
+            for opcode in [2, 3] {
+                words.push(sf | scalar | (opcode << 16) | (5 << 5));
+            }
+        }
+        // FMADD, FMSUB, FNMADD, FNMSUB.
+        for (o1, o0) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            words.push(
+                0x1f00_0000
+                    | (ftype << 22)
+                    | (o1 << 21)
+                    | (2 << 16)
+                    | (o0 << 15)
+                    | (3 << 10)
+                    | (1 << 5),
+            );
+        }
+    }
+    let values = |double: bool| -> Vec<[u8; 16]> {
+        let mut values: Vec<[u8; 16]> = Vec::new();
+        if double {
+            for &value in SPECIAL_F64 {
+                let mut vector = [0xa5; 16];
+                vector[..8].copy_from_slice(&value.to_le_bytes());
+                values.push(vector);
+            }
+        } else {
+            for &value in SPECIAL_F32 {
+                let mut vector = [0xa5; 16];
+                vector[..4].copy_from_slice(&value.to_le_bytes());
+                values.push(vector);
+            }
+        }
+        values
+    };
+    let mut rng = Rng(0x0dd_ba11);
+    let mut jit = Jit::new(1).unwrap();
+    let mut checked = 0;
+    for &word in &words {
+        let opcode = decode(word);
+        if !translate::supported(opcode, word) {
+            continue;
+        }
+        let double = (word >> 22) & 3 == 1;
+        let world = World::new(&mut rng, &[word]);
+        let block = scan(&world);
+        assert_eq!(block.len(), 1, "{word:08x} is covered");
+        let code = jit.translator.compile(&block).expect("block compiles");
+        let func = jit.code.append(&code).expect("code buffer space") as usize;
+        let values = values(double);
+        let fused = opcode == Opcode::FloatFusedMultiplyAdd;
+        let cases = if fused {
+            3000
+        } else {
+            values.len() * values.len()
+        };
+        for case in 0..cases {
+            let mut state = State::random(&mut rng);
+            let pick = |rng: &mut Rng| values[rng.below(values.len() as u64) as usize];
+            if fused {
+                state.v[1] = pick(&mut rng);
+                state.v[2] = pick(&mut rng);
+                state.v[3] = pick(&mut rng);
+            } else {
+                state.v[1] = values[case / values.len()];
+                state.v[2] = values[case % values.len()];
+            }
+            state.x[5] = SPECIAL_F64[case % SPECIAL_F64.len()] ^ (rng.next() & 0xff);
+            let mut parts = world.parts();
+            let (count, expected) = run_reference(&mut parts, &state, 1, true);
+            assert_eq!(count, 1, "{word:08x} runs in the dispatcher");
+            let mut cpu = state.cpu();
+            let mut v = state.v;
+            let mut ctx = Ctx {
+                budget: 1,
+                read_tlb: jit.mem.read.as_ptr(),
+                write_tlb: jit.mem.write.as_ptr(),
+                vectors: &mut v,
+            };
+            let ran = unsafe { (jit.trampoline)(func, &mut cpu, &mut ctx) };
+            let actual = State::from_cpu(&cpu, v);
+            assert_eq!(ran, 1);
+            assert_eq!(
+                actual, expected,
+                "{word:08x} {opcode:?} from v1={:02x?} v2={:02x?} v3={:02x?}",
+                state.v[1], state.v[2], state.v[3]
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 40_000, "checked {checked} cases");
+}
