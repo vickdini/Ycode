@@ -9,8 +9,9 @@
 use super::super::{HOST_RETURN, SENTINEL_PC_MIN, decode_bitmask};
 use super::{CACHE_MASK, CacheSlot, Ctx, TLB_ENTRIES};
 use crate::simulator_arm64::{Opcode, decode};
+use cranelift_codegen::ir::condcodes::FloatCC;
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::types::{I8, I16, I32, I64};
+use cranelift_codegen::ir::types::{F32, F64, I8, I16, I32, I64};
 use cranelift_codegen::ir::{
     AbiParam, Block, Function, InstBuilder, MemFlagsData, SigRef, Signature, Type, UserFuncName,
     Value,
@@ -179,6 +180,7 @@ pub(super) fn supported(opcode: Opcode, insn: u32) -> bool {
         | AtomicMemory | CompareAndSwap => true,
         SimdLoadStore | SimdLoadStorePair => vector_op(opcode, insn).is_some(),
         SimdMoveImmediate => move_immediate_masks(insn).is_some(),
+        _ if super::super::vector::covers(opcode) => vector_supported(opcode, insn),
         LogicalImmediate => decode_bitmask(
             (insn >> 22) & 1,
             (insn >> 10) & 0x3f,
@@ -223,6 +225,21 @@ pub(super) fn supported(opcode: Opcode, insn: u32) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether the full loop's floating-point and SIMD handler runs `word`
+/// without an error. Errors depend only on the instruction's fields, so two
+/// sample states settle it.
+fn vector_supported(opcode: Opcode, word: u32) -> bool {
+    [0_u8, 0x5a].iter().all(|&fill| {
+        let mut vectors = [[fill; 16]; 32];
+        let mut x = [u64::from(fill) * 0x0101_0101_0101_0101; 32];
+        let mut flags = crate::simulator_threads::Flags::default();
+        matches!(
+            super::super::vector::execute(opcode, word, 0, &mut vectors, &mut x, &mut flags),
+            Ok(true)
+        )
+    })
 }
 
 /// The address, size, and direction of the memory access a covered load or
@@ -1034,6 +1051,9 @@ impl Translator {
             write_table: None,
             last: false,
             block_sig,
+            vector_sig: None,
+            native_call: self.isa.default_call_conv(),
+            native_rounding: self.isa.name() == "aarch64",
             frontend: self.isa.frontend_config(),
         };
         let mut ended = false;
@@ -1112,6 +1132,13 @@ struct Emit<'a> {
     /// Whether the current instruction is the block's last.
     last: bool,
     block_sig: SigRef,
+    /// The signature of [`super::vector_instruction`], once imported.
+    vector_sig: Option<SigRef>,
+    native_call: CallConv,
+    /// Whether the host rounds to integral values and fuses multiply-adds
+    /// in single instructions that Rust's `f64` methods also compile to
+    /// (arm64); elsewhere those go through the full loop's handler.
+    native_rounding: bool,
     frontend: TargetFrontendConfig,
 }
 
@@ -2278,6 +2305,11 @@ impl Emit<'_> {
                         .store(Self::guest_flags(), value, vector, offset);
                 }
             }
+            opcode if super::super::vector::covers(opcode) => {
+                if !self.native_float(insn) {
+                    self.vector_call(index, insn);
+                }
+            }
             Opcode::LoadStoreHalfword | Opcode::LoadSignedWord | Opcode::LoadStoreRcpc => {
                 let (op, extend) = extra(insn.opcode, word)?;
                 let (address, updated) = self.address(&op, index, pc);
@@ -2296,6 +2328,322 @@ impl Emit<'_> {
             _ => return None,
         }
         Some(())
+    }
+
+    /// A scalar floating-point register: the low `width` bytes of vector
+    /// register `index` as `F32` or `F64`.
+    fn float(&mut self, index: usize, double: bool) -> Value {
+        let vector = self.vector(index);
+        let ty = if double { F64 } else { F32 };
+        self.b.ins().load(ty, Self::guest_flags(), vector, 0)
+    }
+
+    /// `value` (4 or 8 bytes) in the low bytes of vector register `index`,
+    /// with the rest cleared, as the full loop writes scalar results.
+    fn set_scalar(&mut self, index: usize, value: Value) {
+        let vector = self.vector(index);
+        let narrow = self.b.func.dfg.value_type(value).bytes() == 4;
+        self.b.ins().store(Self::guest_flags(), value, vector, 0);
+        if narrow {
+            let zero = self.b.ins().iconst(I32, 0);
+            self.b.ins().store(Self::guest_flags(), zero, vector, 4);
+        }
+        let zero = self.iconst(0);
+        self.b.ins().store(Self::guest_flags(), zero, vector, 8);
+    }
+
+    /// A scalar floating-point operand widened to `f64`, as the full loop
+    /// reads single-precision operands.
+    fn float_f64(&mut self, index: usize, double: bool) -> Value {
+        let value = self.float(index, double);
+        if double {
+            value
+        } else {
+            self.b.ins().fpromote(F64, value)
+        }
+    }
+
+    /// Stores an `f64` result as the full loop does: as is, or narrowed to
+    /// single precision.
+    fn set_float_f64(&mut self, index: usize, value: Value, double: bool) {
+        let value = if double {
+            value
+        } else {
+            self.b.ins().fdemote(F32, value)
+        };
+        self.set_scalar(index, value);
+    }
+
+    /// NZCV after the full loop's FCMP of two `f64` values: unordered
+    /// 0011, equal 0110, less 1000, greater 0010.
+    fn float_compare_flags(&mut self, a: Value, b: Value) -> [Value; 4] {
+        let less = self.b.ins().fcmp(FloatCC::LessThan, a, b);
+        let equal = self.b.ins().fcmp(FloatCC::Equal, a, b);
+        let unordered = self.b.ins().fcmp(FloatCC::Unordered, a, b);
+        let carry = self.b.ins().bxor_imm_u(less, 1);
+        [less, equal, carry, unordered]
+    }
+
+    /// Translates the common scalar floating-point instructions to host
+    /// floating-point code that computes what the full loop's handler does,
+    /// operation for operation. Returns `false`, having emitted nothing, for
+    /// any other form, which then calls the handler.
+    fn native_float(&mut self, insn: &Insn) -> bool {
+        let word = insn.word;
+        let rd = (word & 31) as usize;
+        let rn = ((word >> 5) & 31) as usize;
+        let rm = ((word >> 16) & 31) as usize;
+        let ftype = (word >> 22) & 3;
+        let double = ftype == 1;
+        match insn.opcode {
+            // The result does not depend on any register: take it from the
+            // handler now.
+            Opcode::FloatMoveImmediate => {
+                let mut vectors = [[0_u8; 16]; 32];
+                let mut x = [0; 32];
+                let mut flags = crate::simulator_threads::Flags::default();
+                if !matches!(
+                    super::super::vector::execute(
+                        insn.opcode,
+                        word,
+                        insn.pc,
+                        &mut vectors,
+                        &mut x,
+                        &mut flags
+                    ),
+                    Ok(true)
+                ) {
+                    return false;
+                }
+                let vector = self.vector(rd);
+                for half in 0..2 {
+                    let bytes = vectors[rd][half * 8..half * 8 + 8].try_into().unwrap();
+                    let value = self.iconst(u64::from_le_bytes(bytes));
+                    self.b
+                        .ins()
+                        .store(Self::guest_flags(), value, vector, half as i32 * 8);
+                }
+            }
+            Opcode::FloatIntegerConvert if ftype <= 1 => {
+                let sf = word >> 31 == 1;
+                let rmode = (word >> 19) & 3;
+                let opcode = (word >> 16) & 7;
+                match (rmode, opcode) {
+                    // SCVTF and UCVTF, through f64 as the full loop does.
+                    (0, 2 | 3) => {
+                        let raw = self.xz(rn);
+                        let raw = if sf { raw } else { self.low32(raw) };
+                        let value = if opcode == 2 {
+                            self.b.ins().fcvt_from_sint(F64, raw)
+                        } else {
+                            self.b.ins().fcvt_from_uint(F64, raw)
+                        };
+                        self.set_float_f64(rd, value, double);
+                    }
+                    // FMOV general from FP register.
+                    (0, 6) => {
+                        if rd != 31 {
+                            let vector = self.vector(rn);
+                            let value = if double {
+                                self.b.ins().load(I64, Self::guest_flags(), vector, 0)
+                            } else {
+                                let low = self.b.ins().load(I32, Self::guest_flags(), vector, 0);
+                                self.zext(low)
+                            };
+                            self.set(rd, value);
+                        }
+                    }
+                    // FMOV FP register from general.
+                    (0, 7) => {
+                        let raw = self.xz(rn);
+                        let raw = if double { raw } else { self.low32(raw) };
+                        self.set_scalar(rd, raw);
+                    }
+                    // FCVTZS and FCVTZU: the saturating conversion truncates,
+                    // as the full loop's `trunc` then `as` do. The other
+                    // rounding modes round first, where the host has the
+                    // same single instructions; FCVTAS and FCVTAU (ties
+                    // away) go through the handler.
+                    (_, 0 | 1) => {
+                        if rmode != 3 && !self.native_rounding {
+                            return false;
+                        }
+                        let value = self.float_f64(rn, double);
+                        let rounded = match rmode {
+                            0 => self.b.ins().nearest(value),
+                            1 => self.b.ins().ceil(value),
+                            2 => self.b.ins().floor(value),
+                            _ => value,
+                        };
+                        let ty = if sf { I64 } else { I32 };
+                        let converted = if opcode == 0 {
+                            self.b.ins().fcvt_to_sint_sat(ty, rounded)
+                        } else {
+                            self.b.ins().fcvt_to_uint_sat(ty, rounded)
+                        };
+                        if rd != 31 {
+                            let value = if sf { converted } else { self.zext(converted) };
+                            self.set(rd, value);
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            Opcode::Float1Source if ftype <= 1 => {
+                let opcode = (word >> 15) & 0x3f;
+                let rounding = matches!(opcode, 8..=11);
+                if !matches!(opcode, 0..=5) && !(rounding && self.native_rounding) {
+                    return false;
+                }
+                let value = self.float_f64(rn, double);
+                match opcode {
+                    4 => {
+                        let narrow = self.b.ins().fdemote(F32, value);
+                        self.set_scalar(rd, narrow);
+                    }
+                    5 => self.set_scalar(rd, value),
+                    _ => {
+                        let result = match opcode {
+                            0 => value,
+                            1 => self.b.ins().fabs(value),
+                            2 => self.b.ins().fneg(value),
+                            3 => self.b.ins().sqrt(value),
+                            8 => self.b.ins().nearest(value),
+                            9 => self.b.ins().ceil(value),
+                            10 => self.b.ins().floor(value),
+                            _ => self.b.ins().trunc(value),
+                        };
+                        self.set_float_f64(rd, result, double);
+                    }
+                }
+            }
+            Opcode::Float2Source if ftype <= 1 => {
+                let opcode = (word >> 12) & 15;
+                if !matches!(opcode, 0..=3 | 8) {
+                    return false;
+                }
+                let a = self.float_f64(rn, double);
+                let b = self.float_f64(rm, double);
+                let result = match opcode {
+                    0 => self.b.ins().fmul(a, b),
+                    1 => self.b.ins().fdiv(a, b),
+                    2 => self.b.ins().fadd(a, b),
+                    3 => self.b.ins().fsub(a, b),
+                    _ => {
+                        let product = self.b.ins().fmul(a, b);
+                        self.b.ins().fneg(product)
+                    }
+                };
+                self.set_float_f64(rd, result, double);
+            }
+            Opcode::FloatCompare if ftype <= 1 => {
+                let a = self.float_f64(rn, double);
+                let b = if word & 8 != 0 {
+                    self.b.ins().f64const(0.0)
+                } else {
+                    self.float_f64(rm, double)
+                };
+                let flags = self.float_compare_flags(a, b);
+                self.set_flags(flags);
+            }
+            Opcode::FloatConditionalCompare if ftype <= 1 => {
+                let condition = self.condition((word >> 12) & 15);
+                let a = self.float_f64(rn, double);
+                let b = self.float_f64(rm, double);
+                let mut flags = self.float_compare_flags(a, b);
+                if let Some(condition) = condition {
+                    let nzcv = word & 15;
+                    for (bit, flag) in flags.iter_mut().enumerate() {
+                        let constant = self.b.ins().iconst(I8, i64::from((nzcv >> (3 - bit)) & 1));
+                        *flag = self.b.ins().select(condition, *flag, constant);
+                    }
+                }
+                self.set_flags(flags);
+            }
+            Opcode::FloatConditionalSelect => {
+                let condition = self.condition((word >> 12) & 15);
+                let ty = if double { I64 } else { I32 };
+                let chosen = self.vector(rn);
+                let chosen = self.b.ins().load(ty, Self::guest_flags(), chosen, 0);
+                let value = match condition {
+                    None => chosen,
+                    Some(condition) => {
+                        let other = self.vector(rm);
+                        let other = self.b.ins().load(ty, Self::guest_flags(), other, 0);
+                        self.b.ins().select(condition, chosen, other)
+                    }
+                };
+                self.set_scalar(rd, value);
+            }
+            Opcode::FloatFusedMultiplyAdd if ftype <= 1 && self.native_rounding => {
+                let ra = ((word >> 10) & 31) as usize;
+                let a = self.float(rn, double);
+                let b = self.float(rm, double);
+                let c = self.float(ra, double);
+                let (a, c) = match ((word >> 21) & 1, (word >> 15) & 1) {
+                    (0, 0) => (a, c),
+                    (0, 1) => (self.b.ins().fneg(a), c),
+                    (1, 0) => (self.b.ins().fneg(a), self.b.ins().fneg(c)),
+                    _ => (a, self.b.ins().fneg(c)),
+                };
+                let result = self.b.ins().fma(a, b, c);
+                self.set_scalar(rd, result);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Runs a floating-point or SIMD instruction through the full loop's
+    /// handler: stores the changed registers and flags, calls it, and reads
+    /// registers and flags from memory again afterwards.
+    fn vector_call(&mut self, index: usize, insn: &Insn) {
+        for (offset, value) in self.dirty_state() {
+            self.b.ins().store(Self::trusted(), value, self.cpu, offset);
+        }
+        if self.dirty_flags().is_some() {
+            for (flag, value) in self.materialize().into_iter().enumerate() {
+                self.b
+                    .ins()
+                    .store(Self::trusted(), value, self.cpu, FLAGS_OFFSET + flag as i32);
+            }
+        }
+        self.dirty = 0;
+        let sig = match self.vector_sig {
+            Some(sig) => sig,
+            None => {
+                let mut signature = Signature::new(self.native_call);
+                signature.params.extend([AbiParam::new(I64); 4]);
+                signature.returns.push(AbiParam::new(I64));
+                let sig = self.b.import_signature(signature);
+                self.vector_sig = Some(sig);
+                sig
+            }
+        };
+        let vectors = self.vector(0);
+        let callee = self
+            .b
+            .ins()
+            .iconst(I64, super::vector_instruction as *const () as usize as i64);
+        let word = self.b.ins().iconst(I64, i64::from(insn.word));
+        let pc = self.b.ins().iconst(I64, insn.pc as i64);
+        let call = self
+            .b
+            .ins()
+            .call_indirect(sig, callee, &[self.cpu, vectors, word, pc]);
+        let done = self.b.inst_results(call)[0];
+        self.regs = [None; 33];
+        self.flags = Nzcv::Bits([None; 4]);
+        // The state is in memory already; the full loop reports the error.
+        let failed = self.b.create_block();
+        let next = self.b.create_block();
+        self.b.set_cold_block(failed);
+        self.b.ins().brif(done, next, &[], failed, &[]);
+        self.b.switch_to_block(failed);
+        let total = self.b.ins().iadd_imm_s(self.executed, index as i64);
+        self.b.ins().store(Self::trusted(), pc, self.cpu, PC_OFFSET);
+        self.b.ins().return_(&[total]);
+        self.b.switch_to_block(next);
     }
 
     /// The address of vector register `index`.

@@ -1099,6 +1099,19 @@ fn execute(
                 let target = cpu.x[((instruction >> 5) & 31) as usize];
                 (target != HOST_RETURN).then_some(target)
             }
+            // Floating-point and SIMD register instructions, through the full
+            // loop's own handler; an error is left to the full loop to report.
+            _ if opcode != Opcode::SimdMoveImmediate && super::vector::covers(opcode) => {
+                let done = super::vector::execute(
+                    opcode,
+                    instruction,
+                    current_pc,
+                    vectors,
+                    &mut cpu.x,
+                    &mut cpu.flags,
+                );
+                matches!(done, Ok(true)).then_some(current_pc + 4)
+            }
             _ => {
                 let access = translate::access(opcode, instruction, &cpu.x, cpu.sp);
                 let done = match opcode {
@@ -1303,6 +1316,23 @@ fn special_load(word: u32, cpu: &mut Cpu, memory: &Memory<'_, '_>) -> Option<()>
         }
     }
     Some(())
+}
+
+/// Runs a floating-point or SIMD register instruction for a translated
+/// block through the full loop's handler, from the guest registers and flags
+/// in `cpu`. Returns 1, or 0 where the full loop must report an error.
+pub(super) unsafe extern "C" fn vector_instruction(
+    cpu: *mut Cpu,
+    vectors: *mut [[u8; 16]; 32],
+    word: u64,
+    pc: u64,
+) -> u64 {
+    // Translated code holds no other reference to this state during the call.
+    let (cpu, vectors) = unsafe { (&mut *cpu, &mut *vectors) };
+    let word = word as u32;
+    let opcode = crate::simulator_arm64::decode(word);
+    let done = super::vector::execute(opcode, word, pc, vectors, &mut cpu.x, &mut cpu.flags);
+    u64::from(matches!(done, Ok(true)))
 }
 
 /// Answers a call to `__tlv_bootstrap` through a thread-local variable's

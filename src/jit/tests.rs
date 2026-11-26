@@ -163,6 +163,11 @@ impl State {
         for byte in v.as_flattened_mut() {
             *byte = rng.next() as u8;
         }
+        for vector in &mut v {
+            if rng.chance(60) {
+                *vector = special_vector(rng);
+            }
+        }
         Self {
             x,
             sp,
@@ -203,6 +208,75 @@ impl State {
                 cpu.flags.carry,
                 cpu.flags.overflow,
             ],
+        }
+    }
+}
+
+/// Single- and double-precision values where floating-point results differ
+/// most easily: NaNs (quiet and signaling, either sign, with payloads),
+/// infinities, signed zeros, subnormals, the extremes, and halfway values.
+#[rustfmt::skip]
+const SPECIAL_F32: &[u32] = &[
+    0x7fc0_0000, 0xffc0_0000, 0x7fa0_0001, 0xff80_0001, 0x7fc1_2345, 0x7f80_0000, 0xff80_0000,
+    0x0000_0000, 0x8000_0000, 0x0000_0001, 0x8000_0001, 0x007f_ffff, 0x0080_0000, 0x7f7f_ffff,
+    0xff7f_ffff, 0x3f80_0000, 0xbf80_0000, 0x3f00_0000, 0x3fc0_0000, 0x4040_0000, 0x4f00_0000,
+    0x5f00_0000, 0xcf00_0001, 0x4b80_0000,
+];
+#[rustfmt::skip]
+const SPECIAL_F64: &[u64] = &[
+    0x7ff8_0000_0000_0000, 0xfff8_0000_0000_0000, 0x7ff4_0000_0000_0001, 0xfff0_0000_0000_0001,
+    0x7ff8_0000_1234_5678, 0x7ff0_0000_0000_0000, 0xfff0_0000_0000_0000, 0, 0x8000_0000_0000_0000,
+    1, 0x8000_0000_0000_0001, 0x000f_ffff_ffff_ffff, 0x0010_0000_0000_0000, 0x7fef_ffff_ffff_ffff,
+    0x3ff0_0000_0000_0000, 0xbff0_0000_0000_0000, 0x3fe0_0000_0000_0000, 0x3ff8_0000_0000_0000,
+    0x4004_0000_0000_0000, 0x43e0_0000_0000_0000, 0xc3e0_0000_0000_0001, 0x41e0_0000_0000_0000,
+    0x4330_0000_0000_0000, 0x3810_0000_0000_0000, 0x47ef_ffff_e000_0000, 0x36a0_0000_0000_0000,
+];
+
+/// A vector register of special values, as four singles or two doubles.
+fn special_vector(rng: &mut Rng) -> [u8; 16] {
+    let mut vector = [0; 16];
+    if rng.chance(50) {
+        for lane in vector.as_chunks_mut::<4>().0 {
+            let value = SPECIAL_F32[rng.below(SPECIAL_F32.len() as u64) as usize];
+            *lane = value.to_le_bytes();
+        }
+    } else {
+        for lane in vector.as_chunks_mut::<8>().0 {
+            let value = SPECIAL_F64[rng.below(SPECIAL_F64.len() as u64) as usize];
+            *lane = value.to_le_bytes();
+        }
+    }
+    vector
+}
+
+/// The scalar floating-point classes the translator compiles to host
+/// floating-point code, any precision.
+const FLOATS: &[(Opcode, u32, u32)] = &[
+    (Opcode::Float2Source, 0x5f20_0c00, 0x1e20_0800),
+    (Opcode::Float1Source, 0x5f20_7c00, 0x1e20_4000),
+    (Opcode::FloatCompare, 0x5f20_fc07, 0x1e20_2000),
+    (Opcode::FloatConditionalCompare, 0x5f20_0c00, 0x1e20_0400),
+    (Opcode::FloatConditionalSelect, 0x5f20_0c00, 0x1e20_0c00),
+    (Opcode::FloatIntegerConvert, 0x5f20_fc00, 0x1e20_0000),
+    (Opcode::FloatFusedMultiplyAdd, 0x5f00_0000, 0x1f00_0000),
+    (Opcode::FloatMoveImmediate, 0x5f20_1fe0, 0x1e20_1000),
+];
+
+/// A floating-point or SIMD register instruction the translator covers:
+/// half the time a scalar FP class it compiles itself, otherwise anything
+/// from the scalar FP and Advanced SIMD encoding space.
+fn vector_instruction(rng: &mut Rng) -> u32 {
+    if rng.chance(50) {
+        return random_instruction(rng, FLOATS);
+    }
+    loop {
+        let word = (rng.next() as u32 & !(0b111 << 25)) | (0b111 << 25);
+        let opcode = decode(word);
+        if super::super::vector::covers(opcode)
+            && opcode != Opcode::SimdMoveImmediate
+            && translate::supported(opcode, word)
+        {
+            return word;
         }
     }
 }
@@ -456,6 +530,20 @@ fn disassemble(block: &[Insn]) -> String {
 /// Runs `cases` random blocks of up to `length` instructions twice each, so
 /// the second run takes the inline memory paths the first one cached.
 fn differential(seed: u64, cases: usize, length: u64, with_branch: bool, extras: bool) {
+    differential_with(seed, cases, length, with_branch, extras, 0);
+}
+
+/// [`differential`], with `vectors` percent of the instructions floating-
+/// point and SIMD register instructions, which need the dispatcher as the
+/// reference.
+fn differential_with(
+    seed: u64,
+    cases: usize,
+    length: u64,
+    with_branch: bool,
+    extras: bool,
+    vectors: u64,
+) {
     let mut rng = Rng(seed);
     let mut jit = Jit::new(1).expect("translator starts");
     let mut complete = 0;
@@ -465,6 +553,8 @@ fn differential(seed: u64, cases: usize, length: u64, with_branch: bool, extras:
             .map(|_| {
                 if rng.chance(8) {
                     conditional_branch(&mut rng)
+                } else if rng.chance(vectors) {
+                    vector_instruction(&mut rng)
                 } else if extras && rng.chance(25) {
                     random_instruction(&mut rng, EXTRAS)
                 } else {
@@ -554,6 +644,11 @@ fn random_long_blocks_match_the_fast_loop() {
 #[test]
 fn random_blocks_with_halfword_and_rcpc_accesses_match_the_interpreter() {
     differential(0x5851_f42d_4c95_7f2d, 2000, 16, true, true);
+}
+
+#[test]
+fn random_floating_point_and_simd_blocks_match_the_interpreter() {
+    differential_with(0x3c6e_f372_fe94_f82b, 3000, 10, true, true, 60);
 }
 
 #[test]
@@ -720,7 +815,9 @@ fn x86_64_backends_compile_random_blocks() {
             let count = 1 + rng.below(12);
             let mut code: Vec<u32> = (0..count)
                 .map(|_| {
-                    if rng.chance(30) {
+                    if rng.chance(20) {
+                        vector_instruction(&mut rng)
+                    } else if rng.chance(30) {
                         random_instruction(&mut rng, EXTRAS)
                     } else {
                         random_instruction(&mut rng, PATTERNS)
