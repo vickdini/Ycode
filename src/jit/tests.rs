@@ -482,7 +482,7 @@ fn run_translated(
     state: &State,
     cached: bool,
 ) -> (u64, State) {
-    let code = jit.translator.compile(block).expect("block compiles");
+    let code = jit.translator.compile(block, false).expect("block compiles");
     let func = jit.code.append(&code).expect("code buffer space");
     let mut cpu = state.cpu();
     let memory = parts.memory();
@@ -669,7 +669,7 @@ fn every_covered_class_translates() {
                 fixed: None,
             }];
             assert!(
-                jit.translator.compile(&block).is_some(),
+                jit.translator.compile(&block, false).is_some(),
                 "{word:08x} {opcode:?} compiles"
             );
         }
@@ -797,7 +797,7 @@ fn show_typical_block() {
         })
         .collect();
     jit.translator.disassemble = true;
-    let code = jit.translator.compile(&block).unwrap();
+    let code = jit.translator.compile(&block, false).unwrap();
     println!("{} bytes\n{}", code.len(), jit.translator.last_disassembly);
 }
 
@@ -829,7 +829,7 @@ fn x86_64_backends_compile_random_blocks() {
             let world = World::new(&mut rng, &code);
             let block = scan(&world);
             assert!(
-                translator.compile(&block).is_some(),
+                translator.compile(&block, false).is_some(),
                 "{triple}\n{}",
                 disassemble(&block)
             );
@@ -1022,7 +1022,7 @@ fn special_floating_point_values_match_the_handler() {
         let world = World::new(&mut rng, &[word]);
         let block = scan(&world);
         assert_eq!(block.len(), 1, "{word:08x} is covered");
-        let code = jit.translator.compile(&block).expect("block compiles");
+        let code = jit.translator.compile(&block, false).expect("block compiles");
         let func = jit.code.append(&code).expect("code buffer space") as usize;
         let values = values(double);
         let fused = opcode == Opcode::FloatFusedMultiplyAdd;

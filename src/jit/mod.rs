@@ -464,7 +464,8 @@ fn page_region(
 /// fields directly.
 #[repr(C)]
 pub(super) struct Ctx {
-    /// How many guest instructions the blocks may run in total.
+    /// How many guest instructions the blocks may run in total. The
+    /// trampoline passes it to the first block, which must fit.
     pub budget: u64,
     /// The host-pointer tables for reads and writes.
     pub read_tlb: *const TlbEntry,
@@ -478,11 +479,12 @@ pub(super) struct Ctx {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct CacheSlot {
+    /// The block's address, plus one for a block that has [`GUARDED`] set.
     pub pc: u64,
     pub func: usize,
     /// The block's length, with [`GUARDED`] set for a block whose
-    /// instruction words the dispatcher must check first. Such a length never
-    /// fits the budget check of a block continuing into it.
+    /// instruction words the dispatcher must check first. Blocks check the
+    /// budget, and refuse to be continued into when guarded, themselves.
     pub len: u32,
 }
 
@@ -758,7 +760,7 @@ impl Jit {
                     let next = || inbox.lock().ok()?.recv().ok();
                     while let Some(request) = next() {
                         let start = Instant::now();
-                        let code = translator.compile(&request.instructions);
+                        let code = translator.compile(&request.instructions, request.words.is_some());
                         let result = Compiled {
                             generation: request.generation,
                             pc: request.instructions[0].pc,
@@ -903,7 +905,7 @@ impl Jit {
                 return;
             }
             let start = Instant::now();
-            let code = self.translator.compile(&instructions);
+            let code = self.translator.compile(&instructions, words.is_some());
             self.stats.compile_time += start.elapsed();
             if !self.add(pc, code, instructions.len() as u32, words) {
                 return;
@@ -915,10 +917,13 @@ impl Jit {
     /// Makes the dispatcher and chained blocks find the block at `pc`.
     fn show(&mut self, pc: u64) {
         let block = &self.blocks[&pc];
+        let guarded = block.words.is_some();
         self.cache[(pc >> 2) as usize & ((1 << CACHE_BITS) - 1)] = CacheSlot {
-            pc,
+            // Blocks compare the whole address, so they never continue into
+            // a guarded block.
+            pc: pc | u64::from(guarded),
             func: block.func,
-            len: block.len | if block.words.is_some() { GUARDED } else { 0 },
+            len: block.len | if guarded { GUARDED } else { 0 },
         };
     }
 
@@ -1042,7 +1047,7 @@ impl Jit {
     fn evict(&mut self, pc: u64) {
         self.blocks.remove(&pc);
         let index = (pc >> 2) as usize & ((1 << CACHE_BITS) - 1);
-        if self.cache[index].pc == pc {
+        if self.cache[index].pc & !1 == pc {
             self.cache[index] = empty_slot(index);
         }
         self.stats.guard_failures += 1;
@@ -1264,7 +1269,7 @@ fn verify_block(
     ctx: &mut Ctx,
     memory: &mut Memory<'_, '_>,
 ) -> Result<u64, String> {
-    let start_pc = slot.pc;
+    let start_pc = slot.pc & !1;
     let len = u64::from(slot.len & !GUARDED);
     let initial = (cpu.x, cpu.sp, cpu.pc, cpu.flags.clone(), *vectors);
     let mut log: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -1309,9 +1314,15 @@ fn verify_block(
         }
     }
     (cpu.x, cpu.sp, cpu.pc, cpu.flags, *vectors) = initial;
-    // A budget of zero keeps the block from continuing into another.
-    ctx.budget = 0;
+    // A budget of its own length keeps the block from continuing into
+    // another after its last instruction; hiding the block where the
+    // interpreter stopped keeps it from continuing after a taken branch.
+    // Continuing anywhere else runs more than the interpreter did.
+    ctx.budget = len;
+    let hidden = (expected.2 >> 2) as usize & ((1 << CACHE_BITS) - 1);
+    let kept = std::mem::replace(&mut jit.cache[hidden], empty_slot(hidden));
     let ran = unsafe { (jit.trampoline)(slot.func, cpu, ctx) };
+    jit.cache[hidden] = kept;
     let mut total = ran;
     while total < interpreted {
         let current = cpu.pc;
@@ -1531,14 +1542,15 @@ pub(super) fn run(
         };
         let len = u64::from(slot.len & !GUARDED);
         // Why the dispatcher interprets this instruction, if it does.
-        let why = if slot.pc == current_pc {
+        let found = slot.pc & !1 == current_pc;
+        let why = if found {
             usize::from(len <= budget - executed)
         } else if head {
             3
         } else {
             2
         };
-        if slot.pc == current_pc {
+        if found {
             if len <= budget - executed
                 && (slot.len & GUARDED == 0 || {
                     jit.stats.guarded_runs += 1;

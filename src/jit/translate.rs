@@ -10,11 +10,11 @@ use super::super::{HOST_RETURN, SENTINEL_PC_MIN, decode_bitmask};
 use super::{CACHE_MASK, CacheSlot, Ctx, TLB_ENTRIES};
 use crate::simulator_arm64::{Opcode, decode};
 use cranelift_codegen::ir::condcodes::FloatCC;
-use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::condcodes::{CondCode, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I8, I16, I32, I64};
 use cranelift_codegen::ir::{
-    AbiParam, Block, Function, InstBuilder, MemFlagsData, SigRef, Signature, Type, UserFuncName,
-    Value,
+    AbiParam, Block, Function, InstBuilder, InstructionData, MemFlagsData, Opcode as Op, SigRef,
+    Signature, Type, UserFuncName, Value, ValueDef,
 };
 use cranelift_codegen::isa::{CallConv, OwnedTargetIsa, TargetFrontendConfig};
 use cranelift_codegen::settings::{self, Configurable};
@@ -915,7 +915,7 @@ struct Exit {
 /// The guest's NZCV flags within a block. A flag-setting instruction only
 /// records its operands; conditions test them directly, and the four flags
 /// are computed only where the block leaves.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Nzcv {
     /// Each flag as 0 or 1, or `None` while it is still only in memory.
     Bits([Option<Value>; 4]),
@@ -1013,12 +1013,13 @@ impl Translator {
         b.append_block_params_for_function_params(entry);
         b.switch_to_block(entry);
         let [func, cpu, ctx] = b.block_params(entry).try_into().ok()?;
-        let zero = b.ins().iconst(I64, 0);
+        let budget = b.ins().load(I64, MemFlagsData::trusted(), ctx, BUDGET_OFFSET);
         let call = b
             .ins()
-            .call_indirect(block_signature, func, &[cpu, ctx, zero]);
-        let result = b.inst_results(call)[0];
-        b.ins().return_(&[result]);
+            .call_indirect(block_signature, func, &[cpu, ctx, budget]);
+        let left = b.inst_results(call)[0];
+        let ran = b.ins().isub(budget, left);
+        b.ins().return_(&[ran]);
         b.seal_all_blocks();
         b.finalize(self.isa.frontend_config());
         let code = self
@@ -1031,8 +1032,11 @@ impl Translator {
             .then(|| code.code_buffer().to_vec())
     }
 
-    /// Compiles a block to position-independent host code.
-    pub(super) fn compile(&mut self, block: &[Insn]) -> Option<Vec<u8>> {
+    /// Compiles a block to position-independent host code. A `guarded`
+    /// block's instruction words must be checked before it runs, which only
+    /// the dispatcher does, so it returns at once when another block
+    /// continues into it.
+    pub(super) fn compile(&mut self, block: &[Insn], guarded: bool) -> Option<Vec<u8>> {
         debug_assert_eq!(self.isa.pointer_type(), I64);
         self.context.clear();
         self.context.func =
@@ -1042,19 +1046,36 @@ impl Translator {
         let entry = b.create_block();
         b.append_block_params_for_function_params(entry);
         b.switch_to_block(entry);
-        let cpu = b.block_params(entry)[0];
-        let ctx = b.block_params(entry)[1];
-        let executed = b.block_params(entry)[2];
+        let [cpu, ctx, left] = b.block_params(entry).try_into().ok()?;
+        let start = block.first()?.pc;
+        if !guarded {
+            // A block that continues into this one leaves the budget check
+            // to it, since the length is a constant here. The dispatcher
+            // enters a block only when it fits. Guarded blocks never match
+            // a lookup from another block.
+            let refuse = b
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedLessThan, left, block.len() as i64);
+            let (refused, body) = (b.create_block(), b.create_block());
+            b.set_cold_block(refused);
+            b.ins().brif(refuse, refused, &[], body, &[]);
+            b.switch_to_block(refused);
+            let pc = b.ins().iconst(I64, start as i64);
+            b.ins().store(MemFlagsData::trusted(), pc, cpu, PC_OFFSET);
+            b.ins().return_(&[left]);
+            b.switch_to_block(body);
+        }
         let mut emit = Emit {
             b,
             cpu,
             ctx,
-            executed,
+            left,
             cache: self.cache,
             regs: [None; 33],
             flags: Nzcv::Bits([None; 4]),
             dirty: 0,
             exits: Vec::new(),
+            start,
             exit_before: None,
             vectors: None,
             read_table: None,
@@ -1105,9 +1126,9 @@ impl Translator {
     }
 }
 
-/// Blocks take the guest state, the memory context, and how many guest
-/// instructions already ran since the dispatcher entered the first block,
-/// and return the new total.
+/// Blocks take the guest state, the memory context, and how many more guest
+/// instructions the blocks may run, and return how many remain; the
+/// trampoline turns that into how many ran.
 fn block_signature() -> Signature {
     let mut signature = Signature::new(CallConv::Tail);
     signature.params.extend([AbiParam::new(I64); 3]);
@@ -1119,7 +1140,8 @@ struct Emit<'a> {
     b: FunctionBuilder<'a>,
     cpu: Value,
     ctx: Value,
-    executed: Value,
+    /// How many more guest instructions the blocks may run.
+    left: Value,
     /// The address of the dispatcher's block lookup table.
     cache: i64,
     /// The current value of each guest register: x0 to x30, the raw `x[31]`
@@ -1132,6 +1154,8 @@ struct Emit<'a> {
     /// block and is stored only on the way out.
     dirty: u64,
     exits: Vec<Exit>,
+    /// The guest address of the block's first instruction.
+    start: u64,
     /// The exit that leaves the current instruction to the interpreter.
     exit_before: Option<Block>,
     /// The address of the vector registers, once loaded.
@@ -1277,8 +1301,68 @@ impl Emit<'_> {
         self.b.ins().iconst(I64, value as i64)
     }
 
+    /// The instruction that defines `value`, if any.
+    fn definition(&self, value: Value) -> Option<&InstructionData> {
+        match self.b.func.dfg.value_def(value) {
+            ValueDef::Result(inst, 0) => Some(&self.b.func.dfg.insts[inst]),
+            _ => None,
+        }
+    }
+
+    /// The value of a constant, as Cranelift stores it.
+    fn constant(&self, value: Value) -> Option<i64> {
+        match self.definition(value)? {
+            InstructionData::UnaryImm {
+                opcode: Op::Iconst,
+                imm,
+            } => Some(imm.bits()),
+            _ => None,
+        }
+    }
+
+    /// Whether the upper 32 bits of a 64-bit value are known to be zero.
+    /// The checks below emit code without optimization, so leaving out
+    /// redundant masks here keeps them out of the host code.
+    fn fits_32(&self, value: Value) -> bool {
+        match self.definition(value) {
+            Some(InstructionData::UnaryImm {
+                opcode: Op::Iconst,
+                imm,
+            }) => imm.bits() as u64 <= u64::from(u32::MAX),
+            Some(InstructionData::Unary {
+                opcode: Op::Uextend,
+                ..
+            }) => true,
+            Some(InstructionData::Load {
+                opcode: Op::Uload8 | Op::Uload16 | Op::Uload32,
+                ..
+            }) => true,
+            Some(&InstructionData::Binary {
+                opcode: Op::Band,
+                args,
+            }) => args
+                .iter()
+                .any(|&arg| self.constant(arg).is_some_and(|c| c as u64 <= 0xffff_ffff)),
+            _ => false,
+        }
+    }
+
+    /// The negation of a condition (0 or 1): the opposite comparison when it
+    /// is one, so the host tests the flags once.
+    fn not(&mut self, condition: Value) -> Value {
+        match self.definition(condition) {
+            Some(&InstructionData::IntCompare { cond, args, .. }) => {
+                self.b.ins().icmp(cond.complement(), args[0], args[1])
+            }
+            _ => self.b.ins().bxor_imm_u(condition, 1),
+        }
+    }
+
     fn low32(&mut self, value: Value) -> Value {
-        self.b.ins().ireduce(I32, value)
+        match self.constant(value) {
+            Some(constant) => self.b.ins().iconst(I32, i64::from(constant as u32)),
+            None => self.b.ins().ireduce(I32, value),
+        }
     }
 
     fn zext(&mut self, value: Value) -> Value {
@@ -1287,7 +1371,7 @@ impl Emit<'_> {
 
     /// `value` as a 64-bit result, keeping only the low 32 bits unless `wide`.
     fn sized(&mut self, value: Value, wide: bool) -> Value {
-        if wide {
+        if wide || self.fits_32(value) {
             value
         } else {
             self.b.ins().band_imm_u(value, 0xffff_ffff)
@@ -1360,7 +1444,7 @@ impl Emit<'_> {
             _ => self.condition_from_flags(condition)?,
         };
         Some(if condition & 1 != 0 {
-            self.b.ins().bxor_imm_u(satisfied, 1)
+            self.not(satisfied)
         } else {
             satisfied
         })
@@ -1376,7 +1460,7 @@ impl Emit<'_> {
             4 => {
                 let carry = self.flag(2);
                 let zero = self.flag(1);
-                let not_zero = self.b.ins().bxor_imm_u(zero, 1);
+                let not_zero = self.not(zero);
                 self.b.ins().band(carry, not_zero)
             }
             5 => {
@@ -1389,7 +1473,7 @@ impl Emit<'_> {
                 let overflow = self.flag(3);
                 let zero = self.flag(1);
                 let same = self.b.ins().icmp(IntCC::Equal, negative, overflow);
-                let not_zero = self.b.ins().bxor_imm_u(zero, 1);
+                let not_zero = self.not(zero);
                 self.b.ins().band(same, not_zero)
             }
             _ => return None,
@@ -1433,6 +1517,8 @@ impl Emit<'_> {
         if let Some(block) = self.exit_before {
             return block;
         }
+        // The shared exit tail derives the address from the count.
+        debug_assert_eq!(pc, self.start + 4 * index as u64);
         let block = self.b.create_block();
         self.b.set_cold_block(block);
         self.capture(block, Target::Constant(pc), index as u64, false);
@@ -1467,28 +1553,34 @@ impl Emit<'_> {
         self.b.ins().brif(taken, taken_block, &[], next_block, &[]);
     }
 
-    /// Continues in the translated block at `pc` when the dispatcher would
-    /// run it next: it is installed, needs no guard, and fits in the budget.
-    /// Otherwise returns `total` to the dispatcher.
-    fn chain(&mut self, pc: Target, total: Value) {
+    /// Continues in the translated block at `pc` when it is installed; that
+    /// block returns at once unless the dispatcher would run it next, that
+    /// is, it needs no guard and fits in the `left` budget. Otherwise
+    /// returns `left` to the dispatcher.
+    fn chain(&mut self, pc: Target, left: Value) {
         const SLOT: i64 = std::mem::size_of::<CacheSlot>() as i64;
+        const { assert!(SLOT == 24) };
         let slot = match pc {
             Target::Constant(pc) => self
                 .b
                 .ins()
                 .iconst(I64, self.cache + ((pc >> 2) as i64 & CACHE_MASK) * SLOT),
             Target::Dynamic(pc) => {
+                // index * 24 as (index + index * 2) * 8, which the host does
+                // in shifted adds.
                 let index = self.b.ins().ushr_imm_u(pc, 2);
                 let index = self.b.ins().band_imm_u(index, CACHE_MASK);
-                let offset = self.b.ins().imul_imm_u(index, SLOT);
-                self.b.ins().iadd_imm_s(offset, self.cache)
+                let double = self.b.ins().ishl_imm_u(index, 1);
+                let triple = self.b.ins().iadd(index, double);
+                let offset = self.b.ins().ishl_imm_u(triple, 3);
+                let cache = self.b.ins().iconst(I64, self.cache);
+                self.b.ins().iadd(cache, offset)
             }
         };
         let pc = match pc {
             Target::Constant(pc) => self.b.ins().iconst(I64, pc as i64),
             Target::Dynamic(pc) => pc,
         };
-        let check = self.b.create_block();
         let jump = self.b.create_block();
         let stop = self.b.create_block();
         let installed =
@@ -1496,24 +1588,7 @@ impl Emit<'_> {
                 .ins()
                 .load(I64, Self::trusted(), slot, offset_of!(CacheSlot, pc) as i32);
         let same = self.b.ins().icmp(IntCC::Equal, installed, pc);
-        self.b.ins().brif(same, check, &[], stop, &[]);
-
-        self.b.switch_to_block(check);
-        // A guarded block's length never fits.
-        let len = self
-            .b
-            .ins()
-            .uload32(Self::trusted(), slot, offset_of!(CacheSlot, len) as i32);
-        let budget = self
-            .b
-            .ins()
-            .load(I64, Self::trusted(), self.ctx, BUDGET_OFFSET);
-        let needed = self.b.ins().iadd(total, len);
-        let fits = self
-            .b
-            .ins()
-            .icmp(IntCC::UnsignedLessThanOrEqual, needed, budget);
-        self.b.ins().brif(fits, jump, &[], stop, &[]);
+        self.b.ins().brif(same, jump, &[], stop, &[]);
 
         self.b.switch_to_block(jump);
         let func = self.b.ins().load(
@@ -1522,46 +1597,126 @@ impl Emit<'_> {
             slot,
             offset_of!(CacheSlot, func) as i32,
         );
-        self.b
-            .ins()
-            .return_call_indirect(self.block_sig, func, &[self.cpu, self.ctx, total]);
+        self.b.ins().return_call_indirect(
+            self.block_sig,
+            func,
+            &[self.cpu, self.ctx, left],
+        );
 
         // The next block sets the program counter wherever it leaves.
         self.b.switch_to_block(stop);
         self.b.ins().store(Self::trusted(), pc, self.cpu, PC_OFFSET);
-        self.b.ins().return_(&[total]);
+        self.b.ins().return_(&[left]);
+    }
+
+    /// Stores N, Z, C, and V, computed here from `flags`, with one store.
+    fn store_flags(&mut self, flags: Nzcv) {
+        self.flags = flags;
+        // A flag as a 32-bit 0 or 1.
+        let widen = |emit: &mut Self, flag: Value| emit.b.ins().uextend(I32, flag);
+        // The sign bit of a result, as a 32-bit 0 or 1, in one shift.
+        let sign = |emit: &mut Self, value: Value| {
+            let ty = emit.b.func.dfg.value_type(value);
+            let bit = emit.b.ins().ushr_imm_u(value, i64::from(ty.bits() - 1));
+            if ty == I32 {
+                bit
+            } else {
+                emit.b.ins().ireduce(I32, bit)
+            }
+        };
+        let flags: [Option<Value>; 4] = match flags {
+            Nzcv::Arith {
+                left,
+                right,
+                result,
+                subtract,
+            } => {
+                let n = sign(self, result);
+                let z = self.flag(1);
+                let z = widen(self, z);
+                let c = self.flag(2);
+                let c = widen(self, c);
+                let operands = self.b.ins().bxor(left, right);
+                let operands = if subtract {
+                    operands
+                } else {
+                    self.b.ins().bnot(operands)
+                };
+                let changed = self.b.ins().bxor(left, result);
+                let overflow = self.b.ins().band(operands, changed);
+                let v = sign(self, overflow);
+                [Some(n), Some(z), Some(c), Some(v)]
+            }
+            Nzcv::Logic { result } => {
+                let n = sign(self, result);
+                let z = self.flag(1);
+                [Some(n), Some(widen(self, z)), None, None]
+            }
+            Nzcv::Bits(_) => {
+                let bits = self.materialize();
+                bits.map(|flag| Some(widen(self, flag)))
+            }
+        };
+        let mut packed = flags[0].unwrap();
+        for (index, flag) in flags.into_iter().enumerate().skip(1) {
+            if let Some(flag) = flag {
+                let flag = self.b.ins().ishl_imm_u(flag, 8 * index as i64);
+                packed = self.b.ins().bor(packed, flag);
+            }
+        }
+        // `Flags` is four `bool`s in order, and both hosts are little-endian.
+        self.b
+            .ins()
+            .store(Self::trusted(), packed, self.cpu, FLAGS_OFFSET);
     }
 
     /// Emits every exit block and finishes the function.
+    ///
+    /// An exit that leaves an instruction to the interpreter stores only the
+    /// registers, then jumps with its instruction count to a tail it shares
+    /// with every such exit that has the same flags. The tail stores the
+    /// flags and the program counter, which follows from the count, so each
+    /// of the many such exits in a block stays a few instructions long.
     fn finish(mut self) {
+        let mut tails: Vec<(Option<Nzcv>, Block)> = Vec::new();
         for exit in std::mem::take(&mut self.exits) {
             self.b.switch_to_block(exit.block);
             for (offset, value) in exit.state {
                 self.b.ins().store(Self::trusted(), value, self.cpu, offset);
             }
+            if !exit.chain {
+                let tail = match tails.iter().find(|(flags, _)| *flags == exit.flags) {
+                    Some(&(_, tail)) => tail,
+                    None => {
+                        let tail = self.b.create_block();
+                        self.b.set_cold_block(tail);
+                        self.b.append_block_param(tail, I64);
+                        tails.push((exit.flags, tail));
+                        tail
+                    }
+                };
+                let count = self.b.ins().iconst(I64, exit.count as i64);
+                self.b.ins().jump(tail, &[count.into()]);
+                continue;
+            }
             if let Some(flags) = exit.flags {
                 // Computed in the exit block, so only this path pays for it.
-                self.flags = flags;
-                for (index, value) in self.materialize().into_iter().enumerate() {
-                    self.b.ins().store(
-                        Self::trusted(),
-                        value,
-                        self.cpu,
-                        FLAGS_OFFSET + index as i32,
-                    );
-                }
+                self.store_flags(flags);
             }
-            let total = self.b.ins().iadd_imm_s(self.executed, exit.count as i64);
-            if exit.chain {
-                self.chain(exit.pc, total);
-            } else {
-                let pc = match exit.pc {
-                    Target::Constant(pc) => self.b.ins().iconst(I64, pc as i64),
-                    Target::Dynamic(pc) => pc,
-                };
-                self.b.ins().store(Self::trusted(), pc, self.cpu, PC_OFFSET);
-                self.b.ins().return_(&[total]);
+            let left = self.b.ins().iadd_imm_s(self.left, -(exit.count as i64));
+            self.chain(exit.pc, left);
+        }
+        for (flags, tail) in tails {
+            self.b.switch_to_block(tail);
+            let count = self.b.block_params(tail)[0];
+            if let Some(flags) = flags {
+                self.store_flags(flags);
             }
+            let offset = self.b.ins().ishl_imm_u(count, 2);
+            let pc = self.b.ins().iadd_imm_s(offset, self.start as i64);
+            self.b.ins().store(Self::trusted(), pc, self.cpu, PC_OFFSET);
+            let left = self.b.ins().isub(self.left, count);
+            self.b.ins().return_(&[left]);
         }
         self.b.seal_all_blocks();
         self.b.finalize(self.frontend);
@@ -1643,9 +1798,19 @@ impl Emit<'_> {
     /// Loads `width` bytes, zero-extended.
     fn load(&mut self, index: usize, pc: u64, address: Value, width: u32) -> Value {
         let host = self.host(index, pc, address, width, false);
-        let ty = Self::access_type(width);
-        let value = self.b.ins().load(ty, Self::guest_flags(), host, 0);
-        if ty == I64 { value } else { self.zext(value) }
+        self.load_at(host, 0, width)
+    }
+
+    /// Loads `width` bytes at `host + offset`, zero-extended.
+    fn load_at(&mut self, host: Value, offset: u32, width: u32) -> Value {
+        let (flags, offset) = (Self::guest_flags(), offset as i32);
+        let ins = self.b.ins();
+        match width {
+            1 => ins.uload8(I64, flags, host, offset),
+            2 => ins.uload16(I64, flags, host, offset),
+            4 => ins.uload32(flags, host, offset),
+            _ => ins.load(I64, flags, host, offset),
+        }
     }
 
     fn store(&mut self, index: usize, pc: u64, address: Value, width: u32, value: Value) {
@@ -1667,16 +1832,7 @@ impl Emit<'_> {
 
     fn load_pair(&mut self, index: usize, pc: u64, address: Value, width: u32) -> (Value, Value) {
         let host = self.host(index, pc, address, width * 2, false);
-        let ty = Self::access_type(width);
-        let mut values = [host; 2];
-        for (half, value) in values.iter_mut().enumerate() {
-            let loaded =
-                self.b
-                    .ins()
-                    .load(ty, Self::guest_flags(), host, (half as u32 * width) as i32);
-            *value = if ty == I64 { loaded } else { self.zext(loaded) };
-        }
-        (values[0], values[1])
+        (self.load_at(host, 0, width), self.load_at(host, width, width))
     }
 
     fn store_pair(
@@ -1720,7 +1876,11 @@ impl Emit<'_> {
                 }
             }
         };
-        let updated = self.b.ins().iadd(base, displacement);
+        let updated = if self.constant(displacement) == Some(0) {
+            base
+        } else {
+            self.b.ins().iadd(base, displacement)
+        };
         (if op.mode == 1 { base } else { updated }, updated)
     }
 
@@ -1773,7 +1933,7 @@ impl Emit<'_> {
                 let taken = if word & (1 << 24) == 0 {
                     zero
                 } else {
-                    self.b.ins().bxor_imm_u(zero, 1)
+                    self.not(zero)
                 };
                 let target = pc.wrapping_add_signed(i64::from(
                     ((((word >> 5) & 0x7ffff) as i32) << 13 >> 13) * 4,
@@ -2085,7 +2245,7 @@ impl Emit<'_> {
                 let taken = if word & (1 << 24) == 0 {
                     zero
                 } else {
-                    self.b.ins().bxor_imm_u(zero, 1)
+                    self.not(zero)
                 };
                 let target = pc.wrapping_add_signed(i64::from(
                     ((((word >> 5) & 0x3fff) as i32) << 18 >> 18) * 4,
@@ -2754,10 +2914,10 @@ impl Emit<'_> {
         self.b.set_cold_block(failed);
         self.b.ins().brif(done, next, &[], failed, &[]);
         self.b.switch_to_block(failed);
-        let total = self.b.ins().iadd_imm_s(self.executed, index as i64);
+        let left = self.b.ins().iadd_imm_s(self.left, -(index as i64));
         let pc = self.b.ins().iconst(I64, insn.pc as i64);
         self.b.ins().store(Self::trusted(), pc, self.cpu, PC_OFFSET);
-        self.b.ins().return_(&[total]);
+        self.b.ins().return_(&[left]);
         self.b.switch_to_block(next);
     }
 
