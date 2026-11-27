@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 /// ran, including in the blocks they continued into.
 type Trampoline = unsafe extern "C" fn(usize, *mut Cpu, *mut Ctx) -> u64;
 
-const TLB_BITS: u32 = 10;
+const TLB_BITS: u32 = 14;
 const TLB_ENTRIES: usize = 1 << TLB_BITS;
 const CACHE_BITS: u32 = 17;
 const COUNTER_BITS: u32 = 18;
@@ -121,6 +121,8 @@ pub(super) struct MemCache {
     /// The data segments when the tables were last checked.
     segments: Vec<Segment>,
     partial_flushes: u64,
+    /// The heap's guest address range when the tables were last checked.
+    heap: (u64, u64),
 }
 
 impl MemCache {
@@ -144,6 +146,7 @@ impl MemCache {
             reasons: [0; 5],
             segments: Vec::new(),
             partial_flushes: 0,
+            heap: (0, 0),
         }
     }
 
@@ -206,34 +209,61 @@ impl MemCache {
                 (None, None) => break,
             }
         }
-        // Pages of a segment that is new can not be cached: no other region
-        // held them. Only segments that went away, moved, or shrank matter.
-        let gone = changed.iter().any(|segment| {
-            self.segments
-                .binary_search_by_key(&segment.address, |s| s.address)
-                .is_ok_and(|index| self.segments[index] == *segment)
-        });
         self.segments = segments;
-        // A refused page may now lie in one segment.
-        self.refused_read.fill(NO_PAGE);
-        self.refused_write.fill(NO_PAGE);
-        if !gone {
-            return;
-        }
         if changed.len() > 64 {
             self.clear();
             return;
         }
         self.partial_flushes += 1;
-        let overlaps = |page: u64| {
-            let (start, end) = (page << 12, (page << 12) + 0x1000);
-            changed.iter().any(|segment| {
-                segment.address < end && start < segment.address.saturating_add(segment.len as u64)
-            })
-        };
-        for entry in self.read.iter_mut().chain(self.write.iter_mut()) {
-            if entry.tag != NO_PAGE && overlaps(entry.tag) {
-                entry.tag = NO_PAGE;
+        // A cached page that a changed segment overlaps may now be answered
+        // from other bytes, and a refused page it overlaps may now lie in one
+        // region. Every other page is looked up as before.
+        for segment in &changed {
+            if segment.len > 0 {
+                let end = segment.address.saturating_add(segment.len as u64);
+                self.drop_pages(segment.address, end, true);
+            }
+        }
+    }
+
+    /// Drops the refused entries for the pages of `start..end`, and the
+    /// cached ones too if `cached`.
+    fn drop_pages(&mut self, start: u64, end: u64, cached: bool) {
+        let (first, last) = (start >> 12, (end - 1) >> 12);
+        if last - first >= TLB_ENTRIES as u64 {
+            for table in [&mut self.read, &mut self.write]
+                .into_iter()
+                .filter(|_| cached)
+            {
+                for entry in table.iter_mut() {
+                    if (first..=last).contains(&entry.tag) {
+                        entry.tag = NO_PAGE;
+                    }
+                }
+            }
+            for table in [&mut self.refused_read, &mut self.refused_write] {
+                for page in table.iter_mut() {
+                    if (first..=last).contains(page) {
+                        *page = NO_PAGE;
+                    }
+                }
+            }
+            return;
+        }
+        for page in first..=last {
+            let slot = page as usize & (TLB_ENTRIES - 1);
+            for table in [&mut *self.read, &mut *self.write]
+                .into_iter()
+                .filter(|_| cached)
+            {
+                if table[slot].tag == page {
+                    table[slot].tag = NO_PAGE;
+                }
+            }
+            for table in [&mut *self.refused_read, &mut *self.refused_write] {
+                if table[slot] == page {
+                    table[slot] = NO_PAGE;
+                }
             }
         }
     }
@@ -253,6 +283,23 @@ impl MemCache {
             self.text_len = memory.text.len();
             self.thread_count = memory.threads.len();
             return;
+        }
+        // A page refused because it reached past the heap's end may lie in
+        // the heap now.
+        let heap = (
+            memory.heap.base(),
+            memory.heap.base() + memory.heap.bytes().len() as u64,
+        );
+        if heap != self.heap {
+            let grown = if heap.0 == self.heap.0 && heap.1 > self.heap.1 {
+                (self.heap.1, heap.1)
+            } else {
+                heap
+            };
+            if grown.1 > grown.0 {
+                self.drop_pages(grown.0, grown.1, false);
+            }
+            self.heap = heap;
         }
         if self.layout != layout {
             self.reasons[0] += 1;
