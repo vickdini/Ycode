@@ -249,6 +249,37 @@ Choose the project folder containing `pubspec.yaml`. The desktop window shows th
 
 For Tauri 2 device builds, follow the [Tauri setup](../README.md#tauri-2). On Windows, that build workflow runs in WSL. Local .NET MAUI device builds are still pending.
 
+## Develop a Flutter App on Windows
+
+You can edit a Flutter app on Windows and run its Dart code in Ycode. Ycode still needs the app's iOS shell, a debug simulator `Runner.app`, built once on a Mac with the same Flutter version. After that, Dart code and asset changes build on Windows. Build a new shell on the Mac when you change the Flutter version, the `ios` folder, or add or update a plugin with native iOS code.
+
+1. On the Mac, build the shell. Current Xcode versions need iOS 15 and an arm64-only build, so use `xcodebuild` instead of `flutter build ios`:
+   ```sh
+   flutter build ios --simulator --debug --config-only
+   xcodebuild -quiet -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 CODE_SIGN_IDENTITY=-
+   ```
+   Copy `build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app` to the PC, for example to `C:\dev\shells\Runner.app`. A shell from any project without native plugins works for apps that don't use them either.
+2. On Windows, from the project folder, run:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File C:\dev\Ycode	oolslutter-ycode.ps1 -Shell C:\dev\shells\Runner.app -Ycode C:\dev\Ycode	argetelease\ycode.exe
+   ```
+   The script builds the bundle with `flutter build bundle --debug`, copies the shell to `build\ycode\Runner.app` with the new Dart code and assets, and opens it in the preview. Pass `-Screenshot frame.png` to run headless and save the first frame instead. Set `YCODE_FLUTTER_SHELL` and `YCODE_EXE` to leave out `-Shell` and `-Ycode`.
+3. To run it from VS Code with Ctrl+Shift+B, add `.vscode/tasks.json` to the project:
+   ```json
+   {
+     "version": "2.0.0",
+     "tasks": [{
+       "label": "Run in Ycode",
+       "type": "shell",
+       "command": "powershell -ExecutionPolicy Bypass -File C:\\dev\\Ycode\\tools\\flutter-ycode.ps1 -Shell C:\\dev\\shells\\Runner.app -Ycode C:\\dev\\Ycode\\target\\release\\ycode.exe",
+       "group": { "kind": "build", "isDefault": true },
+       "problemMatcher": []
+     }]
+   }
+   ```
+
+Hot reload isn't available yet: close the preview and run the task again after each change.
+
 ## Use Ycode in Visual Studio Code
 
 In VS Code 1.85 or later, open the Command Palette and run **Extensions: Install from VSIX…**. Select `ycode.vsix` from the same Ycode release. If the Windows installer already connected VS Code, you can open the Command Palette and run a Ycode command immediately. The extension finds standard installations and offers a file picker for custom locations.
