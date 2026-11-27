@@ -57,8 +57,9 @@ impl CodeBuffer {
         unsafe {
             let pages = self.base.as_ptr().add(page_start);
             os::make_writable(pages, page_end - page_start);
-            std::ptr::copy_nonoverlapping(code.as_ptr(), self.base.as_ptr().add(start), code.len());
-            os::make_executable(pages, page_end - page_start);
+            let block = self.base.as_ptr().add(start);
+            std::ptr::copy_nonoverlapping(code.as_ptr(), block, code.len());
+            os::make_executable(pages, page_end - page_start, block, code.len());
         }
         self.used = end;
         Some(unsafe { self.base.as_ptr().add(start) })
@@ -95,10 +96,12 @@ mod os {
         unsafe { libc::pthread_jit_write_protect_np(0) };
     }
 
-    pub(super) unsafe fn make_executable(pages: *mut u8, len: usize) {
+    /// Only the new code needs its instruction cache lines invalidated;
+    /// the rest of its pages did not change.
+    pub(super) unsafe fn make_executable(_pages: *mut u8, _len: usize, code: *mut u8, size: usize) {
         unsafe {
             libc::pthread_jit_write_protect_np(1);
-            sys_icache_invalidate(pages.cast(), len);
+            sys_icache_invalidate(code.cast(), size);
         }
     }
 
@@ -129,7 +132,7 @@ mod os {
         assert_eq!(result, 0, "mprotect failed on JIT code pages");
     }
 
-    pub(super) unsafe fn make_executable(pages: *mut u8, len: usize) {
+    pub(super) unsafe fn make_executable(pages: *mut u8, len: usize, _code: *mut u8, _size: usize) {
         let result =
             unsafe { libc::mprotect(pages.cast(), len, libc::PROT_READ | libc::PROT_EXEC) };
         assert_eq!(result, 0, "mprotect failed on JIT code pages");
@@ -169,9 +172,9 @@ mod os {
 
     pub(super) unsafe fn make_writable(_pages: *mut u8, _len: usize) {}
 
-    pub(super) unsafe fn make_executable(pages: *mut u8, len: usize) {
+    pub(super) unsafe fn make_executable(_pages: *mut u8, _len: usize, code: *mut u8, size: usize) {
         unsafe {
-            FlushInstructionCache(GetCurrentProcess(), pages.cast(), len);
+            FlushInstructionCache(GetCurrentProcess(), code.cast(), size);
         }
     }
 

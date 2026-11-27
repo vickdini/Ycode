@@ -507,9 +507,11 @@ pub(super) const CACHE_MASK: i64 = (1 << CACHE_BITS) - 1;
 struct Block {
     func: usize,
     len: u32,
-    /// The instruction words of a block from an executable mapping, which
+    /// The instruction bytes of a block from an executable mapping, which
     /// must still be in guest memory for the block to run.
-    words: Option<Box<[u32]>>,
+    words: Option<Box<[u8]>>,
+    /// The data segment that last held them.
+    segment: usize,
 }
 
 #[derive(Default)]
@@ -637,7 +639,7 @@ type PcHash = BuildHasherDefault<PcHasher>;
 struct Request {
     generation: u64,
     instructions: Vec<translate::Insn>,
-    words: Option<Box<[u32]>>,
+    words: Option<Box<[u8]>>,
 }
 
 /// A block the compiler thread finished.
@@ -646,7 +648,7 @@ struct Compiled {
     pc: u64,
     code: Option<Vec<u8>>,
     len: u32,
-    words: Option<Box<[u32]>>,
+    words: Option<Box<[u8]>>,
     time: Duration,
 }
 
@@ -917,7 +919,7 @@ impl Jit {
 
     /// Copies compiled code into the code buffer and records the block, or
     /// rejects `pc` when it did not compile.
-    fn add(&mut self, pc: u64, code: Option<Vec<u8>>, len: u32, words: Option<Box<[u32]>>) -> bool {
+    fn add(&mut self, pc: u64, code: Option<Vec<u8>>, len: u32, words: Option<Box<[u8]>>) -> bool {
         let Some(code) = code else {
             self.rejected.insert(pc);
             return false;
@@ -941,6 +943,7 @@ impl Jit {
                 func: func as usize,
                 len,
                 words,
+                segment: 0,
             },
         );
         true
@@ -965,7 +968,7 @@ impl Jit {
         }
     }
 
-    /// The instructions of the block at `pc`, and their words if they come
+    /// The instructions of the block at `pc`, and their bytes if they come
     /// from an executable mapping rather than image text.
     #[allow(clippy::type_complexity)]
     fn scan(
@@ -973,7 +976,7 @@ impl Jit {
         pc: u64,
         text: &[(u64, std::borrow::Cow<'_, [u8]>)],
         data: &[MappedData],
-    ) -> Option<(Vec<translate::Insn>, Option<Box<[u32]>>)> {
+    ) -> Option<(Vec<translate::Insn>, Option<Box<[u8]>>)> {
         let mut last_fetch = (true, 0);
         let mut from_text = true;
         let instructions = translate::scan(pc, self.stops, |address| {
@@ -999,39 +1002,36 @@ impl Jit {
         if instructions.is_empty() {
             return None;
         }
-        let words = (!from_text).then(|| instructions.iter().map(|insn| insn.word).collect());
+        let words = (!from_text).then(|| {
+            instructions
+                .iter()
+                .flat_map(|insn| insn.word.to_le_bytes())
+                .collect()
+        });
         Some((instructions, words))
     }
 
     /// Whether guest memory still holds a block's instructions where the
     /// fast loop would fetch them.
-    fn guard_holds(
-        &self,
-        pc: u64,
-        last_fetch: &mut (bool, usize),
-        memory: &Memory<'_, '_>,
-    ) -> bool {
-        let Some(words) = self
-            .blocks
-            .get(&pc)
-            .and_then(|block| block.words.as_deref())
-        else {
+    fn guard_holds(&mut self, pc: u64, memory: &Memory<'_, '_>) -> bool {
+        let Some(block) = self.blocks.get_mut(&pc) else {
             return false;
         };
-        if fastpath::fetch(pc, last_fetch, memory.text, memory.data).is_none() || last_fetch.0 {
+        let Some(bytes) = block.words.as_deref() else {
+            return false;
+        };
+        // Each block remembers where its instructions were last found: the
+        // dispatcher's own hint follows the code it interprets, and missing
+        // it means scanning every data segment.
+        let mut last_fetch = (false, block.segment);
+        if fastpath::fetch(pc, &mut last_fetch, memory.text, memory.data).is_none() || last_fetch.0
+        {
             return false;
         }
+        block.segment = last_fetch.1;
         let segment = &memory.data[last_fetch.1];
-        let Some(offset) = guest_offset(pc, segment.address, segment.bytes.len(), words.len() * 4)
-        else {
-            return false;
-        };
-        segment.bytes[offset..offset + words.len() * 4]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(words)
-            .all(|(bytes, word)| u32::from_le_bytes(*bytes) == *word)
+        guest_offset(pc, segment.address, segment.bytes.len(), bytes.len())
+            .is_some_and(|offset| segment.bytes[offset..offset + bytes.len()] == *bytes)
     }
 
     fn evict(&mut self, pc: u64) {
@@ -1537,7 +1537,7 @@ pub(super) fn run(
             if len <= budget - executed
                 && (slot.len & GUARDED == 0 || {
                     jit.stats.guarded_runs += 1;
-                    let holds = jit.guard_holds(current_pc, last_fetch, memory);
+                    let holds = jit.guard_holds(current_pc, memory);
                     if !holds {
                         jit.evict(current_pc);
                     }
@@ -1565,7 +1565,9 @@ pub(super) fn run(
                 }
             }
         } else if head {
-            if jit.blocks.contains_key(&current_pc) {
+            // An empty slot means no block, apart from one whose slot went
+            // to a block evicted since, which `install` shows again.
+            if slot.func != 0 && jit.blocks.contains_key(&current_pc) {
                 // Another block took its lookup slot.
                 jit.show(current_pc);
                 continue;
