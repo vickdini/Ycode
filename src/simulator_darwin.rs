@@ -131,6 +131,23 @@ pub enum SyntheticClass {
     UiKey = 104,
     UiPress = 105,
     UiPressesEvent = 106,
+    // Metal (simulator_metal.rs). `MtlObject` stands for the classes behind
+    // protocol objects such as `id<MTLDevice>`.
+    MtlCaptureManager = 107,
+    MtlCommandBufferDescriptor = 108,
+    MtlComputePipelineDescriptor = 109,
+    MtlDepthStencilDescriptor = 110,
+    MtlFunctionConstantValues = 111,
+    MtlRenderPassDescriptor = 112,
+    MtlRenderPipelineColorAttachmentDescriptor = 113,
+    MtlRenderPipelineDescriptor = 114,
+    MtlSamplerDescriptor = 115,
+    MtlStencilDescriptor = 116,
+    MtlTextureDescriptor = 117,
+    MtlVertexDescriptor = 118,
+    MpsImageBilinearScale = 119,
+    MtlObject = 120,
+    NsLock = 121,
 }
 
 impl SyntheticClass {
@@ -168,6 +185,20 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_NSMutableSet" => Some(Self::NsMutableSet),
             "_OBJC_CLASS_$_CALayer" => Some(Self::CaLayer),
             "_OBJC_CLASS_$_CAMetalLayer" => Some(Self::CaMetalLayer),
+            "_OBJC_CLASS_$_NSLock" => Some(Self::NsLock),
+            "_OBJC_CLASS_$_MTLCaptureManager" => Some(Self::MtlCaptureManager),
+            "_OBJC_CLASS_$_MTLCommandBufferDescriptor" => Some(Self::MtlCommandBufferDescriptor),
+            "_OBJC_CLASS_$_MTLComputePipelineDescriptor" => Some(Self::MtlComputePipelineDescriptor),
+            "_OBJC_CLASS_$_MTLDepthStencilDescriptor" => Some(Self::MtlDepthStencilDescriptor),
+            "_OBJC_CLASS_$_MTLFunctionConstantValues" => Some(Self::MtlFunctionConstantValues),
+            "_OBJC_CLASS_$_MTLRenderPassDescriptor" => Some(Self::MtlRenderPassDescriptor),
+            "_OBJC_CLASS_$_MTLRenderPipelineColorAttachmentDescriptor" => Some(Self::MtlRenderPipelineColorAttachmentDescriptor),
+            "_OBJC_CLASS_$_MTLRenderPipelineDescriptor" => Some(Self::MtlRenderPipelineDescriptor),
+            "_OBJC_CLASS_$_MTLSamplerDescriptor" => Some(Self::MtlSamplerDescriptor),
+            "_OBJC_CLASS_$_MTLStencilDescriptor" => Some(Self::MtlStencilDescriptor),
+            "_OBJC_CLASS_$_MTLTextureDescriptor" => Some(Self::MtlTextureDescriptor),
+            "_OBJC_CLASS_$_MTLVertexDescriptor" => Some(Self::MtlVertexDescriptor),
+            "_OBJC_CLASS_$_MPSImageBilinearScale" => Some(Self::MpsImageBilinearScale),
             "_OBJC_CLASS_$_NSThread" => Some(Self::NsThread),
             "_OBJC_CLASS_$_CADisplayLink" => Some(Self::CaDisplayLink),
             "_OBJC_CLASS_$_NSRunLoop" => Some(Self::NsRunLoop),
@@ -404,6 +435,21 @@ impl SyntheticClass {
             104 => Some(Self::UiKey),
             105 => Some(Self::UiPress),
             106 => Some(Self::UiPressesEvent),
+            107 => Some(Self::MtlCaptureManager),
+            108 => Some(Self::MtlCommandBufferDescriptor),
+            109 => Some(Self::MtlComputePipelineDescriptor),
+            110 => Some(Self::MtlDepthStencilDescriptor),
+            111 => Some(Self::MtlFunctionConstantValues),
+            112 => Some(Self::MtlRenderPassDescriptor),
+            113 => Some(Self::MtlRenderPipelineColorAttachmentDescriptor),
+            114 => Some(Self::MtlRenderPipelineDescriptor),
+            115 => Some(Self::MtlSamplerDescriptor),
+            116 => Some(Self::MtlStencilDescriptor),
+            117 => Some(Self::MtlTextureDescriptor),
+            118 => Some(Self::MtlVertexDescriptor),
+            119 => Some(Self::MpsImageBilinearScale),
+            120 => Some(Self::MtlObject),
+            121 => Some(Self::NsLock),
             _ => None,
         }
     }
@@ -557,6 +603,8 @@ pub enum SyntheticObjectKind {
     Screen,
     AssertionHandler,
     OperationQueue,
+    /// An `NSLock`, which locks the mutex keyed by its own address.
+    Lock,
     GestureRecognizer,
     Device,
     TraitCollection,
@@ -637,6 +685,7 @@ impl SyntheticObjectKind {
             Self::Screen => SyntheticClass::UiScreen,
             Self::AssertionHandler => SyntheticClass::NsAssertionHandler,
             Self::OperationQueue => SyntheticClass::NsOperationQueue,
+            Self::Lock => SyntheticClass::NsLock,
             Self::GestureRecognizer => SyntheticClass::UiGestureRecognizer,
             Self::Device => SyntheticClass::UiDevice,
             Self::TraitCollection => SyntheticClass::UiTraitCollection,
@@ -1112,6 +1161,12 @@ pub const SYNTHETIC_STRING_GLOBALS: &[(&str, &[u8])] = &[
         "_NSURLContentModificationDateKey",
         b"NSURLContentModificationDateKey",
     ),
+    ("_kCACornerCurveCircular", b"circular"),
+    ("_kCACornerCurveContinuous", b"continuous"),
+    (
+        "_UISceneWillConnectNotification",
+        b"UISceneWillConnectNotification",
+    ),
     (
         "_UISceneDidActivateNotification",
         b"UISceneDidActivateNotification",
@@ -1238,6 +1293,7 @@ pub fn is_math_symbol(name: &str) -> bool {
             | "_tanf"
             | "_asinf"
             | "_acosf"
+            | "_atanf"
             | "_atan2f"
             | "_tanhf"
             | "_expf"
@@ -1317,6 +1373,7 @@ pub fn call_math_import(name: &str, vectors: &mut [[u8; 16]; 32]) -> bool {
                 "_tanf" => Some(s0.tan()),
                 "_asinf" => Some(s0.asin()),
                 "_acosf" => Some(s0.acos()),
+                "_atanf" => Some(s0.atan()),
                 "_atan2f" => Some(s0.atan2(s1)),
                 "_tanhf" => Some(s0.tanh()),
                 "_expf" => Some(s0.exp()),

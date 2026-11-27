@@ -59,6 +59,11 @@ const HASHABLE_RAW_HASH: &str = "_$sSHsE13_rawHashValue4seedS2i_tF";
 const ARRAY_DESCRIPTION: &str = "_$sSayxGs23CustomStringConvertiblessADP11descriptionSSvgTW";
 const ARRAY_COLLECTION_WITNESS: &str = "_ycode$sSayxGSlsWP.unsupported";
 const STORAGE_DEINIT: &str = "_$ss23_ContiguousArrayStorageCfD";
+/// `_ContiguousArrayStorage<Element>`'s nominal type descriptor and metadata
+/// accessor, for code that allocates array buffers itself (Swift 5.9 inlines
+/// `_allocateUninitializedArray`, looking the class up by mangled name).
+const STORAGE_DESCRIPTOR: &str = "_$ss23_ContiguousArrayStorageCMn";
+const STORAGE_ACCESSOR: &str = "_$ss23_ContiguousArrayStorageCMa";
 
 const VWT_INIT_BUFFER: &str = "_ycode$sSaWV.initializeBufferWithCopyOfBuffer";
 const VWT_DESTROY: &str = "_ycode$sSaWV.destroy";
@@ -268,6 +273,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     });
 
     let storage_metadata = storage_metadata(data);
+    storage_descriptor(data, module);
     let empty_storage = data.symbol(EMPTY_ARRAY_STORAGE, 32);
     data.set_u64(empty_storage, storage_metadata);
     data.set_u64(empty_storage + 8, IMMORTAL_REFCOUNT);
@@ -378,6 +384,20 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
     Some(match call.name {
         ALLOCATE_UNINITIALIZED => allocate_uninitialized(state, call),
         ARRAY_ACCESSOR => metadata_accessor(state, call),
+        "_swift_arrayInitWithCopy"
+        | "_swift_arrayInitWithTakeFrontToBack"
+        | "_swift_arrayInitWithTakeBackToFront"
+        | "_swift_arrayInitWithTakeNoAlias"
+        | "_swift_arrayAssignWithCopyFrontToBack"
+        | "_swift_arrayAssignWithCopyBackToFront"
+        | "_swift_arrayAssignWithCopyNoAlias"
+        | "_swift_arrayDestroy" => array_witness_loop(state, call),
+        // Every element type shares the placeholder storage class.
+        STORAGE_ACCESSOR => {
+            call.x[0] = state.collections.layout.storage_metadata;
+            call.x[1] = 0;
+            Ok(Outcome::Return)
+        }
         ARRAY_SUBSCRIPT => subscript(state, call),
         COLLECTION_FIRST => first(state, call),
         MAKE_INDEXING_ITERATOR => make_indexing_iterator(state, call),
@@ -532,6 +552,29 @@ fn storage_metadata(data: &mut SwiftData) -> u64 {
     data.set_u32(metadata + 56, 96); // class size
     data.set_u32(metadata + 60, 16); // class address point
     metadata
+}
+
+/// `_ContiguousArrayStorage<Element>`'s class descriptor: a generic class
+/// with one key parameter whose accessor returns the shared placeholder
+/// metadata.
+fn storage_descriptor(data: &mut SwiftData, module: u64) -> u64 {
+    // Class, unique, generic.
+    const GENERIC_CLASS_FLAGS: u32 = 16 | 0x40 | 0x80;
+    let descriptor = data.symbol(STORAGE_DESCRIPTOR, 64);
+    data.set_u32(descriptor, GENERIC_CLASS_FLAGS);
+    data.set_relative(descriptor + 4, module);
+    let name = data.c_string(b"_ContiguousArrayStorage");
+    data.set_relative(descriptor + 8, name);
+    let accessor = data.stub(STORAGE_ACCESSOR);
+    data.set_relative(descriptor + 12, accessor);
+    let cache = data.anonymous(16 * 8);
+    data.set_relative(descriptor + 44, cache);
+    // NumParams 1, NumRequirements 0, NumKeyArguments 1, Flags 0, then a
+    // type parameter that is a key argument.
+    data.set_u32(descriptor + 52, 1);
+    data.set_u32(descriptor + 56, 1);
+    data.set_bytes(descriptor + 60, &[0x80]);
+    descriptor
 }
 
 /// Value witnesses of a single strong native reference, such as an Array, Dictionary,
@@ -821,6 +864,65 @@ fn allocate_uninitialized(
     call.x[0] = buffer;
     call.x[1] = buffer + offset;
     Ok(Outcome::Return)
+}
+
+/// The runtime's element loops over value witnesses: `swift_arrayInitWithCopy`,
+/// the take and assign variants as (dest, src, count, Element), and
+/// `swift_arrayDestroy` as (begin, count, Element). POD elements copy bitwise.
+fn array_witness_loop(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let destroy = call.name == "_swift_arrayDestroy";
+    let (dest, src, count, metadata) = if destroy {
+        (call.x[0], 0, call.x[1], call.x[2])
+    } else {
+        (call.x[0], call.x[1], call.x[2], call.x[3])
+    };
+    if count == 0 {
+        return Ok(Outcome::Return);
+    }
+    let layout = TypeLayout::read(call.host, metadata)?;
+    let stride = layout.stride.max(1);
+    let len = stride
+        .checked_mul(count)
+        .filter(|len| *len <= 1 << 26)
+        .ok_or("Swift array witness loop exceeds the size budget.")?;
+    let take = call.name.contains("Take");
+    if layout.is_pod() || (take && layout.flags & VW_IS_NON_BITWISE_TAKABLE == 0) {
+        if !destroy {
+            let bytes = call
+                .host
+                .read(src, len as usize)
+                .ok_or_else(|| format!("Swift array elements outside mapped memory at {src:#x}."))?;
+            call.host.write(dest, &bytes)?;
+        }
+        return Ok(Outcome::Return);
+    }
+    // initializeWithCopy 2, assignWithCopy 3, initializeWithTake 4, destroy 1.
+    let witness = if destroy {
+        layout.witnesses[1]
+    } else if take {
+        layout.witnesses[4]
+    } else if call.name.contains("Assign") {
+        layout.witnesses[3]
+    } else {
+        layout.witnesses[2]
+    };
+    let mut steps = Vec::new();
+    let mut indices: Vec<u64> = (0..count).collect();
+    if call.name.ends_with("BackToFront") {
+        indices.reverse();
+    }
+    for index in indices {
+        let offset = index * stride;
+        steps.push(super::casts::Step::call(
+            witness,
+            if destroy {
+                vec![dest + offset, metadata]
+            } else {
+                vec![dest + offset, src + offset, metadata]
+            },
+        ));
+    }
+    super::casts::run(&mut state.casts, call, steps, super::casts::Finish::Value(0))
 }
 
 /// Whether elements of this type bridge to Objective-C verbatim (class instances).

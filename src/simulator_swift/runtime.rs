@@ -237,6 +237,28 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
     let [a, b] = [call.x[0], call.x[1]];
     Some(match name {
         "_swift_allocObject" => alloc_object(state, call),
+        // (metadata, object): a class instance the compiler promoted to the
+        // stack. As the runtime's `initForNotFreeing`, it starts with an extra
+        // unowned reference, so its final release runs deinit but never frees
+        // the stack memory.
+        "_swift_initStackObject" => (|| {
+            call.host.write_u64(b, a)?;
+            call.host
+                .write_u64(b + 8, abi::INITIAL_REFCOUNT + (1 << UNOWNED_SHIFT))?;
+            call.x[0] = b;
+            Ok(Outcome::Return)
+        })(),
+        // (object, metadata, size, align mask): the instance an initializer
+        // gave up on, such as `self` before a delegating `self.init` replaced
+        // it with a new allocation. Its stored properties may be uninitialized,
+        // so nothing is destroyed; the memory stays allocated.
+        "_swift_deallocPartialClassInstance" => Ok(Outcome::Return),
+        // Marks the object as deinitializing before its deinit runs.
+        "_swift_setDeallocating" => (|| {
+            let bits = call.host.read_u64(a + 8)?;
+            call.host.write_u64(a + 8, bits | IS_DEINITING)?;
+            Ok(Outcome::Return)
+        })(),
         // (size, alignment mask): the guest heap aligns to 16 bytes.
         "_swift_slowAlloc" if b < 16 || b == u64::MAX => {
             usize::try_from(a)
@@ -352,6 +374,25 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
                 retain(call.host, object).map(|()| Outcome::Return)
             } else {
                 refcount_ops(state, call, false, None, &[(RELEASE, object)])
+            }
+        }
+        // (object, count). Objective-C objects fall through as above.
+        "_swift_bridgeObjectRetain_n" | "_swift_bridgeObjectRelease_n" => {
+            if a as i64 >= 0 && a & BRIDGE_OBJC_BIT != 0 {
+                return None;
+            }
+            let object = if a as i64 > 0 {
+                a & !BRIDGE_SPARE_BITS
+            } else {
+                0
+            };
+            if name == "_swift_bridgeObjectRetain_n" {
+                retain_n(call.host, object, b).map(|()| Outcome::Return)
+            } else {
+                if b > STRONG_MAX + 1 {
+                    return Some(Err(format!("swift_bridgeObjectRelease_n of {b} references.")));
+                }
+                refcount_ops(state, call, false, None, &[(release_n_op(b), object)])
             }
         }
         // Dynamic exclusivity checks in debug builds. The simulator does not

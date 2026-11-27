@@ -23,6 +23,7 @@ use crate::{
     simulator_container::Container,
     simulator_darwin::SyntheticClass,
     simulator_location::{self, Authorization, Event, Fix, LocationScript, Locations, Scenario},
+    simulator_metal,
     simulator_photos::{self, PhotoCommand, PhotoObject, Photos},
     simulator_privacy::{self, Access, Outcome, Privacy, Request, Service},
     simulator_urlsession::{self, UrlObject, UrlSessions},
@@ -94,6 +95,7 @@ pub fn is_service_class(class: SyntheticClass) -> bool {
             | SyntheticClass::NsNotification
     ) || simulator_urlsession::is_url_class(class)
         || simulator_photos::is_photo_class(class)
+        || simulator_metal::is_metal_class(class)
 }
 
 /// `UNNotificationContent`'s properties.
@@ -179,6 +181,8 @@ pub enum ServiceObject {
     Url(UrlObject),
     /// Photo pickers, images, and operation queues.
     Photo(PhotoObject),
+    /// Metal devices, GPU objects, and `CAMetalLayer`s (simulator_metal.rs).
+    Metal(simulator_metal::MetalObject),
 }
 
 impl ServiceObject {
@@ -205,6 +209,7 @@ impl ServiceObject {
             Self::AppNotification { .. } => SyntheticClass::NsNotification,
             Self::Url(object) => object.class(),
             Self::Photo(object) => object.class(),
+            Self::Metal(object) => object.class(),
         }
     }
 }
@@ -270,6 +275,16 @@ pub trait ServicesGuest {
     /// The address of a synthetic class object.
     fn class_address(&self, _class: SyntheticClass) -> u64 {
         0
+    }
+    /// New zeroed guest heap memory.
+    fn heap_alloc(&mut self, _size: usize) -> Result<u64, String> {
+        Err("The guest heap is unavailable here.".into())
+    }
+    fn write_bytes(&mut self, _address: u64, _bytes: &[u8]) -> Result<(), String> {
+        Err("Guest memory is unavailable here.".into())
+    }
+    fn read_bytes(&self, _address: u64, _length: usize) -> Option<Vec<u8>> {
+        None
     }
 }
 
@@ -526,6 +541,8 @@ pub struct Services {
     url: UrlSessions,
     /// The photo library, pickers, alerts, and operation queues.
     pub photos: Photos,
+    /// The Metal device and the blocks Metal calls.
+    pub metal: simulator_metal::Metal,
 }
 
 /// How long the simulated user takes to tap a banner.
@@ -571,6 +588,7 @@ impl Services {
             now: 0,
             url: UrlSessions::default(),
             photos: Photos::new(preview)?,
+            metal: simulator_metal::Metal::default(),
         })
     }
 
@@ -1157,6 +1175,9 @@ impl Services {
         guest: &mut dyn ServicesGuest,
         container: &mut Container,
     ) -> Result<Option<Reply>, String> {
+        if simulator_metal::is_metal_class(class) {
+            return simulator_metal::class_message(&mut self.metal, class, selector, args, guest);
+        }
         let x = &args.x;
         if simulator_urlsession::is_url_class(class)
             && let Some(reply) = self.url.class_message(class, selector, args, guest)?
@@ -1332,6 +1353,9 @@ impl Services {
         guest: &mut dyn ServicesGuest,
         container: &mut Container,
     ) -> Result<Option<Reply>, String> {
+        if matches!(guest.object(receiver), Some(ServiceObject::Metal(_))) {
+            return simulator_metal::instance_message(&mut self.metal, receiver, selector, args, guest);
+        }
         if matches!(guest.object(receiver), Some(ServiceObject::Photo(_))) {
             return self.photos.instance_message(receiver, selector, args, guest, container);
         }
@@ -2193,6 +2217,11 @@ pub enum Reply {
     /// Invoke `block` with `args` now, on the caller's thread, then finish the
     /// call with [`Photos::block_returned`] for `token`.
     CallBlock { block: u64, args: [u64; 3], token: u64 },
+    /// A `CGRect`, returned in d0 to d3.
+    Rect([f64; 4]),
+    /// Call the blocks [`simulator_metal::Metal::next_block`] yields, on the
+    /// caller's thread, then return `value`.
+    CallPending { value: u64 },
 }
 
 /// The argument register that holds a block the call keeps, which the caller
@@ -2202,6 +2231,9 @@ pub fn block_argument(selector: &[u8]) -> Option<usize> {
         return Some(index);
     }
     if let Some(index) = simulator_photos::block_argument(selector) {
+        return Some(index);
+    }
+    if let Some(index) = simulator_metal::block_argument(selector) {
         return Some(index);
     }
     Some(match selector {
@@ -2255,7 +2287,8 @@ fn new_instance(class: SyntheticClass) -> Option<ServiceObject> {
         SyntheticClass::EkEventStore => ServiceObject::EventStore,
         _ => {
             return simulator_urlsession::new_instance(class)
-                .or_else(|| simulator_photos::new_instance(class).map(ServiceObject::Photo));
+                .or_else(|| simulator_photos::new_instance(class).map(ServiceObject::Photo))
+                .or_else(|| simulator_metal::new_instance(class).map(ServiceObject::Metal));
         }
     })
 }

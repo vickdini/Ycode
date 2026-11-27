@@ -20,7 +20,7 @@ use crate::{
     simulator_pasteboard,
     simulator_keychain::{self, Keychain, SecurityGuest},
     simulator_lifecycle::{Argument as LifecycleArgument, Lifecycle, LifecycleEvent, LifecycleIo, Receiver as LifecycleReceiver, Screen, Subject},
-    simulator_location, simulator_net,
+    simulator_location, simulator_metal, simulator_net,
     simulator_nib, simulator_objc,
     simulator_presentation::{PresentError, Presentations},
     simulator_rebase,
@@ -232,6 +232,13 @@ const SERVICE_FORWARD_RETURN: u64 = u64::MAX - 41;
 /// Each pass of a `CFRunLoopRunInMode` call without `returnAfterSourceHandled`
 /// returns here; the call goes on until the run loop stops or times out.
 const RUN_LOOP_REENTER_RETURN: u64 = u64::MAX - 48;
+/// The C++ ivar constructors that `objc_alloc_init` or `objc_opt_new` ran
+/// return here before the new object is sent `init`.
+const ALLOC_INIT_RETURN: u64 = u64::MAX - 24;
+/// A guest view's `+layerClass` returns here; UIKit then makes the layer.
+const LAYER_CLASS_RETURN: u64 = u64::MAX - 25;
+/// A guest layer class's `init` returns here, becoming the view's layer.
+const LAYER_INIT_RETURN: u64 = u64::MAX - 26;
 
 /// A `CFRunLoopRunInMode` call without `returnAfterSourceHandled`, such as the
 /// nested run loop `FlutterKeyboardManager` waits in for Dart to handle a key.
@@ -362,6 +369,11 @@ struct FlutterHooks {
     /// compiler-rt's `__isPlatformVersionAtLeast`, linked into the engine for
     /// `@available` checks.
     platform_version_check: Option<u64>,
+    /// The engine renders only through Impeller on Metal (Flutter 3.50 and
+    /// later): its `IOSContext::Create` takes no rendering API to fall back to.
+    metal_only: bool,
+    /// The display list receiver draws text through `drawText(DlText)`.
+    dl_text_ops: bool,
 }
 
 impl FlutterHooks {
@@ -1337,6 +1349,10 @@ fn scan_flutter_hooks(image: &[u8], symbols: Option<&[u8]>) -> Result<FlutterHoo
                 hooks.single_frame_callback = Some(value)
             }
             b"___isPlatformVersionAtLeast" => hooks.platform_version_check = Some(value),
+            b"__ZN7flutter10IOSContext6CreateERKNSt4__fl10shared_ptrIKN3fml10SyncSwitchEEERKNS_8SettingsE" => {
+                hooks.metal_only = true
+            }
+            name if name.starts_with(b"__ZN7flutter14DlTextImpeller4Make") => hooks.dl_text_ops = true,
             _ => {}
         }
     }
@@ -1576,6 +1592,27 @@ fn is_callable_pointer(name: &str) -> bool {
                 | "_pthread_mutex_lock"
                 | "_pthread_mutex_unlock"
         )
+}
+
+/// With `YCODE_BACKTRACE` set, the return addresses along the guest's frame
+/// pointer chain, for diagnosing faults.
+fn guest_backtrace(mut fp: u64, read: impl Fn(u64) -> Option<u64>) -> String {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("YCODE_BACKTRACE").is_some()) {
+        return String::new();
+    }
+    let mut out = String::from(", backtrace");
+    for _ in 0..32 {
+        let (Some(next), Some(lr)) = (read(fp), read(fp.wrapping_add(8))) else {
+            break;
+        };
+        out.push_str(&format!(" {lr:#x}"));
+        if next <= fp {
+            break;
+        }
+        fp = next;
+    }
+    out
 }
 
 fn call_import(name: &str, argument: u64) -> Result<u64, String> {
@@ -2402,6 +2439,18 @@ impl ServicesGuest for ServicesHost<'_, '_> {
             .alloc(SyntheticObjectKind::Service(object), false)
     }
 
+    fn heap_alloc(&mut self, size: usize) -> Result<u64, String> {
+        self.guest.alloc(size)
+    }
+
+    fn write_bytes(&mut self, address: u64, bytes: &[u8]) -> Result<(), String> {
+        self.guest.write(address, bytes)
+    }
+
+    fn read_bytes(&self, address: u64, length: usize) -> Option<Vec<u8>> {
+        self.guest.read(address, length)
+    }
+
     fn dictionary(&mut self, entries: Vec<(Vec<u8>, u64)>) -> Result<u64, String> {
         self.guest.foundation.alloc(
             SyntheticObjectKind::MutableDictionary {
@@ -3145,6 +3194,21 @@ fn synthetic_class_name(class: SyntheticClass) -> &'static str {
         SyntheticClass::UiKey => "UIKey",
         SyntheticClass::UiPress => "UIPress",
         SyntheticClass::UiPressesEvent => "UIPressesEvent",
+        SyntheticClass::MtlCaptureManager => "MTLCaptureManager",
+        SyntheticClass::MtlCommandBufferDescriptor => "MTLCommandBufferDescriptor",
+        SyntheticClass::MtlComputePipelineDescriptor => "MTLComputePipelineDescriptor",
+        SyntheticClass::MtlDepthStencilDescriptor => "MTLDepthStencilDescriptor",
+        SyntheticClass::MtlFunctionConstantValues => "MTLFunctionConstantValues",
+        SyntheticClass::MtlRenderPassDescriptor => "MTLRenderPassDescriptor",
+        SyntheticClass::MtlRenderPipelineColorAttachmentDescriptor => "MTLRenderPipelineColorAttachmentDescriptor",
+        SyntheticClass::MtlRenderPipelineDescriptor => "MTLRenderPipelineDescriptor",
+        SyntheticClass::MtlSamplerDescriptor => "MTLSamplerDescriptor",
+        SyntheticClass::MtlStencilDescriptor => "MTLStencilDescriptor",
+        SyntheticClass::MtlTextureDescriptor => "MTLTextureDescriptor",
+        SyntheticClass::MtlVertexDescriptor => "MTLVertexDescriptor",
+        SyntheticClass::MpsImageBilinearScale => "MPSImageBilinearScale",
+        SyntheticClass::MtlObject => "MTLObject",
+        SyntheticClass::NsLock => "NSLock",
         SyntheticClass::PhPickerConfiguration => "PHPickerConfiguration",
         SyntheticClass::PhPickerFilter => "PHPickerFilter",
         SyntheticClass::PhPickerViewController => "PHPickerViewController",
@@ -3604,6 +3668,36 @@ fn guest_superclass<'a>(
     Ok((value != 0).then_some(value))
 }
 
+/// A class method a guest class or one of its guest ancestors implements.
+fn inherited_guest_class_method<'a>(
+    mut class: u64,
+    selector: &[u8],
+    classes: &BTreeMap<u64, GuestClass>,
+    memory: impl Fn(u64) -> Option<&'a [u8]>,
+    parent: impl Fn(u64) -> Result<Option<u64>, String>,
+) -> Result<Option<(u64, u64)>, String> {
+    for _ in 0..256 {
+        let Some(record) = classes.get(&class) else {
+            break;
+        };
+        for &list in record.category_class_methods.iter().rev() {
+            if let Some(found) = find_method_in_list(list, selector, &memory)? {
+                return Ok(Some(found));
+            }
+        }
+        if record.metaclass_read_only != 0
+            && let Some(found) = guest_method_in_ro(record.metaclass_read_only, selector, &memory)?
+        {
+            return Ok(Some(found));
+        }
+        let Some(next) = parent(class)? else {
+            break;
+        };
+        class = next;
+    }
+    Ok(None)
+}
+
 fn guest_method_in_ro<'a>(
     read_only: u64,
     selector: &[u8],
@@ -3976,6 +4070,8 @@ fn load_library_tree(
         if let Some(addr) = library.flutter_hooks.platform_version_check {
             flutter_hooks.platform_version_check = Some(relocate(addr, 4)?);
         }
+        flutter_hooks.metal_only |= library.flutter_hooks.metal_only;
+        flutter_hooks.dl_text_ops |= library.flutter_hooks.dl_text_ops;
         for (target, source) in flutter_hooks
             .gradient_vtables
             .iter_mut()
@@ -4289,6 +4385,9 @@ struct SyncBlockFrame {
 enum SyncBlockKind {
     /// The photo services finish the call (see `ServiceReply::CallBlock`).
     Photos(u64),
+    /// Metal calls its next pending block, then the call returns this value
+    /// (see `ServiceReply::CallPending`).
+    Metal(u64),
     /// `enumerateObjectsUsingBlock:`: the items, the next index, and the
     /// guest's `BOOL *stop`.
     Enumerate {
@@ -5086,6 +5185,8 @@ fn execute_with_io(
     let mut sp = threads[0].sp;
     let mut flags = threads[0].flags.clone();
     let mut cxx_frames: Vec<(u64, Vec<u64>, u64)> = Vec::new();
+    // Views whose `+layerClass` is running, and where their `layer` returns.
+    let mut layer_class_frames: Vec<(u64, u64)> = Vec::new();
     let mut heap = GuestHeap::new(GUEST_HEAP_BASE, GUEST_HEAP_SIZE);
     let mut data: Vec<_> = image
         .data
@@ -5195,6 +5296,13 @@ fn execute_with_io(
         "_UIAccessibilityVoiceOverStatusDidChangeNotification",
         "_UIContentSizeCategoryDidChangeNotification",
         "_NSSystemTimeZoneDidChangeNotification",
+        "_UIAccessibilityVideoAutoplayStatusDidChangeNotification",
+        "_AXPrefersNonBlinkingTextInsertionIndicatorDidChangeNotification",
+        "_NSProcessInfoPowerStateDidChangeNotification",
+        "_NSProcessInfoThermalStateDidChangeNotification",
+        "_UIScreenModeDidChangeNotification",
+        "_UIApplicationLaunchOptionsShortcutItemKey",
+        "_UIApplicationOpenURLOptionsEventAttributionKey",
     ] {
         let address = intern_nsstring(&symbol.as_bytes()[1..], &mut object_strings, &mut data)?;
         let slot = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
@@ -5224,6 +5332,8 @@ fn execute_with_io(
     synthetic_globals.insert("_kCFTypeSetCallBacks", bg_task_address);
     synthetic_globals.insert("_kCFTypeArrayCallBacks", bg_task_address);
     synthetic_globals.insert("_kIOMasterPortDefault", bg_task_address);
+    // `kSecRandomDefault` is a null SecRandomRef.
+    synthetic_globals.insert("_kSecRandomDefault", bg_task_address);
     for (symbol, size) in [
         ("_kCFTypeDictionaryKeyCallBacks", 48),
         ("_kCFTypeDictionaryValueCallBacks", 40),
@@ -5259,6 +5369,9 @@ fn execute_with_io(
         global_bytes.extend_from_slice(&val.to_le_bytes());
     }
     synthetic_globals.insert("_CGAffineTransformIdentity", cg_affine_id_address);
+    let no_intrinsic_metric_address = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
+    global_bytes.extend_from_slice(&(-1.0_f64).to_le_bytes());
+    synthetic_globals.insert("_UIViewNoIntrinsicMetric", no_intrinsic_metric_address);
     let mach_task_self_address = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
     global_bytes.extend_from_slice(&1_u64.to_le_bytes());
     synthetic_globals.insert("_mach_task_self_", mach_task_self_address);
@@ -6345,7 +6458,27 @@ fn execute_with_io(
         if (DL_OP_TRAP_BASE..DL_OP_TRAP_BASE + DL_OP_TRAP_COUNT * 8).contains(&pc)
             && (pc - DL_OP_TRAP_BASE).is_multiple_of(8)
         {
-            let slot = (pc - DL_OP_TRAP_BASE) / 8;
+            let mut slot = (pc - DL_OP_TRAP_BASE) / 8;
+            if flutter_hooks.dl_text_ops {
+                // Since Flutter 3.38 the receiver's text op is drawText(const
+                // shared_ptr<DlText>&, x, y), where drawTextBlob and drawTextFrame
+                // were, so drawShadow moved up one slot. DlTextImpeller keeps its
+                // shared_ptr<TextFrame> at +8: pass that as drawTextFrame does.
+                match slot {
+                    50 => {
+                        let text = guest_bytes_at(
+                            registers[1],
+                            readable_regions(&text, &threads, &heap, &data),
+                        )
+                        .and_then(|bytes| u64_at(bytes, 0).ok())
+                        .ok_or("Unmapped DlText reference.")?;
+                        registers[1] = text + 8;
+                        slot = 51;
+                    }
+                    51 => slot = 52,
+                    _ => {}
+                }
+            }
             let f_arg = |idx: usize| f32::from_le_bytes(vectors[idx][..4].try_into().unwrap());
             let regions_read_f32s = |addr: u64, count: usize| -> Option<Vec<f32>> {
                 let bytes = guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))?;
@@ -7142,6 +7275,25 @@ fn execute_with_io(
                     registers[0] = services.photos.block_returned(token, &mut host)?;
                     pc = frame.return_pc;
                 }
+                SyncBlockKind::Metal(value) => match services.metal.next_block() {
+                    Some((block, args)) => {
+                        let invoke = guest_bytes_at(block, readable_regions(&text, &threads, &heap, &data))
+                            .ok_or_else(|| "Unmapped Metal handler block.".to_owned())
+                            .and_then(|bytes| u64_at(bytes, 16))?;
+                        sync_blocks.entry(current_tid).or_default().push(SyncBlockFrame {
+                            return_pc: frame.return_pc,
+                            kind: SyncBlockKind::Metal(value),
+                        });
+                        registers[0] = block;
+                        registers[1..4].copy_from_slice(&args);
+                        registers[30] = SYNC_BLOCK_RETURN;
+                        pc = invoke;
+                    }
+                    None => {
+                        registers[0] = value;
+                        pc = frame.return_pc;
+                    }
+                },
                 SyncBlockKind::Enumerate {
                     block,
                     items,
@@ -7326,6 +7478,76 @@ fn execute_with_io(
                 }
                 pc = return_pc;
             }
+            continue;
+        }
+        if pc == LAYER_CLASS_RETURN {
+            if layer_class_frames.is_empty() {
+                return Err("Unexpected layerClass return.".into());
+            }
+            let layer_class = registers[0];
+            let synthetic = SyntheticClass::from_address(layer_class, GUEST_SYNTHETIC_CLASS_BASE);
+            if synthetic.is_none() && classes.contains_key(&layer_class) {
+                // A guest CALayer subclass, such as FlutterMetalLayer: alloc and init.
+                let memory =
+                    |address| guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data));
+                let parent_lookup = |class| {
+                    guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+                };
+                let allocation = objects.allocate(layer_class, &classes, memory, parent_lookup)?;
+                registers[0] = allocation.address;
+                data.push(allocation);
+                registers[1] = guest_selector(b"init", &mut foundation, &mut object_strings, &mut data)?;
+                registers[30] = LAYER_INIT_RETURN;
+                pc = imports
+                    .iter()
+                    .find_map(|(&address, name)| (name == "_objc_msgSend").then_some(address))
+                    .ok_or("Layer creation needs objc_msgSend.")?;
+                continue;
+            }
+            let layer = match synthetic {
+                Some(SyntheticClass::CaMetalLayer) => {
+                    let mut host = ServicesHost {
+                        guest: SwiftGuest {
+                            text: &text,
+                            threads: &mut threads,
+                            heap: &mut heap,
+                            data: &mut data,
+                            object_strings: &mut object_strings,
+                            pointer_imports: &pointer_imports,
+                            classes: &classes,
+                            foundation: &mut foundation,
+                        },
+                        global_block_isa: synthetic_globals["__NSConcreteGlobalBlock"],
+                        stub: services_stub,
+                    };
+                    let object = simulator_metal::new_instance(SyntheticClass::CaMetalLayer)
+                        .ok_or("CAMetalLayer is not a Metal class.")?;
+                    host.alloc(ServiceObject::Metal(object))?
+                }
+                _ => foundation.alloc(SyntheticObjectKind::Layer, false)?,
+            };
+            registers[0] = layer;
+            pc = LAYER_INIT_RETURN;
+        }
+        if pc == LAYER_INIT_RETURN {
+            let (view, return_pc) = layer_class_frames
+                .pop()
+                .ok_or("Unexpected layer init return.")?;
+            guest_views.entry(view).or_default().layer = Some(registers[0]);
+            pc = return_pc;
+            continue;
+        }
+        if pc == ALLOC_INIT_RETURN {
+            let (object, _, return_pc) = cxx_frames
+                .pop()
+                .ok_or("Unexpected objc_alloc_init continuation.")?;
+            registers[0] = object;
+            registers[1] = guest_selector(b"init", &mut foundation, &mut object_strings, &mut data)?;
+            registers[30] = return_pc;
+            pc = imports
+                .iter()
+                .find_map(|(&address, name)| (name == "_objc_msgSend").then_some(address))
+                .ok_or("objc_alloc_init needs objc_msgSend.")?;
             continue;
         }
         if pc == DELEGATE_INIT_RETURN {
@@ -8632,19 +8854,28 @@ fn execute_with_io(
                     if jump_buffers.len() >= 4096
                         && !jump_buffers.contains_key(&(current_tid, buffer))
                     {
-                        jump_buffers.retain(|&(tid, _), saved| {
+                        jump_buffers.retain(|&(tid, buffer), saved| {
                             let active_sp = if tid == current_tid {
                                 sp
                             } else {
                                 threads[tid].sp
                             };
+                            // A buffer whose frame returned is gone once later
+                            // frames overwrite the cookie setjmp stored in it.
                             saved.sp >= active_sp
+                                && guest_bytes_at(buffer, readable_regions(&text, &threads, &heap, &data))
+                                    .and_then(|bytes| u64_at(bytes, 0).ok())
+                                    == Some(buffer)
                         });
                     }
                     if jump_buffers.len() >= 4096
                         && !jump_buffers.contains_key(&(current_tid, buffer))
                     {
-                        return Err("Guest jump buffer budget exceeded.".into());
+                        return Err(format!(
+                            "Guest jump buffer budget exceeded (lr {:#x}){}.",
+                            registers[30],
+                            guest_backtrace(registers[29], |a| guest_bytes_at(a, readable_regions(&text, &threads, &heap, &data)).and_then(|b| u64_at(b, 0).ok()))
+                        ));
                     }
                     writable_slice(buffer, 8, &mut threads, &mut heap, &mut data)
                         .ok_or("Unwritable guest jump buffer.")?
@@ -8799,7 +9030,11 @@ fn execute_with_io(
                 "_UIAccessibilityIsReduceMotionEnabled" => u64::from(settings.reduce_motion),
                 "_UIAccessibilityIsInvertColorsEnabled"
                 | "_UIAccessibilityIsOnOffSwitchLabelsEnabled"
-                | "_UIAccessibilityIsVoiceOverRunning" => 0,
+                | "_UIAccessibilityIsVoiceOverRunning"
+                | "_UIAccessibilityIsSwitchControlRunning"
+                | "_UIAccessibilityIsSpeakScreenEnabled" => 0,
+                // Videos autoplay unless the user turns it off.
+                "_UIAccessibilityIsVideoAutoplayEnabled" => 1,
                 "_os_log_create" => {
                     let subsystem = guest_string(registers[0])?.to_vec();
                     let category = guest_string(registers[1])?.to_vec();
@@ -9266,16 +9501,12 @@ fn execute_with_io(
                                 }
                                 heap.free(forwarding)?;
                             }
-                        } else {
-                            // Stack-only __block variable that was never promoted to the heap.
-                            let byref_flags = u32_at(bytes, 16)?;
-                            if byref_flags & BLOCK_HAS_COPY_DISPOSE != 0 {
-                                let helper = u64_at(bytes, 32)?;
-                                registers[0] = src;
-                                pc = helper;
-                                continue;
-                            }
                         }
+                        // A stack-only __block variable that was never promoted to
+                        // the heap: as in libclosure's _Block_byref_release, there is
+                        // nothing to release. The compiler destroys the stack copy
+                        // itself, so calling its dispose helper here would destroy a
+                        // C++ object (such as a captured shared_ptr) twice.
                     }
                     0
                 }
@@ -9380,6 +9611,53 @@ fn execute_with_io(
                                 .checked_add(1)
                                 .ok_or("Guest block reference count overflow.")?;
                         }
+                    } else if (is_retain || is_release)
+                        && destination.is_none()
+                        && crate::simulator_swift::is_native_object(
+                            &SwiftGuest {
+                                text: &text,
+                                threads: &mut threads,
+                                heap: &mut heap,
+                                data: &mut data,
+                                object_strings: &mut object_strings,
+                                pointer_imports: &pointer_imports,
+                                classes: &classes,
+                                foundation: &mut foundation,
+                            },
+                            value,
+                        )
+                    {
+                        // A native Swift object (a class without an Objective-C
+                        // ancestor) passed as `id`: the Swift runtime counts it.
+                        let saved = registers[0];
+                        registers[0] = value;
+                        let mut swift_call = SwiftCall {
+                            name: if is_release { "_swift_release" } else { "_swift_retain" },
+                            x: &mut registers,
+                            v: &mut vectors,
+                            sp,
+                            tid: current_tid,
+                            host: &mut SwiftGuest {
+                                text: &text,
+                                threads: &mut threads,
+                                heap: &mut heap,
+                                data: &mut data,
+                                object_strings: &mut object_strings,
+                                pointer_imports: &pointer_imports,
+                                classes: &classes,
+                                foundation: &mut foundation,
+                            },
+                        };
+                        let next = swift
+                            .call(&mut swift_call)
+                            .ok_or("The Swift runtime did not count a native object.")??;
+                        if is_retain {
+                            registers[0] = value;
+                        } else if next == registers[30] {
+                            registers[0] = saved;
+                        }
+                        pc = next;
+                        continue;
                     } else if value != 0
                         // The main queue is a static object, as in libdispatch, and
                         // created queues, groups, and semaphores are immortal handles.
@@ -9400,7 +9678,9 @@ fn execute_with_io(
                             })
                     {
                         return Err(format!(
-                            "Unsupported Objective-C reference counting for object {value:#x}."
+                            "Unsupported Objective-C reference counting for object {value:#x} ({name}, lr {:#x}){}.",
+                            registers[30],
+                            guest_backtrace(registers[29], |a| guest_bytes_at(a, readable_regions(&text, &threads, &heap, &data)).and_then(|b| u64_at(b, 0).ok()))
                         ));
                     }
                     if let Some(destination) = destination {
@@ -9661,6 +9941,9 @@ fn execute_with_io(
                             SyntheticClass::UiGestureRecognizer => {
                                 foundation.alloc(SyntheticObjectKind::GestureRecognizer, false)?
                             }
+                            SyntheticClass::NsLock => {
+                                foundation.alloc(SyntheticObjectKind::Lock, false)?
+                            }
                             SyntheticClass::NsOperationQueue => {
                                 foundation.alloc(SyntheticObjectKind::OperationQueue, false)?
                             }
@@ -9730,16 +10013,16 @@ fn execute_with_io(
                         data.push(allocation);
                         if let Some(first_ctor) = ctors.pop() {
                             if then_init {
-                                return Err(format!(
-                                    "Unsupported {name} on a class with C++ instance variables."
-                                ));
+                                // Like the runtime, construct the C++ ivars
+                                // first; ALLOC_INIT_RETURN then sends init,
+                                // returning to the caller kept in the outer frame.
+                                cxx_frames.push((address, Vec::new(), registers[30]));
+                                cxx_frames.push((address, ctors, ALLOC_INIT_RETURN));
+                            } else {
+                                cxx_frames.push((address, ctors, registers[30]));
                             }
-                            cxx_frames.push((address, ctors, registers[30]));
                             registers[0] = address;
                             registers[30] = HOST_CONTINUATION_RETURN;
-                            if name == "_objc_alloc_init" {
-                                return Err("objc_alloc_init of a class with C++ constructors is unsupported.".into());
-                            }
                             pc = first_ctor;
                             continue;
                         }
@@ -9891,6 +10174,35 @@ fn execute_with_io(
                                     pc = invoke;
                                     continue;
                                 }
+                                Some(ServiceReply::Rect(rect)) => {
+                                    for (vector, value) in vectors.iter_mut().zip(rect) {
+                                        *vector = [0; 16];
+                                        vector[..8].copy_from_slice(&value.to_le_bytes());
+                                    }
+                                    Some(0)
+                                }
+                                Some(ServiceReply::CallPending { value }) => {
+                                    match services.metal.next_block() {
+                                        Some((block, args)) => {
+                                            let invoke = guest_bytes_at(
+                                                block,
+                                                readable_regions(&text, &threads, &heap, &data),
+                                            )
+                                            .ok_or_else(|| "Unmapped Metal handler block.".to_owned())
+                                            .and_then(|bytes| u64_at(bytes, 16))?;
+                                            sync_blocks.entry(current_tid).or_default().push(SyncBlockFrame {
+                                                return_pc: registers[30],
+                                                kind: SyncBlockKind::Metal(value),
+                                            });
+                                            registers[0] = block;
+                                            registers[1..4].copy_from_slice(&args);
+                                            registers[30] = SYNC_BLOCK_RETURN;
+                                            pc = invoke;
+                                            continue;
+                                        }
+                                        None => Some(value),
+                                    }
+                                }
                                 None => None,
                             };
                             if let Some(value) = value
@@ -9939,6 +10251,14 @@ fn execute_with_io(
                                     b"displayLinkWithTarget:selector:",
                                 ) => {
                                     guest_string(registers[3])?;
+                                    // A display link retains its target until invalidated.
+                                    if let Some((_, count)) = objects.live.get_mut(&registers[2]) {
+                                        *count = count
+                                            .checked_add(1)
+                                            .ok_or("Guest Objective-C reference count overflow.")?;
+                                    } else if foundation.objects.contains_key(&registers[2]) {
+                                        foundation.retain(registers[2]);
+                                    }
                                     let link = foundation.alloc(
                                         SyntheticObjectKind::DisplayLink {
                                             target: registers[2],
@@ -11163,13 +11483,20 @@ fn execute_with_io(
                                     {
                                         return Err("CADisplayLink received an unknown run loop.".into());
                                     }
+                                    let mut released_target = None;
                                     if let Some(object) = foundation.objects.get_mut(&receiver)
-                                        && let SyntheticObjectKind::DisplayLink { run_loop, paused, invalidated, .. } = &mut object.kind
+                                        && let SyntheticObjectKind::DisplayLink { run_loop, paused, invalidated, target, .. } = &mut object.kind
                                     {
                                         match selector.as_slice() {
                                             b"addToRunLoop:forMode:" if !*invalidated => *run_loop = Some(registers[2]),
                                             b"removeFromRunLoop:forMode:" if *run_loop == Some(registers[2]) => *run_loop = None,
-                                            b"invalidate" => { *run_loop = None; *invalidated = true; }
+                                            b"invalidate" => {
+                                                *run_loop = None;
+                                                if !*invalidated {
+                                                    released_target = Some(*target);
+                                                }
+                                                *invalidated = true;
+                                            }
                                             b"setPaused:" => {
                                                 *paused = registers[2] != 0;
                                                 if trace_flutter && trace_budget > 0 {
@@ -11179,6 +11506,19 @@ fn execute_with_io(
                                             }
                                             _ => {}
                                         }
+                                    }
+                                    if let Some(target) = released_target
+                                        && (objects.live.contains_key(&target)
+                                            || foundation.objects.contains_key(&target))
+                                    {
+                                        release_managed_reference(
+                                            target,
+                                            &mut view_hierarchy,
+                                            &mut guest_views,
+                                            &mut objects,
+                                            &mut foundation,
+                                            &mut heap,
+                                        )?;
                                     }
                                     0
                                 }
@@ -12144,6 +12484,31 @@ fn execute_with_io(
                                         |s| &mut s.window_scene,
                                         SyntheticObjectKind::WindowScene,
                                     )?,
+                                (SyntheticObjectKind::Lock, b"lock") => {
+                                    // The same mutex as pthread_mutex_lock, keyed by the lock.
+                                    if !sync.try_acquire_mutex(receiver, current_tid, false)? {
+                                        threads[current_tid].state = ThreadState::BlockedOnMutex {
+                                            mutex: receiver,
+                                            return_pc: registers[30],
+                                        };
+                                        yield_to_next_thread!();
+                                        continue;
+                                    }
+                                    0
+                                }
+                                (SyntheticObjectKind::Lock, b"tryLock") => {
+                                    u64::from(matches!(
+                                        sync.try_acquire_mutex(receiver, current_tid, false),
+                                        Ok(true)
+                                    ))
+                                }
+                                (SyntheticObjectKind::Lock, b"unlock") => {
+                                    sync.unlock_mutex(receiver, current_tid, &mut threads)?;
+                                    0
+                                }
+                                (SyntheticObjectKind::Lock, b"init" | b"setName:" | b"name") => {
+                                    if selector == b"init" { receiver } else { 0 }
+                                }
                                 (SyntheticObjectKind::Window | SyntheticObjectKind::WindowScene, b"screen") => {
                                     foundation.singleton(
                                         |s| &mut s.main_screen,
@@ -14639,13 +15004,26 @@ fn execute_with_io(
                                 }
                             }
                         } else {
-                            let (class, _) = objects.live.get(&receiver).ok_or_else(|| {
-                                format!(
-                                    "Objective-C receiver {receiver:#x} is not a live guest instance (selector {}, caller {:#x}).",
-                                    String::from_utf8_lossy(&selector),
-                                    registers[30]
+                            // A guest Objective-C instance, or a native Swift object
+                            // (from swift_allocObject) whose isa is its class metadata:
+                            // Swift classes are Objective-C classes too.
+                            let class = match objects.live.get(&receiver) {
+                                Some((class, _)) => *class,
+                                None => guest_bytes_at(
+                                    receiver,
+                                    readable_regions(&text, &threads, &heap, &data),
                                 )
-                            })?;
+                                .and_then(|bytes| u64_at(bytes, 0).ok())
+                                .filter(|isa| classes.contains_key(isa))
+                                .ok_or_else(|| {
+                                    format!(
+                                        "Objective-C receiver {receiver:#x} is not a live guest instance (selector {}, caller {:#x}).",
+                                        String::from_utf8_lossy(&selector),
+                                        registers[30]
+                                    )
+                                })?,
+                            };
+                            let class = &class;
                             let memory = |address| {
                                 guest_bytes_at(
                                     address,
@@ -14894,13 +15272,31 @@ fn execute_with_io(
                                 }
                                 b"init" => receiver,
                                 b"layer" => {
-                                    let view = guest_views.entry(receiver).or_default();
-                                    if let Some(layer) = view.layer {
+                                    if let Some(layer) =
+                                        guest_views.get(&receiver).and_then(|view| view.layer)
+                                    {
                                         layer
+                                    } else if let Some((layer_class_sel, method)) =
+                                        inherited_guest_class_method(
+                                            *class,
+                                            b"layerClass",
+                                            &classes,
+                                            memory,
+                                            parent_class,
+                                        )?
+                                    {
+                                        // UIKit makes a view's layer from `+layerClass`, which a
+                                        // subclass such as FlutterView overrides.
+                                        layer_class_frames.push((receiver, registers[30]));
+                                        registers[0] = *class;
+                                        registers[1] = layer_class_sel;
+                                        registers[30] = LAYER_CLASS_RETURN;
+                                        pc = method;
+                                        continue;
                                     } else {
                                         let layer =
                                             foundation.alloc(SyntheticObjectKind::Layer, false)?;
-                                        view.layer = Some(layer);
+                                        guest_views.entry(receiver).or_default().layer = Some(layer);
                                         layer
                                     }
                                 }
@@ -16992,9 +17388,42 @@ fn execute_with_io(
                     }
                     0
                 }
-                "_CCRandomGenerateBytes" => {
-                    let dst_ptr = registers[0];
-                    let len = usize::try_from(registers[1]).unwrap_or(0);
+                // An IOSurface backs a FlutterMetalLayer drawable's texture; its
+                // pixels are never read, so a plain object stands for it.
+                "_IOSurfaceCreate" => foundation.alloc(SyntheticObjectKind::PlainObject, false)?,
+                // (property, value): row bytes and sizes rounded up to 16 bytes.
+                "_IOSurfaceAlignProperty" => registers[1].next_multiple_of(16),
+                // Engines with a software fallback render without Metal; the
+                // others get a device without a GPU (simulator_metal.rs).
+                "_MTLCreateSystemDefaultDevice" => {
+                    if flutter_hooks.metal_only {
+                        let mut host = ServicesHost {
+                            guest: SwiftGuest {
+                                text: &text,
+                                threads: &mut threads,
+                                heap: &mut heap,
+                                data: &mut data,
+                                object_strings: &mut object_strings,
+                                pointer_imports: &pointer_imports,
+                                classes: &classes,
+                                foundation: &mut foundation,
+                            },
+                            global_block_isa: synthetic_globals["__NSConcreteGlobalBlock"],
+                            stub: services_stub,
+                        };
+                        simulator_metal::system_default_device(&mut host, &mut services.metal)?
+                    } else {
+                        0
+                    }
+                }
+                "_CCRandomGenerateBytes" | "_SecRandomCopyBytes" => {
+                    // SecRandomCopyBytes(rnd, count, bytes) takes the generator first.
+                    let (dst_ptr, len) = if name == "_SecRandomCopyBytes" {
+                        (registers[2], registers[1])
+                    } else {
+                        (registers[0], registers[1])
+                    };
+                    let len = usize::try_from(len).unwrap_or(0);
                     if let Some(dst) =
                         writable_slice(dst_ptr, len, &mut threads, &mut heap, &mut data)
                     {
@@ -17010,6 +17439,7 @@ fn execute_with_io(
                 }
                 "_usleep"
                 | "_nanosleep"
+                | "_sched_yield"
                 | "_dlclose"
                 | "_dlerror"
                 | "_objc_sync_enter"
@@ -17017,9 +17447,6 @@ fn execute_with_io(
                 | "_objc_enumerationMutation"
                 | "_AudioServicesPlaySystemSound"
                 | "_getrusage"
-                | "_MTLCreateSystemDefaultDevice"
-                | "_IOSurfaceCreate"
-                | "_IOSurfaceAlignProperty"
                 | "_IOSurfaceSetValue"
                 | "_CVBufferRelease"
                 | "_CVPixelBufferRelease"
@@ -18097,6 +18524,7 @@ fn execute_with_io(
                 | "_pthread_getschedparam"
                 | "_pthread_setschedparam"
                 | "_pthread_sigmask"
+                | "_sigprocmask"
                 | "_pthread_atfork"
                 | "_pthread_condattr_init"
                 | "_pthread_condattr_destroy"
@@ -19791,6 +20219,8 @@ fn execute_with_io(
                     0
                 }
                 "_malloc_size" => heap.size(registers[0]) as u64,
+                // The heap rounds allocations up to 16 bytes.
+                "_malloc_good_size" => registers[0].max(1).next_multiple_of(16),
                 "_posix_memalign" => {
                     let align = usize::try_from(registers[1])
                         .map_err(|_| "Guest posix_memalign alignment overflow.")?;
@@ -21606,6 +22036,46 @@ fn execute_with_io(
                     coalesce_mapped_data(&mut data);
                     addr
                 }
+                "_vm_map" => {
+                    // vm_map(task, &address, size, mask, flags, object, offset,
+                    // copy, cur_protection, max_protection, inheritance): only an
+                    // anonymous mapping anywhere, aligned to mask + 1, as Dart's
+                    // VirtualMemory::AllocateAligned asks for.
+                    let size = usize::try_from(registers[2])
+                        .ok()
+                        .filter(|&l| l > 0)
+                        .ok_or("Guest vm_map invalid size.")?
+                        .next_multiple_of(4096);
+                    let alignment = registers[3].saturating_add(1).max(4096);
+                    if !alignment.is_power_of_two()
+                        || registers[4] as u32 & 1 == 0
+                        || registers[5] as u32 != 0
+                    {
+                        return Err("Guest vm_map supports only anonymous VM_FLAGS_ANYWHERE mappings.".into());
+                    }
+                    let protection = guest_bytes_at(sp, readable_regions(&text, &threads, &heap, &data))
+                        .and_then(|bytes| bytes.get(..4))
+                        .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+                        .ok_or("Guest vm_map protection is outside the stack.")?;
+                    if total_mmap_bytes.checked_add(size).is_none_or(|t| t > GUEST_MMAP_LIMIT) {
+                        3 // KERN_NO_SPACE
+                    } else {
+                        let address = next_mmap_addr.next_multiple_of(alignment);
+                        next_mmap_addr = address + size as u64 + 4096;
+                        total_mmap_bytes += size;
+                        data.push(MappedData {
+                            address,
+                            writable: (protection & 2) != 0,
+                            executable: (protection & 4) != 0,
+                            bytes: vec![0_u8; size].into(),
+                        });
+                        coalesce_mapped_data(&mut data);
+                        writable_slice(registers[1], 8, &mut threads, &mut heap, &mut data)
+                            .ok_or("Guest vm_map address output is not writable.")?
+                            .copy_from_slice(&address.to_le_bytes());
+                        0
+                    }
+                }
                 "_munmap" | "_vm_deallocate" => {
                     let (addr, raw_len) = if name == "_vm_deallocate" {
                         (registers[1], registers[2])
@@ -21978,7 +22448,7 @@ fn execute_with_io(
                             &data,
                         )
                         .ok_or_else(|| {
-                            format!("Guest read outside mapped memory at {address:#x}.")
+                            format!("Guest read outside mapped memory at {address:#x} (pc {current_pc:#x}, lr {:#x}){}.", registers[30], guest_backtrace(registers[29], |a| guest_bytes_at(a, readable_regions(&text, &threads, &heap, &data)).and_then(|b| u64_at(b, 0).ok())))
                         })?;
                         load_word(bytes, 0, width)?
                     };
@@ -22426,7 +22896,7 @@ fn execute_with_io(
                         &data,
                     )
                     .ok_or_else(|| {
-                        format!("Guest read outside mapped memory at {address:#x}.")
+                        format!("Guest read outside mapped memory at {address:#x} (pc {current_pc:#x}, lr {:#x}){}.", registers[30], guest_backtrace(registers[29], |a| guest_bytes_at(a, readable_regions(&text, &threads, &heap, &data)).and_then(|b| u64_at(b, 0).ok())))
                     })?;
                     let raw = load_word(bytes, 0, width)?;
                     if destination != 31 {
@@ -22519,7 +22989,7 @@ fn execute_with_io(
                         &data,
                     )
                     .ok_or_else(|| {
-                        format!("Guest read outside mapped memory at {address:#x}.")
+                        format!("Guest read outside mapped memory at {address:#x} (pc {current_pc:#x}, lr {:#x}){}.", registers[30], guest_backtrace(registers[29], |a| guest_bytes_at(a, readable_regions(&text, &threads, &heap, &data)).and_then(|b| u64_at(b, 0).ok())))
                     })?;
                     let raw = u16::from_le_bytes([bytes[0], bytes[1]]);
                     if destination != 31 {
@@ -22633,7 +23103,7 @@ fn execute_with_io(
                 )
                 .map(|bytes| bytes[0])
                 .ok_or_else(|| {
-                    format!("Guest read outside mapped memory at {address:#x}.")
+                    format!("Guest read outside mapped memory at {address:#x} (pc {current_pc:#x}, lr {:#x}){}.", registers[30], guest_backtrace(registers[29], |a| guest_bytes_at(a, readable_regions(&text, &threads, &heap, &data)).and_then(|b| u64_at(b, 0).ok())))
                 })?;
                 if destination != 31 {
                     registers[destination] = match if acquire { 1 } else { (instruction >> 22) & 3 }
@@ -22683,7 +23153,7 @@ fn execute_with_io(
                     &data,
                 )
                 .ok_or_else(|| {
-                    format!("Guest read outside mapped memory at {address:#x}.")
+                    format!("Guest read outside mapped memory at {address:#x} (pc {current_pc:#x}, lr {:#x}){}.", registers[30], guest_backtrace(registers[29], |a| guest_bytes_at(a, readable_regions(&text, &threads, &heap, &data)).and_then(|b| u64_at(b, 0).ok())))
                 })?;
                 let value = u32_at(bytes, 0)? as i32;
                 if destination != 31 {

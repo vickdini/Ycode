@@ -133,6 +133,18 @@ pub struct State {
     sel_is_equal: u64,
 }
 
+/// `CAFrameRateRange(minimum:maximum:preferred:)` from the QuartzCore overlay.
+const FRAME_RATE_RANGE_INIT: &str =
+    "_$sSo16CAFrameRateRangeV10QuartzCoreE7minimum7maximum9preferredABSf_S2fSgtcfC";
+
+/// `AccessibilitySettings` from the Accessibility overlay (iOS 17): animated
+/// images play, the text cursor blinks, as with the default settings.
+const ANIMATED_IMAGES_ENABLED: &str = "_$sSo21AccessibilitySettingsV0A0E21animatedImagesEnabledSbvgZ";
+const PREFERS_NON_BLINKING_CURSOR: &str =
+    "_$sSo21AccessibilitySettingsV0A0E40prefersNonBlinkingTextInsertionIndicatorSbvgZ";
+const ANIMATED_IMAGES_NOTIFICATION: &str =
+    "_$sSo21AccessibilitySettingsV0A0E42animatedImagesEnabledDidChangeNotificationSo18NSNotificationNameavgZ";
+
 /// `static NSObject.== (NSObject, NSObject) -> Bool` from the ObjectiveC overlay.
 const NSOBJECT_EQUALS: &str = "_$sSo8NSObjectC10ObjectiveCE2eeoiySbAB_ABtFZ";
 
@@ -269,6 +281,36 @@ fn returned_bool(_: &mut SwiftState, call: &mut SwiftCall<'_>, _: &[u64]) -> Res
 pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<Outcome, String>> {
     if let Some(index) = DATA_WITNESSES.iter().position(|name| *name == call.name) {
         return Some(data_witness(state, call, index));
+    }
+    match call.name {
+        ANIMATED_IMAGES_ENABLED | PREFERS_NON_BLINKING_CURSOR => {
+            call.x[0] = u64::from(call.name == ANIMATED_IMAGES_ENABLED);
+            return Some(Ok(Outcome::Return));
+        }
+        ANIMATED_IMAGES_NOTIFICATION => {
+            return Some(
+                call.host
+                    .make_nsstring(b"AXAnimatedImagesEnabledDidChangeNotification")
+                    .map(|name| {
+                        call.x[0] = name;
+                        Outcome::Return
+                    }),
+            );
+        }
+        _ => {}
+    }
+    if call.name == FRAME_RATE_RANGE_INIT {
+        // minimum and maximum in s0 and s1; the `Float?` preferred rate in x0,
+        // its payload in the low word and the nil tag in bit 32. A nil rate
+        // leaves the preference to the system, as CAFrameRateRangeDefault's 0.
+        let preferred = if call.x[0] & (1 << 32) == 0 {
+            f32::from_bits(call.x[0] as u32)
+        } else {
+            0.0
+        };
+        call.v[2] = [0; 16];
+        call.v[2][..4].copy_from_slice(&preferred.to_le_bytes());
+        return Some(Ok(Outcome::Return));
     }
     if call.name == NSOBJECT_EQUALS {
         // x0 and x1 the operands: identical objects are equal, otherwise the left

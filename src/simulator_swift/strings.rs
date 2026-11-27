@@ -19,6 +19,8 @@ pub const INT_METADATA: &str = "_$sSiN";
 pub const BOOL_METADATA: &str = "_$sSbN";
 /// `Double` type metadata.
 pub const DOUBLE_METADATA: &str = "_$sSdN";
+/// `Int64` type metadata, which shares `Int`'s layout and value witnesses on arm64.
+pub const INT64_METADATA: &str = "_$ss5Int64VN";
 /// The `Swift` module context descriptor, the parent of standard library types.
 pub const SWIFT_MODULE: &str = "_$ssMXM";
 
@@ -54,6 +56,7 @@ const BOOL_FROM_STRING: &str = "_$sSbySbSgSScfC";
 // Host functions reachable only through pointers in the data below.
 const STRING_ACCESSOR: &str = "_$sSSMa";
 const INT_ACCESSOR: &str = "_$sSiMa";
+const INT64_ACCESSOR: &str = "_$ss5Int64VMa";
 const STRING_DESCRIPTION: &str = "_$sSSs23CustomStringConvertiblesSsADP11descriptionSSvgTW";
 const STRING_WRITE: &str = "_$sSSs20TextOutputStreamablesSsADP5write2toyqd__z_ts0aB6StreamRd__lFTW";
 const INT_DESCRIPTION: &str = "_$sSis23CustomStringConvertiblesSsADP11descriptionSSvgTW";
@@ -63,6 +66,18 @@ const INT_RAW_HASH: &str = "_$sSiSHsSH13_rawHashValue4seedS2i_tFTW";
 const INT_EQUALS: &str = "_$sSiSQsSQ2eeoiySbx_xtFZTW";
 const STRING_HASH_VALUE: &str = "_$sSSSHsSH9hashValueSivgTW";
 const STRING_HASH_INTO: &str = "_$sSSSHsSH4hash4intoys6HasherVz_tFTW";
+/// `String.hash(into:)` called directly: the hasher in x0, the String in x1 and x2.
+const STRING_HASH_INTO_DIRECT: &str = "_$sSS4hash4intoys6HasherVz_tF";
+/// `_stringCompareWithSmolCheck(_:_:expecting:)`: the two Strings in x0–x3 and
+/// the `_StringComparisonResult` asked about (0 equal, 1 less) in x4.
+const COMPARE_WITH_SMOL_CHECK: &str =
+    "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF";
+/// `Hasher(_seed:)`, returning the 72-byte Hasher indirectly through x8.
+const HASHER_SEED_INIT: &str = "_$ss6HasherV5_seedABSi_tcfC";
+/// `Hasher._combine(_: UInt)`, mutating the Hasher at x20.
+const HASHER_COMBINE_UINT: &str = "_$ss6HasherV8_combineyySuF";
+/// `Hasher._finalize()`, consuming the Hasher at x20.
+const HASHER_FINALIZE: &str = "_$ss6HasherV9_finalizeSiyF";
 const STRING_RAW_HASH: &str = "_$sSSSHsSH13_rawHashValue4seedS2i_tFTW";
 const STRING_EQUALS: &str = "_$sSSSQsSQ2eeoiySbx_xtFZTW";
 const BOOL_ACCESSOR: &str = "_$sSbMa";
@@ -174,6 +189,7 @@ const EMPTY_STRING: [u64; 2] = [0, 0xe000_0000_0000_0000];
 pub struct State {
     string_metadata: u64,
     int_metadata: u64,
+    int64_metadata: u64,
     bool_metadata: u64,
     double_metadata: u64,
     string_description: u64,
@@ -188,6 +204,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     let int_metadata = metadata_slot(data, INT_METADATA);
     let bool_metadata = metadata_slot(data, BOOL_METADATA);
     let double_metadata = metadata_slot(data, DOUBLE_METADATA);
+    let int64_metadata = metadata_slot(data, INT64_METADATA);
     let module = data.symbol(SWIFT_MODULE, 12);
     let swift = data.c_string(b"Swift");
     data.set_u32(module, CONTEXT_MODULE);
@@ -206,6 +223,9 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     let int_vwt = value_witnesses(data, "_$sSiWV", &INT_WITNESSES, 8, INT_VWT_FLAGS, 0);
     let int_descriptor = struct_descriptor(data, "_$sSiMn", module, b"Int", INT_ACCESSOR);
     struct_metadata(data, int_metadata, int_vwt, int_descriptor);
+    let int64_descriptor =
+        struct_descriptor(data, "_$ss5Int64VMn", module, b"Int64", INT64_ACCESSOR);
+    struct_metadata(data, int64_metadata, int_vwt, int64_descriptor);
     let bool_vwt = value_witnesses(
         data,
         "_$sSbWV",
@@ -387,6 +407,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     state.strings = State {
         string_metadata,
         int_metadata,
+        int64_metadata,
         bool_metadata,
         double_metadata,
         string_description,
@@ -547,10 +568,11 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         // The value and its metadata in x0/x1, then the CustomStringConvertible table.
         APPEND_DESCRIBABLE | APPEND_STREAMABLE => append_describable(strings, call),
         TYPE_NAME => type_name_call(call),
-        STRING_ACCESSOR | INT_ACCESSOR | BOOL_ACCESSOR | DOUBLE_ACCESSOR => {
+        STRING_ACCESSOR | INT_ACCESSOR | INT64_ACCESSOR | BOOL_ACCESSOR | DOUBLE_ACCESSOR => {
             call.x[0] = match call.name {
                 STRING_ACCESSOR => strings.string_metadata,
                 INT_ACCESSOR => strings.int_metadata,
+                INT64_ACCESSOR => strings.int64_metadata,
                 BOOL_ACCESSOR => strings.bool_metadata,
                 _ => strings.double_metadata,
             };
@@ -595,6 +617,37 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             Outcome::Return
         }),
         STRING_HASH_INTO => string_hash_into(call),
+        STRING_HASH_INTO_DIRECT => (|| {
+            let bytes = abi::read_string(call.host, [call.x[1], call.x[2]])?;
+            let mut hasher = Hasher::load(call.host, call.x[0])?;
+            combine_string(&mut hasher, &bytes);
+            hasher.store(call.host, call.x[0])?;
+            Ok(Outcome::Return)
+        })(),
+        COMPARE_WITH_SMOL_CHECK => (|| {
+            let left = abi::read_string(call.host, [call.x[0], call.x[1]])?;
+            let right = abi::read_string(call.host, [call.x[2], call.x[3]])?;
+            // Byte order is code point order; canonical equivalence is not modeled.
+            call.x[0] = u64::from(if call.x[4] & 0xff == 0 {
+                left == right
+            } else {
+                left < right
+            });
+            Ok(Outcome::Return)
+        })(),
+        HASHER_SEED_INIT => Hasher::seeded(call.x[0] as i64)
+            .store(call.host, call.x[8])
+            .map(|()| Outcome::Return),
+        HASHER_COMBINE_UINT => (|| {
+            let mut hasher = Hasher::load(call.host, call.x[20])?;
+            hasher.combine_u64(call.x[0]);
+            hasher.store(call.host, call.x[20])?;
+            Ok(Outcome::Return)
+        })(),
+        HASHER_FINALIZE => Hasher::load(call.host, call.x[20]).map(|hasher| {
+            call.x[0] = hasher.finalize() as u64;
+            Outcome::Return
+        }),
         STRING_EQUALS => (|| {
             let equal = load_string(call.host, call.x[0])? == load_string(call.host, call.x[1])?;
             call.x[0] = u64::from(equal);

@@ -21,6 +21,9 @@ mod hashed;
 mod metadata;
 mod runtime;
 mod strings;
+mod varargs;
+
+pub use runtime::is_native_object;
 
 use std::collections::BTreeMap;
 
@@ -407,6 +410,7 @@ pub struct SwiftState {
     pub metadata: metadata::State,
     pub dispatch: dispatch::State,
     pub cryptokit: cryptokit::State,
+    pub varargs: varargs::State,
 }
 
 impl SwiftState {
@@ -424,6 +428,7 @@ impl SwiftState {
         metadata::install(&mut state, &mut data);
         dispatch::install(&mut state, &mut data);
         cryptokit::install(&mut state, &mut data);
+        varargs::install(&mut state, &mut data);
         casts::finish_install(&mut state, &data);
         if data.bytes.len() > SWIFT_DATA_LIMIT {
             return Err("Swift data symbols exceed the simulator budget.".into());
@@ -466,7 +471,8 @@ impl SwiftState {
             .or_else(|| foundation::call(self, call))
             .or_else(|| metadata::call(self, call))
             .or_else(|| dispatch::call(self, call))
-            .or_else(|| cryptokit::call(self, call))?;
+            .or_else(|| cryptokit::call(self, call))
+            .or_else(|| varargs::call(self, call))?;
         if let Err(error) = &outcome
             && trace_swift()
         {

@@ -28,6 +28,7 @@ const MAKE_ITERATOR: &str = "_$ss17_NativeDictionaryV12makeIteratorAB0D0Vyxq__Gy
 const DICTIONARY_FROM_NATIVE: &str = "_$sSD7_nativeSDyxq_Gs17_NativeDictionaryVyxq_Gn_tcfC";
 const ITERATOR_FROM_NATIVE: &str =
     "_$sSD8IteratorV7_nativeAByxq__Gs17_NativeDictionaryVAAVyxq__Gn_tcfC";
+const ENSURE_UNIQUE: &str = "_$ss17_NativeDictionaryV12ensureUnique02isD08capacityS2b_SitF";
 pub(super) const BITSET_WORD_METADATA: &str = "_$ss13_UnsafeBitsetV4WordVN";
 
 /// Installs the `_NativeDictionary` descriptor and `_UnsafeBitset.Word` metadata, and
@@ -104,6 +105,7 @@ pub(super) fn call(
         }
         UNSAFE_INSERT_NEW => unsafe_insert_new(state, call),
         INSERT_NEW => insert_new(state, call),
+        ENSURE_UNIQUE => ensure_unique(state, call),
         _ => return None,
     })
 }
@@ -163,6 +165,76 @@ fn unsafe_insert_new(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result
         (key_address, value_address),
     )?;
     Ok(Outcome::Return)
+}
+
+/// `ensureUnique(isUnique:capacity:) -> Bool`: x0 whether the caller found
+/// the storage uniquely referenced, x1 the capacity it needs, x2 the
+/// `_NativeDictionary<Key, Value>` metadata (Key at +16, Value at +24), x20
+/// the inout `_NativeDictionary`. As in the
+/// standard library, a unique table with room stays; a shared one with room is
+/// copied bucket for bucket, so buckets the caller already found stay valid;
+/// otherwise the entries move (unique) or are copied (shared) into a larger
+/// table and the result is true: the caller must find its bucket again.
+fn ensure_unique(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let unique = call.x[0] & 1 != 0;
+    let capacity = call.x[1];
+    let target = call.x[20];
+    let host = &mut *call.host;
+    let key_metadata = host.read_u64(call.x[2] + 16)?;
+    let value_metadata = host.read_u64(call.x[2] + 24)?;
+    let storage = host.read_u64(target)?;
+    let current = host.read_u64(storage + CAPACITY)?;
+    if unique && capacity <= current {
+        call.x[0] = 0;
+        return Ok(Outcome::Return);
+    }
+    let key = Element::read(host, key_metadata)?;
+    let value = Element::read(host, value_metadata)?;
+    let table = Table::read(host, storage)?;
+    let buckets = table.occupied_buckets(host)?;
+    let mut steps = Vec::new();
+    let resized = capacity > current;
+    let copy = if resized {
+        let count = buckets.len() as u64;
+        rebuild(
+            state,
+            host,
+            (&key, &value),
+            &table,
+            &buckets,
+            capacity.max(count) - count,
+            unique,
+            &mut steps,
+        )?
+    } else {
+        // Same scale and seed, so every entry keeps its bucket.
+        let copy = alloc_table(state, host, &key, &value, current)?;
+        let words = table.buckets.div_ceil(64);
+        let bitmap = read_bytes(host, table.bitmap, 8 * words)?;
+        host.write(copy.bitmap, &bitmap)?;
+        host.write_u64(copy.storage + COUNT, buckets.len() as u64)?;
+        for &bucket in &buckets {
+            let bytes = read_bytes(host, table.key(&key, bucket), key.size)?;
+            host.write(copy.key(&key, bucket), &bytes)?;
+            let (from, to) = (table.value(&value, bucket), copy.value(&value, bucket));
+            if value.is_pod() {
+                let bytes = read_bytes(host, from, value.size)?;
+                host.write(to, &bytes)?;
+            } else {
+                steps.push(Step::call(
+                    value.witness(host, VW_INIT_COPY)?,
+                    vec![to, from, value.metadata],
+                ));
+            }
+        }
+        copy
+    };
+    if storage != state.hashed.layout.empty {
+        // A unique table's entries moved, so releasing it frees only its memory.
+        steps.push(Step::call(state.hashed.layout.release, vec![storage]));
+    }
+    host.write_u64(target, copy.storage)?;
+    casts::run(&mut state.casts, call, steps, Finish::Value(u64::from(resized)))
 }
 
 /// `insertNew(key:value:)`: x0 and x1 the key and value by address (consumed), x2

@@ -22,6 +22,7 @@ mod simulator_home;
 mod simulator_imageio;
 mod simulator_lifecycle;
 mod simulator_location;
+mod simulator_metal;
 mod simulator_net;
 mod simulator_neon;
 mod simulator_nib;

@@ -292,6 +292,12 @@ pub struct State {
 }
 
 impl State {
+    /// Lets the parser name a stub another group reserved, such as a
+    /// standard generic type's metadata accessor.
+    pub(super) fn register_stub(&mut self, name: &'static str, address: u64) {
+        self.stubs.insert(name, address);
+    }
+
     fn stub(&self, name: &str) -> Result<u64, String> {
         self.stubs
             .get(name)
@@ -517,7 +523,9 @@ fn witness_table(
     table
 }
 
-const STANDARD_TYPES: [&str; 7] = [
+const STANDARD_TYPES: [&str; 9] = [
+    "_$ss4Int8VN",
+    "_$ss5Int64VN",
     "_$sSSN",
     "_$sSiN",
     "_$sSuN",
@@ -1736,7 +1744,7 @@ impl Parser {
             2 => {
                 let descriptor = host.read_u64(target)?;
                 if descriptor == 0 {
-                    return Err(self.error("references an unbound context descriptor slot"));
+                    return Err(self.error(&format!("references an unbound context descriptor slot {target:#x}")));
                 }
                 Ok(descriptor)
             }
@@ -1804,6 +1812,11 @@ fn parse_type(
                 b'f' => standard(casts, &parser, "_$sSfN")?,
                 b'a' => Node::Nominal {
                     accessor: casts.stub(ARRAY_ACCESSOR)?,
+                    params: 1,
+                    arguments: Vec::new(),
+                },
+                b'P' => Node::Nominal {
+                    accessor: casts.stub("_$sSPMa")?,
                     params: 1,
                     arguments: Vec::new(),
                 },
@@ -1947,6 +1960,30 @@ fn parse_type(
             b'0'..=b'9' => {
                 parser.position -= 1;
                 Node::Label(parser.identifier()?)
+            }
+            // A standard library struct by name, as in `s4Int8V`.
+            b'V' if matches!(stack.as_slice(), [.., Node::Label(module), Node::Label(_)] if module == b"Swift") => {
+                let Some(Node::Label(name)) = stack.pop() else {
+                    unreachable!()
+                };
+                stack.pop();
+                let symbol = match name.as_slice() {
+                    b"Int8" => "_$ss4Int8VN",
+                    b"Int64" => "_$ss5Int64VN",
+                    b"Int" => "_$sSiN",
+                    b"UInt" => "_$sSuN",
+                    b"Bool" => "_$sSbN",
+                    b"Double" => "_$sSdN",
+                    b"Float" => "_$sSfN",
+                    b"String" => "_$sSSN",
+                    _ => {
+                        return Err(parser.error(&format!(
+                            "names the unsupported standard type Swift.{}",
+                            name.escape_ascii()
+                        )));
+                    }
+                };
+                standard(casts, &parser, symbol)?
             }
             b't' => tuple(&parser, &mut stack)?,
             b'G' => {
