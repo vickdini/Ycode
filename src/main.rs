@@ -55,6 +55,11 @@ use std::{
 const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o> [--screenshot <png-path>]\n        [--screenshot-with-frame <png-path>] [--launch-url <url>] [--open-url <url>]...\n        [--push <apns-json>]... [--tap-notification <identifier>]...\n        [--privacy <grant|revoke|reset services>]...\n        [--location <none|lat,lon[,alt[,accuracy]]|apple|city-run|city-bicycle-ride|freeway-drive|file.gpx[@m/s]>]\n        [--lifecycle <[seconds s:]home|open|lock|unlock|terminate;...>] [--home-screenshot <png-path>]\n    ycode preview [app-bundle]\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
     .NET MAUI: pass the app's .csproj to check support.\n\n    Set YCODE_XCROSS to the path of an xcross executable to override PATH.";
 
+// The translator's compiler allocates heavily, and mimalloc is much faster
+// than the Windows heap for it.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> ExitCode {
     match run(env::args_os().skip(1)) {
         Ok(code) => code,

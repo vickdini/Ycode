@@ -1,4 +1,9 @@
-"""Measure launch-to-first-frame and scripted tap-to-frame latency."""
+"""Measure launch-to-first-frame and scripted tap-to-frame latency.
+
+Compare translator settings with --variant, such as
+    python tests/flutter_bench.py ycode Runner.app --variant interpret:YCODE_JIT=0
+        --variant single-pass:YCODE_JIT_REGALLOC=single_pass,YCODE_JIT_THREADS=4
+"""
 
 import argparse
 import os
@@ -11,11 +16,12 @@ import subprocess
 FRAME = re.compile(r"^Ycode timing frame=(\d+) elapsed_ms=(\d+)$", re.MULTILINE)
 
 
-def measure(ycode, bundle, tap):
+def measure(ycode, bundle, tap, extra=None):
     env = {
         key: value for key, value in os.environ.items() if not key.startswith("YCODE_") or key.startswith("YCODE_JIT")
     }
     env.update(YCODE_TIMINGS="1", YCODE_TAP=tap, YCODE_TARGET_FRAMES="2")
+    env.update(extra or {})
     run = subprocess.run(
         [ycode.resolve(), "simulate", bundle.resolve()],
         env=env,
@@ -38,19 +44,25 @@ def main():
     parser.add_argument("ycode", type=Path)
     parser.add_argument("bundle", type=Path)
     parser.add_argument("--runs", type=int, default=3)
-    parser.add_argument("--tap", default="346,800")
+    parser.add_argument("--tap", default="346,766")
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--variant", action="append", default=[], metavar="LABEL:NAME=VALUE,...",
+                        help="also run the current build with these environment variables")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be at least 1")
 
-    candidates = [("current", args.ycode)]
+    candidates = [("current", args.ycode, {})]
     if args.baseline:
-        candidates.insert(0, ("baseline", args.baseline))
-    results = {label: [] for label, _ in candidates}
+        candidates.insert(0, ("baseline", args.baseline, {}))
+    for variant in args.variant:
+        label, _, settings = variant.partition(":")
+        env = dict(item.split("=", 1) for item in settings.split(",") if item)
+        candidates.append((label, args.ycode, env))
+    results = {label: [] for label, _, _ in candidates}
     for iteration in range(1, args.runs + 1):
-        for label, executable in candidates:
-            startup, tap = measure(executable, args.bundle, args.tap)
+        for label, executable, env in candidates:
+            startup, tap = measure(executable, args.bundle, args.tap, env)
             results[label].append((startup, tap))
             print(f"{label} run {iteration}: first frame {startup} ms, tap {tap} ms", flush=True)
 
