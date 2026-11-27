@@ -5417,6 +5417,11 @@ fn execute_with_io(
     let mut root_controller_view: u64 = 0;
     let mut first_responder: Option<u64> = None;
     let mut nested_run_loops: BTreeMap<usize, Vec<NestedRunLoop>> = BTreeMap::new();
+    // The exclusive monitor: the thread and address of the last LDXR. A
+    // switch to another thread clears it, so a store-exclusive after one fails
+    // and the guest's loop retries, as on hardware, instead of overwriting
+    // what the other thread stored in between.
+    let mut exclusive: Option<(usize, u64)> = None;
     let mut forward_delete: Option<simulator_keyboard::ForwardDelete> = None;
     let mut pasteboards = simulator_pasteboard::Pasteboards::from_env();
     let mut pasteboard_objects = BTreeMap::<usize, u64>::new();
@@ -5769,6 +5774,9 @@ fn execute_with_io(
                     summary.join(", ")
                 ));
             };
+            if next_tid != current_tid {
+                exclusive = None;
+            }
             current_tid = next_tid;
             pc = threads[current_tid].pc;
             sp = threads[current_tid].sp;
@@ -22089,7 +22097,7 @@ fn execute_with_io(
                     }
                 }
             }
-            // Load/store exclusive (LDXR/LDAXR/STXR/STLXR) in single-threaded guest.
+            // Load/store exclusive (LDXR/LDAXR/STXR/STLXR) with the exclusive monitor.
             Opcode::LoadExclusive => {
                 let width = 1_usize << ((instruction >> 30) & 3);
                 let address = if source == 31 { sp } else { registers[source] };
@@ -22102,6 +22110,7 @@ fn execute_with_io(
                 if destination != 31 {
                     registers[destination] = load_word(bytes, 0, width)?;
                 }
+                exclusive = Some((current_tid, address));
             }
             Opcode::StoreExclusive => {
                 let width = 1_usize << ((instruction >> 30) & 3);
@@ -22112,13 +22121,16 @@ fn execute_with_io(
                 } else {
                     registers[destination]
                 };
-                let cell = writable_slice(address, width, &mut threads, &mut heap, &mut data)
-                    .ok_or_else(|| {
-                        format!("Guest exclusive write outside writable memory at {address:#x}.")
-                    })?;
-                cell.copy_from_slice(&value.to_le_bytes()[..width]);
+                let held = exclusive.take() == Some((current_tid, address));
+                if held {
+                    let cell = writable_slice(address, width, &mut threads, &mut heap, &mut data)
+                        .ok_or_else(|| {
+                            format!("Guest exclusive write outside writable memory at {address:#x}.")
+                        })?;
+                    cell.copy_from_slice(&value.to_le_bytes()[..width]);
+                }
                 if status != 31 {
-                    registers[status] = 0;
+                    registers[status] = u64::from(!held);
                 }
             }
             // CAS / CASA / CASL / CASAL in single-threaded guest.
@@ -24044,6 +24056,46 @@ mod tests {
         assert_eq!(hierarchy.remove_children(3), [2]);
         assert!(hierarchy.detach(3));
         assert!(hierarchy.parents.is_empty());
+    }
+
+    #[test]
+    fn store_exclusive_needs_the_load_exclusive_reservation() {
+        let code: Vec<_> = [
+            0xd100_43ff_u32, // sub sp, sp, #16
+            0xd280_00a1,     // mov x1, #5
+            0xf900_03e1,     // str x1, [sp]
+            0xc802_7fe1,     // stxr w2, x1, [sp]: no reservation, fails
+            0xc85f_7fe3,     // ldxr x3, [sp]
+            0x9100_0463,     // add x3, x3, #1
+            0xc804_7fe3,     // stxr w4, x3, [sp]: succeeds
+            0xf940_03e0,     // ldr x0, [sp]
+            0xd280_0c85,     // mov x5, #100
+            0x9b05_0040,     // madd x0, x2, x5, x0
+            0xd287_d005,     // mov x5, #1000
+            0x9b05_0080,     // madd x0, x4, x5, x0
+            0x9100_43ff,     // add sp, sp, #16
+            0xd65f_03c0,     // ret
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let image = Executable {
+            text: &code,
+            text_base: 0,
+            entry: 0,
+            imports: BTreeMap::new(),
+            data: Vec::new(),
+            exports: &[],
+            rebases: Vec::new(),
+            rpaths: Vec::new(),
+            dependencies: Vec::new(),
+            binding_ordinals: BTreeMap::new(),
+            pointer_addends: BTreeMap::new(),
+            flutter_hooks: FlutterHooks::default(),
+            pointer_imports: BTreeMap::new(),
+        };
+        // The value is 6, the first store failed (100), the second didn't.
+        assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 106);
     }
 
     #[test]
