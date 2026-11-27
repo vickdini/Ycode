@@ -482,11 +482,7 @@ fn run_translated(
     state: &State,
     cached: bool,
 ) -> (u64, State) {
-    let code = jit.translator.compile(block, false).expect("block compiles");
-    let func = jit.code.append(&code).expect("code buffer space");
-    let mut cpu = state.cpu();
-    let memory = parts.memory();
-    jit.mem.validate(&memory);
+    let mut pages = Vec::new();
     if cached {
         let regions = [
             (STACK_TOP - STACK_SIZE as u64, STACK_SIZE),
@@ -495,11 +491,29 @@ fn run_translated(
             (TEXT, 4096),
         ];
         for (base, len) in regions {
-            for page in (base..base + len as u64).step_by(4096) {
-                jit.mem.fill(&memory, page, false);
-                jit.mem.fill(&memory, page, true);
-            }
+            pages.extend((base..base + len as u64).step_by(4096));
         }
+    }
+    run_translated_with_pages(jit, block, parts, state, &pages)
+}
+
+/// Runs a translated block once with `pages` cached in both host-pointer
+/// tables first, where they can be.
+fn run_translated_with_pages(
+    jit: &mut Jit,
+    block: &[Insn],
+    parts: &mut Parts,
+    state: &State,
+    pages: &[u64],
+) -> (u64, State) {
+    let code = jit.translator.compile(block, false).expect("block compiles");
+    let func = jit.code.append(&code).expect("code buffer space");
+    let mut cpu = state.cpu();
+    let memory = parts.memory();
+    jit.mem.validate(&memory);
+    for &page in pages {
+        jit.mem.fill(&memory, page, false);
+        jit.mem.fill(&memory, page, true);
     }
     let mut v = state.v;
     let mut ctx = Ctx {
@@ -774,6 +788,73 @@ fn dispatcher_matches_the_fast_loop_across_budgets() {
 }
 
 /// Prints the host code for a typical block; run with `--ignored --nocapture`.
+/// Accesses at constant distances from one base register share a page
+/// check; each must still leave the block, or look its page up itself, where
+/// it reaches outside the page the first access found, whichever pages
+/// around a page boundary are cached.
+#[test]
+fn accesses_from_one_base_check_their_own_page() {
+    // ldr x2, [x1, #8]; ldr x3, [x1, #16]; ldr x4, [x1]; str x2, [x1, #24];
+    // ldr x5, [x1, #0x7f8]; ldp x6, x7, [x1, #-16]; ldrb w8, [x1, #4095];
+    // str x3, [x1, #-8]; ldr x9, [x1, #8]
+    let code = [
+        0xf940_0422_u32,
+        0xf940_0823,
+        0xf940_0024,
+        0xf900_0c22,
+        0xf943_fc25,
+        0xa97f_1c26,
+        0x397f_fc28,
+        0xf81f_8023,
+        0xf940_0429,
+    ];
+    let mut rng = Rng(0xba5e);
+    let mut jit = Jit::new(1).unwrap();
+    let world = World::new(&mut rng, &code);
+    let block = scan(&world);
+    assert_eq!(block.len(), code.len());
+    let mut checked = 0;
+    // Inside the data segment, and at its end, above which nothing is mapped.
+    for boundary in [DATA + 0x4000, DATA + DATA_SIZE as u64] {
+        let pages = [boundary - 0x2000, boundary - 0x1000, boundary, boundary + 0x1000];
+        for distance in [
+            -0x1000_i64, -0x800, -0x7f8, -0x20, -0x18, -0x10, -8, 0, 8, 0x10, 0x18, 0x20, 0x800,
+        ] {
+            for cached in 0..1_u32 << pages.len() {
+                let cached: Vec<u64> = (0..pages.len())
+                    .filter(|bit| cached & (1 << bit) != 0)
+                    .map(|bit| pages[bit])
+                    .collect();
+                let mut state = State::random(&mut rng);
+                state.x[1] = boundary.wrapping_add_signed(distance);
+                let mut reference = world.parts();
+                let mut translated = world.parts();
+                jit.mem.clear();
+                let (count, actual) =
+                    run_translated_with_pages(&mut jit, &block, &mut translated, &state, &cached);
+                let (expected_count, expected) =
+                    run_reference(&mut reference, &state, count, false);
+                let context = format!("x1 = {boundary:#x} {distance:+#x}, cached {cached:x?}");
+                assert_eq!(count, expected_count, "{context}");
+                assert_eq!(actual, expected, "{context}");
+                assert!(reference.snapshot() == translated.snapshot(), "memory, {context}");
+                // From these bases no access crosses a page, and the cached
+                // pages hold every one; from 0x20, the byte load is in the
+                // next.
+                if boundary == pages[2]
+                    && boundary < DATA + DATA_SIZE as u64
+                    && cached.len() == pages.len()
+                    && [-0x800, 0x20, 0x800].contains(&distance)
+                {
+                    assert_eq!(count, code.len() as u64, "{context}");
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 2 * 13 * 16);
+}
+
 #[test]
 #[ignore]
 fn show_typical_block() {

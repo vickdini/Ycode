@@ -931,6 +931,20 @@ enum Nzcv {
     Logic { result: Value },
 }
 
+/// A page an access found in a host-pointer table, for later accesses at a
+/// constant distance from the same base value.
+#[derive(Clone, Copy)]
+struct KnownPage {
+    base: Value,
+    write: bool,
+    /// The checked bytes, relative to `base`, all in the page.
+    start: i64,
+    end: i64,
+    /// The page number and the entry's addend.
+    page: Value,
+    addend: Value,
+}
+
 pub(super) struct Translator {
     isa: OwnedTargetIsa,
     context: Context,
@@ -1079,6 +1093,7 @@ impl Translator {
             exit_before: None,
             vectors: None,
             read_table: None,
+            pages: Vec::new(),
             write_table: None,
             last: false,
             block_sig,
@@ -1162,6 +1177,8 @@ struct Emit<'a> {
     vectors: Option<Value>,
     /// The host-pointer tables, once loaded.
     read_table: Option<Value>,
+    /// Pages earlier accesses in the block found in the tables.
+    pages: Vec<KnownPage>,
     write_table: Option<Value>,
     /// Whether the current instruction is the block's last.
     last: bool,
@@ -1753,11 +1770,6 @@ impl Emit<'_> {
         table
     }
 
-    fn host_address(&mut self, address: Value, entry: Value) -> Value {
-        let addend = self.b.ins().load(I64, Self::trusted(), entry, 8);
-        self.b.ins().iadd(address, addend)
-    }
-
     fn access_type(width: u32) -> Type {
         match width {
             1 => I8,
@@ -1772,27 +1784,134 @@ impl Emit<'_> {
         MemFlagsData::new().with_notrap()
     }
 
+    /// `address` as a base value plus a constant, looking through added
+    /// constants, so accesses from one base register share a page check.
+    fn split_address(&self, address: Value) -> (Value, i64) {
+        let (mut base, mut offset) = (address, 0_i64);
+        for _ in 0..8 {
+            let Some(&InstructionData::Binary {
+                opcode: Op::Iadd,
+                args,
+            }) = self.definition(base)
+            else {
+                break;
+            };
+            let Some(constant) = self.constant(args[1]) else {
+                break;
+            };
+            base = args[0];
+            offset = offset.wrapping_add(constant);
+        }
+        (base, offset)
+    }
+
     /// The host address of a `size`-byte access in a cached page. Any other
     /// access leaves the instruction to the interpreter, which also caches
     /// the page if it can, so the block runs the access inline next time.
+    ///
+    /// An access at a constant distance from an earlier one of the same kind
+    /// reuses that access's table entry when it lies in the same page, which
+    /// a comparison without loads shows, and when it lies inside the bytes
+    /// already checked, without one. The table holds the same entry for the
+    /// whole block, since pages change only between dispatcher runs.
     fn host(&mut self, index: usize, pc: u64, address: Value, size: u32, write: bool) -> Value {
+        const NEAR: i64 = 1 << 20;
         let table = self.table(write);
-        let page = self.b.ins().ushr_imm_u(address, 12);
-        let slot = self.b.ins().band_imm_u(page, (TLB_ENTRIES - 1) as i64);
-        let offset = self.b.ins().ishl_imm_u(slot, 4);
+        let (base, offset) = self.split_address(address);
+        let (start, end) = (offset, offset.wrapping_add(i64::from(size)));
+        let known = self.pages.iter().copied().find(|page| {
+            page.base == base
+                && page.write == write
+                && (-NEAR..NEAR).contains(&offset)
+                && (-NEAR..NEAR).contains(&page.start)
+        });
+        let Some(known) = known else {
+            let (host, page, addend) = self.lookup(index, pc, table, address, size);
+            if self.pages.len() == 8 {
+                self.pages.remove(0);
+            }
+            self.pages.push(KnownPage {
+                base,
+                write,
+                start,
+                end,
+                page,
+                addend,
+            });
+            return host;
+        };
+        if start >= known.start && end <= known.end {
+            return self.b.ins().iadd(address, known.addend);
+        }
+        // The access lies in the known page if its first byte does when it
+        // starts below the checked bytes, and its last byte does when it ends
+        // above them; the other end then lies between the two.
+        let mut outside = None;
+        for (edge, check) in [(0, start < known.start), (size - 1, end > known.end)] {
+            if !check {
+                continue;
+            }
+            let byte = if edge == 0 {
+                address
+            } else {
+                self.b.ins().iadd_imm_s(address, i64::from(edge))
+            };
+            let page = self.b.ins().ushr_imm_u(byte, 12);
+            let other = self.b.ins().icmp(IntCC::NotEqual, page, known.page);
+            outside = Some(match outside {
+                Some(earlier) => self.b.ins().bor(earlier, other),
+                None => other,
+            });
+        }
+        let outside = outside.expect("an access outside the checked bytes");
+        let (same, elsewhere, done) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        self.b.set_cold_block(elsewhere);
+        let host = self.b.append_block_param(done, I64);
+        self.b.ins().brif(outside, elsewhere, &[], same, &[]);
+        self.b.switch_to_block(elsewhere);
+        let (other_host, _, _) = self.lookup(index, pc, table, address, size);
+        self.b.ins().jump(done, &[other_host.into()]);
+        self.b.switch_to_block(same);
+        let same_host = self.b.ins().iadd(address, known.addend);
+        self.b.ins().jump(done, &[same_host.into()]);
+        self.b.switch_to_block(done);
+        host
+    }
+
+    /// Looks up the page of a `size`-byte access in `table`, leaving the
+    /// instruction to the interpreter on a miss, and returns the host
+    /// address, the page number (of both ends, on a hit), and the entry's
+    /// addend.
+    fn lookup(
+        &mut self,
+        index: usize,
+        pc: u64,
+        table: Value,
+        address: Value,
+        size: u32,
+    ) -> (Value, Value, Value) {
+        // The 16-byte entry of the access's page, in two instructions.
+        const SLOTS: i64 = ((TLB_ENTRIES - 1) as i64) << 4;
+        let shifted = self.b.ins().ushr_imm_u(address, 8);
+        let offset = self.b.ins().band_imm_u(shifted, SLOTS);
         let entry = self.b.ins().iadd(table, offset);
         let tag = self.b.ins().load(I64, Self::trusted(), entry, 0);
         // Entries sit in the slot of their own page, so a hit on the page of
         // the access's last byte also means it starts in that page.
-        let last_page = if size == 1 {
-            page
+        let last = if size == 1 {
+            address
         } else {
-            let last = self.b.ins().iadd_imm_s(address, i64::from(size - 1));
-            self.b.ins().ushr_imm_u(last, 12)
+            self.b.ins().iadd_imm_s(address, i64::from(size - 1))
         };
-        let other = self.b.ins().icmp(IntCC::NotEqual, tag, last_page);
+        let page = self.b.ins().ushr_imm_u(last, 12);
+        let other = self.b.ins().icmp(IntCC::NotEqual, tag, page);
         self.bail_if(other, index, pc);
-        self.host_address(address, entry)
+        let addend = self.b.ins().load(I64, Self::trusted(), entry, 8);
+        (self.b.ins().iadd(address, addend), page, addend)
     }
 
     /// Loads `width` bytes, zero-extended.
