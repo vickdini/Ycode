@@ -1627,6 +1627,9 @@ struct MappedData {
     bytes: SegmentBytes,
 }
 
+/// The most guest instructions one fast loop run executes.
+const FAST_LOOP_STEPS: u64 = 1 << 16;
+
 /// Counts every creation, removal, and resize of a data segment's bytes, so
 /// the translator knows when host addresses of guest pages may have moved.
 static SEGMENT_LAYOUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5881,13 +5884,18 @@ fn execute_with_io(
     let mut fast_stop_pc = u64::MAX;
     let mut translator = jit::Jit::from_env();
     let mut next_step = 0;
+    // Cancellation is checked at the first step at or after each multiple
+    // of 4096, so the fast loop need not stop there: when the flag is set
+    // depends on the host anyway.
+    let mut next_cancel_check = 0;
     while next_step < step_limit {
         let step = next_step;
         next_step += 1;
-        if step.is_multiple_of(4096)
-            && cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
-        {
-            return Ok(0);
+        if step >= next_cancel_check {
+            next_cancel_check = (step | 4095) + 1;
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Ok(0);
+            }
         }
         if threads.len() > 1 && slice_steps >= TIME_SLICE_STEPS {
             yield_to_next_thread!();
@@ -21766,8 +21774,9 @@ fn execute_with_io(
         }
         if !trace_flutter && pc != fast_stop_pc {
             // Run common instructions in the fast loop, up to the next
-            // cancellation check, thread switch, or step limit.
-            let mut budget = ((step | 4095) + 1 - step).min(step_limit - step);
+            // thread switch or the step limit, and at most `FAST_LOOP_STEPS`
+            // so cancellation is checked often enough.
+            let mut budget = FAST_LOOP_STEPS.min(step_limit - step);
             if threads.len() > 1 {
                 budget = budget.min(TIME_SLICE_STEPS.saturating_sub(slice_steps) + 1);
             }
