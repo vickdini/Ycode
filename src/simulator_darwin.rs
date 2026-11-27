@@ -786,6 +786,9 @@ pub struct FoundationState {
     pub selectors: HashMap<Vec<u8>, u64>,
     /// Display links stop while the app is in the background.
     pub display_links_suspended: bool,
+    /// Every display link created, so the scheduler finds them without
+    /// scanning all objects; released ones are skipped by their kind.
+    pub display_links: BTreeSet<u64>,
     /// Timers that `performSelector:withObject:afterDelay:` scheduled, which
     /// pass their object rather than themselves.
     pub delayed_performs: BTreeSet<u64>,
@@ -798,6 +801,7 @@ impl FoundationState {
             next_id: 1,
             free_addresses: VecDeque::new(),
             objects: BTreeMap::new(),
+            display_links: BTreeSet::new(),
             virtual_files: BTreeSet::new(),
             observers: Vec::new(),
             file_manager: None,

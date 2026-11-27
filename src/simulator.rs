@@ -4485,9 +4485,10 @@ fn next_display_link_tick(foundation: &FoundationState, run_loop: u64) -> Option
         return None;
     }
     foundation
-        .objects
+        .display_links
         .iter()
-        .filter_map(|(&handle, object)| match object.kind {
+        .filter_map(|&handle| Some((handle, foundation.objects.get(&handle)?)))
+        .filter_map(|(handle, object)| match object.kind {
             SyntheticObjectKind::DisplayLink {
                 run_loop: Some(attached),
                 paused: false,
@@ -9930,7 +9931,7 @@ fn execute_with_io(
                                     b"displayLinkWithTarget:selector:",
                                 ) => {
                                     guest_string(registers[3])?;
-                                    foundation.alloc(
+                                    let link = foundation.alloc(
                                         SyntheticObjectKind::DisplayLink {
                                             target: registers[2],
                                             selector: registers[3],
@@ -9941,7 +9942,9 @@ fn execute_with_io(
                                             timestamp_ns: 0,
                                         },
                                         false,
-                                    )?
+                                    )?;
+                                    foundation.display_links.insert(link);
+                                    link
                                 }
                                 (SyntheticClass::NsRunLoop, b"mainRunLoop" | b"currentRunLoop") => {
                                     let tid = if selector == b"mainRunLoop" {
