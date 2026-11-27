@@ -66,6 +66,9 @@ const RECEIVE_BUFFER: usize = 1 << 20;
 const SEND_BUFFER: usize = 512 * 1024;
 /// How often the interpreter polls host sockets while guest threads run.
 const PUMP_INTERVAL: Duration = Duration::from_millis(1);
+/// How often listening sockets are polled when no connection is open; each
+/// poll is an `accept` system call.
+const LISTEN_PUMP_INTERVAL: Duration = Duration::from_millis(10);
 /// The longest host sleep between readiness checks.
 const WAIT_STEP: Duration = Duration::from_millis(1);
 /// How long an idle wait for host sockets lasts when no guest deadline is due.
@@ -669,16 +672,17 @@ pub fn evaluate_trust(
 }
 
 impl GuestVfs {
-    /// Polls host sockets, at most every millisecond unless `force`.
+    /// Polls host sockets, at most every millisecond while a connection is
+    /// open and every 10 milliseconds otherwise, unless `force`.
     pub fn pump_network(&mut self, force: bool) {
         let now = Instant::now();
-        if !force
-            && self
-                .net
-                .last_pump
-                .is_some_and(|last| now.duration_since(last) < PUMP_INTERVAL)
-        {
-            return;
+        if !force && let Some(last) = self.net.last_pump {
+            let elapsed = now.duration_since(last);
+            if elapsed < PUMP_INTERVAL
+                || (elapsed < LISTEN_PUMP_INTERVAL && !self.network_streams_open())
+            {
+                return;
+            }
         }
         let mut any = false;
         for entry in self.extra_fds.values_mut() {

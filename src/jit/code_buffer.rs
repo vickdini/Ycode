@@ -148,34 +148,29 @@ mod os {
 mod os {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc,
-        VirtualFree, VirtualProtect,
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+    // The buffer stays writable and executable: switching its protection
+    // for every installed block took two system calls each, about 2% of a
+    // Flutter app's startup on Windows.
     pub(super) fn reserve(size: usize) -> Option<*mut u8> {
         let ptr = unsafe {
             VirtualAlloc(
                 std::ptr::null(),
                 size,
                 MEM_RESERVE | MEM_COMMIT,
-                PAGE_EXECUTE_READ,
+                PAGE_EXECUTE_READWRITE,
             )
         };
         (!ptr.is_null()).then_some(ptr.cast())
     }
 
-    pub(super) unsafe fn make_writable(pages: *mut u8, len: usize) {
-        let mut old = 0;
-        let ok = unsafe { VirtualProtect(pages.cast(), len, PAGE_READWRITE, &mut old) };
-        assert_ne!(ok, 0, "VirtualProtect failed on JIT code pages");
-    }
+    pub(super) unsafe fn make_writable(_pages: *mut u8, _len: usize) {}
 
     pub(super) unsafe fn make_executable(pages: *mut u8, len: usize) {
-        let mut old = 0;
         unsafe {
-            let ok = VirtualProtect(pages.cast(), len, PAGE_EXECUTE_READ, &mut old);
-            assert_ne!(ok, 0, "VirtualProtect failed on JIT code pages");
             FlushInstructionCache(GetCurrentProcess(), pages.cast(), len);
         }
     }

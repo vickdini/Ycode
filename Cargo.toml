@@ -24,7 +24,6 @@ webpki-roots = "1.0.12"
 rustls-pki-types = "1.16"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 url = "2"
-mimalloc = { version = "0.1.52", default-features = false }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
@@ -34,3 +33,9 @@ windows-sys = { version = "0.61.2", features = ["Win32_System_Memory", "Win32_Sy
 [dev-dependencies]
 # The unit tests also compile blocks for x86-64 hosts.
 cranelift-codegen = { version = "=0.137.1", features = ["x86"] }
+
+# A release build with function names and line numbers for profilers:
+# cargo build --profile profiling, then target/profiling/ycode.
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
