@@ -760,7 +760,8 @@ impl Jit {
                     let next = || inbox.lock().ok()?.recv().ok();
                     while let Some(request) = next() {
                         let start = Instant::now();
-                        let code = translator.compile(&request.instructions, request.words.is_some());
+                        let code =
+                            translator.compile(&request.instructions, request.words.is_some());
                         let result = Compiled {
                             generation: request.generation,
                             pc: request.instructions[0].pc,

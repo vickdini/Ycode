@@ -506,7 +506,10 @@ fn run_translated_with_pages(
     state: &State,
     pages: &[u64],
 ) -> (u64, State) {
-    let code = jit.translator.compile(block, false).expect("block compiles");
+    let code = jit
+        .translator
+        .compile(block, false)
+        .expect("block compiles");
     let func = jit.code.append(&code).expect("code buffer space");
     let mut cpu = state.cpu();
     let memory = parts.memory();
@@ -545,12 +548,13 @@ fn disassemble(block: &[Insn]) -> String {
 /// Runs `cases` random blocks of up to `length` instructions twice each, so
 /// the second run takes the inline memory paths the first one cached.
 fn differential(seed: u64, cases: usize, length: u64, with_branch: bool, extras: bool) {
-    differential_with(seed, cases, length, with_branch, extras, 0);
+    differential_with(seed, cases, length, with_branch, extras, 0, None);
 }
 
 /// [`differential`], with `vectors` percent of the instructions floating-
 /// point and SIMD register instructions, which need the dispatcher as the
-/// reference.
+/// reference, and blocks that store registers as they write them or where
+/// they leave, if `write_through` says, instead of as on this host.
 fn differential_with(
     seed: u64,
     cases: usize,
@@ -558,9 +562,13 @@ fn differential_with(
     with_branch: bool,
     extras: bool,
     vectors: u64,
+    write_through: Option<bool>,
 ) {
     let mut rng = Rng(seed);
     let mut jit = Jit::new(1).expect("translator starts");
+    if let Some(write_through) = write_through {
+        jit.translator.write_through = write_through;
+    }
     let mut complete = 0;
     for case in 0..cases {
         let count = 1 + rng.below(length);
@@ -663,7 +671,16 @@ fn random_blocks_with_halfword_and_rcpc_accesses_match_the_interpreter() {
 
 #[test]
 fn random_floating_point_and_simd_blocks_match_the_interpreter() {
-    differential_with(0x3c6e_f372_fe94_f82b, 3000, 10, true, true, 60);
+    differential_with(0x3c6e_f372_fe94_f82b, 3000, 10, true, true, 60, None);
+}
+
+/// The other register policy than this host's default: x86-64 stores each
+/// register as it is written, arm64 where the block leaves.
+#[test]
+fn random_blocks_match_the_interpreter_with_the_other_register_policy() {
+    let other = !Jit::new(1).unwrap().translator.write_through;
+    differential_with(0x6a09_e667_f3bc_c908, 2000, 16, true, true, 0, Some(other));
+    differential_with(0xbb67_ae85_84ca_a73b, 1500, 10, true, true, 60, Some(other));
 }
 
 #[test]
@@ -816,10 +833,14 @@ fn accesses_from_one_base_check_their_own_page() {
     let mut checked = 0;
     // Inside the data segment, and at its end, above which nothing is mapped.
     for boundary in [DATA + 0x4000, DATA + DATA_SIZE as u64] {
-        let pages = [boundary - 0x2000, boundary - 0x1000, boundary, boundary + 0x1000];
-        for distance in [
-            -0x1000_i64, -0x800, -0x7f8, -0x20, -0x18, -0x10, -8, 0, 8, 0x10, 0x18, 0x20, 0x800,
-        ] {
+        let pages = [
+            boundary - 0x2000,
+            boundary - 0x1000,
+            boundary,
+            boundary + 0x1000,
+        ];
+        let distances = [-0x1000_i64, -0x800, -0x7f8, -0x20, -0x18, -0x10, -8, 0, 8];
+        for distance in distances.into_iter().chain([0x10, 0x18, 0x20, 0x800]) {
             for cached in 0..1_u32 << pages.len() {
                 let cached: Vec<u64> = (0..pages.len())
                     .filter(|bit| cached & (1 << bit) != 0)
@@ -837,7 +858,10 @@ fn accesses_from_one_base_check_their_own_page() {
                 let context = format!("x1 = {boundary:#x} {distance:+#x}, cached {cached:x?}");
                 assert_eq!(count, expected_count, "{context}");
                 assert_eq!(actual, expected, "{context}");
-                assert!(reference.snapshot() == translated.snapshot(), "memory, {context}");
+                assert!(
+                    reference.snapshot() == translated.snapshot(),
+                    "memory, {context}"
+                );
                 // From these bases no access crosses a page, and the cached
                 // pages hold every one; from 0x20, the byte load is in the
                 // next.
@@ -1103,7 +1127,10 @@ fn special_floating_point_values_match_the_handler() {
         let world = World::new(&mut rng, &[word]);
         let block = scan(&world);
         assert_eq!(block.len(), 1, "{word:08x} is covered");
-        let code = jit.translator.compile(&block, false).expect("block compiles");
+        let code = jit
+            .translator
+            .compile(&block, false)
+            .expect("block compiles");
         let func = jit.code.append(&code).expect("code buffer space") as usize;
         let values = values(double);
         let fused = opcode == Opcode::FloatFusedMultiplyAdd;

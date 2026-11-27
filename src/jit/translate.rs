@@ -950,6 +950,10 @@ pub(super) struct Translator {
     context: Context,
     builder: FunctionBuilderContext,
     cache: i64,
+    /// Whether blocks store a guest register as soon as they write it
+    /// (`YCODE_JIT_WRITE_THROUGH`; on by default except on arm64), rather
+    /// than where they leave.
+    pub write_through: bool,
     /// Keeps the host disassembly of the last block, for tests.
     #[cfg(test)]
     pub disassemble: bool,
@@ -1000,12 +1004,22 @@ impl Translator {
                 if frames { "true" } else { "false" },
             )
             .ok()?;
+        // x86-64 has half as many registers, and keeping every changed guest
+        // register in one until the block leaves makes most blocks save
+        // callee-saved registers in their prologue; storing each register
+        // as it is written frees them, and leaves exits with nothing to
+        // store. On arm64 both ways run the same number of cycles.
+        let write_through = match std::env::var("YCODE_JIT_WRITE_THROUGH") {
+            Ok(value) => value == "1",
+            Err(_) => !builder.triple().to_string().starts_with("aarch64"),
+        };
         let isa = builder.finish(settings::Flags::new(flags)).ok()?;
         Some(Self {
             isa,
             context: Context::new(),
             builder: FunctionBuilderContext::new(),
             cache: cache as i64,
+            write_through,
             #[cfg(test)]
             disassemble: false,
             #[cfg(test)]
@@ -1027,7 +1041,9 @@ impl Translator {
         b.append_block_params_for_function_params(entry);
         b.switch_to_block(entry);
         let [func, cpu, ctx] = b.block_params(entry).try_into().ok()?;
-        let budget = b.ins().load(I64, MemFlagsData::trusted(), ctx, BUDGET_OFFSET);
+        let budget = b
+            .ins()
+            .load(I64, MemFlagsData::trusted(), ctx, BUDGET_OFFSET);
         let call = b
             .ins()
             .call_indirect(block_signature, func, &[cpu, ctx, budget]);
@@ -1101,6 +1117,7 @@ impl Translator {
             native_call: self.isa.default_call_conv(),
             native_rounding: self.isa.name() == "aarch64",
             frontend: self.isa.frontend_config(),
+            write_through: self.write_through,
         };
         let mut ended = false;
         for (index, insn) in block.iter().enumerate() {
@@ -1191,6 +1208,8 @@ struct Emit<'a> {
     /// (arm64); elsewhere those go through the full loop's handler.
     native_rounding: bool,
     frontend: TargetFrontendConfig,
+    /// See [`Translator::write_through`].
+    write_through: bool,
 }
 
 impl Emit<'_> {
@@ -1228,10 +1247,17 @@ impl Emit<'_> {
         self.reg(SP)
     }
 
-    /// Sets a register. Exits store it if the block leaves after this.
+    /// Sets a register. Exits store it if the block leaves after this,
+    /// unless it is stored here.
     fn set(&mut self, index: usize, value: Value) {
         self.regs[index] = Some(value);
-        self.dirty |= 1 << index;
+        if self.write_through {
+            self.b
+                .ins()
+                .store(Self::trusted(), value, self.cpu, register_offset(index));
+        } else {
+            self.dirty |= 1 << index;
+        }
     }
 
     /// The changed registers and flags, with where each belongs in [`Cpu`].
@@ -1614,11 +1640,9 @@ impl Emit<'_> {
             slot,
             offset_of!(CacheSlot, func) as i32,
         );
-        self.b.ins().return_call_indirect(
-            self.block_sig,
-            func,
-            &[self.cpu, self.ctx, left],
-        );
+        self.b
+            .ins()
+            .return_call_indirect(self.block_sig, func, &[self.cpu, self.ctx, left]);
 
         // The next block sets the program counter wherever it leaves.
         self.b.switch_to_block(stop);
@@ -1951,7 +1975,10 @@ impl Emit<'_> {
 
     fn load_pair(&mut self, index: usize, pc: u64, address: Value, width: u32) -> (Value, Value) {
         let host = self.host(index, pc, address, width * 2, false);
-        (self.load_at(host, 0, width), self.load_at(host, width, width))
+        (
+            self.load_at(host, 0, width),
+            self.load_at(host, width, width),
+        )
     }
 
     fn store_pair(
