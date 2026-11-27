@@ -1,7 +1,7 @@
 //! Translates hot guest ARM64 basic blocks to host code with Cranelift.
 //!
-//! The translator replaces the fast loop in `simulator_fastpath.rs` when
-//! `YCODE_JIT=1`. It runs the same instructions with the same results: a
+//! The translator replaces the fast loop in `simulator_fastpath.rs` unless
+//! `YCODE_JIT=0`. It runs the same instructions with the same results: a
 //! block holds only instructions the fast loop covers, and it leaves an
 //! instruction to the interpreter, before changing any state, wherever the
 //! fast loop would. The dispatcher below is the fast loop with one addition:
@@ -613,9 +613,14 @@ struct Worker {
 }
 
 impl Jit {
-    /// Creates the translator when `YCODE_JIT=1`.
+    /// Creates the translator unless `YCODE_JIT=0`. Unit tests interpret
+    /// unless `YCODE_JIT=1`.
     pub(super) fn from_env() -> Option<Self> {
-        if std::env::var_os("YCODE_JIT").is_none_or(|value| value != "1") {
+        let enabled = match std::env::var_os("YCODE_JIT") {
+            Some(value) => value != "0",
+            None => !cfg!(test),
+        };
+        if !enabled {
             return None;
         }
         let threshold = std::env::var("YCODE_JIT_THRESHOLD")

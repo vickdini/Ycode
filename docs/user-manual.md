@@ -263,6 +263,7 @@ The commands run Ycode locally. To inspect process output, open the **Ycode** ch
 
 - If the bundle fails to load, check that it contains `Info.plist`, that its executable targets the iOS Simulator, and that it includes an ARM64 slice. Device IPAs use a different target.
 - If launching from VS Code fails, use **Locate Executable…** or update **Ycode: Executable Path** in User Settings, then try `ycode preview` with the same bundle from a regular terminal.
+- Ycode translates frequently run app code to your computer's native code, which makes apps several times faster on a Mac. If an app behaves differently than expected, run it again with the environment variable `YCODE_JIT=0` to interpret every instruction instead, and mention whether that changes the result when you report the issue.
 - If rendering stops with an unsupported opcode or import, save the error text and include your Ycode build, operating system, and Flutter version when reporting the issue.
 
 To run the automated counter check and save the two frames, see the [Flutter counter compatibility test](../README.md#flutter-counter-compatibility-test).
