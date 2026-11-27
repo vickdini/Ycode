@@ -384,6 +384,8 @@ struct FlutterHooks {
     metal_only: bool,
     /// The display list receiver draws text through `drawText(DlText)`.
     dl_text_ops: bool,
+    /// `DlPath::Dispatch` takes an `impeller::PathReceiver`.
+    path_receiver_v2: bool,
 }
 
 impl FlutterHooks {
@@ -1363,6 +1365,10 @@ fn scan_flutter_hooks(image: &[u8], symbols: Option<&[u8]>) -> Result<FlutterHoo
                 hooks.metal_only = true
             }
             name if name.starts_with(b"__ZN7flutter14DlTextImpeller4Make") => hooks.dl_text_ops = true,
+            b"__ZNK7flutter6DlPath8DispatchERN8impeller12PathReceiverE" => {
+                hooks.dl_path_dispatch = Some(value);
+                hooks.path_receiver_v2 = true;
+            }
             _ => {}
         }
     }
@@ -4082,6 +4088,7 @@ fn load_library_tree(
         }
         flutter_hooks.metal_only |= library.flutter_hooks.metal_only;
         flutter_hooks.dl_text_ops |= library.flutter_hooks.dl_text_ops;
+        flutter_hooks.path_receiver_v2 |= library.flutter_hooks.path_receiver_v2;
         for (target, source) in flutter_hooks
             .gradient_vtables
             .iter_mut()
@@ -6399,7 +6406,15 @@ fn execute_with_io(
         if (DL_PATH_TRAP_BASE..DL_PATH_TRAP_BASE + DL_PATH_TRAP_COUNT * 8).contains(&pc)
             && (pc - DL_PATH_TRAP_BASE).is_multiple_of(8)
         {
-            let slot = (pc - DL_PATH_TRAP_BASE) / 8;
+            let mut slot = (pc - DL_PATH_TRAP_BASE) / 8;
+            if flutter_hooks.path_receiver_v2 {
+                // Flutter 3.50's impeller::PathReceiver: no RecommendSizes,
+                // RecommendBounds, or SetPathInfo before MoveTo.
+                slot = match slot {
+                    2..=7 => slot + 3,
+                    _ => 0,
+                };
+            }
             let read_pt = |addr: u64| -> Option<(f32, f32)> {
                 let bytes = guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))?;
                 Some((
@@ -6740,6 +6755,19 @@ fn execute_with_io(
                         && cap.pending_path.is_none()
                     {
                         cap.current_path.clear();
+                        if flutter_hooks.path_receiver_v2 {
+                            // impeller::PathReceiver has no SetPathInfo: the fill
+                            // type is the byte after the path data's header.
+                            let fill = guest_bytes_at(registers[1].wrapping_add(8), readable_regions(&text, &threads, &heap, &data))
+                                .and_then(|bytes| u64_at(bytes, 0).ok())
+                                .and_then(|path| guest_bytes_at(path.wrapping_add(8), readable_regions(&text, &threads, &heap, &data)))
+                                .and_then(|bytes| bytes.first().copied());
+                            cap.current_path.fill_rule = match fill {
+                                Some(1) => Some(FillRule::EvenOdd),
+                                Some(_) => Some(FillRule::NonZero),
+                                None => None,
+                            };
+                        }
                         cap.pending_path = Some(PendingPathOp {
                             saved_lr: registers[30],
                             action: PendingPathAction::ClipPath {
@@ -6842,6 +6870,19 @@ fn execute_with_io(
                         && cap.pending_path.is_none()
                     {
                         cap.current_path.clear();
+                        if flutter_hooks.path_receiver_v2 {
+                            // impeller::PathReceiver has no SetPathInfo: the fill
+                            // type is the byte after the path data's header.
+                            let fill = guest_bytes_at(registers[1].wrapping_add(8), readable_regions(&text, &threads, &heap, &data))
+                                .and_then(|bytes| u64_at(bytes, 0).ok())
+                                .and_then(|path| guest_bytes_at(path.wrapping_add(8), readable_regions(&text, &threads, &heap, &data)))
+                                .and_then(|bytes| bytes.first().copied());
+                            cap.current_path.fill_rule = match fill {
+                                Some(1) => Some(FillRule::EvenOdd),
+                                Some(_) => Some(FillRule::NonZero),
+                                None => None,
+                            };
+                        }
                         cap.pending_path = Some(PendingPathOp {
                             saved_lr: registers[30],
                             action: PendingPathAction::DrawPath,
@@ -7123,6 +7164,19 @@ fn execute_with_io(
                         && cap.pending_path.is_none()
                     {
                         cap.current_path.clear();
+                        if flutter_hooks.path_receiver_v2 {
+                            // impeller::PathReceiver has no SetPathInfo: the fill
+                            // type is the byte after the path data's header.
+                            let fill = guest_bytes_at(registers[1].wrapping_add(8), readable_regions(&text, &threads, &heap, &data))
+                                .and_then(|bytes| u64_at(bytes, 0).ok())
+                                .and_then(|path| guest_bytes_at(path.wrapping_add(8), readable_regions(&text, &threads, &heap, &data)))
+                                .and_then(|bytes| bytes.first().copied());
+                            cap.current_path.fill_rule = match fill {
+                                Some(1) => Some(FillRule::EvenOdd),
+                                Some(_) => Some(FillRule::NonZero),
+                                None => None,
+                            };
+                        }
                         cap.pending_path = Some(PendingPathOp {
                             saved_lr: registers[30],
                             action: PendingPathAction::DrawShadow {
@@ -22473,6 +22527,19 @@ fn execute_with_io(
                     }
                 }
                 name if simulator_darwin::call_math_import(name, &mut vectors) => 0,
+                // A function another image in the bundle exports, called through
+                // the caller's stub, such as the plugin registrant xcross links
+                // into FlutterPluginsGenerated.framework.
+                name if let Some(target) = libraries.iter().find_map(|library| {
+                    simulator_exports::lookup(&library.exports, name.as_bytes())
+                        .ok()
+                        .flatten()
+                        .and_then(|offset| library.base.checked_add(offset))
+                }) =>
+                {
+                    pc = target;
+                    continue;
+                }
                 _ => host_call(name, registers[0])?,
             };
             // objc_alloc_init allocates as objc_alloc does, then sends -init.
