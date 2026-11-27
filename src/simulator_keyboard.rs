@@ -431,6 +431,16 @@ impl KeyboardIo {
         self.queue.pop_front()
     }
 
+    /// The scripted keys' progress, for error messages.
+    pub fn describe(&self, rendered_frames: u64) -> String {
+        format!(
+            "keys: {} queued, {} scripted steps left, last step at frame {:?} of {rendered_frames}",
+            self.queue.len(),
+            self.steps.len(),
+            self.last_dispatch_frame
+        )
+    }
+
     /// Lets the next scripted step go without a frame, when the app went idle
     /// after the last one without drawing. Returns whether a step was waiting.
     pub fn release_stalled_step(&mut self, rendered_frames: u64) -> bool {

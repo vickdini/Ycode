@@ -5700,10 +5700,24 @@ fn execute_with_io(
                     next_tid = Some(0);
                 } else {
                     if headless_app && deadline.saturating_sub(last_frame_ns) > MAX_IDLE_GUEST_NS {
+                        let threads_summary: Vec<_> = threads
+                            .iter()
+                            .map(|t| format!("{}={:?}", t.name, t.state))
+                            .collect();
+                        let input = interactive.as_deref().map_or(String::new(), |io| {
+                            format!(
+                                " Input: {}, {} taps and {} text edits pending, {} nested run loops on the main thread.",
+                                io.keyboard.describe(rendered_frame_count),
+                                io.pending_taps.len(),
+                                io.pending_text.len(),
+                                nested_run_loops.get(&0).map_or(0, Vec::len),
+                            )
+                        });
                         return Err(format!(
-                            "The app went idle without rendering frame {} within {} seconds of guest time.",
+                            "The app went idle without rendering frame {} within {} seconds of guest time.{input} Threads: {}.",
                             rendered_frame_count + 1,
-                            MAX_IDLE_GUEST_NS / 1_000_000_000
+                            MAX_IDLE_GUEST_NS / 1_000_000_000,
+                            threads_summary.join(", ")
                         ));
                     }
                     // While a host connection is open, or only a host socket can
