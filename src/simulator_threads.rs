@@ -59,6 +59,9 @@ impl Flags {
     }
 }
 
+/// Darwin's `ETIMEDOUT`.
+const ETIMEDOUT: u64 = 60;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ThreadState {
     Runnable,
@@ -70,6 +73,8 @@ pub enum ThreadState {
         cond: u64,
         mutex: u64,
         return_pc: u64,
+        /// The guest time a timed wait gives up at.
+        deadline: Option<u64>,
     },
     BlockedOnRunLoop {
         run_loop: u64,
@@ -434,6 +439,7 @@ impl SyncState {
                 cond: c,
                 mutex,
                 return_pc,
+                ..
             } = thread.state
             else {
                 continue;
@@ -453,6 +459,37 @@ impl SyncState {
             }
             if !all {
                 break;
+            }
+        }
+    }
+
+    /// Ends the timed condition waits whose deadline has passed: each thread
+    /// takes its mutex back, or waits for it, and gets `ETIMEDOUT`.
+    pub fn time_out_cond_waits(&mut self, now: u64, threads: &mut [GuestThread]) {
+        for (idx, thread) in threads.iter_mut().enumerate() {
+            let ThreadState::BlockedOnCond {
+                mutex,
+                return_pc,
+                deadline: Some(deadline),
+                ..
+            } = thread.state
+            else {
+                continue;
+            };
+            if deadline > now {
+                continue;
+            }
+            let entry = self.mutexes.entry(mutex).or_default();
+            if entry.owner.is_none() {
+                entry.owner = Some(idx);
+                entry.count = 1;
+                thread.registers[0] = ETIMEDOUT;
+                thread.pc = return_pc;
+                thread.state = ThreadState::Runnable;
+            } else {
+                // Taking the mutex later returns 0, which callers treat as a
+                // spurious wakeup and check their condition again.
+                thread.state = ThreadState::BlockedOnMutex { mutex, return_pc };
             }
         }
     }
@@ -489,5 +526,34 @@ impl SyncState {
             thread.run_loop_deadline = None;
             thread.state = ThreadState::Runnable;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn waiting(cond: u64, mutex: u64, deadline: Option<u64>) -> GuestThread {
+        let mut thread = GuestThread::new(1, 0, 0x1000, 0x1000, 0, 0, &[]);
+        thread.state = ThreadState::BlockedOnCond { cond, mutex, return_pc: 0x40, deadline };
+        thread
+    }
+
+    #[test]
+    fn timed_condition_waits_time_out_with_their_mutex() {
+        let mut sync = SyncState::default();
+        let mut threads = vec![waiting(1, 2, Some(100)), waiting(1, 2, None)];
+        sync.time_out_cond_waits(99, &mut threads);
+        assert!(matches!(threads[0].state, ThreadState::BlockedOnCond { .. }));
+        sync.time_out_cond_waits(100, &mut threads);
+        assert_eq!(threads[0].state, ThreadState::Runnable);
+        assert_eq!((threads[0].registers[0], threads[0].pc), (ETIMEDOUT, 0x40));
+        assert_eq!(sync.mutexes[&2].owner, Some(0));
+        // The untimed wait stays blocked.
+        assert!(matches!(threads[1].state, ThreadState::BlockedOnCond { .. }));
+        // A timed wait whose mutex is held waits for it instead.
+        let mut threads = vec![threads.remove(0), waiting(3, 2, Some(5))];
+        sync.time_out_cond_waits(5, &mut threads);
+        assert_eq!(threads[1].state, ThreadState::BlockedOnMutex { mutex: 2, return_pc: 0x40 });
     }
 }

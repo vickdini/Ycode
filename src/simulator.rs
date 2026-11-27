@@ -4712,11 +4712,13 @@ fn wake_dispatch_waiter(threads: &mut [GuestThread], tid: usize) {
     }
 }
 
-/// The deadline of a thread blocked in a semaphore or group wait with a timeout.
+/// The deadline of a thread blocked in a semaphore, group, or condition wait
+/// with a timeout.
 fn dispatch_wait_deadline(thread: &GuestThread) -> Option<u64> {
     match thread.state {
         ThreadState::BlockedOnSemaphore { deadline, .. }
-        | ThreadState::BlockedOnGroup { deadline, .. } => deadline,
+        | ThreadState::BlockedOnGroup { deadline, .. }
+        | ThreadState::BlockedOnCond { deadline, .. } => deadline,
         _ => None,
     }
 }
@@ -5551,6 +5553,7 @@ fn execute_with_io(
             let effects = dispatcher.promote(guest_time_ns);
             apply_dispatch_effects(effects, &mut dispatch_queue, &mut threads, guest_time_ns);
             wake_dispatch_timeouts(&mut threads, &mut dispatcher, guest_time_ns);
+            sync.time_out_cond_waits(guest_time_ns, &mut threads);
             run_dispatch(&mut dispatcher, &mut threads);
             if let Some(io) = interactive.as_deref_mut() {
                 if !io.poll_commands() {
@@ -5751,6 +5754,7 @@ fn execute_with_io(
                     let effects = dispatcher.promote(guest_time_ns);
                     apply_dispatch_effects(effects, &mut dispatch_queue, &mut threads, guest_time_ns);
                     wake_dispatch_timeouts(&mut threads, &mut dispatcher, guest_time_ns);
+                    sync.time_out_cond_waits(guest_time_ns, &mut threads);
                     run_dispatch(&mut dispatcher, &mut threads);
                     next_tid = SyncState::next_runnable(&threads, current_tid);
                 }
@@ -18481,11 +18485,32 @@ fn execute_with_io(
                 | "_pthread_cond_timedwait_relative_np" => {
                     let cond = registers[0];
                     let mutex = registers[1];
+                    // The timespec is absolute on the guest wall clock for
+                    // pthread_cond_timedwait and relative for the _np form.
+                    let deadline = if name == "_pthread_cond_wait" || registers[2] == 0 {
+                        None
+                    } else {
+                        let timespec = guest_bytes_at(registers[2], readable_regions(&text, &threads, &heap, &data))
+                            .and_then(|b| Some((u64_at(b, 0).ok()? as i64, u64_at(b, 8).ok()? as i64)));
+                        timespec.map(|(secs, nsecs)| {
+                            let ns = (secs.max(0) as u64)
+                                .saturating_mul(1_000_000_000)
+                                .saturating_add(nsecs.clamp(0, 999_999_999) as u64);
+                            if name == "_pthread_cond_timedwait" {
+                                ns.saturating_sub(
+                                    simulator_dispatch::WALL_CLOCK_EPOCH_SECONDS * 1_000_000_000,
+                                )
+                            } else {
+                                guest_time_ns.saturating_add(ns)
+                            }
+                        })
+                    };
                     sync.unlock_mutex(mutex, current_tid, &mut threads)?;
                     threads[current_tid].state = ThreadState::BlockedOnCond {
                         cond,
                         mutex,
                         return_pc: registers[30],
+                        deadline,
                     };
                     yield_to_next_thread!();
                     continue;
