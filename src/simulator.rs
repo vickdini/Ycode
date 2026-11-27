@@ -239,6 +239,16 @@ const ALLOC_INIT_RETURN: u64 = u64::MAX - 24;
 const LAYER_CLASS_RETURN: u64 = u64::MAX - 25;
 /// A guest layer class's `init` returns here, becoming the view's layer.
 const LAYER_INIT_RETURN: u64 = u64::MAX - 26;
+/// Instantiates the initial view controller of `pending_storyboard`.
+const STORYBOARD_START: u64 = u64::MAX - 27;
+/// The scene delegate's C++ ivar constructors return here, then its `init`.
+const SCENE_DELEGATE_CTOR_RETURN: u64 = u64::MAX - 28;
+/// The scene delegate's `init` returns here.
+const SCENE_DELEGATE_INIT_RETURN: u64 = u64::MAX - 29;
+/// UIKit calls `scene:willConnectToSession:options:` from here.
+const SCENE_WILL_CONNECT: u64 = u64::MAX - 30;
+/// `scene:willConnectToSession:options:` returns here.
+const SCENE_CONNECTED_RETURN: u64 = u64::MAX - 31;
 
 /// A `CFRunLoopRunInMode` call without `returnAfterSourceHandled`, such as the
 /// nested run loop `FlutterKeyboardManager` waits in for Dart to handle a key.
@@ -5627,6 +5637,13 @@ fn execute_with_io(
     let mut delegate_started = false;
     let mut app_delegate = 0;
     let mut launch_callback = None;
+    // A scene-based app (UIApplicationSceneManifest) connects its scene and
+    // scene delegate after launching; the storyboard belongs to the scene.
+    let scene_configuration = info_plist
+        .as_ref()
+        .and_then(crate::simulator_lifecycle::SceneConfiguration::from_info_plist);
+    let mut scene_delegate = 0_u64;
+    let mut pending_storyboard: Option<String> = None;
     let mut slice_steps: u64 = 0;
     let (mut swift, swift_data) = SwiftState::install()?;
     data.push(MappedData {
@@ -6460,7 +6477,7 @@ fn execute_with_io(
         {
             let mut slot = (pc - DL_OP_TRAP_BASE) / 8;
             if flutter_hooks.dl_text_ops {
-                // Since Flutter 3.38 the receiver's text op is drawText(const
+                // In Flutter 3.50 the receiver's text op is drawText(const
                 // shared_ptr<DlText>&, x, y), where drawTextBlob and drawTextFrame
                 // were, so drawShadow moved up one slot. DlTextImpeller keeps its
                 // shared_ptr<TextFrame> at +8: pass that as drawTextFrame does.
@@ -7574,16 +7591,40 @@ fn execute_with_io(
                         .into(),
                 );
             }
-            // UIKit prepares the storyboard before calling the delegate's launch callback.
-            let storyboard_class = executable
-                .and_then(Path::parent)
-                .zip(info_plist.as_ref())
-                .map(|(dir, plist)| simulator_nib::main_storyboard_controller_class(dir, plist))
-                .transpose()?
-                .flatten();
+            // UIKit prepares the main storyboard before calling the delegate's
+            // launch callback. A scene-based app loads its scene's storyboard
+            // when the scene connects instead.
+            pending_storyboard = if scene_configuration.is_some() {
+                None
+            } else {
+                info_plist
+                    .as_ref()
+                    .and_then(|plist| plist.get("UIMainStoryboardFile"))
+                    .and_then(plist::Value::as_string)
+                    .map(str::to_owned)
+            };
+            pc = STORYBOARD_START;
+        }
+        if pc == STORYBOARD_START {
+            // After the storyboard: the application delegate's launch callback,
+            // or a connecting scene's delegate callback.
+            let after_storyboard = if scene_delegate != 0 {
+                SCENE_WILL_CONNECT
+            } else {
+                DELEGATE_WINDOW_RETURN
+            };
+            let storyboard_class = match (pending_storyboard.take(), executable.and_then(Path::parent)) {
+                (Some(name), Some(dir)) => simulator_nib::storyboard_controller_class(dir, &name)?,
+                _ => None,
+            };
             let Some(vc_class_name) = storyboard_class else {
-                pc = DELEGATE_WINDOW_RETURN;
+                pc = after_storyboard;
                 continue;
+            };
+            let memory =
+                |address| guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data));
+            let parent_lookup = |class| {
+                guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
             };
             let (&vc_class, vc_record) = classes
                 .iter()
@@ -7674,10 +7715,22 @@ fn execute_with_io(
             pc = STORYBOARD_AWAKE_RETURN;
         }
         if pc == STORYBOARD_AWAKE_RETURN {
+            // The storyboard's window goes to the scene delegate of a
+            // scene-based app, else to the application delegate.
+            let window_owner = if scene_delegate != 0 {
+                scene_delegate
+            } else {
+                app_delegate
+            };
+            let after_storyboard = if scene_delegate != 0 {
+                SCENE_WILL_CONNECT
+            } else {
+                DELEGATE_WINDOW_RETURN
+            };
             let &(class, _) = objects
                 .live
-                .get(&app_delegate)
-                .ok_or("The guest application delegate was deallocated during launch.")?;
+                .get(&window_owner)
+                .ok_or("The guest window owner was deallocated during launch.")?;
             let memory =
                 |address| guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data));
             let parent_lookup = |class| {
@@ -7692,14 +7745,15 @@ fn execute_with_io(
             )?;
             let window = foundation.singleton(|s| &mut s.key_window, SyntheticObjectKind::Window)?;
             if let Some((selector, method)) = setter {
-                registers[0] = app_delegate;
+                registers[0] = window_owner;
                 registers[1] = selector;
                 registers[2] = window;
-                registers[30] = DELEGATE_WINDOW_RETURN;
+                registers[30] = after_storyboard;
                 pc = method;
                 continue;
             }
-            pc = DELEGATE_WINDOW_RETURN;
+            pc = after_storyboard;
+            continue;
         }
         if pc == DELEGATE_WINDOW_RETURN {
             let (selector, method) = launch_callback
@@ -7781,6 +7835,52 @@ fn execute_with_io(
                         .into(),
                 );
             }
+            if let Some(configuration) = &scene_configuration {
+                // UIKit connects the scene: it makes the scene delegate, whose
+                // class the manifest names, with alloc and init.
+                let Some(name) = configuration.delegate_class.as_deref() else {
+                    pc = SCENE_WILL_CONNECT;
+                    continue;
+                };
+                let (&class_address, _) = classes
+                    .iter()
+                    .find(|(_, class)| {
+                        class.name == name.as_bytes()
+                            || simulator_strings::display_class_name(&class.name) == name.as_bytes()
+                    })
+                    .ok_or_else(|| format!("Scene delegate class {name} is not registered."))?;
+                let memory =
+                    |address| guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data));
+                let parent_lookup = |class| {
+                    guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+                };
+                let mut ctors = Vec::new();
+                let mut cur = class_address;
+                for _ in 0..256 {
+                    let Some(rec) = classes.get(&cur) else {
+                        break;
+                    };
+                    if let Some((_, addr)) = guest_class_method(rec, b".cxx_construct", memory)? {
+                        ctors.push(addr);
+                    }
+                    let Some(next) = parent_lookup(cur)? else {
+                        break;
+                    };
+                    cur = next;
+                }
+                let allocation = objects.allocate(class_address, &classes, memory, parent_lookup)?;
+                let address = allocation.address;
+                data.push(allocation);
+                registers[0] = address;
+                if let Some(first_ctor) = ctors.pop() {
+                    cxx_frames.push((address, ctors, SCENE_DELEGATE_CTOR_RETURN));
+                    registers[30] = HOST_CONTINUATION_RETURN;
+                    pc = first_ctor;
+                } else {
+                    pc = SCENE_DELEGATE_CTOR_RETURN;
+                }
+                continue;
+            }
             if root_view_controller.is_none() {
                 return Err(
                     "The guest application delegate finished launching (returned YES). No main storyboard was found."
@@ -7789,6 +7889,95 @@ fn execute_with_io(
             }
             app_launched = true;
             // UIKit makes the app active once it has launched.
+            lifecycle.launched();
+            pc = ROOT_VIEW_LIFECYCLE_RETURN;
+        }
+        if pc == SCENE_DELEGATE_CTOR_RETURN {
+            let object = registers[0];
+            let &(class, _) = objects
+                .live
+                .get(&object)
+                .ok_or("The scene delegate is not a live guest object.")?;
+            let memory =
+                |address| guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data));
+            let parent_lookup = |class| {
+                guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+            };
+            // An inherited guest init (FlutterSceneDelegate's), else NSObject's.
+            match inherited_guest_method(class, b"init", &classes, memory, parent_lookup)? {
+                Some((selector, method)) => {
+                    registers[0] = object;
+                    registers[1] = selector;
+                    registers[30] = SCENE_DELEGATE_INIT_RETURN;
+                    pc = method;
+                    continue;
+                }
+                None => {
+                    registers[0] = object;
+                    pc = SCENE_DELEGATE_INIT_RETURN;
+                }
+            }
+        }
+        if pc == SCENE_DELEGATE_INIT_RETURN {
+            scene_delegate = registers[0];
+            if !objects.live.contains_key(&scene_delegate) {
+                return Err("The scene delegate's init did not return a live guest object.".into());
+            }
+            // The scene's storyboard, if any, then the delegate's callback.
+            pending_storyboard = scene_configuration
+                .as_ref()
+                .and_then(|configuration| configuration.storyboard.clone());
+            pc = STORYBOARD_START;
+            continue;
+        }
+        if pc == SCENE_WILL_CONNECT {
+            let window_scene =
+                foundation.singleton(|s| &mut s.window_scene, SyntheticObjectKind::WindowScene)?;
+            let method = match objects.live.get(&scene_delegate) {
+                Some(&(class, _)) => {
+                    let memory = |address| {
+                        guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                    };
+                    let parent_lookup = |class| {
+                        guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+                    };
+                    inherited_guest_method(
+                        class,
+                        b"scene:willConnectToSession:options:",
+                        &classes,
+                        memory,
+                        parent_lookup,
+                    )?
+                }
+                None => None,
+            };
+            if let Some((selector, method)) = method {
+                // The session and connection options carry nothing at a cold
+                // launch without a URL, activity, or shortcut.
+                let session = foundation.alloc(SyntheticObjectKind::PlainObject, true)?;
+                let options = foundation.alloc(SyntheticObjectKind::PlainObject, true)?;
+                registers[0] = scene_delegate;
+                registers[1] = selector;
+                registers[2] = window_scene;
+                registers[3] = session;
+                registers[4] = options;
+                registers[30] = SCENE_CONNECTED_RETURN;
+                pc = method;
+                continue;
+            }
+            pc = SCENE_CONNECTED_RETURN;
+        }
+        if pc == SCENE_CONNECTED_RETURN {
+            if root_view_controller.is_none() {
+                return Err(
+                    "The scene connected without a root view controller: neither its storyboard nor its delegate set one."
+                        .into(),
+                );
+            }
+            lifecycle.scene_connected(scene_delegate != 0);
+            app_launched = true;
+            // The window became key and visible: the scene enters the
+            // foreground and becomes active.
             lifecycle.launched();
             pc = ROOT_VIEW_LIFECYCLE_RETURN;
         }
@@ -8008,10 +8197,15 @@ fn execute_with_io(
                 )?;
                 let receiver = match message.receiver {
                     LifecycleReceiver::AppDelegate => app_delegate,
+                    LifecycleReceiver::SceneDelegate => scene_delegate,
                     LifecycleReceiver::Object(object) => object,
                 };
                 let argument = match message.argument {
                     LifecycleArgument::Application => app,
+                    LifecycleArgument::Scene => foundation.singleton(
+                        |s| &mut s.window_scene,
+                        SyntheticObjectKind::WindowScene,
+                    )?,
                     LifecycleArgument::Notification(name, subject) => {
                         let object = match subject {
                             Subject::Application => app,
@@ -9943,6 +10137,14 @@ fn execute_with_io(
                             }
                             SyntheticClass::NsLock => {
                                 foundation.alloc(SyntheticObjectKind::Lock, false)?
+                            }
+                            // Ycode has one window, which a scene delegate's
+                            // `[UIWindow alloc]` gets.
+                            SyntheticClass::UiWindow => {
+                                let window = foundation
+                                    .singleton(|s| &mut s.key_window, SyntheticObjectKind::Window)?;
+                                foundation.retain(window);
+                                window
                             }
                             SyntheticClass::NsOperationQueue => {
                                 foundation.alloc(SyntheticObjectKind::OperationQueue, false)?
@@ -12526,6 +12728,33 @@ fn execute_with_io(
                                 (SyntheticObjectKind::Window, b"rootViewController") => {
                                     root_view_controller.unwrap_or(0)
                                 }
+                                // A scene delegate builds its window in code, as in
+                                // `[[UIWindow alloc] initWithWindowScene:]`. Ycode has
+                                // one window, so these configure it.
+                                (
+                                    SyntheticObjectKind::Window,
+                                    b"init" | b"initWithWindowScene:" | b"initWithFrame:",
+                                ) => receiver,
+                                (SyntheticObjectKind::Window, b"setRootViewController:") => {
+                                    let controller = registers[2];
+                                    if root_view_controller != Some(controller) {
+                                        if root_view_controller.is_some() && app_launched {
+                                            return Err("Replacing the window's root view controller after launch is unsupported.".into());
+                                        }
+                                        // The window keeps its root view controller.
+                                        if let Some((_, count)) = objects.live.get_mut(&controller) {
+                                            *count = count
+                                                .checked_add(1)
+                                                .ok_or("Guest Objective-C reference count overflow.")?;
+                                        } else if controller != 0 && !foundation.retain(controller) {
+                                            return Err(format!("UIWindow setRootViewController: received an unknown view controller at {controller:#x}."));
+                                        }
+                                        root_view_controller = (controller != 0).then_some(controller);
+                                    }
+                                    0
+                                }
+                                (SyntheticObjectKind::Window, b"makeKeyAndVisible" | b"makeKeyWindow") => 0,
+                                (SyntheticObjectKind::WindowScene, b"delegate") => scene_delegate,
                                 (SyntheticObjectKind::Window, b"isKeyWindow") => 1,
                                 (SyntheticObjectKind::WindowScene, b"activationState") => lifecycle.state().raw(),
                                 (SyntheticObjectKind::WindowScene, b"statusBarManager") => foundation
@@ -12964,6 +13193,16 @@ fn execute_with_io(
                                         SyntheticObjectKind::Array { items: Vec::new() },
                                         false,
                                     )?
+                                }
+                                (SyntheticObjectKind::Array { mut items }, b"arrayByAddingObjectsFromArray:") => {
+                                    match foundation.objects.get(&registers[2]).map(|object| &object.kind) {
+                                        Some(SyntheticObjectKind::Array { items: more }) => {
+                                            items.extend_from_slice(more)
+                                        }
+                                        None if registers[2] == 0 => {}
+                                        _ => return Err("arrayByAddingObjectsFromArray: received a non-array.".into()),
+                                    }
+                                    foundation.alloc(SyntheticObjectKind::Array { items }, false)?
                                 }
                                 (SyntheticObjectKind::Array { items }, b"count") => {
                                     items.len() as u64
@@ -15542,16 +15781,26 @@ fn execute_with_io(
                     let memory = |address| {
                         guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
                     };
-                    let (selector, method) = guest_class_method(class, b"init", memory)?
-                        .ok_or("UIApplicationMain delegate has no guest initializer.")?;
+                    // The delegate's own init, or one it inherits (an Objective-C
+                    // subclass of FlutterAppDelegate often has none).
+                    let init = guest_class_method(class, b"init", memory)?.map_or_else(
+                        || inherited_guest_method(class_address, b"init", &classes, memory, parent_class),
+                        |method| Ok(Some(method)),
+                    )?;
                     let allocation =
                         objects.allocate(class_address, &classes, memory, parent_class)?;
                     registers[0] = allocation.address;
                     data.push(allocation);
                     delegate_started = true;
-                    registers[1] = selector;
-                    registers[30] = DELEGATE_INIT_RETURN;
-                    pc = method;
+                    match init {
+                        Some((selector, method)) => {
+                            registers[1] = selector;
+                            registers[30] = DELEGATE_INIT_RETURN;
+                            pc = method;
+                        }
+                        // NSObject's init returns the object.
+                        None => pc = DELEGATE_INIT_RETURN,
+                    }
                     continue;
                 }
                 "_objc_msgSendSuper2" => {

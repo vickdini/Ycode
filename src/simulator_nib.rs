@@ -206,20 +206,8 @@ pub fn entry_view_controller_class(nib_bytes: &[u8]) -> Result<Option<String>, S
     Ok(None)
 }
 
-/// Resolve the designated root view controller class name from an app bundle's main storyboard.
-pub fn main_storyboard_controller_class(
-    bundle_dir: &Path,
-    info_plist: &plist::Dictionary,
-) -> Result<Option<String>, String> {
-    let Some(storyboard_name) = info_plist
-        .get("UIMainStoryboardFile")
-        .and_then(plist::Value::as_string)
-    else {
-        return Ok(None);
-    };
-    storyboard_controller_class(bundle_dir, storyboard_name)
-}
-
+/// Resolve the designated root view controller class name of a storyboard in an
+/// app bundle, such as the one `UIMainStoryboardFile` or `UISceneStoryboardFile` names.
 pub fn storyboard_controller_class(
     bundle_dir: &Path,
     storyboard_name: &str,
@@ -319,12 +307,7 @@ mod tests {
     #[test]
     fn rejects_storyboard_resource_paths_with_directory_components() {
         let dir = tempfile::tempdir().unwrap();
-        let mut info = plist::Dictionary::new();
-        info.insert(
-            "UIMainStoryboardFile".into(),
-            plist::Value::String("../Main".into()),
-        );
-        let error = main_storyboard_controller_class(dir.path(), &info).unwrap_err();
+        let error = storyboard_controller_class(dir.path(), "../Main").unwrap_err();
         assert!(error.contains("resource name"));
     }
 
