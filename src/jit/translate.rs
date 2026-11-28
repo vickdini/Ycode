@@ -7,7 +7,7 @@
 //! differential tests in `tests.rs` run both on random instructions.
 
 use super::super::{HOST_RETURN, SENTINEL_PC_MIN, decode_bitmask};
-use super::{CACHE_MASK, CacheSlot, Ctx, TLB_ENTRIES};
+use super::{CACHE_MASK, CacheSlot, Ctx, LazyFlags, TLB_ENTRIES};
 use crate::simulator_arm64::{Opcode, decode};
 use cranelift_codegen::ir::condcodes::FloatCC;
 use cranelift_codegen::ir::condcodes::{CondCode, IntCC};
@@ -879,10 +879,12 @@ const X_OFFSET: i32 = offset_of!(super::Cpu, x) as i32;
 const SP_OFFSET: i32 = offset_of!(super::Cpu, sp) as i32;
 const PC_OFFSET: i32 = offset_of!(super::Cpu, pc) as i32;
 const FLAGS_OFFSET: i32 = offset_of!(super::Cpu, flags) as i32;
+const LAZY_OFFSET: i32 = offset_of!(super::Cpu, lazy) as i32;
+const LAZY_KIND_OFFSET: i32 = LAZY_OFFSET + offset_of!(LazyFlags, kind) as i32;
+const LAZY_LEFT_OFFSET: i32 = LAZY_OFFSET + offset_of!(LazyFlags, left) as i32;
+const LAZY_RIGHT_OFFSET: i32 = LAZY_OFFSET + offset_of!(LazyFlags, right) as i32;
 const BUDGET_OFFSET: i32 = offset_of!(Ctx, budget) as i32;
-const VECTORS_OFFSET: i32 = offset_of!(Ctx, vectors) as i32;
-const READ_TLB_OFFSET: i32 = offset_of!(Ctx, read_tlb) as i32;
-const WRITE_TLB_OFFSET: i32 = offset_of!(Ctx, write_tlb) as i32;
+const VECTORS_OFFSET: i32 = offset_of!(super::Cpu, vectors) as i32;
 
 fn register_offset(index: usize) -> i32 {
     if index == SP {
@@ -950,6 +952,7 @@ pub(super) struct Translator {
     context: Context,
     builder: FunctionBuilderContext,
     cache: i64,
+    tables: [i64; 2],
     /// Whether blocks store a guest register as soon as they write it
     /// (`YCODE_JIT_WRITE_THROUGH`; on by default except on arm64), rather
     /// than where they leave.
@@ -964,18 +967,18 @@ pub(super) struct Translator {
 impl Translator {
     /// A translator for this host. Blocks find the dispatcher's lookup
     /// table at `cache`.
-    pub(super) fn new(cache: u64) -> Option<Self> {
-        Self::with_isa(cranelift_native::builder().ok()?, cache)
+    pub(super) fn new(cache: u64, tables: [u64; 2]) -> Option<Self> {
+        Self::with_isa(cranelift_native::builder().ok()?, cache, tables)
     }
 
     /// A translator for another host, to check its backend in tests.
     #[cfg(test)]
     pub(super) fn for_target(triple: &str) -> Option<Self> {
         let builder = cranelift_codegen::isa::lookup_by_name(triple).ok()?;
-        Self::with_isa(builder, 0x3000_0000)
+        Self::with_isa(builder, 0x3000_0000, [0x3100_0000, 0x3200_0000])
     }
 
-    fn with_isa(builder: cranelift_codegen::isa::Builder, cache: u64) -> Option<Self> {
+    fn with_isa(builder: cranelift_codegen::isa::Builder, cache: u64, tables: [u64; 2]) -> Option<Self> {
         let mut flags = settings::builder();
         let opt = std::env::var("YCODE_JIT_OPT").unwrap_or_else(|_| "none".to_owned());
         flags.set("opt_level", &opt).ok()?;
@@ -1019,6 +1022,7 @@ impl Translator {
             context: Context::new(),
             builder: FunctionBuilderContext::new(),
             cache: cache as i64,
+            tables: tables.map(|table| table as i64),
             write_through,
             #[cfg(test)]
             disassemble: false,
@@ -1046,7 +1050,7 @@ impl Translator {
             .load(I64, MemFlagsData::trusted(), ctx, BUDGET_OFFSET);
         let call = b
             .ins()
-            .call_indirect(block_signature, func, &[cpu, ctx, budget]);
+            .call_indirect(block_signature, func, &[cpu, budget]);
         let left = b.inst_results(call)[0];
         let ran = b.ins().isub(budget, left);
         b.ins().return_(&[ran]);
@@ -1076,7 +1080,7 @@ impl Translator {
         let entry = b.create_block();
         b.append_block_params_for_function_params(entry);
         b.switch_to_block(entry);
-        let [cpu, ctx, left] = b.block_params(entry).try_into().ok()?;
+        let [cpu, left] = b.block_params(entry).try_into().ok()?;
         let start = block.first()?.pc;
         if !guarded {
             // A block that continues into this one leaves the budget check
@@ -1098,9 +1102,9 @@ impl Translator {
         let mut emit = Emit {
             b,
             cpu,
-            ctx,
             left,
             cache: self.cache,
+            tables: self.tables,
             regs: [None; 33],
             flags: Nzcv::Bits([None; 4]),
             dirty: 0,
@@ -1114,6 +1118,8 @@ impl Translator {
             last: false,
             block_sig,
             vector_sig: None,
+            settled: false,
+            aligned_sp: None,
             native_call: self.isa.default_call_conv(),
             native_rounding: self.isa.name() == "aarch64",
             frontend: self.isa.frontend_config(),
@@ -1123,6 +1129,8 @@ impl Translator {
         for (index, insn) in block.iter().enumerate() {
             emit.exit_before = None;
             emit.last = index + 1 == block.len();
+            emit.flush(insn.opcode);
+            emit.settle_before(insn.opcode);
             if emit.instruction(index, insn).is_none() {
                 // Start the next function from a clean builder.
                 drop(emit);
@@ -1163,7 +1171,7 @@ impl Translator {
 /// trampoline turns that into how many ran.
 fn block_signature() -> Signature {
     let mut signature = Signature::new(CallConv::Tail);
-    signature.params.extend([AbiParam::new(I64); 3]);
+    signature.params.extend([AbiParam::new(I64); 2]);
     signature.returns.push(AbiParam::new(I64));
     signature
 }
@@ -1171,11 +1179,12 @@ fn block_signature() -> Signature {
 struct Emit<'a> {
     b: FunctionBuilder<'a>,
     cpu: Value,
-    ctx: Value,
     /// How many more guest instructions the blocks may run.
     left: Value,
     /// The address of the dispatcher's block lookup table.
     cache: i64,
+    /// The addresses of the read and write host-pointer tables.
+    tables: [i64; 2],
     /// The current value of each guest register: x0 to x30, the raw `x[31]`
     /// slot, and the stack pointer.
     regs: [Option<Value>; 33],
@@ -1202,6 +1211,11 @@ struct Emit<'a> {
     block_sig: SigRef,
     /// The signature of [`super::vector_instruction`], once imported.
     vector_sig: Option<SigRef>,
+    /// Whether the flags in memory are known to be settled (not lazy) on
+    /// the main path here.
+    settled: bool,
+    /// A stack pointer value the main path has checked for alignment.
+    aligned_sp: Option<Value>,
     native_call: CallConv,
     /// Whether the host rounds to integral values and fuses multiply-adds
     /// in single instructions that Rust's `f64` methods also compile to
@@ -1248,16 +1262,90 @@ impl Emit<'_> {
     }
 
     /// Sets a register. Exits store it if the block leaves after this,
-    /// unless it is stored here.
+    /// unless [`Self::flush`] stores it first.
     fn set(&mut self, index: usize, value: Value) {
         self.regs[index] = Some(value);
-        if self.write_through {
-            self.b
-                .ins()
-                .store(Self::trusted(), value, self.cpu, register_offset(index));
-        } else {
-            self.dirty |= 1 << index;
+        self.dirty |= 1 << index;
+    }
+
+    /// Before an instruction that reads the flags the block started with,
+    /// settles flags an earlier block left lazily (see [`LazyFlags`]), on a
+    /// cold path, once per block.
+    fn settle_before(&mut self, opcode: Opcode) {
+        use Opcode::*;
+        if self.settled
+            || self.dirty & (0xf << 33) != 0
+            || !matches!(
+                opcode,
+                BranchConditional
+                    | ConditionalCompare
+                    | ConditionalSelect
+                    | AddSubCarry
+                    | FloatConditionalCompare
+                    | FloatConditionalSelect
+            )
+        {
+            return;
         }
+        if let Nzcv::Bits(bits) = self.flags
+            && bits.iter().all(Option::is_some)
+        {
+            return;
+        }
+        self.settled = true;
+        let kind = self
+            .b
+            .ins()
+            .load(I64, Self::trusted(), self.cpu, LAZY_KIND_OFFSET);
+        let (lazy, next) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(lazy);
+        self.b.ins().brif(kind, lazy, &[], next, &[]);
+        self.b.switch_to_block(lazy);
+        let mut signature = Signature::new(self.native_call);
+        signature.params.push(AbiParam::new(I64));
+        let sig = self.b.import_signature(signature);
+        let callee = self
+            .b
+            .ins()
+            .iconst(I64, super::settle_flags as *const () as usize as i64);
+        self.b.ins().call_indirect(sig, callee, &[self.cpu]);
+        self.b.ins().jump(next, &[]);
+        self.b.switch_to_block(next);
+    }
+
+    /// With write-through, stores the changed registers on the main path
+    /// before an instruction that may leave the block, so exits have nothing
+    /// to store and no register stays live across them. Registers changed
+    /// again before that are stored once.
+    fn flush(&mut self, opcode: Opcode) {
+        use Opcode::*;
+        if !self.write_through
+            || matches!(
+                opcode,
+                AddSubImmediate
+                    | LogicalImmediate
+                    | LogicalShiftedRegister
+                    | DataProcessing1Source
+                    | DataProcessing2Source
+                    | DataProcessing3Source
+                    | ConditionalCompare
+                    | ExtractRegister
+                    | MoveWide
+                    | ConditionalSelect
+                    | Address
+                    | Bitfield
+                    | AddSubExtendedRegister
+                    | AddSubShiftedRegister
+                    | AddSubCarry
+                    | HintOrBarrier
+            )
+        {
+            return;
+        }
+        for (offset, value) in self.dirty_state() {
+            self.b.ins().store(Self::trusted(), value, self.cpu, offset);
+        }
+        self.dirty &= !((1 << 33) - 1);
     }
 
     /// The changed registers and flags, with where each belongs in [`Cpu`].
@@ -1284,6 +1372,7 @@ impl Emit<'_> {
                 if let Some(value) = bits[index] {
                     return value;
                 }
+                debug_assert!(self.settled, "flags read before they were settled");
                 let value =
                     self.b
                         .ins()
@@ -1642,7 +1731,7 @@ impl Emit<'_> {
         );
         self.b
             .ins()
-            .return_call_indirect(self.block_sig, func, &[self.cpu, self.ctx, left]);
+            .return_call_indirect(self.block_sig, func, &[self.cpu, left]);
 
         // The next block sets the program counter wherever it leaves.
         self.b.switch_to_block(stop);
@@ -1650,9 +1739,45 @@ impl Emit<'_> {
         self.b.ins().return_(&[left]);
     }
 
-    /// Stores N, Z, C, and V, computed here from `flags`, with one store.
+    /// Stores the flags: an addition, subtraction, or logical result as its
+    /// operands for [`LazyFlags`], or N, Z, C, and V with one store.
     fn store_flags(&mut self, flags: Nzcv) {
         self.flags = flags;
+        let lazy = match flags {
+            Nzcv::Arith { left, right, result: _, subtract } => {
+                let wide = self.b.func.dfg.value_type(left) == I64;
+                let kind = match (subtract, wide) {
+                    (true, true) => LazyFlags::SUB64,
+                    (true, false) => LazyFlags::SUB32,
+                    (false, true) => LazyFlags::ADD64,
+                    (false, false) => LazyFlags::ADD32,
+                };
+                Some((kind, left, Some(right)))
+            }
+            Nzcv::Logic { result } => {
+                let wide = self.b.func.dfg.value_type(result) == I64;
+                Some((if wide { LazyFlags::LOGIC64 } else { LazyFlags::LOGIC32 }, result, None))
+            }
+            Nzcv::Bits(_) => None,
+        };
+        if let Some((kind, left, right)) = lazy {
+            let widen = |emit: &mut Self, value: Value| {
+                if emit.b.func.dfg.value_type(value) == I64 {
+                    value
+                } else {
+                    emit.b.ins().uextend(I64, value)
+                }
+            };
+            let left = widen(self, left);
+            self.b.ins().store(Self::trusted(), left, self.cpu, LAZY_LEFT_OFFSET);
+            if let Some(right) = right {
+                let right = widen(self, right);
+                self.b.ins().store(Self::trusted(), right, self.cpu, LAZY_RIGHT_OFFSET);
+            }
+            let kind = self.b.ins().iconst(I64, kind as i64);
+            self.b.ins().store(Self::trusted(), kind, self.cpu, LAZY_KIND_OFFSET);
+            return;
+        }
         // A flag as a 32-bit 0 or 1.
         let widen = |emit: &mut Self, flag: Value| emit.b.ins().uextend(I32, flag);
         // The sign bit of a result, as a 32-bit 0 or 1, in one shift.
@@ -1709,6 +1834,8 @@ impl Emit<'_> {
         self.b
             .ins()
             .store(Self::trusted(), packed, self.cpu, FLAGS_OFFSET);
+        let none = self.b.ins().iconst(I64, LazyFlags::NONE as i64);
+        self.b.ins().store(Self::trusted(), none, self.cpu, LAZY_KIND_OFFSET);
     }
 
     /// Emits every exit block and finishes the function.
@@ -1773,19 +1900,18 @@ impl Emit<'_> {
         self.b.switch_to_block(next);
     }
 
-    /// Checks the host-pointer table for an access of `size` bytes and
-    /// returns whether it hits and the entry's address.
-    /// The address of the host-pointer table, loaded once per block.
+    /// The address of a host-pointer table, a constant since the tables
+    /// never move, materialized once per block.
     fn table(&mut self, write: bool) -> Value {
-        let (cached, offset) = if write {
-            (&mut self.write_table, WRITE_TLB_OFFSET)
+        let (cached, address) = if write {
+            (&mut self.write_table, self.tables[1])
         } else {
-            (&mut self.read_table, READ_TLB_OFFSET)
+            (&mut self.read_table, self.tables[0])
         };
         if let Some(table) = *cached {
             return table;
         }
-        let table = self.b.ins().load(I64, Self::trusted(), self.ctx, offset);
+        let table = self.b.ins().iconst(I64, address);
         if write {
             self.write_table = Some(table);
         } else {
@@ -1810,6 +1936,18 @@ impl Emit<'_> {
 
     /// `address` as a base value plus a constant, looking through added
     /// constants, so accesses from one base register share a page check.
+    /// `address + delta`, added to the base of a constant-offset address in
+    /// one addition, which the host folds into its addressing.
+    fn offset_by(&mut self, address: Value, delta: i64) -> Value {
+        let (base, offset) = self.split_address(address);
+        let total = offset.wrapping_add(delta);
+        if total == 0 {
+            return base;
+        }
+        let constant = self.b.ins().iconst(I64, total);
+        self.b.ins().iadd(base, constant)
+    }
+
     fn split_address(&self, address: Value) -> (Value, i64) {
         let (mut base, mut offset) = (address, 0_i64);
         for _ in 0..8 {
@@ -1878,7 +2016,7 @@ impl Emit<'_> {
             let byte = if edge == 0 {
                 address
             } else {
-                self.b.ins().iadd_imm_s(address, i64::from(edge))
+                self.offset_by(address, i64::from(edge))
             };
             let page = self.b.ins().ushr_imm_u(byte, 12);
             let other = self.b.ins().icmp(IntCC::NotEqual, page, known.page);
@@ -1929,7 +2067,7 @@ impl Emit<'_> {
         let last = if size == 1 {
             address
         } else {
-            self.b.ins().iadd_imm_s(address, i64::from(size - 1))
+            self.offset_by(address, i64::from(size - 1))
         };
         let page = self.b.ins().ushr_imm_u(last, 12);
         let other = self.b.ins().icmp(IntCC::NotEqual, tag, page);
@@ -1999,8 +2137,12 @@ impl Emit<'_> {
     fn base(&mut self, index: usize, insn_index: usize, pc: u64) -> Value {
         if index == 31 {
             let sp = self.sp();
-            let misaligned = self.b.ins().band_imm_u(sp, 15);
-            self.bail_if(misaligned, insn_index, pc);
+            // The main path continues only if this value was aligned.
+            if self.aligned_sp != Some(sp) {
+                let misaligned = self.b.ins().band_imm_u(sp, 15);
+                self.bail_if(misaligned, insn_index, pc);
+                self.aligned_sp = Some(sp);
+            }
             sp
         } else {
             self.x(index)
@@ -2138,6 +2280,8 @@ impl Emit<'_> {
                 };
                 let lhs = self.xz(rn);
                 let raw = match opc {
+                    // MOV and MVN are ORR and ORN with the zero register.
+                    1 | 2 if rn == 31 => rhs,
                     0 | 3 => self.b.ins().band(lhs, rhs),
                     1 => self.b.ins().bor(lhs, rhs),
                     _ => self.b.ins().bxor(lhs, rhs),
@@ -3049,9 +3193,13 @@ impl Emit<'_> {
                     .ins()
                     .store(Self::trusted(), value, self.cpu, FLAGS_OFFSET + flag as i32);
             }
+            let none = self.b.ins().iconst(I64, LazyFlags::NONE as i64);
+            self.b.ins().store(Self::trusted(), none, self.cpu, LAZY_KIND_OFFSET);
         }
         self.dirty = 0;
         let done = self.call_handler(insn);
+        // The handler settles lazy flags before it runs.
+        self.settled = true;
         self.regs = [None; 33];
         self.flags = Nzcv::Bits([None; 4]);
         // The state is in memory already; the full loop reports the error.
@@ -3075,7 +3223,7 @@ impl Emit<'_> {
                 let vectors = self
                     .b
                     .ins()
-                    .load(I64, Self::trusted(), self.ctx, VECTORS_OFFSET);
+                    .load(I64, Self::trusted(), self.cpu, VECTORS_OFFSET);
                 self.vectors = Some(vectors);
                 vectors
             }
@@ -3166,6 +3314,10 @@ impl Emit<'_> {
     /// The shifted operand of the logical and arithmetic shifted-register
     /// forms; type 3 rotates.
     fn shift(&mut self, value: Value, shift_type: u32, amount: i64, wide: bool) -> Value {
+        if amount == 0 {
+            // Callers keep only the low 32 bits of a 32-bit result.
+            return value;
+        }
         match (shift_type, wide) {
             (0, _) => self.b.ins().ishl_imm_u(value, amount),
             (1, true) => self.b.ins().ushr_imm_u(value, amount),

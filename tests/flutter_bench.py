@@ -14,13 +14,14 @@ import subprocess
 
 
 FRAME = re.compile(r"^Ycode timing frame=(\d+) elapsed_ms=(\d+)$", re.MULTILINE)
+CYCLES = re.compile(r"the guest thread ran (\d+) host instructions in (\d+) cycles")
 
 
 def measure(ycode, bundle, tap, extra=None):
     env = {
         key: value for key, value in os.environ.items() if not key.startswith("YCODE_") or key.startswith("YCODE_JIT")
     }
-    env.update(YCODE_TIMINGS="1", YCODE_TAP=tap, YCODE_TARGET_FRAMES="2")
+    env.update(YCODE_TIMINGS="1", YCODE_TAP=tap, YCODE_TARGET_FRAMES="2", YCODE_JIT_STATS="1")
     env.update(extra or {})
     run = subprocess.run(
         [ycode.resolve(), "simulate", bundle.resolve()],
@@ -36,7 +37,9 @@ def measure(ycode, bundle, tap, extra=None):
     times = {int(frame): int(ms) for frame, ms in FRAME.findall(run.stdout)}
     if set(times) != {1, 2}:
         raise RuntimeError(f"Expected timing for two frames, got {run.stdout.strip()}")
-    return times[1], times[2] - times[1]
+    counts = CYCLES.search(run.stderr)
+    cycles = int(counts.group(2)) / 1e9 if counts else 0.0
+    return times[1], times[2] - times[1], cycles
 
 
 def main():
@@ -62,13 +65,14 @@ def main():
     results = {label: [] for label, _, _ in candidates}
     for iteration in range(1, args.runs + 1):
         for label, executable, env in candidates:
-            startup, tap = measure(executable, args.bundle, args.tap, env)
-            results[label].append((startup, tap))
-            print(f"{label} run {iteration}: first frame {startup} ms, tap {tap} ms", flush=True)
+            startup, tap, cycles = measure(executable, args.bundle, args.tap, env)
+            results[label].append((startup, tap, cycles))
+            print(f"{label} run {iteration}: first frame {startup} ms, tap {tap} ms, "
+                  f"guest thread {cycles:.2f} G cycles", flush=True)
 
     for label, samples in results.items():
-        startup, tap = (median(column) for column in zip(*samples))
-        print(f"{label} median: first frame {startup:g} ms, tap {tap:g} ms")
+        startup, tap, cycles = (median(column) for column in zip(*samples))
+        print(f"{label} median: first frame {startup:g} ms, tap {tap:g} ms, guest thread {cycles:.2f} G cycles")
 
 
 if __name__ == "__main__":

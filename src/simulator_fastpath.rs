@@ -754,9 +754,69 @@ pub(super) struct Cpu {
     pub sp: u64,
     pub pc: u64,
     pub flags: Flags,
+    /// Flags a translated block left as the operation that set them; see
+    /// [`LazyFlags`]. Only translated code and [`Cpu::settle_flags`] see it.
+    pub lazy: LazyFlags,
+    /// The guest's vector registers, for translated blocks.
+    pub vectors: *mut [[u8; 16]; 32],
+}
+
+/// The flags of the last flag-setting instruction a translated block ran,
+/// kept as its operands so blocks need not compute all four: `kind` is
+/// [`LazyFlags::NONE`] when `Cpu::flags` holds them, else an operation, with
+/// `left` and `right` its operands (zero-extended) or `left` a logical
+/// result. Whatever runs after a block, other than another block, calls
+/// [`Cpu::settle_flags`] first.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub(super) struct LazyFlags {
+    pub kind: u64,
+    pub left: u64,
+    pub right: u64,
+}
+
+impl LazyFlags {
+    pub const NONE: u64 = 0;
+    pub const SUB64: u64 = 1;
+    pub const SUB32: u64 = 2;
+    pub const ADD64: u64 = 3;
+    pub const ADD32: u64 = 4;
+    pub const LOGIC64: u64 = 5;
+    pub const LOGIC32: u64 = 6;
 }
 
 impl Cpu {
+    pub fn new(x: [u64; 32], sp: u64, pc: u64, flags: Flags) -> Self {
+        Self { x, sp, pc, flags, lazy: LazyFlags::default(), vectors: std::ptr::null_mut() }
+    }
+
+    /// Computes the flags a translated block left lazily into `flags`.
+    #[inline]
+    pub fn settle_flags(&mut self) {
+        let LazyFlags { kind, left, right } = self.lazy;
+        if kind == LazyFlags::NONE {
+            return;
+        }
+        self.lazy.kind = LazyFlags::NONE;
+        match kind {
+            LazyFlags::SUB64 | LazyFlags::SUB32 | LazyFlags::ADD64 | LazyFlags::ADD32 => {
+                let subtract = kind <= LazyFlags::SUB32;
+                let wide = kind == LazyFlags::SUB64 || kind == LazyFlags::ADD64;
+                self.flags.arithmetic(left, right, subtract, wide);
+            }
+            _ => {
+                let sign = if kind == LazyFlags::LOGIC64 { 1 << 63 } else { 1 << 31 };
+                let mask = if kind == LazyFlags::LOGIC64 { u64::MAX } else { u64::from(u32::MAX) };
+                self.flags = Flags {
+                    negative: left & sign != 0,
+                    zero: left & mask == 0,
+                    carry: false,
+                    overflow: false,
+                };
+            }
+        }
+    }
+
     #[inline(always)]
     fn base(&self, source: usize) -> Option<u64> {
         if source == 31 {
@@ -989,12 +1049,7 @@ pub(super) fn run(
     import_bloom: &PageBloom,
     memory: &mut Memory<'_, '_>,
 ) -> Result<u64, String> {
-    let mut cpu = Cpu {
-        x: *registers,
-        sp: *sp,
-        pc: *pc,
-        flags: flags.clone(),
-    };
+    let mut cpu = Cpu::new(*registers, *sp, *pc, flags.clone());
     let text = memory.text;
     // Image text never changes, so the region of the last fetch from it can be
     // read directly. Executable mappings go through `fetch` every time.

@@ -3,7 +3,7 @@
 //! every register, flag, the program counter, the instruction count, and
 //! every byte of guest memory.
 
-use super::super::fastpath::{self, Cpu, Memory};
+use super::super::fastpath::{self, Cpu, LazyFlags, Memory};
 use super::super::{GuestHeap, GuestThread, HOST_RETURN, MappedData, PageBloom, SegmentHints};
 use super::translate::{self, Insn};
 use super::{Ctx, Jit};
@@ -187,6 +187,8 @@ impl State {
             x: self.x,
             sp: self.sp,
             pc: self.pc,
+            lazy: Default::default(),
+            vectors: std::ptr::null_mut(),
             flags: Flags {
                 negative: self.flags[0],
                 zero: self.flags[1],
@@ -443,12 +445,7 @@ fn run_reference(parts: &mut Parts, state: &State, budget: u64, extras: bool) ->
             &mut parts.memory(),
         )
         .unwrap();
-        let cpu = Cpu {
-            x,
-            sp,
-            pc,
-            flags: cpu_flags,
-        };
+        let cpu = Cpu::new(x, sp, pc, cpu_flags);
         return (executed, State::from_cpu(&cpu, v));
     }
     let executed = fastpath::run(
@@ -464,12 +461,7 @@ fn run_reference(parts: &mut Parts, state: &State, budget: u64, extras: bool) ->
         &mut parts.memory(),
     )
     .unwrap();
-    let cpu = Cpu {
-        x,
-        sp,
-        pc,
-        flags: cpu_flags,
-    };
+    let cpu = Cpu::new(x, sp, pc, cpu_flags);
     (executed, State::from_cpu(&cpu, v))
 }
 
@@ -512,6 +504,18 @@ fn run_translated_with_pages(
         .expect("block compiles");
     let func = jit.code.append(&code).expect("code buffer space");
     let mut cpu = state.cpu();
+    // Half the runs start with the flags as an earlier block leaves them:
+    // lazily, with the settled bytes wrong, so a block that reads them
+    // without settling them first gets different flags.
+    if let Some(lazy) = lazy_equivalent(&cpu.flags, state.x[1] ^ state.pc) {
+        cpu.lazy = lazy;
+        cpu.flags = Flags {
+            negative: !cpu.flags.negative,
+            zero: !cpu.flags.zero,
+            carry: !cpu.flags.carry,
+            overflow: !cpu.flags.overflow,
+        };
+    }
     let memory = parts.memory();
     jit.mem.validate(&memory);
     for &page in pages {
@@ -521,11 +525,10 @@ fn run_translated_with_pages(
     let mut v = state.v;
     let mut ctx = Ctx {
         budget: block.len() as u64,
-        read_tlb: jit.mem.read.as_ptr(),
-        write_tlb: jit.mem.write.as_ptr(),
-        vectors: &mut v,
     };
+    cpu.vectors = &raw mut v;
     let ran = unsafe { (jit.trampoline)(func as usize, &mut cpu, &mut ctx) };
+    cpu.settle_flags();
     (ran, State::from_cpu(&cpu, v))
 }
 
@@ -906,6 +909,121 @@ fn show_typical_block() {
     println!("{} bytes\n{}", code.len(), jit.translator.last_disassembly);
 }
 
+/// Lazy flags that settle to `flags`, for about half of the seeds that
+/// allow one (no operation sets both N and Z, for example).
+fn lazy_equivalent(flags: &Flags, seed: u64) -> Option<LazyFlags> {
+    if seed & 1 == 0 {
+        return None;
+    }
+    let want = [flags.negative, flags.zero, flags.carry, flags.overflow];
+    let values = [0, 1, 2, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x7fff_ffff_ffff_ffff, 1 << 63, u64::MAX, seed];
+    let start = (seed >> 1) as usize;
+    for step in 0..6 * values.len() * values.len() {
+        let index = (start + step) % (6 * values.len() * values.len());
+        let kind = 1 + (index / (values.len() * values.len())) as u64;
+        let left = values[index / values.len() % values.len()];
+        let right = values[index % values.len()];
+        let mut cpu = Cpu::new([0; 32], 0, 0, Flags::default());
+        let narrow = |value: u64| if matches!(kind, LazyFlags::SUB32 | LazyFlags::ADD32 | LazyFlags::LOGIC32) { value & 0xffff_ffff } else { value };
+        cpu.lazy = LazyFlags { kind, left: narrow(left), right: narrow(right) };
+        let lazy = cpu.lazy;
+        cpu.settle_flags();
+        let got = [cpu.flags.negative, cpu.flags.zero, cpu.flags.carry, cpu.flags.overflow];
+        if got == want {
+            return Some(lazy);
+        }
+    }
+    None
+}
+
+#[test]
+fn lazy_flags_settle_like_the_interpreter() {
+    let values = [0, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 1 << 63, u64::MAX, 0x1234_5678_9abc_def0];
+    for &left in &values {
+        for &right in &values {
+            for (kind, subtract, wide) in [
+                (LazyFlags::SUB64, true, true),
+                (LazyFlags::SUB32, true, false),
+                (LazyFlags::ADD64, false, true),
+                (LazyFlags::ADD32, false, false),
+            ] {
+                let mut expected = Flags::default();
+                expected.arithmetic(left, right, subtract, wide);
+                let mask = if wide { u64::MAX } else { 0xffff_ffff };
+                let mut cpu = Cpu::new([0; 32], 0, 0, Flags::default());
+                cpu.lazy = LazyFlags { kind, left: left & mask, right: right & mask };
+                cpu.settle_flags();
+                let flags = |f: &Flags| [f.negative, f.zero, f.carry, f.overflow];
+                assert_eq!(flags(&cpu.flags), flags(&expected), "{kind} {left:#x} {right:#x}");
+                assert_eq!(cpu.lazy.kind, LazyFlags::NONE);
+            }
+        }
+    }
+}
+
+/// Compiles the blocks in the `YCODE_JIT_CORPUS` file (see
+/// `record_corpus`) for Windows x86-64 and reports their total size.
+#[test]
+#[ignore]
+fn x86_64_corpus_size() {
+    let path = std::env::var("YCODE_JIT_CORPUS").expect("YCODE_JIT_CORPUS");
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut translator = translate::Translator::for_target("x86_64-pc-windows-msvc").unwrap();
+    let (mut blocks, mut bytes, mut instructions, mut failed) = (0_u64, 0_u64, 0_u64, 0_u64);
+    let mut seen = std::collections::HashSet::new();
+    for line in text.lines() {
+        if !seen.insert(line) {
+            continue;
+        }
+        let mut fields = line.split(' ');
+        let guarded = fields.next() == Some("1");
+        let pc = u64::from_str_radix(fields.next().unwrap(), 16).unwrap();
+        let block: Vec<Insn> = fields
+            .enumerate()
+            .map(|(index, field)| {
+                let (word, fixed) = match field.split_once('=') {
+                    Some((word, fixed)) => (word, Some(u64::from_str_radix(fixed, 16).unwrap())),
+                    None => (field, None),
+                };
+                let word = u32::from_str_radix(word, 16).unwrap();
+                Insn { pc: pc + 4 * index as u64, word, opcode: decode(word), fixed }
+            })
+            .collect();
+        match translator.compile(&block, guarded) {
+            Some(code) => {
+                blocks += 1;
+                bytes += code.len() as u64;
+                instructions += block.len() as u64;
+            }
+            None => failed += 1,
+        }
+    }
+    println!(
+        "{blocks} blocks ({failed} failed), {instructions} instructions, {bytes} bytes, {:.1} bytes per block, {:.2} per instruction",
+        bytes as f64 / blocks as f64,
+        bytes as f64 / instructions as f64
+    );
+}
+
+/// Prints the Windows x86-64 code for the instruction words (hex, comma
+/// separated) in `YCODE_SHOW_WORDS`, or for the block above.
+#[test]
+#[ignore]
+fn show_typical_block_x86_64() {
+    let mut translator = translate::Translator::for_target("x86_64-pc-windows-msvc").unwrap();
+    let words: Vec<u32> = std::env::var("YCODE_SHOW_WORDS")
+        .map(|text| text.split(',').map(|word| u32::from_str_radix(word.trim().trim_start_matches("0x"), 16).unwrap()).collect())
+        .unwrap_or_else(|_| vec![0xf940_0420, 0x9100_0400, 0xf900_0420, 0xf100_141f, 0x54ff_ff81]);
+    let block: Vec<Insn> = words
+        .iter()
+        .enumerate()
+        .map(|(index, &word)| Insn { pc: TEXT + index as u64 * 4, word, opcode: decode(word), fixed: None })
+        .collect();
+    translator.disassemble = true;
+    let code = translator.compile(&block, false).unwrap();
+    println!("{} bytes\n{}", code.len(), translator.last_disassembly);
+}
+
 /// The x86-64 backends (System V and Windows) lower every block the
 /// generator makes, so Windows and Linux hosts can translate them too.
 #[test]
@@ -1156,13 +1274,10 @@ fn special_floating_point_values_match_the_handler() {
             assert_eq!(count, 1, "{word:08x} runs in the dispatcher");
             let mut cpu = state.cpu();
             let mut v = state.v;
-            let mut ctx = Ctx {
-                budget: 1,
-                read_tlb: jit.mem.read.as_ptr(),
-                write_tlb: jit.mem.write.as_ptr(),
-                vectors: &mut v,
-            };
+            let mut ctx = Ctx { budget: 1 };
+            cpu.vectors = &raw mut v;
             let ran = unsafe { (jit.trampoline)(func, &mut cpu, &mut ctx) };
+            cpu.settle_flags();
             let actual = State::from_cpu(&cpu, v);
             assert_eq!(ran, 1);
             assert_eq!(

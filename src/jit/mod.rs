@@ -28,7 +28,7 @@ mod code_buffer;
 mod tests;
 mod translate;
 
-use super::fastpath::{self, Cpu, Memory};
+use super::fastpath::{self, Cpu, LazyFlags, Memory};
 use super::{HOST_RETURN, MappedData, PageBloom, SENTINEL_PC_MIN, guest_offset};
 use crate::simulator_arm64::{Opcode, OpcodeCache};
 use crate::simulator_threads::Flags;
@@ -126,6 +126,12 @@ pub(super) struct MemCache {
 }
 
 impl MemCache {
+    /// The addresses of the read and write tables, which never move, for
+    /// translated blocks.
+    pub(super) fn tables(&self) -> [u64; 2] {
+        [self.read.as_ptr() as u64, self.write.as_ptr() as u64]
+    }
+
     fn new() -> Self {
         let empty = TlbEntry {
             tag: NO_PAGE,
@@ -467,11 +473,6 @@ pub(super) struct Ctx {
     /// How many guest instructions the blocks may run in total. The
     /// trampoline passes it to the first block, which must fit.
     pub budget: u64,
-    /// The host-pointer tables for reads and writes.
-    pub read_tlb: *const TlbEntry,
-    pub write_tlb: *const TlbEntry,
-    /// The guest's vector registers.
-    pub vectors: *mut [[u8; 16]; 32],
 }
 
 /// A dispatcher lookup table entry, which translated blocks also read to
@@ -701,7 +702,7 @@ impl Jit {
     pub(super) fn new(threshold: u32) -> Option<Self> {
         let mem = Box::new(MemCache::new());
         let cache = empty_cache();
-        let mut translator = translate::Translator::new(cache.as_ptr() as u64)?;
+        let mut translator = translate::Translator::new(cache.as_ptr() as u64, mem.tables())?;
         // The trampoline lives in its own buffer, which flushes never reset.
         let mut entry = CodeBuffer::new(4096)?;
         let trampoline = entry.append(&translator.compile_trampoline()?)?;
@@ -750,7 +751,7 @@ impl Jit {
         let inbox = std::sync::Arc::new(std::sync::Mutex::new(inbox));
         let (outbox, results) = std::sync::mpsc::channel();
         for _ in 0..threads {
-            let mut translator = translate::Translator::new(self.cache.as_ptr() as u64)?;
+            let mut translator = translate::Translator::new(self.cache.as_ptr() as u64, self.mem.tables())?;
             let inbox = inbox.clone();
             let outbox = outbox.clone();
             std::thread::Builder::new()
@@ -759,6 +760,7 @@ impl Jit {
                     // The lock is held only while waiting for the next block.
                     let next = || inbox.lock().ok()?.recv().ok();
                     while let Some(request) = next() {
+                        record_corpus(&request.instructions, request.words.is_some());
                         let start = Instant::now();
                         let code =
                             translator.compile(&request.instructions, request.words.is_some());
@@ -1055,6 +1057,30 @@ impl Jit {
     }
 }
 
+/// With `YCODE_JIT_CORPUS=<file>`, appends each block the compiler threads
+/// get, one per line (`<guarded 0|1> <pc> <word>[=<fixed value>]...`, in
+/// hex), for the ignored test that compiles them for x86-64.
+fn record_corpus(block: &[translate::Insn], guarded: bool) {
+    use std::io::Write;
+    static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let file = FILE.get_or_init(|| {
+        let path = std::env::var_os("YCODE_JIT_CORPUS")?;
+        std::fs::OpenOptions::new().create(true).append(true).open(path).ok().map(std::sync::Mutex::new)
+    });
+    let Some(file) = file else { return };
+    let mut line = format!("{} {:x}", u8::from(guarded), block.first().map_or(0, |insn| insn.pc));
+    for insn in block {
+        line.push_str(&format!(" {:x}", insn.word));
+        if let Some(fixed) = insn.fixed {
+            line.push_str(&format!("={fixed:x}"));
+        }
+    }
+    line.push('\n');
+    if let Ok(mut file) = file.lock() {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
 /// Instructions and cycles this thread has run, where the host reports them.
 fn thread_counts() -> Option<[u64; 2]> {
     #[cfg(target_os = "macos")]
@@ -1067,7 +1093,20 @@ fn thread_counts() -> Option<[u64; 2]> {
         let status = unsafe { thread_selfcounts(1, counts.as_mut_ptr(), 16) };
         (status == 0).then_some(counts)
     }
-    #[cfg(not(target_os = "macos"))]
+    // Windows counts cycles (at the time-stamp counter's rate) but not
+    // instructions; zero stands for the instructions.
+    #[cfg(windows)]
+    {
+        let mut cycles = 0_u64;
+        let ok = unsafe {
+            windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                &mut cycles,
+            )
+        };
+        (ok != 0).then_some([0, cycles])
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     None
 }
 
@@ -1323,6 +1362,7 @@ fn verify_block(
     let hidden = (expected.2 >> 2) as usize & ((1 << CACHE_BITS) - 1);
     let kept = std::mem::replace(&mut jit.cache[hidden], empty_slot(hidden));
     let ran = unsafe { (jit.trampoline)(slot.func, cpu, ctx) };
+    cpu.settle_flags();
     jit.cache[hidden] = kept;
     let mut total = ran;
     while total < interpreted {
@@ -1424,6 +1464,12 @@ fn special_load(word: u32, cpu: &mut Cpu, memory: &Memory<'_, '_>) -> Option<()>
     Some(())
 }
 
+/// Computes lazily left flags for a translated block that reads them.
+pub(super) unsafe extern "C" fn settle_flags(cpu: *mut Cpu) {
+    // Translated code holds no other reference to this state during the call.
+    unsafe { (*cpu).settle_flags() }
+}
+
 /// Runs a floating-point or SIMD register instruction for a translated
 /// block through the full loop's handler, from the guest registers and flags
 /// in `cpu`. Returns 1, or 0 where the full loop must report an error.
@@ -1435,6 +1481,7 @@ pub(super) unsafe extern "C" fn vector_instruction(
 ) -> u64 {
     // Translated code holds no other reference to this state during the call.
     let (cpu, vectors) = unsafe { (&mut *cpu, &mut *vectors) };
+    cpu.settle_flags();
     let word = word as u32;
     let opcode = crate::simulator_arm64::decode(word);
     let done = super::vector::execute(opcode, word, pc, vectors, &mut cpu.x, &mut cpu.flags);
@@ -1484,12 +1531,7 @@ pub(super) fn run(
     }
     jit.mem.validate(memory);
     jit.collect();
-    let mut cpu = Cpu {
-        x: *registers,
-        sp: *sp,
-        pc: *pc,
-        flags: flags.clone(),
-    };
+    let mut cpu = Cpu::new(*registers, *sp, *pc, flags.clone());
     let text = memory.text;
     let mut code: &[u8] = &[];
     let mut code_base = 0;
@@ -1564,14 +1606,14 @@ pub(super) fn run(
             {
                 let mut ctx = Ctx {
                     budget: budget - executed,
-                    read_tlb: jit.mem.read.as_ptr(),
-                    write_tlb: jit.mem.write.as_ptr(),
-                    vectors,
                 };
+                cpu.vectors = &raw mut *vectors;
                 let ran = if jit.verifying(current_pc) {
                     verify_block(jit, &slot, &mut cpu, vectors, &mut ctx, memory)?
                 } else {
-                    unsafe { (jit.trampoline)(slot.func, &mut cpu, &mut ctx) }
+                    let ran = unsafe { (jit.trampoline)(slot.func, &mut cpu, &mut ctx) };
+                    cpu.settle_flags();
+                    ran
                 };
                 jit.stats.block_runs += 1;
                 jit.stats.block_instructions += ran;
