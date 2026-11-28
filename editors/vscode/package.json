@@ -1,26 +1,50 @@
 {
   "name": "ycode",
   "displayName": "Ycode",
-  "description": "Open Flutter projects and preview iOS simulator bundles with Ycode.",
+  "description": "Run Flutter apps in Ycode's iOS simulator, open Flutter projects, and preview iOS simulator bundles.",
   "version": "0.2.0",
   "publisher": "vickdini",
-  "repository": { "type": "git", "url": "https://github.com/vickdini/Ycode.git" },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/vickdini/Ycode.git"
+  },
   "engines": {
     "vscode": "^1.85.0"
   },
-  "categories": ["Other"],
+  "categories": [
+    "Other"
+  ],
   "main": "./extension.js",
-  "files": ["extension.js"],
-  "extensionKind": ["ui"],
+  "files": [
+    "extension.js"
+  ],
+  "extensionKind": [
+    "ui"
+  ],
   "capabilities": {
-    "untrustedWorkspaces": { "supported": false },
+    "untrustedWorkspaces": {
+      "supported": false
+    },
     "virtualWorkspaces": false
   },
   "contributes": {
     "commands": [
-      { "command": "ycode.openFlutterProject", "title": "Ycode: Open Flutter Project" },
-      { "command": "ycode.previewIosApp", "title": "Ycode: Preview iOS Simulator App" },
-      { "command": "ycode.runSimulatorDemo", "title": "Ycode: Run Simulator Demo" }
+      {
+        "command": "ycode.runFlutterApp",
+        "title": "Ycode: Run Flutter App"
+      },
+      {
+        "command": "ycode.openFlutterProject",
+        "title": "Ycode: Open Flutter Project"
+      },
+      {
+        "command": "ycode.previewIosApp",
+        "title": "Ycode: Preview iOS Simulator App"
+      },
+      {
+        "command": "ycode.runSimulatorDemo",
+        "title": "Ycode: Run Simulator Demo"
+      }
     ],
     "configuration": {
       "title": "Ycode",
@@ -30,8 +54,44 @@
           "default": "",
           "scope": "machine",
           "description": "Optional absolute path to Ycode. Leave empty to find a standard installation or use PATH."
+        },
+        "ycode.deviceProfile": {
+          "type": "string",
+          "default": "",
+          "enum": [
+            "",
+            "iphone",
+            "iphone-se",
+            "iphone-16",
+            "iphone-16-plus",
+            "iphone-16e",
+            "iphone-16-pro",
+            "iphone-16-pro-max",
+            "ipad-pro-11",
+            "ipad-air-11",
+            "ipad-air-13",
+            "ipad-mini",
+            "ipad-9th-gen"
+          ],
+          "enumDescriptions": [
+            "Ycode's default device (iPhone)",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            ""
+          ],
+          "description": "Device for Ycode: Run Flutter App, passed as --device-profile. Leave empty for the default iPhone."
         }
       }
     }
-  }
+  },
+  "activationEvents": []
 }

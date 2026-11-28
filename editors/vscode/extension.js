@@ -112,6 +112,52 @@ async function launch(action, folder, output) {
   });
 }
 
+// The workspace folder with pubspec.yaml: the active file's, the only one,
+// or the one the user picks.
+async function flutterFolder() {
+  const active = activeFolder();
+  if (active?.scheme === "file" && await hasFile(active, "pubspec.yaml")) return active;
+  const candidates = [];
+  for (const folder of vscode.workspace.workspaceFolders ?? []) {
+    if (folder.uri.scheme === "file" && await hasFile(folder.uri, "pubspec.yaml")) candidates.push(folder);
+  }
+  if (candidates.length === 1) return candidates[0].uri;
+  if (candidates.length > 1) {
+    const picked = await vscode.window.showQuickPick(
+      candidates.map(folder => ({ label: folder.name, description: folder.uri.fsPath, folder })),
+      { placeHolder: "Choose the Flutter app to run in Ycode" },
+    );
+    return picked?.folder.uri;
+  }
+  return pickFolder("Run Flutter App", active);
+}
+
+let flutterTerminal;
+
+// Runs `ycode flutter run` in a terminal, so the build output and errors
+// stay visible. Each run replaces the previous run's terminal.
+async function runFlutterApp() {
+  const folder = await flutterFolder();
+  if (!folder) return;
+  if (folder.scheme !== "file" || !(await hasFile(folder, "pubspec.yaml"))) {
+    throw new Error("Choose a folder that contains pubspec.yaml.");
+  }
+  await vscode.workspace.saveAll(false);
+  const executable = await resolveExecutable();
+  if (!executable) return;
+  const args = ["flutter", "run", folder.fsPath];
+  const profile = vscode.workspace.getConfiguration("ycode").get("deviceProfile");
+  if (profile) args.push("--device-profile", profile);
+  flutterTerminal?.dispose();
+  flutterTerminal = vscode.window.createTerminal({
+    name: "Ycode",
+    shellPath: executable,
+    shellArgs: args,
+    cwd: folder,
+  });
+  flutterTerminal.show(true);
+}
+
 function activeFolder() {
   const activeFile = vscode.window.activeTextEditor?.document.uri;
   if (activeFile) {
@@ -133,6 +179,10 @@ function activate(context) {
       }
     }));
 
+  register("ycode.runFlutterApp", runFlutterApp);
+  context.subscriptions.push(vscode.window.onDidCloseTerminal(terminal => {
+    if (terminal === flutterTerminal) flutterTerminal = undefined;
+  }));
   register("ycode.openFlutterProject", async () => {
     const active = activeFolder();
     const folder = active?.scheme === "file" && await hasFile(active, "pubspec.yaml")
