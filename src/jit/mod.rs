@@ -121,6 +121,8 @@ pub(super) struct MemCache {
     /// The data segments when the tables were last checked.
     segments: Vec<Segment>,
     partial_flushes: u64,
+    /// Ranges whose protection changed in place.
+    protection_changes: u64,
     /// The heap's guest address range when the tables were last checked.
     heap: (u64, u64),
 }
@@ -152,6 +154,7 @@ impl MemCache {
             reasons: [0; 5],
             segments: Vec::new(),
             partial_flushes: 0,
+            protection_changes: 0,
             heap: (0, 0),
         }
     }
@@ -274,6 +277,36 @@ impl MemCache {
         }
     }
 
+    /// Drops the write entries, cached and refused, for the pages of
+    /// `start..end`, which changed protection without moving: reads still
+    /// find the same bytes.
+    fn protection_changed(&mut self, start: u64, end: u64) {
+        self.protection_changes += 1;
+        let (first, last) = (start >> 12, (end.max(start + 1) - 1) >> 12);
+        if last - first >= TLB_ENTRIES as u64 {
+            for entry in self.write.iter_mut() {
+                if (first..=last).contains(&entry.tag) {
+                    entry.tag = NO_PAGE;
+                }
+            }
+            for page in self.refused_write.iter_mut() {
+                if (first..=last).contains(page) {
+                    *page = NO_PAGE;
+                }
+            }
+            return;
+        }
+        for page in first..=last {
+            let slot = page as usize & (TLB_ENTRIES - 1);
+            if self.write[slot].tag == page {
+                self.write[slot].tag = NO_PAGE;
+            }
+            if self.refused_write[slot] == page {
+                self.refused_write[slot] = NO_PAGE;
+            }
+        }
+    }
+
     /// Clears the tables unless every cached page is still where it was.
     fn validate(&mut self, memory: &Memory<'_, '_>) {
         let layout = super::segment_layout();
@@ -311,6 +344,9 @@ impl MemCache {
             self.reasons[0] += 1;
             self.layout = layout;
             self.segments_changed(memory);
+        }
+        for (start, end) in super::take_protection_changes() {
+            self.protection_changed(start, end);
         }
         if let Some(region) = self.regions.iter().find(|region| match region.kind {
             RegionKind::Stack(tid) => memory.threads.get(tid).is_none_or(|thread| {
@@ -443,7 +479,7 @@ fn page_region(
     let hinted = memory.data.get(hint as usize).into_iter();
     for segment in hinted.chain(memory.data.iter()) {
         if overlaps(segment.address, segment.bytes.len()) {
-            if write && !segment.writable {
+            if write && (page < segment.address || !segment.can_write(page, (end - page) as usize)) {
                 // The fast loop skips it and finds nothing else here.
                 return None;
             }
@@ -1158,13 +1194,15 @@ impl Drop for Jit {
             );
             eprintln!(
                 "Ycode JIT: page tables cleared for the segment layout {}, text {}, threads {}, \
-                 a stack {}, the heap {} ({} only in part)",
+                 a stack {}, the heap {} ({} only in part), write entries dropped for {} \
+                 protection changes",
                 self.mem.reasons[0],
                 self.mem.reasons[1],
                 self.mem.reasons[2],
                 self.mem.reasons[3],
                 self.mem.reasons[4],
-                self.mem.partial_flushes
+                self.mem.partial_flushes,
+                self.mem.protection_changes
             );
             eprintln!(
                 "Ycode JIT: interpreted at the budget's end {}, after leaving a block {}, \

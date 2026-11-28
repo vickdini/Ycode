@@ -1716,9 +1716,44 @@ fn execute_entry(
 
 struct MappedData {
     address: u64,
+    /// Whether every page of the segment can be written, or executed.
     writable: bool,
     executable: bool,
     bytes: SegmentBytes,
+    /// Per-page protection ([`PAGE_WRITABLE`], [`PAGE_EXECUTABLE`]) after an
+    /// `mprotect` gave the segment's pages different protections, so the
+    /// call changes protection in place instead of splitting the segment and
+    /// copying its bytes. `None` while every page has the same protection.
+    pages: Option<Box<[u8]>>,
+}
+
+const PAGE_WRITABLE: u8 = 1;
+const PAGE_EXECUTABLE: u8 = 2;
+
+thread_local! {
+    /// Guest address ranges whose protection changed in place, for the
+    /// translator's page tables; see [`take_protection_changes`].
+    static PROTECTION_CHANGES: std::cell::RefCell<Vec<(u64, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Records that the pages of `start..end` changed protection without moving.
+fn protection_changed(start: u64, end: u64) {
+    PROTECTION_CHANGES.with_borrow_mut(|changes| {
+        // Nobody may be collecting them (the translator is off): past this
+        // many, one range covering every address stands for them all.
+        if changes.len() >= 256 {
+            changes.clear();
+            changes.push((0, u64::MAX));
+        } else if changes.first() != Some(&(0, u64::MAX)) {
+            changes.push((start, end));
+        }
+    });
+}
+
+/// The ranges [`protection_changed`] recorded since the last call.
+fn take_protection_changes() -> Vec<(u64, u64)> {
+    PROTECTION_CHANGES.with_borrow_mut(std::mem::take)
 }
 
 /// The most guest instructions one fast loop run executes.
@@ -1793,7 +1828,93 @@ impl MappedData {
             writable: segment.writable,
             executable: false,
             bytes: bytes.into(),
+            pages: None,
         }
+    }
+
+    /// The protection of the page holding `address`, which is in the segment.
+    #[inline]
+    fn page(&self, address: u64) -> u8 {
+        match &self.pages {
+            None => {
+                (if self.writable { PAGE_WRITABLE } else { 0 })
+                    | if self.executable { PAGE_EXECUTABLE } else { 0 }
+            }
+            Some(pages) => pages[((address - self.address) >> 12) as usize],
+        }
+    }
+
+    /// Whether `width` bytes at `address`, which are in the segment, can be
+    /// written.
+    #[inline]
+    fn can_write(&self, address: u64, width: usize) -> bool {
+        self.writable
+            || self.pages.as_ref().is_some_and(|pages| {
+                let first = ((address - self.address) >> 12) as usize;
+                let last = ((address - self.address + width.max(1) as u64 - 1) >> 12) as usize;
+                pages[first..=last.min(pages.len() - 1)]
+                    .iter()
+                    .all(|page| page & PAGE_WRITABLE != 0)
+            })
+    }
+
+    /// Whether the instruction at `address`, which is in the segment, can run.
+    #[inline]
+    fn can_execute(&self, address: u64) -> bool {
+        self.executable
+            || (self.pages.is_some() && self.page(address) & PAGE_EXECUTABLE != 0)
+    }
+
+    /// A copy of the segment's bytes `start..end` (offsets), with their
+    /// protection.
+    fn part(&self, start: usize, end: usize) -> Self {
+        let mut part = Self {
+            address: self.address + start as u64,
+            writable: self.writable,
+            executable: self.executable,
+            bytes: self.bytes[start..end].to_vec().into(),
+            pages: None,
+        };
+        if let Some(pages) = &self.pages {
+            // Segments with per-page protection start on a page boundary,
+            // and so do the ranges guest calls cut them at.
+            if start.is_multiple_of(4096) {
+                part.set_pages(pages[start / 4096..end.div_ceil(4096)].into());
+            } else {
+                part.writable = self.can_write(part.address, end - start);
+                part.executable = self.can_execute(part.address);
+            }
+        }
+        part
+    }
+
+    /// Takes per-page protection, keeping only flags if the pages agree.
+    fn set_pages(&mut self, pages: Box<[u8]>) {
+        self.writable = pages.iter().all(|page| page & PAGE_WRITABLE != 0);
+        self.executable = pages.iter().all(|page| page & PAGE_EXECUTABLE != 0);
+        self.pages = pages
+            .iter()
+            .any(|&page| page != pages[0])
+            .then_some(pages);
+    }
+
+    /// Gives the segment's pages overlapping `start..end` the protection
+    /// `page` in place, if it starts on a page boundary.
+    fn protect(&mut self, start: u64, end: u64, page: u8) -> bool {
+        if !self.address.is_multiple_of(4096) {
+            return false;
+        }
+        let count = self.bytes.len().div_ceil(4096);
+        let mut pages = self
+            .pages
+            .take()
+            .unwrap_or_else(|| vec![self.page(self.address); count].into());
+        let first = (start.max(self.address) - self.address) as usize / 4096;
+        let last = ((end.min(self.address + self.bytes.len() as u64) - self.address) as usize)
+            .div_ceil(4096);
+        pages[first..last].fill(page);
+        self.set_pages(pages);
+        true
     }
 }
 
@@ -1840,6 +1961,8 @@ fn coalesce_mapped_data(data: &mut Vec<MappedData>) {
             && last.address + last.bytes.len() as u64 == seg.address
             && last.writable == seg.writable
             && last.executable == seg.executable
+            && last.pages.is_none()
+            && seg.pages.is_none()
         {
             last.bytes.extend_from_slice(&seg.bytes);
             continue;
@@ -1989,18 +2112,17 @@ fn fast_writable_slice<'a>(
     }
     let hint = hints.slot(address);
     if let Some(seg) = data.get(*hint as usize)
-        && seg.writable
         && guest_offset(address, seg.address, seg.bytes.len(), width).is_some()
+        && seg.can_write(address, width)
     {
         let seg = &mut data[*hint as usize];
         let offset = (address - seg.address) as usize;
         return Some(&mut seg.bytes[offset..offset + width]);
     }
     for (idx, seg) in data.iter_mut().enumerate() {
-        if !seg.writable {
-            continue;
-        }
-        if let Some(offset) = guest_offset(address, seg.address, seg.bytes.len(), width) {
+        if let Some(offset) = guest_offset(address, seg.address, seg.bytes.len(), width)
+            && seg.can_write(address, width)
+        {
             *hint = idx as u32;
             return Some(&mut seg.bytes[offset..offset + width]);
         }
@@ -3307,10 +3429,8 @@ fn writable_slice<'a>(
         return Some(&mut heap_bytes[offset..offset + width]);
     }
     data.iter_mut().find_map(|segment| {
-        if !segment.writable {
-            return None;
-        }
         let offset = guest_offset(address, segment.address, segment.bytes.len(), width)?;
+        segment.can_write(address, width).then_some(())?;
         Some(&mut segment.bytes[offset..offset + width])
     })
 }
@@ -3931,6 +4051,7 @@ impl GuestObjects {
             writable: true,
             executable: false,
             bytes: bytes.into(),
+            pages: None,
         })
     }
 }
@@ -4215,6 +4336,7 @@ fn allocate_nsstring(
         writable: mutable,
         executable: false,
         bytes: bytes.into(),
+        pages: None,
     });
     Ok(address)
 }
@@ -5383,6 +5505,7 @@ fn execute_with_io(
         writable: false,
         executable: false,
         bytes: argv.into(),
+        pages: None,
     });
     let mut home_strings = GUEST_HOME_PATH.to_vec();
     home_strings.resize((GUEST_TMPDIR - GUEST_HOME) as usize, 0);
@@ -5392,12 +5515,14 @@ fn execute_with_io(
         writable: false,
         executable: false,
         bytes: home_strings.into(),
+        pages: None,
     });
     data.push(MappedData {
         address: GUEST_DEFAULT_RUNE_LOCALE,
         writable: false,
         executable: false,
         bytes: simulator_darwin::default_rune_locale().into(),
+        pages: None,
     });
     let mut text = vec![(image.text_base, Cow::Borrowed(image.text))];
     let mut libraries: Vec<Library> = Vec::new();
@@ -5645,6 +5770,7 @@ fn execute_with_io(
         writable: false,
         executable: false,
         bytes: global_bytes.into(),
+        pages: None,
     });
     let info_plist = executable
         .and_then(Path::parent)
@@ -5819,6 +5945,7 @@ fn execute_with_io(
         writable: true,
         executable: false,
         bytes: swift_data.into(),
+        pages: None,
     });
     for (address, name) in swift.stubs() {
         imports.insert(address, name.to_owned());
@@ -19406,6 +19533,7 @@ fn execute_with_io(
                             writable: true,
                             executable: false,
                             bytes: bytes.into(),
+                            pages: None,
                         });
                         0
                     }
@@ -20270,11 +20398,9 @@ fn execute_with_io(
                     let guard = data
                         .iter_mut()
                         .find_map(|segment| {
-                            if !segment.writable {
-                                return None;
-                            }
                             let offset =
                                 guest_offset(address, segment.address, segment.bytes.len(), 8)?;
+                            segment.can_write(address, 8).then_some(())?;
                             Some(&mut segment.bytes[offset..offset + 8])
                         })
                         .ok_or_else(|| {
@@ -20320,6 +20446,7 @@ fn execute_with_io(
                             writable: false,
                             executable: true,
                             bytes: bytes.into(),
+                            pages: None,
                         });
                     }
                     pc = guest_routines
@@ -22681,23 +22808,13 @@ fn execute_with_io(
                                 if seg.address < hint {
                                     let keep = (hint - seg.address) as usize;
                                     total_mmap_bytes += keep;
-                                    updated.push(MappedData {
-                                        address: seg.address,
-                                        writable: seg.writable,
-                                        executable: seg.executable,
-                                        bytes: seg.bytes[..keep].to_vec().into(),
-                                    });
+                                    updated.push(seg.part(0, keep));
                                 }
                                 if seg_end > end {
                                     let skip = (end - seg.address) as usize;
                                     let keep = seg.bytes.len() - skip;
                                     total_mmap_bytes += keep;
-                                    updated.push(MappedData {
-                                        address: end,
-                                        writable: seg.writable,
-                                        executable: seg.executable,
-                                        bytes: seg.bytes[skip..].to_vec().into(),
-                                    });
+                                    updated.push(seg.part(skip, seg.bytes.len()));
                                 }
                             }
                         }
@@ -22732,6 +22849,7 @@ fn execute_with_io(
                         writable: (prot & 2) != 0,
                         executable: (prot & 4) != 0,
                         bytes: bytes.into(),
+                        pages: None,
                     });
                     coalesce_mapped_data(&mut data);
                     addr
@@ -22768,6 +22886,7 @@ fn execute_with_io(
                             writable: (protection & 2) != 0,
                             executable: (protection & 4) != 0,
                             bytes: vec![0_u8; size].into(),
+                            pages: None,
                         });
                         coalesce_mapped_data(&mut data);
                         writable_slice(registers[1], 8, &mut threads, &mut heap, &mut data)
@@ -22798,23 +22917,13 @@ fn execute_with_io(
                                 if seg.address < addr {
                                     let keep = (addr - seg.address) as usize;
                                     total_mmap_bytes += keep;
-                                    updated.push(MappedData {
-                                        address: seg.address,
-                                        writable: seg.writable,
-                                        executable: seg.executable,
-                                        bytes: seg.bytes[..keep].to_vec().into(),
-                                    });
+                                    updated.push(seg.part(0, keep));
                                 }
                                 if seg_end > end {
                                     let skip = (end - seg.address) as usize;
                                     let keep = seg.bytes.len() - skip;
                                     total_mmap_bytes += keep;
-                                    updated.push(MappedData {
-                                        address: end,
-                                        writable: seg.writable,
-                                        executable: seg.executable,
-                                        bytes: seg.bytes[skip..].to_vec().into(),
-                                    });
+                                    updated.push(seg.part(skip, seg.bytes.len()));
                                 }
                             }
                         }
@@ -22832,44 +22941,51 @@ fn execute_with_io(
                     let new_x = (prot & 4) != 0;
                     if len > 0 {
                         let end = addr.saturating_add(len as u64);
-                        let mut updated = Vec::with_capacity(data.len());
-                        for seg in data.drain(..) {
+                        let page = (if new_w { PAGE_WRITABLE } else { 0 })
+                            | if new_x { PAGE_EXECUTABLE } else { 0 };
+                        // Dart changes the protection of single pages of its
+                        // code space tens of thousands of times while an app
+                        // starts: pages change in place, without moving.
+                        let mut split = false;
+                        for seg in &mut data {
                             let seg_end = seg.address + seg.bytes.len() as u64;
-                            if seg_end <= addr || seg.address >= end {
-                                updated.push(seg);
-                            } else {
-                                let mid_start = seg.address.max(addr);
-                                let mid_end = seg_end.min(end);
-                                if seg.address < mid_start {
-                                    let keep = (mid_start - seg.address) as usize;
-                                    updated.push(MappedData {
-                                        address: seg.address,
-                                        writable: seg.writable,
-                                        executable: seg.executable,
-                                        bytes: seg.bytes[..keep].to_vec().into(),
-                                    });
-                                }
-                                let off = (mid_start - seg.address) as usize;
-                                let mid_len = (mid_end - mid_start) as usize;
-                                updated.push(MappedData {
-                                    address: mid_start,
-                                    writable: new_w,
-                                    executable: new_x,
-                                    bytes: seg.bytes[off..off + mid_len].to_vec().into(),
-                                });
-                                if mid_end < seg_end {
-                                    let skip = (mid_end - seg.address) as usize;
-                                    updated.push(MappedData {
-                                        address: mid_end,
-                                        writable: seg.writable,
-                                        executable: seg.executable,
-                                        bytes: seg.bytes[skip..].to_vec().into(),
-                                    });
+                            if seg_end > addr && seg.address < end {
+                                if seg.protect(addr, end, page) {
+                                    protection_changed(seg.address.max(addr), seg_end.min(end));
+                                } else {
+                                    split = true;
                                 }
                             }
                         }
-                        data = updated;
-                        coalesce_mapped_data(&mut data);
+                        // Segments that do not start on a page boundary
+                        // split at the range instead.
+                        if split {
+                            let mut updated = Vec::with_capacity(data.len());
+                            for seg in data.drain(..) {
+                                let seg_end = seg.address + seg.bytes.len() as u64;
+                                if seg_end <= addr || seg.address >= end || seg.address.is_multiple_of(4096) {
+                                    updated.push(seg);
+                                    continue;
+                                }
+                                let mid_start = seg.address.max(addr);
+                                let mid_end = seg_end.min(end);
+                                let off = (mid_start - seg.address) as usize;
+                                let mid = (mid_end - seg.address) as usize;
+                                if off > 0 {
+                                    updated.push(seg.part(0, off));
+                                }
+                                let mut middle = seg.part(off, mid);
+                                middle.writable = new_w;
+                                middle.executable = new_x;
+                                middle.pages = None;
+                                updated.push(middle);
+                                if mid < seg.bytes.len() {
+                                    updated.push(seg.part(mid, seg.bytes.len()));
+                                }
+                            }
+                            data = updated;
+                            coalesce_mapped_data(&mut data);
+                        }
                     }
                     0
                 }
@@ -23028,10 +23144,9 @@ fn execute_with_io(
                 })
         } else {
             data.get(last_fetch.1)
-                .filter(|segment| segment.executable)
                 .and_then(|segment| {
                     let offset = guest_offset(pc, segment.address, segment.bytes.len(), 4)?;
-                    offset.is_multiple_of(4).then(|| {
+                    (offset.is_multiple_of(4) && segment.can_execute(pc)).then(|| {
                         u32::from_le_bytes(segment.bytes[offset..offset + 4].try_into().unwrap())
                     })
                 })
@@ -23052,11 +23167,8 @@ fn execute_with_io(
                 })
                 .or_else(|| {
                     data.iter().enumerate().find_map(|(idx, segment)| {
-                        if !segment.executable {
-                            return None;
-                        }
                         let offset = guest_offset(pc, segment.address, segment.bytes.len(), 4)?;
-                        if offset.is_multiple_of(4) {
+                        if offset.is_multiple_of(4) && segment.can_execute(pc) {
                             last_fetch = (false, idx);
                             Some(u32::from_le_bytes(
                                 segment.bytes[offset..offset + 4].try_into().unwrap(),
@@ -24552,6 +24664,50 @@ fn usize_at(bytes: &[u8], offset: usize) -> Result<usize, String> {
 mod tests {
     use super::*;
 
+    /// `mprotect` on single pages changes them in place: the bytes stay put,
+    /// writes and fetches follow each page, and the pages collapse back to
+    /// flags once they agree again.
+    #[test]
+    fn page_protection_changes_in_place() {
+        let mut segment = MappedData {
+            address: 0x2000_0000_0000,
+            writable: true,
+            executable: false,
+            bytes: vec![0_u8; 3 * 4096 + 100].into(),
+            pages: None,
+        };
+        let host = segment.bytes.as_ptr();
+        let page = |index: u64| segment_page(0x2000_0000_0000, index);
+        assert!(segment.protect(page(1), page(2), PAGE_EXECUTABLE));
+        assert_eq!(segment.bytes.as_ptr(), host);
+        assert!(!segment.writable && !segment.executable);
+        assert!(segment.can_write(page(0), 4096));
+        assert!(!segment.can_write(page(0) + 4090, 8));
+        assert!(!segment.can_write(page(1), 1));
+        assert!(segment.can_write(page(3), 100));
+        assert!(segment.can_execute(page(1) + 8) && !segment.can_execute(page(2)));
+        let tail = segment.part(4096, segment.bytes.len());
+        assert_eq!(tail.address, page(1));
+        assert!(!tail.can_write(page(1), 4) && tail.can_write(page(2), 4) && tail.can_execute(page(1)));
+        let head = segment.part(0, 4096);
+        assert!(head.pages.is_none() && head.writable && !head.executable);
+        // The last page is partial; protecting past the end stays inside.
+        assert!(segment.protect(page(1), page(9), PAGE_WRITABLE));
+        assert!(segment.pages.is_none() && segment.writable && !segment.executable);
+        let mut unaligned = MappedData {
+            address: 0x2000_0000_0010,
+            writable: true,
+            executable: false,
+            bytes: vec![0_u8; 8192].into(),
+            pages: None,
+        };
+        assert!(!unaligned.protect(0x2000_0000_1000, 0x2000_0000_2000, 0));
+    }
+
+    fn segment_page(base: u64, index: u64) -> u64 {
+        base + index * 4096
+    }
+
     fn fixture(platform: u32, instructions: &[u32]) -> Vec<u8> {
         const ENTRY: u32 = 32 + 72 + 24 + 24;
         let mut words = vec![0xfeed_facf, CPU_TYPE_ARM64, 0, 2, 3, ENTRY - 32, 0, 0];
@@ -25515,6 +25671,7 @@ mod tests {
             writable: false,
             executable: false,
             bytes: bytes.into(),
+            pages: None,
         }];
         let mut classes = BTreeMap::new();
         let mut synthetic_categories = BTreeMap::new();

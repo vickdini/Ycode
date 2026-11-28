@@ -702,9 +702,9 @@ pub(super) fn fetch(
         text.get(last_fetch.1)
             .and_then(|(base, bytes)| word(*base, bytes))
     } else {
-        data.get(last_fetch.1)
-            .filter(|segment| segment.executable)
-            .and_then(|segment| word(segment.address, &segment.bytes))
+        data.get(last_fetch.1).and_then(|segment| {
+            word(segment.address, &segment.bytes).filter(|_| segment.can_execute(pc))
+        })
     };
     if hinted.is_some() {
         return hinted;
@@ -716,8 +716,8 @@ pub(super) fn fetch(
         }
     }
     for (idx, segment) in data.iter().enumerate() {
-        if segment.executable
-            && let Some(instruction) = word(segment.address, &segment.bytes)
+        if let Some(instruction) = word(segment.address, &segment.bytes)
+            && segment.can_execute(pc)
         {
             *last_fetch = (false, idx);
             return Some(instruction);

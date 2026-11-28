@@ -105,6 +105,7 @@ impl World {
                 writable: true,
                 executable: false,
                 bytes: self.data.clone().into(),
+                pages: None,
             }],
             bloom,
             imports: BTreeMap::from([(IMPORT, "_import".to_owned())]),
