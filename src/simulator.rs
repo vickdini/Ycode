@@ -386,6 +386,10 @@ struct FlutterHooks {
     dl_text_ops: bool,
     /// `DlPath::Dispatch` takes an `impeller::PathReceiver`.
     path_receiver_v2: bool,
+    /// Flutter 3.50's image API: `ImageDecoderImpeller::Decode` takes
+    /// `ImageDecoder::Options`, `ImageDescriptor` keeps a flutter `ImageInfo`,
+    /// and `DlImage` has the `GetImageType` and colorspace virtuals.
+    image_api_v2: bool,
 }
 
 impl FlutterHooks {
@@ -1365,6 +1369,13 @@ fn scan_flutter_hooks(image: &[u8], symbols: Option<&[u8]>) -> Result<FlutterHoo
                 hooks.metal_only = true
             }
             name if name.starts_with(b"__ZN7flutter14DlTextImpeller4Make") => hooks.dl_text_ops = true,
+            b"__ZN7flutter20ImageDecoderImpeller6DecodeEN3fml6RefPtrINS_15ImageDescriptorEEERKNS_12ImageDecoder7OptionsERKNSt4__fl8functionIFv5sk_spINS_7DlImageEENS9_12basic_stringIcNS9_11char_traitsIcEENS9_9allocatorIcEEEEEEE" => {
+                hooks.image_decode = Some(value);
+                hooks.image_api_v2 = true;
+            }
+            b"__ZNSt4__fl10__function6__funcIZN7flutter16SingleFrameCodec12getNextFrameEP12_Dart_HandleE3$_0NS_9allocatorIS6_EEFv5sk_spINS2_7DlImageEENS_12basic_stringIcNS_11char_traitsIcEENS7_IcEEEEEEclEOSB_OSG_" => {
+                hooks.single_frame_callback = Some(value)
+            }
             b"__ZNK7flutter6DlPath8DispatchERN8impeller12PathReceiverE" => {
                 hooks.dl_path_dispatch = Some(value);
                 hooks.path_receiver_v2 = true;
@@ -1380,21 +1391,35 @@ fn decode_flutter_bitmap<'a>(
     read: impl Fn(u64) -> Option<&'a [u8]>,
     target_width: u32,
     target_height: u32,
+    image_api_v2: bool,
 ) -> Option<Bitmap> {
     // ImageDescriptor contains the SkData reference before the image
-    // generator and SkImageInfo. Raw descriptors carry an optional stride.
+    // generator and the image info. Raw descriptors carry an optional stride.
+    // Flutter 3.32 keeps the generator, then an SkImageInfo (color type at
+    // 0x48, size at 0x50). Flutter 3.50 keeps its own ImageInfo first (size
+    // at 0x30, PixelFormat at 0x38: 1 RGBA, 2 BGRA), then the generator.
     let data = read(u64_at(descriptor, 0x28).ok()?)?;
     let size = usize::try_from(u64_at(data, 0x20).ok()?).ok()?;
     if size > MAX_BITMAP_BYTES {
         return None;
     }
     let input = read(u64_at(data, 0x18).ok()?)?.get(..size)?;
-    let bitmap = if u64_at(descriptor, 0x30).ok()? != 0 {
+    let generator = if image_api_v2 { 0x48 } else { 0x30 };
+    let bitmap = if u64_at(descriptor, generator).ok()? != 0 {
         Bitmap::decode(input)?
     } else {
-        let width = u32_at(descriptor, 0x50).ok()?;
-        let height = u32_at(descriptor, 0x54).ok()?;
-        let bgra = match u32_at(descriptor, 0x48).ok()? {
+        let (size_at, format) = if image_api_v2 {
+            (0x30, match u32_at(descriptor, 0x38).ok()? {
+                1 => 4,
+                2 => 6,
+                _ => 0,
+            })
+        } else {
+            (0x50, u32_at(descriptor, 0x48).ok()?)
+        };
+        let width = u32_at(descriptor, size_at).ok()?;
+        let height = u32_at(descriptor, size_at + 4).ok()?;
+        let bgra = match format {
             4 => false,
             6 => true,
             _ => return None,
@@ -4089,6 +4114,7 @@ fn load_library_tree(
         flutter_hooks.metal_only |= library.flutter_hooks.metal_only;
         flutter_hooks.dl_text_ops |= library.flutter_hooks.dl_text_ops;
         flutter_hooks.path_receiver_v2 |= library.flutter_hooks.path_receiver_v2;
+        flutter_hooks.image_api_v2 |= library.flutter_hooks.image_api_v2;
         for (target, source) in flutter_hooks
             .gradient_vtables
             .iter_mut()
@@ -6077,7 +6103,19 @@ fn execute_with_io(
             let word = |addr| u64_at(read(addr)?, 0).ok();
             // libc++'s std::function wraps a polymorphic callable. Only
             // invoke the known single-frame callback with this convention.
-            let functor = word(registers[4].wrapping_add(24)).unwrap_or(0);
+            // Flutter 3.50 passes (descriptor, const Options&, callback); 3.32
+            // passed (descriptor, width, height, callback).
+            let (target_width, target_height, result) = if flutter_hooks.image_api_v2 {
+                let options = read(registers[2]);
+                (
+                    options.and_then(|bytes| u32_at(bytes, 0).ok()).unwrap_or(0),
+                    options.and_then(|bytes| u32_at(bytes, 4).ok()).unwrap_or(0),
+                    registers[3],
+                )
+            } else {
+                (registers[2] as u32, registers[3] as u32, registers[4])
+            };
+            let functor = word(result.wrapping_add(24)).unwrap_or(0);
             let invoke = word(functor).and_then(|vtable| word(vtable.wrapping_add(48)));
             if trace_flutter {
                 eprintln!(
@@ -6092,8 +6130,9 @@ fn execute_with_io(
                         decode_flutter_bitmap(
                             descriptor,
                             read,
-                            registers[2] as u32,
-                            registers[3] as u32,
+                            target_width,
+                            target_height,
+                            flutter_hooks.image_api_v2,
                         )
                     });
                 let mut image = 0;
@@ -6209,7 +6248,35 @@ fn execute_with_io(
         if (DL_IMAGE_TRAP_BASE..DL_IMAGE_TRAP_BASE + DL_IMAGE_TRAP_COUNT * 8).contains(&pc)
             && (pc - DL_IMAGE_TRAP_BASE).is_multiple_of(8)
         {
-            let slot = (pc - DL_IMAGE_TRAP_BASE) / 8;
+            let mut slot = (pc - DL_IMAGE_TRAP_BASE) / 8;
+            if flutter_hooks.image_api_v2 {
+                // Flutter 3.50's DlImage: GetImageType, asSkiaImage,
+                // asImpellerImage, isTextureBacked, GetColorSpace, isOpaque,
+                // isUIThreadSafe, GetSize (an ISize32), GetApproximateByteSize,
+                // owning_context, get_error. Map onto the 3.32 slots below.
+                match slot {
+                    // kImpeller, as the engine's own images.
+                    3 => {
+                        registers[0] = 1;
+                        pc = registers[30];
+                        continue;
+                    }
+                    // Null pointers, not texture backed, and sRGB.
+                    4..=7 => {
+                        registers[0] = 0;
+                        pc = registers[30];
+                        continue;
+                    }
+                    8 => slot = 5,
+                    9 => slot = 7,
+                    // Width and height packed in x0, as `dimensions` was.
+                    10 => slot = 8,
+                    11 => slot = 10,
+                    12 => slot = 11,
+                    13 => slot = 12,
+                    _ => {}
+                }
+            }
             let addr = registers[0];
             let bitmap = bitmaps.get(&addr).ok_or("Unknown Flutter bitmap object.")?;
             let result = match slot {

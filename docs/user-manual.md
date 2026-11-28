@@ -18,7 +18,7 @@ The [Build Ycode runs](https://github.com/vickdini/Ycode/actions/workflows/build
 2. Select the complete simulator bundle, such as `Runner.app`. Keep its frameworks and assets inside the bundle.
 3. Wait for the first frame, then click inside the simulator to send a touch. With the stock Flutter counter, click **+** to change the counter from `0` to `1`.
 
-Ycode runs debug simulator builds from Flutter 3.32.8 and Flutter 3.50.1, whether built by Xcode or by xcross. Flutter 3.50's engine only renders with Metal, so Ycode gives it a Metal device without a GPU and draws each frame from Flutter's display lists, as it does for older versions. With Flutter 3.50, Ycode doesn't draw bitmap images yet. Plugins that xcross links into `FlutterPluginsGenerated.framework` and Swift Package Manager plugins that Xcode links into the app both work.
+Ycode runs debug simulator builds from Flutter 3.32.8 and Flutter 3.50.1, whether built by Xcode or by xcross. Flutter 3.50's engine only renders with Metal, so Ycode gives it a Metal device without a GPU and draws each frame from Flutter's display lists, as it does for older versions. Plugins that xcross links into `FlutterPluginsGenerated.framework` and Swift Package Manager plugins that Xcode links into the app both work.
 
 The window shows the app inside a drawing of the device, with its rounded screen corners, side buttons, and Dynamic Island, notch, or Home button. Ycode draws these shapes itself; they approximate the real devices. Only the screen takes touches, so clicks on the bezel do nothing. The window title shows the device, iOS version, and app, such as `iPhone 16 Pro — iOS 18.5 — Runner.app`. The bar below it has these buttons:
 
