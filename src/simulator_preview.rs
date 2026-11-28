@@ -66,7 +66,9 @@ pub fn launch_app(app_path: PathBuf) -> Result<ExitCode, String> {
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size(size)
-                .with_min_inner_size(MIN_WINDOW),
+                .with_min_inner_size(MIN_WINDOW)
+                .with_active(true)
+                .with_window_level(window_level(app.view.on_top)),
             ..Default::default()
         },
         Box::new(|cc| {
@@ -594,6 +596,8 @@ struct ViewOptions {
     scale: WindowScale,
     /// Show the side panel with the device and app controls.
     controls: bool,
+    /// Keep the window above other windows (View → Stay on Top).
+    on_top: bool,
 }
 
 impl ViewOptions {
@@ -602,8 +606,38 @@ impl ViewOptions {
             bezel: simulator_bezel::env_switch("YCODE_PREVIEW_BEZEL"),
             scale: WindowScale::Fit,
             controls: false,
+            on_top: stay_on_top(),
         }
     }
+}
+
+/// The file that remembers View → Stay on Top being turned off.
+fn stay_on_top_file() -> Option<PathBuf> {
+    crate::flutter_install::data_dir().map(|dir| dir.join("preview-stay-on-top"))
+}
+
+/// Stay on Top is on unless `YCODE_PREVIEW_ON_TOP=off`, or it was turned off
+/// in the View menu and `YCODE_PREVIEW_ON_TOP` isn't set.
+fn stay_on_top() -> bool {
+    if std::env::var_os("YCODE_PREVIEW_ON_TOP").is_some() {
+        return simulator_bezel::env_switch("YCODE_PREVIEW_ON_TOP");
+    }
+    stay_on_top_file()
+        .and_then(|file| std::fs::read_to_string(file).ok())
+        .is_none_or(|text| text.trim() != "off")
+}
+
+fn save_stay_on_top(on: bool) {
+    let Some(file) = stay_on_top_file() else { return };
+    // Best effort: the choice still applies to this window.
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(file, if on { "on\n" } else { "off\n" });
+}
+
+fn window_level(on_top: bool) -> egui::WindowLevel {
+    if on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal }
 }
 
 /// What the window was last sized for.
@@ -747,6 +781,14 @@ impl AppSimulatorWindow {
                 self.view_items(ui);
                 ui.separator();
                 ui.checkbox(&mut self.view.controls, "Show Controls");
+                if ui
+                    .checkbox(&mut self.view.on_top, "Stay on Top")
+                    .on_hover_text("Keep the simulator above other windows.")
+                    .changed()
+                {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::WindowLevel(window_level(self.view.on_top)));
+                    save_stay_on_top(self.view.on_top);
+                }
             });
         });
     }

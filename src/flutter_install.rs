@@ -36,7 +36,13 @@ pub fn install_dir() -> Option<PathBuf> {
     if let Some(cache) = env::var_os("YCODE_CACHE_DIR") {
         return Some(PathBuf::from(cache).join("flutter"));
     }
-    let base = if cfg!(windows) {
+    data_dir().map(|dir| dir.join("flutter"))
+}
+
+/// Ycode's per-user data folder: `%LOCALAPPDATA%\Ycode`,
+/// `~/Library/Application Support/Ycode`, or `~/.local/share/ycode`.
+pub fn data_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
         env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Ycode"))
     } else if cfg!(target_os = "macos") {
         env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support/Ycode"))
@@ -45,8 +51,7 @@ pub fn install_dir() -> Option<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
             .map(|dir| dir.join("ycode"))
-    };
-    base.map(|dir| dir.join("flutter"))
+    }
 }
 
 /// The `flutter` launcher in an SDK folder.

@@ -39,7 +39,7 @@ Above the title bar, the **File**, **Edit**, **Device**, **Features**, and **Vie
 - **Edit**: **Automatically Sync Pasteboard**, described in [Keyboard and pasteboard](#keyboard-and-pasteboard).
 - **Device**: the device model, **Rotate Left**, **Rotate Right**, **Shake**, **Home**, **Lock**, and **Restart**. **Home** and **Lock** move the app between the foreground and the background, as described below. **Shake** sends the app a shake motion event: UIKit's `motionBegan:withEvent:` and `motionEnded:withEvent:` with `UIEventSubtypeMotionShake`, to the first responder or the root view controller. If neither handles motion, the terminal shows `Shake: the app doesn't handle motion events.` Flutter's own view controller doesn't, so a Flutter app only sees a shake through a plugin that does.
 - **Features**: **Appearance**, **Text Size**, **Bold Text**, **Increase Contrast**, and **Reduce Motion**, which work like the side panel's settings; **Open URL…**; **Permission Prompt**, which answers the prompt the app is waiting on; **Open Latest Notification**, which taps the latest notification banner; and **Location**, which has no simulated locations yet.
-- **View**: the view options of 🔍 and **Show Controls**, which opens the side panel.
+- **View**: the view options of 🔍 and **Show Controls**, which opens the side panel, and **Stay on Top**, which keeps the window above other windows. It's on by default; turning it off is remembered for later runs, and `YCODE_PREVIEW_ON_TOP=off` turns it off for one run.
 
 The keyboard shortcuts are those of Xcode's Simulator. On Windows and Linux, press Ctrl where macOS uses ⌘:
 
