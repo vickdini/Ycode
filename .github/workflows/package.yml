@@ -31,8 +31,30 @@ jobs:
           path: editors/vscode/ycode.vsix
           if-no-files-found: error
 
+  # The launcher shells `ycode flutter run` builds apps from, which the
+  # installer and the Linux packages ship. Building them needs Xcode's iOS
+  # simulator SDK and one Flutter of each generation.
+  flutter-shells:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Get Flutter 3.32.8 and 3.50.1
+        run: |
+          git clone --quiet --depth 1 --branch 3.32.8 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter-classic"
+          git clone --quiet --depth 1 --branch 3.50.1 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter-scene"
+      - name: Build the shells
+        env:
+          YCODE_FLUTTER_CLASSIC: ${{ runner.temp }}/flutter-classic/bin
+          YCODE_FLUTTER_SCENE: ${{ runner.temp }}/flutter-scene/bin
+        run: tools/build-flutter-shells.sh "$RUNNER_TEMP/flutter-shells"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flutter-shells
+          path: ${{ runner.temp }}/flutter-shells/flutter-shell-*.zip
+          if-no-files-found: error
+
   windows:
-    needs: extension
+    needs: [extension, flutter-shells]
     runs-on: windows-latest
     env:
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
@@ -42,6 +64,10 @@ jobs:
         with:
           name: ycode-vsix
           path: extension-package
+      - uses: actions/download-artifact@v5
+        with:
+          name: flutter-shells
+          path: flutter-shells
       - run: cargo build --locked --release --target x86_64-pc-windows-msvc
       - name: Build the per-user Windows installer
         shell: pwsh
@@ -58,9 +84,14 @@ jobs:
       - name: Install silently and smoke-test
         shell: pwsh
         run: |
-          $setup = Start-Process -FilePath ./dist/Ycode-Setup-x64.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          # Leave out the Git and Flutter downloads, which take minutes.
+          $setup = Start-Process -FilePath ./dist/Ycode-Setup-x64.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MERGETASKS="!installgit,!installflutter"' -Wait -PassThru
           if ($setup.ExitCode -ne 0) { throw "Installer failed: $($setup.ExitCode)" }
           $installed = Join-Path $env:LOCALAPPDATA 'Programs\Ycode\ycode.exe'
+          foreach ($kind in 'classic', 'scene') {
+            $shell = Join-Path $env:LOCALAPPDATA "Programs\Ycode\flutter-shells\flutter-shell-$kind.zip"
+            if (!(Test-Path $shell)) { throw "The installer did not install $shell." }
+          }
           cargo run --locked --release --target x86_64-pc-windows-msvc --example simulator_fixture -- simulator-demo.macho
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $result = & $installed simulate simulator-demo.macho
@@ -74,9 +105,14 @@ jobs:
           if-no-files-found: error
 
   linux:
+    needs: flutter-shells
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: flutter-shells
+          path: flutter-shells
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libwayland-dev
       - run: cargo build --locked --release --target x86_64-unknown-linux-gnu
@@ -84,13 +120,20 @@ jobs:
         run: |
           install -Dm755 target/x86_64-unknown-linux-gnu/release/ycode package/usr/bin/ycode
           install -Dm644 packaging/ycode.desktop package/usr/share/applications/ycode.desktop
+          install -Dm644 -t package/usr/share/ycode/flutter-shells flutter-shells/flutter-shell-*.zip
           mkdir -p package/DEBIAN dist
           cp packaging/debian-control package/DEBIAN/control
           dpkg-deb --root-owner-group --build package dist/ycode-linux-x64.deb
           sudo apt-get install -y ./dist/ycode-linux-x64.deb
           cargo run --locked --release --target x86_64-unknown-linux-gnu --example simulator_fixture -- simulator-demo.macho
           test "$(ycode simulate simulator-demo.macho)" = 'Simulator entry point returned 42'
-          tar -czf dist/ycode-linux-x64.tar.gz -C package/usr/bin ycode
+          test -f /usr/share/ycode/flutter-shells/flutter-shell-classic.zip
+          test -f /usr/share/ycode/flutter-shells/flutter-shell-scene.zip
+          # The tar.gz keeps the shells next to ycode, where it also looks.
+          mkdir -p tarball/flutter-shells
+          cp package/usr/bin/ycode tarball/
+          cp flutter-shells/flutter-shell-*.zip tarball/flutter-shells/
+          tar -czf dist/ycode-linux-x64.tar.gz -C tarball ycode flutter-shells
       - uses: actions/upload-artifact@v4
         with:
           name: ycode-linux-packages

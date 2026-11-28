@@ -6,8 +6,13 @@ Use Ycode to preview an existing ARM64 iOS Simulator app on x86-64 Windows or Li
 
 Sign in to GitHub with repository access. When a packaged preview is available, open [Ycode releases](https://github.com/vickdini/Ycode/releases) and choose a Ycode version preview.
 
-- On Windows, run `Ycode-Setup-x64.exe`. The installer adds **Ycode** and **Ycode Simulator Demo** to the Start menu. If it finds Visual Studio Code, it offers to install the extension.
-- On Ubuntu or Debian, install `ycode-linux-x64.deb` with your package installer or run `sudo apt install ./ycode-linux-x64.deb`. Open **Ycode** from the applications menu.
+- On Windows, run `Ycode-Setup-x64.exe`. It's the only thing to download: the installer adds **Ycode** and **Ycode Simulator Demo** to the Start menu and brings everything `ycode flutter run` needs to run a Flutter app without a Mac (see [Develop a Flutter App on Windows](#develop-a-flutter-app-on-windows)):
+  - If Flutter isn't installed (on PATH, in `FLUTTER_ROOT`, or in a usual folder such as `C:\src\flutter`), it offers **Download and install Flutter**, checked by default. A console window shows the download (about 1 GB) and extraction into `%LOCALAPPDATA%\Ycode\flutter`, and the installer adds its `bin` folder to your user PATH.
+  - Flutter needs Git. If Git is missing, it offers to install it with `winget install --id Git.Git`, which may ask for administrator approval. Without winget, it tells you to install Git from git-scm.com.
+  - If it finds Visual Studio Code, it offers to install the Ycode extension and Flutter's Flutter and Dart extensions.
+
+  Open a new terminal or restart VS Code afterwards, so they see the new PATH.
+- On Ubuntu or Debian, install `ycode-linux-x64.deb` with your package installer or run `sudo apt install ./ycode-linux-x64.deb`. Open **Ycode** from the applications menu. Without Flutter, run `ycode flutter install` to download the current stable Flutter into `~/.local/share/ycode/flutter`.
 - On other Linux distributions, download `ycode-linux-x64.tar.gz`, extract it with `tar -xzf ycode-linux-x64.tar.gz`, then run `./ycode` from a graphical session.
 
 The [Build Ycode runs](https://github.com/vickdini/Ycode/actions/workflows/build.yml) also provide portable builds for individual commits.
@@ -253,14 +258,14 @@ For Tauri 2 device builds, follow the [Tauri setup](../README.md#tauri-2). On Wi
 
 ## Develop a Flutter App on Windows
 
-You can edit a Flutter app on Windows or Linux and run it in Ycode without a Mac, Xcode, an Apple ID, or the iOS SDK. You need Flutter on PATH (or `FLUTTER_ROOT` set) and an internet connection the first time each Flutter version runs.
+You can edit a Flutter app on Windows or Linux and run it in Ycode without a Mac, Xcode, an Apple ID, or the iOS SDK. Ycode uses the Flutter on PATH or in `FLUTTER_ROOT`, else the one `ycode flutter install` (or the Windows installer) put in Ycode's folder. It needs an internet connection the first time each Flutter version runs.
 
 1. From the project folder, run:
    ```powershell
    ycode flutter run
    ```
    or pass the folder: `ycode flutter run C:\dev\my_app`. Ycode builds the Dart code with `flutter build bundle --debug`, puts it in a ready-made iOS app shell with the iOS simulator Flutter engine for your Flutter version, and opens it in the preview. Pass `--device-profile iphone-se` (or another `YCODE_DEVICE_PROFILE` value from the device table above) to pick the device, and `--screenshot frame.png` to run headless and save the first frame instead.
-2. To run it from VS Code with Ctrl+Shift+B, add `.vscode/tasks.json` to the project:
+2. In VS Code, run **Ycode: Run Flutter App** from the Command Palette (see [Use Ycode in Visual Studio Code](#use-ycode-in-visual-studio-code)). To run it with Ctrl+Shift+B instead, add `.vscode/tasks.json` to the project:
    ```json
    {
      "version": "2.0.0",
@@ -274,7 +279,7 @@ You can edit a Flutter app on Windows or Linux and run it in Ycode without a Mac
    }
    ```
 
-The app is assembled in `build\ycode\Runner.app`. Its name, bundle identifier, and version come from `pubspec.yaml`, the Runner target's bundle identifier in `ios\Runner.xcodeproj` when there is one, and the keys of `ios\Runner\Info.plist` that need no build settings. Ycode picks the app shell by Flutter version: Flutter 3.38 and later get a scene-based shell (an app delegate and a scene delegate, like Flutter's current app template), earlier versions an app-delegate shell. The first run of each Flutter version downloads its engine, about 100 MB, from Google's Flutter artifact storage and keeps it in Ycode's cache (`%LOCALAPPDATA%\Ycode\Cache` on Windows, `~/.cache/ycode` on Linux, `~/Library/Caches/Ycode` on macOS, or `YCODE_CACHE_DIR`). The shells come with Ycode (the `flutter-shells` folder next to `ycode`, or `YCODE_FLUTTER_SHELLS`) or are downloaded from Ycode's latest release.
+The app is assembled in `build\ycode\Runner.app`. Its name, bundle identifier, and version come from `pubspec.yaml`, the Runner target's bundle identifier in `ios\Runner.xcodeproj` when there is one, and the keys of `ios\Runner\Info.plist` that need no build settings. Ycode picks the app shell by Flutter version: Flutter 3.38 and later get a scene-based shell (an app delegate and a scene delegate, like Flutter's current app template), earlier versions an app-delegate shell. The first run of each Flutter version downloads its engine, about 100 MB, from Google's Flutter artifact storage and keeps it in Ycode's cache (`%LOCALAPPDATA%\Ycode\Cache` on Windows, `~/.cache/ycode` on Linux, `~/Library/Caches/Ycode` on macOS, or `YCODE_CACHE_DIR`). The shells come with Ycode: the Windows installer puts them in `flutter-shells` next to `ycode.exe`, the Debian package in `/usr/share/ycode/flutter-shells`, and the tar.gz next to `ycode`. Set `YCODE_FLUTTER_SHELLS` to a folder with `flutter-shell-classic.zip` and `flutter-shell-scene.zip` to use others.
 
 Pure Dart packages and plugins work. Plugins with native iOS code, and packages with native build hooks such as `objective_c` (which `path_provider` 2.6 uses), need a Mac: `ycode flutter run` names them and stops. For those apps, build a shell on a Mac and use `tools\flutter-ycode.ps1`:
 
@@ -296,6 +301,7 @@ Hot reload isn't available yet: close the preview and run the command again afte
 
 In VS Code 1.85 or later, open the Command Palette and run **Extensions: Install from VSIX…**. Select `ycode.vsix` from the same Ycode release. If the Windows installer already connected VS Code, you can open the Command Palette and run a Ycode command immediately. The extension finds standard installations and offers a file picker for custom locations.
 
+- **Ycode: Run Flutter App** saves your files and runs `ycode flutter run` on the workspace folder with `pubspec.yaml` (it asks when there are several) in a terminal named **Ycode**, which shows the build output and errors and opens the preview. Each run replaces the previous run's terminal. Set **Ycode: Device Profile** in the settings to run on another device, such as `iphone-se`.
 - **Ycode: Run Simulator Demo** opens the built-in interactive counter and verifies the connection.
 - **Ycode: Open Flutter Project** opens the active Flutter workspace folder in Ycode. If the extension cannot identify a project, select a folder with `pubspec.yaml`.
 - **Ycode: Preview iOS Simulator App** opens a folder picker for an existing `.app` and launches the simulator.
