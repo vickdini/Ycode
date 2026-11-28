@@ -1,0 +1,77 @@
+#!/bin/zsh
+# Builds the launcher shells that `ycode flutter run` combines with a Flutter
+# engine and a project's flutter_assets, as release assets:
+#
+#   flutter-shell-classic.zip  Flutter before 3.38 (application delegate)
+#   flutter-shell-scene.zip    Flutter 3.38 and later (UIKit scenes)
+#
+# Each holds Runner.app with a generic Runner executable, an empty plugin
+# registrant, the debug App.framework placeholder, and a default Info.plist.
+# Flutter.framework is left out: Ycode downloads the one for each engine
+# revision. Needs macOS with Xcode's iOS simulator SDK. The shells link against
+# Flutter.framework's Objective-C classes only, so a shell built against one
+# Flutter version serves every engine of its generation.
+#
+# Usage: tools/build-flutter-shells.sh [output-dir]
+#   YCODE_FLUTTER_CLASSIC  bin directory of a Flutter before 3.38 (default: flutter on PATH)
+#   YCODE_FLUTTER_SCENE    bin directory of a Flutter 3.38 or later
+#                          (default: ~/Developer/flutter-3.50/flutter/bin)
+set -e
+REPO=${0:A:h:h}
+SRC=$REPO/tools/flutter-shell
+OUT=${1:-$REPO/target/flutter-shells}
+CLASSIC=${YCODE_FLUTTER_CLASSIC:-${$(command -v flutter):h}}
+SCENE=${YCODE_FLUTTER_SCENE:-$HOME/Developer/flutter-3.50/flutter/bin}
+SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+TARGET=arm64-apple-ios15.0-simulator
+mkdir -p $OUT
+WORK=$(mktemp -d /private/tmp/ycode-flutter-shells.XXXXXX)
+trap 'rm -rf $WORK' EXIT
+
+plist() {
+  # name, then key and string value pairs
+  local file=$1; shift
+  {
+    print '<?xml version="1.0" encoding="UTF-8"?>'
+    print '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+    print '<plist version="1.0">\n<dict>'
+    while (( $# )); do print "\t<key>$1</key>\n\t<string>$2</string>"; shift 2; done
+    print '</dict>\n</plist>'
+  } > $file
+}
+
+build_shell() {
+  local kind=$1 bin=$2
+  "$bin/flutter" precache --ios >/dev/null
+  local root=${bin:h}
+  local slice=$root/bin/cache/artifacts/engine/ios/Flutter.xcframework/ios-arm64_x86_64-simulator
+  [[ -d $slice/Flutter.framework ]] || { print -u2 "No Flutter.framework in $slice"; return 1; }
+  local version=$("$bin/flutter" --version --machine | python3 -c 'import json,sys; print(json.load(sys.stdin)["frameworkVersion"])')
+  local app=$WORK/$kind/Runner.app
+  mkdir -p $app/Frameworks/App.framework
+  xcrun clang -target $TARGET -isysroot $SDK -fobjc-arc -O2 -F $slice \
+    -framework Flutter -framework UIKit -framework Foundation \
+    -Wl,-rpath,@executable_path/Frameworks -o $app/Runner $SRC/$kind.m
+  xcrun clang -target $TARGET -isysroot $SDK -dynamiclib \
+    -install_name @rpath/App.framework/App -o $app/Frameworks/App.framework/App $SRC/app_stub.c
+  plist $app/Frameworks/App.framework/Info.plist \
+    CFBundleDevelopmentRegion en CFBundleExecutable App CFBundleIdentifier io.flutter.flutter.app \
+    CFBundleInfoDictionaryVersion 6.0 CFBundleName App CFBundlePackageType FMWK \
+    CFBundleShortVersionString 1.0 CFBundleSignature '????' CFBundleVersion 1.0 MinimumOSVersion 15.0
+  plist $app/Info.plist \
+    CFBundleDevelopmentRegion en CFBundleExecutable Runner CFBundleIdentifier com.example.ycodeShell \
+    CFBundleInfoDictionaryVersion 6.0 CFBundleName Runner CFBundleDisplayName Runner \
+    CFBundlePackageType APPL CFBundleShortVersionString 1.0.0 CFBundleVersion 1 MinimumOSVersion 15.0
+  if [[ $kind == scene ]]; then
+    plutil -insert UIApplicationSceneManifest -json '{"UIApplicationSupportsMultipleScenes":false,"UISceneConfigurations":{"UIWindowSceneSessionRoleApplication":[{"UISceneClassName":"UIWindowScene","UISceneConfigurationName":"flutter","UISceneDelegateClassName":"SceneDelegate"}]}}' $app/Info.plist
+  fi
+  print "{\"kind\": \"$kind\", \"builtWithFlutter\": \"$version\"}" > $app/YcodeFlutterShell.json
+  codesign --force --sign - $app/Frameworks/App.framework >/dev/null 2>&1
+  codesign --force --sign - $app >/dev/null 2>&1
+  rm -f $OUT/flutter-shell-$kind.zip
+  (cd $WORK/$kind && ditto -c -k --norsrc --noextattr --noqtn --keepParent Runner.app $OUT/flutter-shell-$kind.zip)
+  print "built $OUT/flutter-shell-$kind.zip with Flutter $version"
+}
+
+build_shell classic $CLASSIC
+build_shell scene $SCENE
