@@ -199,7 +199,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String>
             release.sha256
         ));
     }
-    eprintln!("Downloaded in {:.0} s; extracting…", started.elapsed().as_secs_f64());
+    eprintln!("Downloaded in {:.0} s; extracting...", started.elapsed().as_secs_f64());
 
     let staging = parent.join("flutter.partial");
     let _ = fs::remove_dir_all(&staging);

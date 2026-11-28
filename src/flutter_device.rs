@@ -110,7 +110,7 @@ fn project_for(assets: &Path) -> Result<PathBuf, String> {
 }
 
 fn install(assets: &Path, name: &str) -> Result<(), String> {
-    let assets = fs::canonicalize(assets)
+    let assets = crate::flutter_run::canonical(assets)
         .map_err(|error| format!("Could not open {}: {error}", assets.display()))?;
     let project = project_for(&assets)?;
     let sdk = FlutterSdk::find()?;
@@ -171,6 +171,10 @@ fn run_headless(app: PathBuf) -> Result<ExitCode, String> {
                 if !run_commands(std::io::BufReader::new(file).lines(), &commands, &latest) {
                     break;
                 }
+                // A named pipe blocks until a writer opens it; a regular file
+                // (Windows has no named pipes in the file system) is read
+                // again after a pause rather than in a busy loop.
+                thread::sleep(std::time::Duration::from_millis(250));
             },
             None => {
                 run_commands(std::io::stdin().lock().lines(), &commands, &latest);
@@ -230,7 +234,7 @@ pub fn setup_device(args: impl Iterator<Item = OsString>) -> Result<ExitCode, St
         return Ok(ExitCode::SUCCESS);
     }
     let exe = env::current_exe().map_err(|error| format!("Could not find the Ycode executable: {error}"))?;
-    let exe = fs::canonicalize(&exe).unwrap_or(exe);
+    let exe = crate::flutter_run::canonical(&exe).unwrap_or(exe);
     let settings = config_file("settings")?;
     enable_custom_devices(&settings)?;
     write_devices(&devices, Some(device_entry(&exe.to_string_lossy())))?;

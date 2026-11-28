@@ -29,6 +29,19 @@ use std::{
 
 use crate::{simulator, simulator_http, simulator_net::NetworkMode, simulator_preview, zip_archive};
 
+/// `fs::canonicalize` without Windows' `\\?\` prefix on drive paths, which
+/// some programs (and the output) don't handle well.
+pub fn canonical(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    let path = fs::canonicalize(path)?;
+    #[cfg(windows)]
+    if let Some(rest) = path.to_str().and_then(|text| text.strip_prefix(r"\\?\"))
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return Ok(PathBuf::from(rest));
+    }
+    Ok(path)
+}
+
 const ARTIFACTS_URL: &str = "https://storage.googleapis.com/flutter_infra_release/flutter";
 const SHELL_RELEASE_URL: &str = "https://github.com/vickdini/Ycode/releases/download/flutter-shells-1";
 /// The engine archive is about 100 MB.
@@ -51,13 +64,13 @@ struct Options {
 pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     let options = parse(args)?;
     let project = options.project.unwrap_or_else(|| PathBuf::from("."));
-    let project = fs::canonicalize(&project)
+    let project = canonical(&project)
         .map_err(|error| format!("Could not open {}: {error}", project.display()))?;
     if !project.join("pubspec.yaml").is_file() {
         return Err(format!("No pubspec.yaml in {}.", project.display()));
     }
     let sdk = FlutterSdk::find()?;
-    eprintln!("Building the Flutter bundle with {}…", sdk.root.display());
+    eprintln!("Building the Flutter bundle with {}...", sdk.root.display());
     let status = Command::new(&sdk.executable)
         .args(["build", "bundle", "--debug"])
         .current_dir(&project)
@@ -143,7 +156,7 @@ impl FlutterSdk {
         for dir in env::split_paths(&path) {
             let candidate = dir.join(name);
             if candidate.is_file() {
-                let resolved = fs::canonicalize(&candidate).unwrap_or(candidate);
+                let resolved = canonical(&candidate).unwrap_or(candidate);
                 if let Some(root) = resolved.parent().and_then(Path::parent) {
                     return Ok(Self {
                         root: root.to_path_buf(),
@@ -312,7 +325,7 @@ fn engine_framework(cache: &Path, revision: &str) -> Result<PathBuf, String> {
         return Ok(framework);
     }
     let url = format!("{ARTIFACTS_URL}/{revision}/ios/artifacts.zip");
-    eprintln!("Downloading the Flutter engine {revision} for the iOS simulator…");
+    eprintln!("Downloading the Flutter engine {revision} for the iOS simulator...");
     let bytes = download(&url)?;
     let archive = zip_archive::Archive::from_bytes(&bytes)?;
     let staging = dir.with_extension("partial");
@@ -370,7 +383,7 @@ fn shell_zip(cache: &Path, kind: &str) -> Result<PathBuf, String> {
         return Ok(found);
     }
     let url = format!("{SHELL_RELEASE_URL}/{name}");
-    eprintln!("Downloading the {kind} Flutter shell…");
+    eprintln!("Downloading the {kind} Flutter shell...");
     let bytes = download(&url)?;
     zip_archive::Archive::from_bytes(&bytes)?;
     let path = cache.join("flutter-shells").join(&name);
