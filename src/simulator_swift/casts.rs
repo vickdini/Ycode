@@ -483,6 +483,21 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     casts.swift_error_class = error_class + 16;
     casts.error_protocol = error;
 
+    // `()`, the empty tuple, which code names as `$sytN`: no elements, size 0,
+    // stride 1. Runtime lookups of the empty tuple get the same metadata.
+    let void_vwt = data.anonymous(VWT_BYTES);
+    for (index, name) in TUPLE_WITNESSES.iter().enumerate() {
+        data.set_u64(void_vwt + 8 * index as u64, casts.stubs[name]);
+    }
+    data.set_u64(void_vwt + VWT_STRIDE, 1);
+    // The witness table pointer sits just before the metadata.
+    let prefix = data.anonymous(16);
+    let void = data.symbol("_$sytN", 24);
+    assert_eq!(void, prefix + 16, "Swift metadata prefix is not adjacent.");
+    data.set_u64(void - 8, void_vwt);
+    data.set_u64(void, KIND_TUPLE);
+    casts.tuples.insert((Vec::new(), None), void);
+
     install_never(casts, data, module, error);
     let swift = data.existing("_$ssMXM").unwrap_or(module);
     stdlib::install(casts, data, swift);
@@ -5123,9 +5138,8 @@ mod tests {
         let empty = guest
             .run(GET_TYPE, regs(&[void, 2, 0, 0]), &mut ignore)
             .unwrap()[0];
-        assert_eq!(guest.read_words(empty, 2), [KIND_TUPLE, 0]);
-        let table = guest.host.read_u64(empty - 8).unwrap();
-        assert_eq!(guest.read_words(table + VWT_SIZE, 2), [0, 1]);
+        // It is the installed `$sytN`, whose layout `installs_the_empty_tuple` checks.
+        assert_eq!(Some(empty), guest.state.data_symbol("_$sytN"));
     }
 
     #[test]

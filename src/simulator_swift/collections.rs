@@ -544,8 +544,14 @@ fn storage_metadata(data: &mut SwiftData) -> u64 {
     if let Some(vwt) = data.existing("_$sBoWV") {
         data.set_u64(block + 8, vwt);
     }
-    // Swift class bit in the rodata word, then the instance layout.
+    // Swift class bit in the rodata word, ClassFlags::UsesSwiftRefcounting
+    // (so `swift_unknownObjectRelease` counts it natively), then the instance
+    // layout.
+    // A class's first word is its isa rather than a metadata kind; the
+    // placeholder has no metaclass, so it points at itself.
+    data.set_u64(metadata, metadata);
     data.set_u64(metadata + 32, 2);
+    data.set_u32(metadata + 40, 2);
     data.set_u32(metadata + 44, 0); // instance address point
     data.set_u32(metadata + 48, 32); // instance size
     data.set_bytes(metadata + 52, &15_u16.to_le_bytes()); // instance align mask

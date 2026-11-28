@@ -72,6 +72,14 @@ const STRING_HASH_INTO_DIRECT: &str = "_$sSS4hash4intoys6HasherVz_tF";
 /// the `_StringComparisonResult` asked about (0 equal, 1 less) in x4.
 const COMPARE_WITH_SMOL_CHECK: &str =
     "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF";
+/// `String.withCString(_:)` and `_StringGuts._slowWithCString(_:)`: the body
+/// closure in x0 and x1, the String in x2 and x3, Result metadata in x4, an
+/// indirect Result at x8 and errors in x21 left to the body.
+const WITH_CSTRING: &str = "_$sSS11withCStringyxxSPys4Int8VGKXEKlF";
+/// `String.utf8CString`: the String in x0 and x1, returning a
+/// `ContiguousArray<CChar>` buffer with the bytes and a terminating NUL.
+const UTF8_CSTRING: &str = "_$sSS11utf8CStrings15ContiguousArrayVys4Int8VGvg";
+const SLOW_WITH_CSTRING: &str = "_$ss11_StringGutsV16_slowWithCStringyxxSPys4Int8VGKXEKlF";
 /// `Hasher(_seed:)`, returning the 72-byte Hasher indirectly through x8.
 const HASHER_SEED_INIT: &str = "_$ss6HasherV5_seedABSi_tcfC";
 /// `Hasher._combine(_: UInt)`, mutating the Hasher at x20.
@@ -635,6 +643,26 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             });
             Ok(Outcome::Return)
         })(),
+        UTF8_CSTRING => (|| {
+            let mut bytes = abi::read_string(call.host, [call.x[0], call.x[1]])?;
+            bytes.push(0);
+            let storage = super::collections::native_storage_metadata(state);
+            call.x[0] = abi::alloc_array(call.host, storage, 1, bytes.len() as u64, &bytes)?;
+            Ok(Outcome::Return)
+        })(),
+        WITH_CSTRING | SLOW_WITH_CSTRING => (|| {
+            let mut bytes = abi::read_string(call.host, [call.x[2], call.x[3]])?;
+            bytes.push(0);
+            let text = call.host.alloc(bytes.len())?;
+            call.host.write(text, &bytes)?;
+            Ok(Outcome::Call {
+                target: call.x[0],
+                args: vec![text],
+                context: Some(call.x[1]),
+                resume: free_c_string,
+                data: vec![text, call.x[20]],
+            })
+        })(),
         HASHER_SEED_INIT => Hasher::seeded(call.x[0] as i64)
             .store(call.host, call.x[8])
             .map(|()| Outcome::Return),
@@ -912,6 +940,13 @@ pub fn string_hash(seed: i64, bytes: &[u8]) -> i64 {
 }
 
 /// `String.hash(into:)` witness: x0 the inout Hasher, x20 the String's address.
+/// After a `withCString` body: frees the C string and restores the caller's x20.
+fn free_c_string(_: &mut SwiftState, call: &mut SwiftCall<'_>, data: &[u64]) -> Result<Outcome, String> {
+    call.host.free(data[0])?;
+    call.x[20] = data[1];
+    Ok(Outcome::Return)
+}
+
 fn string_hash_into(call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
     let bytes = load_string(call.host, call.x[20])?;
     let mut hasher = Hasher::load(call.host, call.x[0])?;

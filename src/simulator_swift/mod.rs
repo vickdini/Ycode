@@ -914,6 +914,19 @@ mod tests {
     }
 
     #[test]
+    fn installs_the_empty_tuple() {
+        let (state, data) = SwiftState::install().unwrap();
+        let host = TestHost::new(data);
+        let void = state.data_symbol("_$sytN").unwrap();
+        // Tuple kind, no elements, no labels; size 0 and stride 1.
+        assert_eq!(host.read_u64(void).unwrap(), 0x301);
+        assert_eq!(host.read_u64(void + 8).unwrap(), 0);
+        let table = host.read_u64(void - 8).unwrap();
+        assert_eq!(host.read_u64(table + 64).unwrap(), 0);
+        assert_eq!(host.read_u64(table + 72).unwrap(), 1);
+    }
+
+    #[test]
     fn unknown_names_are_left_to_the_simulator() {
         let (state, data) = SwiftState::install().unwrap();
         let mut state = state;
