@@ -4392,6 +4392,7 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "plist",
  "rfd",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",

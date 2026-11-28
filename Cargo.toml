@@ -10,6 +10,9 @@ plist = "1"
 # Inflates the Flutter engine and shell archives `ycode flutter run` downloads;
 # already in the build through the png decoder.
 miniz_oxide = "0.8"
+# Checks the SHA-256 of the Flutter SDK `ycode flutter install` downloads;
+# already in the build through rustls.
+ring = "0.17"
 rfd = "0.15.4"
 tempfile = "3"
 ttf-parser = "0.25.1"

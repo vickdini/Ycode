@@ -145,7 +145,14 @@ impl FlutterSdk {
                 }
             }
         }
-        Err("Flutter was not found. Add Flutter's bin folder to PATH or set FLUTTER_ROOT.".into())
+        // The Flutter that `ycode flutter install` put in place.
+        if let Some(root) = crate::flutter_install::install_dir() {
+            let executable = crate::flutter_install::launcher(&root);
+            if executable.is_file() {
+                return Ok(Self { root, executable });
+            }
+        }
+        Err("Flutter was not found. Run `ycode flutter install`, add Flutter's bin folder to PATH, or set FLUTTER_ROOT.".into())
     }
 
     fn version_json(&self) -> Option<serde_json::Value> {
@@ -300,7 +307,7 @@ fn engine_framework(cache: &Path, revision: &str) -> Result<PathBuf, String> {
     let url = format!("{ARTIFACTS_URL}/{revision}/ios/artifacts.zip");
     eprintln!("Downloading the Flutter engine {revision} for the iOS simulator…");
     let bytes = download(&url)?;
-    let archive = zip_archive::Archive::new(&bytes)?;
+    let archive = zip_archive::Archive::from_bytes(&bytes)?;
     let staging = dir.with_extension("partial");
     let _ = fs::remove_dir_all(&staging);
     let partial = staging.join("Flutter.framework");
@@ -358,7 +365,7 @@ fn shell_zip(cache: &Path, kind: &str) -> Result<PathBuf, String> {
     let url = format!("{SHELL_RELEASE_URL}/{name}");
     eprintln!("Downloading the {kind} Flutter shell…");
     let bytes = download(&url)?;
-    zip_archive::Archive::new(&bytes)?;
+    zip_archive::Archive::from_bytes(&bytes)?;
     let path = cache.join("flutter-shells").join(&name);
     fs::create_dir_all(cache.join("flutter-shells")).map_err(|error| error.to_string())?;
     fs::write(&path, bytes).map_err(|error| format!("Could not save {}: {error}", path.display()))?;
@@ -389,7 +396,7 @@ fn assemble(project: &Path, shell: &Path, framework: &Path, app: &Path, kind: &s
     }
     let _ = fs::remove_dir_all(app);
     let bytes = fs::read(shell).map_err(|error| format!("Could not read {}: {error}", shell.display()))?;
-    zip_archive::Archive::new(&bytes)?.extract("Runner.app/", app)?;
+    zip_archive::Archive::from_bytes(&bytes)?.extract("Runner.app/", app)?;
     if !app.join("Runner").is_file() {
         return Err(format!("{} is not a Ycode Flutter shell.", shell.display()));
     }

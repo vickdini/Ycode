@@ -131,6 +131,27 @@ trait Stream: Read + Write + Send {}
 impl<T: Read + Write + Send> Stream for T {}
 
 fn fetch_once(request: &Request, mode: NetworkMode, max_body: usize) -> Result<Response, Failure> {
+    let (mut reader, status, headers) = open(request, mode)?;
+    let no_body = request.method == "HEAD" || status == 204 || status == 304;
+    let body = if no_body {
+        Vec::new()
+    } else {
+        read_body(&mut reader, &headers, max_body)?
+    };
+    Ok(Response {
+        // The URL as parsed, which normalizes it as NSURL does.
+        url: url::Url::parse(&request.url).map_or_else(|_| request.url.clone(), |url| url.to_string()),
+        status,
+        headers,
+        body,
+    })
+}
+
+type Head = (BufReader<Box<dyn Stream>>, u16, Vec<(String, String)>);
+
+/// Sends `request` and reads the response's status and headers, leaving the
+/// body in the reader.
+fn open(request: &Request, mode: NetworkMode) -> Result<Head, Failure> {
     let url = url::Url::parse(&request.url).map_err(|_| Failure::new(UNSUPPORTED_URL))?;
     let secure = match url.scheme() {
         "http" => false,
@@ -239,20 +260,76 @@ fn fetch_once(request: &Request, mode: NetworkMode, max_body: usize) -> Result<R
         if (100..200).contains(&status) && status != 101 {
             continue;
         }
-        let response_url = url.to_string();
-        let no_body = request.method == "HEAD" || status == 204 || status == 304;
-        let body = if no_body {
-            Vec::new()
-        } else {
-            read_body(&mut reader, &headers, max_body)?
-        };
-        return Ok(Response {
-            url: response_url,
-            status,
-            headers,
-            body,
-        });
+        return Ok((reader, status, headers));
     }
+}
+
+/// Downloads `url` with GET into `writer`, following redirects, without
+/// holding the body in memory, for archives such as a Flutter SDK. Calls
+/// `progress` with the bytes so far and the total when the server says it.
+/// Returns the number of bytes written.
+pub fn download(
+    url: &str,
+    mode: NetworkMode,
+    writer: &mut impl Write,
+    mut progress: impl FnMut(u64, Option<u64>),
+) -> Result<u64, String> {
+    let mut request = Request {
+        method: "GET".into(),
+        url: url.into(),
+        timeout: 600.0,
+        ..Default::default()
+    };
+    for _ in 0..=MAX_REDIRECTS {
+        let (mut reader, status, headers) =
+            open(&request, mode).map_err(|failure| format!("{url}: {}", failure.description))?;
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        };
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let location = header("Location").ok_or_else(|| format!("{url}: a redirect without a location."))?;
+            request.url = url::Url::parse(&request.url)
+                .and_then(|base| base.join(location))
+                .map_err(|error| format!("{url}: {error}"))?
+                .to_string();
+            continue;
+        }
+        if status != 200 {
+            return Err(format!("{}: HTTP {status}.", request.url));
+        }
+        if header("Transfer-Encoding").is_some_and(|value| value.to_ascii_lowercase().contains("chunked")) {
+            return Err(format!("{}: chunked downloads are unsupported.", request.url));
+        }
+        let total = header("Content-Length").and_then(|value| value.parse::<u64>().ok());
+        let mut buffer = vec![0; 1 << 20];
+        let mut written = 0_u64;
+        loop {
+            let read = match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => read,
+                // Servers often close TLS connections without close_notify.
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(format!("{}: {error}", request.url)),
+            };
+            writer
+                .write_all(&buffer[..read])
+                .map_err(|error| format!("Could not save the download: {error}"))?;
+            written += read as u64;
+            progress(written, total);
+            if total == Some(written) {
+                break;
+            }
+        }
+        if total.is_some_and(|total| total != written) {
+            return Err(format!("{}: the download ended early.", request.url));
+        }
+        return Ok(written);
+    }
+    Err(format!("{url}: too many redirects."))
 }
 
 fn tls_config() -> Arc<rustls::ClientConfig> {
