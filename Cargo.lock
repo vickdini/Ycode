@@ -4389,6 +4389,7 @@ dependencies = [
  "epaint_default_fonts",
  "image",
  "libc",
+ "miniz_oxide 0.8.9",
  "plist",
  "rfd",
  "rustls",

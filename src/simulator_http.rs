@@ -90,9 +90,19 @@ impl Response {
 }
 
 /// Performs `request`, following redirects.
-pub fn fetch(mut request: Request, mode: NetworkMode) -> Result<Response, Failure> {
+pub fn fetch(request: Request, mode: NetworkMode) -> Result<Response, Failure> {
+    fetch_with_limit(request, mode, MAX_BODY)
+}
+
+/// [`fetch`] with a larger body limit, in bytes, for downloads such as a
+/// Flutter engine.
+pub fn fetch_with_limit(
+    mut request: Request,
+    mode: NetworkMode,
+    max_body: usize,
+) -> Result<Response, Failure> {
     for _ in 0..=MAX_REDIRECTS {
-        let response = fetch_once(&request, mode)?;
+        let response = fetch_once(&request, mode, max_body)?;
         let location = response.header("Location").map(str::to_owned);
         let Some(location) =
             location.filter(|_| matches!(response.status, 301 | 302 | 303 | 307 | 308))
@@ -120,7 +130,7 @@ pub fn fetch(mut request: Request, mode: NetworkMode) -> Result<Response, Failur
 trait Stream: Read + Write + Send {}
 impl<T: Read + Write + Send> Stream for T {}
 
-fn fetch_once(request: &Request, mode: NetworkMode) -> Result<Response, Failure> {
+fn fetch_once(request: &Request, mode: NetworkMode, max_body: usize) -> Result<Response, Failure> {
     let url = url::Url::parse(&request.url).map_err(|_| Failure::new(UNSUPPORTED_URL))?;
     let secure = match url.scheme() {
         "http" => false,
@@ -234,7 +244,7 @@ fn fetch_once(request: &Request, mode: NetworkMode) -> Result<Response, Failure>
         let body = if no_body {
             Vec::new()
         } else {
-            read_body(&mut reader, &headers)?
+            read_body(&mut reader, &headers, max_body)?
         };
         return Ok(Response {
             url: response_url,
@@ -322,7 +332,11 @@ fn read_head(reader: &mut impl BufRead) -> Result<(u16, Vec<(String, String)>), 
     Ok((status, headers))
 }
 
-fn read_body(reader: &mut impl BufRead, headers: &[(String, String)]) -> Result<Vec<u8>, Failure> {
+fn read_body(
+    reader: &mut impl BufRead,
+    headers: &[(String, String)],
+    max_body: usize,
+) -> Result<Vec<u8>, Failure> {
     let header = |name: &str| {
         headers
             .iter()
@@ -342,7 +356,7 @@ fn read_body(reader: &mut impl BufRead, headers: &[(String, String)]) -> Result<
                 while !read_line(reader)?.is_empty() {}
                 return Ok(body);
             }
-            if body.len() + size > MAX_BODY {
+            if body.len() + size > max_body {
                 return Err(Failure::new(BAD_SERVER_RESPONSE));
             }
             let start = body.len();
@@ -357,7 +371,7 @@ fn read_body(reader: &mut impl BufRead, headers: &[(String, String)]) -> Result<
         let length = length
             .parse::<usize>()
             .ok()
-            .filter(|length| *length <= MAX_BODY)
+            .filter(|length| *length <= max_body)
             .ok_or(Failure::new(BAD_SERVER_RESPONSE))?;
         body.resize(length, 0);
         reader
@@ -365,7 +379,7 @@ fn read_body(reader: &mut impl BufRead, headers: &[(String, String)]) -> Result<
             .map_err(|error| io_failure(&error))?;
         return Ok(body);
     }
-    match reader.take(MAX_BODY as u64).read_to_end(&mut body) {
+    match reader.take(max_body as u64).read_to_end(&mut body) {
         Ok(_) => Ok(body),
         // Servers often close TLS connections without close_notify.
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(body),
