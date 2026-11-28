@@ -40,7 +40,7 @@ Name: "{group}\Ycode Simulator Demo"; Filename: "{app}\ycode.exe"; Parameters: "
 ; Git first: Flutter's tool runs it, though the download below doesn't.
 Filename: "{code:GetWinget}"; Parameters: "install --id Git.Git -e --silent --accept-source-agreements --accept-package-agreements"; StatusMsg: "Installing Git with winget…"; Tasks: installgit; Check: WingetInstalled; Flags: waituntilterminated
 ; A console window shows the download and extraction progress.
-Filename: "{app}\ycode.exe"; Parameters: "flutter install"; StatusMsg: "Downloading and installing Flutter. This takes a few minutes…"; Tasks: installflutter; Flags: waituntilterminated
+Filename: "{app}\ycode.exe"; Parameters: "flutter install"; StatusMsg: "Downloading and installing Flutter. This takes a few minutes…"; Tasks: installflutter; AfterInstall: FlutterInstallFinished; Flags: waituntilterminated
 Filename: "{code:GetCodeCli}"; Parameters: "--install-extension ""{app}\ycode.vsix"""; Description: "Connect Ycode to Visual Studio Code"; Check: CodeInstalled; Flags: shellexec waituntilterminated postinstall skipifsilent
 Filename: "{code:GetCodeCli}"; Parameters: "--install-extension Dart-Code.flutter"; Description: "Install the Flutter and Dart extensions for Visual Studio Code"; Check: CodeInstalled; Flags: shellexec waituntilterminated postinstall skipifsilent
 Filename: "{app}\ycode.exe"; Description: "Open Ycode"; Flags: nowait postinstall skipifsilent
@@ -127,20 +127,19 @@ begin
   RegWriteExpandStringValue(HKCU, 'Environment', 'Path', Path + Bin);
 end;
 
+{ Runs right after `ycode flutter install`, whatever its result. }
+procedure FlutterInstallFinished;
+begin
+  if FileExists(YcodeFlutterBin + '\flutter.bat') then
+    AddFlutterToPath
+  else
+    SuppressibleMsgBox('Flutter could not be installed. Run "ycode flutter install" in a terminal to see why and to try again.',
+      mbError, MB_OK, IDOK);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if CurStep = ssPostInstall then
-  begin
-    if WizardIsTaskSelected('installgit') and not WingetInstalled then
-      SuppressibleMsgBox('Flutter needs Git, and winget, which would install it, is not available.' + #13#10 +
-        'Install Git from https://git-scm.com/download/win, then open a new terminal.', mbInformation, MB_OK, IDOK);
-    if WizardIsTaskSelected('installflutter') then
-    begin
-      if FileExists(YcodeFlutterBin + '\flutter.bat') then
-        AddFlutterToPath
-      else
-        SuppressibleMsgBox('Flutter could not be installed. Run "ycode flutter install" in a terminal to see why and to try again.',
-          mbError, MB_OK, IDOK);
-    end;
-  end;
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('installgit') and not WingetInstalled then
+    SuppressibleMsgBox('Flutter needs Git, and winget, which would install it, is not available.' + #13#10 +
+      'Install Git from https://git-scm.com/download/win, then open a new terminal.', mbInformation, MB_OK, IDOK);
 end;
