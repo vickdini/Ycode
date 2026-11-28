@@ -2,6 +2,7 @@ mod desktop;
 mod flutter_device;
 mod flutter_install;
 mod flutter_run;
+mod flutter_warmup;
 mod simulator;
 mod simulator_arm64;
 mod simulator_bezel;

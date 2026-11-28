@@ -41,6 +41,7 @@ use std::{
 
 use crate::{
     flutter_run::{self, FlutterSdk},
+    flutter_warmup,
     simulator::{self, DeviceProfile, SimulatorCommand, TouchEvent},
     simulator_canvas::RenderedFrame,
     simulator_preview,
@@ -136,6 +137,7 @@ fn run(name: &str, switches: &str, headless: bool) -> Result<ExitCode, String> {
         env::set_var("YCODE_APP_LOG", "1");
         env::set_var("YCODE_APP_ARGUMENTS", switches);
     }
+    flutter_warmup::enable();
     if headless {
         run_headless(app)
     } else {

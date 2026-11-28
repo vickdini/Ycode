@@ -23,6 +23,7 @@ pub fn line(message: &str) {
     if is_noise(message) {
         return;
     }
+    crate::flutter_warmup::observe_log(message);
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{message}");
     let _ = out.flush();
