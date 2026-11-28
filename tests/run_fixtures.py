@@ -67,6 +67,14 @@ STEPS = [
     # to also fetch https://example.com.
     ("network", "network", "network", [["frames/network", "--device-profile", p] for p in BOTH_PHONES]),
     ("photos", "photos", "photos", [["frames/photos", "--device-profile", p] for p in BOTH_PHONES]),
+    # Flutter 3.50.1, built by Xcode and by xcross (see build-fixtures.sh).
+    ("counter_350", "counter-350", "counter", [["frames/counter-350"]]),
+    ("counter_350_xcross", "counter-350-xcross", "counter", [["frames/counter-350-xcross"]]),
+    ("shared_preferences_350", "shared-preferences-350", "shared_preferences", [["frames/prefs-350"]]),
+    ("shared_preferences_350_xcross", "shared-preferences-350-xcross", "shared_preferences",
+     [["frames/prefs-350-xcross"]]),
+    ("bitmaps_350", "bitmaps-350", "bitmaps", [["frames/bitmaps-350.ppm"]]),
+    ("bitmaps_350_xcross", "bitmaps-350-xcross", "bitmaps", [["frames/bitmaps-350-xcross.ppm"]]),
 ]
 
 # Rough relative run times, so the slowest runs start first.

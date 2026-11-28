@@ -274,6 +274,27 @@ build_photos() {
   echo "built photos"
 }
 
+# Flutter 3.50.1 fixtures: the counter, shared_preferences (a Swift Package
+# Manager plugin), and bitmaps, each built by Xcode as above into <name>-350
+# and by xcross into <name>-350-xcross. Set YCODE_FLUTTER_350 to the Flutter
+# 3.50.1 bin directory and YCODE_XCROSS to xcross, which needs LLVM and lld from
+# Homebrew. The default `flutter` stays the 3.32.8 the other fixtures use.
+FLUTTER_350=${YCODE_FLUTTER_350:-$HOME/Developer/flutter-3.50/flutter/bin}
+XCROSS=${YCODE_XCROSS:-$HOME/Developer/xcross/bin/xcross}
+bitmaps() { cp $REPO/tests/fixtures/flutter_bitmaps.dart lib/main.dart; }
+build_350() {
+  local name=$1-350 setup=$2
+  export PATH=$FLUTTER_350:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH
+  build $name $setup
+  cd $WORK/$name
+  $XCROSS flutter build --target-platform simulator >$WORK/$name.xcross.log 2>&1 \
+    || { tail -20 $WORK/$name.xcross.log >&2; return 1; }
+  rm -rf $OUT/$name-xcross && mkdir -p $OUT/$name-xcross
+  cp -R build/xcross-ios-simulator/*.app(N[1]) $OUT/$name-xcross/Runner.app
+  (cd $OUT/$name-xcross && ditto -c -k --keepParent Runner.app flutter-$name-xcross.zip)
+  echo "built $name-xcross"
+}
+
 build_fixture() {
   case $1 in
     network) build_network ;;
@@ -290,11 +311,14 @@ build_fixture() {
     location) build_location ;;
     lifecycle) build_lifecycle ;;
     photos) build_photos ;;
+    counter-350) build_350 counter counter ;;
+    shared-preferences-350) build_350 shared-preferences prefs ;;
+    bitmaps-350) build_350 bitmaps bitmaps ;;
     *) echo "Unknown fixture: $1" >&2; return 2 ;;
   esac
 }
 
-all=(counter path-provider swift-lifetimes url-launcher shared-preferences secure-storage traits deep-links permissions location lifecycle network keyboard photos)
+all=(counter path-provider swift-lifetimes url-launcher shared-preferences secure-storage traits deep-links permissions location lifecycle network keyboard photos counter-350 shared-preferences-350 bitmaps-350)
 for fixture in ${@:-$all}; do
   (build_fixture $fixture)
 done
