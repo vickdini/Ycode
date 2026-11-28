@@ -7,7 +7,8 @@
 //! with progress and checked against the index's SHA-256, then extracted:
 //! zip archives (Windows and macOS) by Ycode's zip reader, the Linux
 //! `.tar.xz` by the system's `tar`. Flutter on Windows also needs Git, which
-//! the Windows installer offers through winget.
+//! the Windows installer offers through winget. Either way it then adds
+//! Ycode to Flutter's devices (`ycode flutter setup-device`).
 
 use std::{
     env,
@@ -138,6 +139,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String>
     let dir = install_dir().ok_or("Could not find a folder for Flutter; set YCODE_FLUTTER_HOME.")?;
     if launcher(&dir).is_file() && !force {
         println!("Flutter is already installed in {}.", dir.display());
+        crate::flutter_device::register_after_install();
         return Ok(ExitCode::SUCCESS);
     }
     let parent = dir.parent().ok_or("Invalid Flutter folder.")?.to_path_buf();
@@ -242,6 +244,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String>
         dir.display(),
         dir.join("bin").display()
     );
+    crate::flutter_device::register_after_install();
     Ok(ExitCode::SUCCESS)
 }
 

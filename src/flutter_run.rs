@@ -66,23 +66,8 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     if !status.success() {
         return Err("flutter build bundle --debug failed.".into());
     }
-    native_plugins_check(&project)?;
-    native_assets_check(&project)?;
-    let version = sdk.version()?;
-    let engine = sdk.engine_revision()?;
-    let kind = if version >= SCENE_SHELL_SINCE { "scene" } else { "classic" };
-    let cache = cache_dir()?;
-    let framework = engine_framework(&cache, &engine)?;
-    let shell = shell_zip(&cache, kind)?;
     let app = project.join("build").join("ycode").join("Runner.app");
-    assemble(&project, &shell, &framework, &app, kind)?;
-    eprintln!(
-        "Assembled {} (Flutter {}.{}, engine {}, {kind} shell).",
-        app.display(),
-        version.0,
-        version.1,
-        &engine[..engine.len().min(10)]
-    );
+    assemble_app(&project, &project.join("build").join("flutter_assets"), &app, &sdk)?;
     if let Some(profile) = options.device_profile {
         // SAFETY: Ycode is single-threaded until the simulator starts.
         unsafe { env::set_var("YCODE_DEVICE_PROFILE", profile) };
@@ -96,6 +81,28 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         ),
         None => simulator_preview::launch_app(app),
     }
+}
+
+/// Builds `app` from the project's Flutter bundle in `assets`, the engine for
+/// `sdk`, and the launcher shell for its Flutter version.
+pub(crate) fn assemble_app(project: &Path, assets: &Path, app: &Path, sdk: &FlutterSdk) -> Result<(), String> {
+    native_plugins_check(project)?;
+    native_assets_check(project)?;
+    let version = sdk.version()?;
+    let engine = sdk.engine_revision()?;
+    let kind = if version >= SCENE_SHELL_SINCE { "scene" } else { "classic" };
+    let cache = cache_dir()?;
+    let framework = engine_framework(&cache, &engine)?;
+    let shell = shell_zip(&cache, kind)?;
+    assemble(project, assets, &shell, &framework, app, kind)?;
+    eprintln!(
+        "Assembled {} (Flutter {}.{}, engine {}, {kind} shell).",
+        app.display(),
+        version.0,
+        version.1,
+        &engine[..engine.len().min(10)]
+    );
+    Ok(())
 }
 
 fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Options, String> {
@@ -117,14 +124,14 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Options, String> {
     Ok(options)
 }
 
-struct FlutterSdk {
-    root: PathBuf,
-    executable: PathBuf,
+pub(crate) struct FlutterSdk {
+    pub(crate) root: PathBuf,
+    pub(crate) executable: PathBuf,
 }
 
 impl FlutterSdk {
     /// The SDK in `FLUTTER_ROOT`, else the one whose `flutter` is on PATH.
-    fn find() -> Result<Self, String> {
+    pub(crate) fn find() -> Result<Self, String> {
         let name = if cfg!(windows) { "flutter.bat" } else { "flutter" };
         if let Some(root) = env::var_os("FLUTTER_ROOT").map(PathBuf::from) {
             let executable = root.join("bin").join(name);
@@ -264,7 +271,7 @@ fn native_ios_plugins(json: &serde_json::Value) -> Vec<String> {
 }
 
 /// The per-user cache folder: `YCODE_CACHE_DIR`, else the platform's.
-fn cache_dir() -> Result<PathBuf, String> {
+pub(crate) fn cache_dir() -> Result<PathBuf, String> {
     if let Some(dir) = env::var_os("YCODE_CACHE_DIR") {
         return Ok(PathBuf::from(dir));
     }
@@ -389,8 +396,14 @@ fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
 
 /// Builds `app` from the shell, the engine, the project's Flutter bundle, and
 /// its Info.plist.
-fn assemble(project: &Path, shell: &Path, framework: &Path, app: &Path, kind: &str) -> Result<(), String> {
-    let assets = project.join("build").join("flutter_assets");
+fn assemble(
+    project: &Path,
+    assets: &Path,
+    shell: &Path,
+    framework: &Path,
+    app: &Path,
+    kind: &str,
+) -> Result<(), String> {
     if !assets.join("kernel_blob.bin").is_file() {
         return Err(format!("{} has no kernel_blob.bin.", assets.display()));
     }
@@ -401,7 +414,7 @@ fn assemble(project: &Path, shell: &Path, framework: &Path, app: &Path, kind: &s
         return Err(format!("{} is not a Ycode Flutter shell.", shell.display()));
     }
     copy_dir(framework, &app.join("Frameworks/Flutter.framework"))?;
-    copy_dir(&assets, &app.join("Frameworks/App.framework/flutter_assets"))?;
+    copy_dir(assets, &app.join("Frameworks/App.framework/flutter_assets"))?;
     let info = info_plist(project, &app.join("Info.plist"), kind)?;
     plist::Value::Dictionary(info)
         .to_file_xml(app.join("Info.plist"))
@@ -464,6 +477,13 @@ fn info_plist(project: &Path, shell_plist: &Path, kind: &str) -> Result<plist::D
         _ => {
             info.remove("UIApplicationSceneManifest");
         }
+    }
+    // Flutter 3.50's FlutterMetalLayer hands out at most three IOSurface
+    // textures and spins for up to a second, burning emulated CPU time, when
+    // none is free, which happens while the main thread is busy (a hot reload,
+    // for one). A plain CAMetalLayer gets its drawables from Ycode at once.
+    if !info.contains_key("FLTUseFlutterMetalLayer") {
+        info.insert("FLTUseFlutterMetalLayer".into(), plist::Value::Boolean(false));
     }
     let text = fs::read_to_string(project.join("pubspec.yaml")).unwrap_or_default();
     let (name, version) = pubspec_fields(&text);
@@ -582,6 +602,7 @@ mod tests {
         assert!(info.contains_key("LSApplicationQueriesSchemes"));
         assert!(info.contains_key("UIApplicationSceneManifest"));
         assert!(!info.contains_key("UIMainStoryboardFile"));
+        assert_eq!(info.get("FLTUseFlutterMetalLayer"), Some(&plist::Value::Boolean(false)));
         let classic = info_plist(project, &shell_path, "classic").unwrap();
         assert!(!classic.contains_key("UIApplicationSceneManifest"));
     }

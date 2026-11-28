@@ -101,6 +101,9 @@ const LOG_HANDLE_BASE: u64 = STACK_GUARD_ADDRESS + 8;
 const MAX_LOG_HANDLES: usize = 64;
 const GUEST_ARGV: u64 = LOG_HANDLE_BASE + MAX_LOG_HANDLES as u64 * 8;
 const GUEST_ARGV_SIZE: usize = 1024;
+/// The most `memcpy`, `memmove`, `memset`, or `bzero` handles in one call.
+/// The Dart VM service copies its DevTools archive (several MB) in one call.
+const MAX_GUEST_MEMORY_COPY: usize = 256 << 20;
 const GUEST_HOME: u64 = GUEST_ARGV + GUEST_ARGV_SIZE as u64;
 const GUEST_HOME_PATH: &[u8] = b"/home/ycode\0";
 const GUEST_TMPDIR: u64 = GUEST_HOME + 16;
@@ -122,7 +125,9 @@ const GUEST_SEMAPHORE_BASE: u64 =
 const GUEST_HEAP_BASE: u64 = GUEST_SEMAPHORE_BASE + 0x10000;
 const GUEST_HEAP_SIZE: usize = 128 * 1024 * 1024;
 const GUEST_MMAP_BASE: u64 = 0x2000_0000_0000;
-const GUEST_MMAP_LIMIT: usize = 256 * 1024 * 1024;
+/// Flutter 3.50 needs more than 256 MB of mappings for a hot restart, which
+/// starts a new isolate before the old one goes.
+const GUEST_MMAP_LIMIT: usize = 1024 * 1024 * 1024;
 const RESERVED_END: u64 = GUEST_HEAP_BASE + GUEST_HEAP_SIZE as u64;
 const DELEGATE_INIT_RETURN: u64 = u64::MAX - 1;
 const DELEGATE_DID_FINISH_LAUNCHING_RETURN: u64 = u64::MAX - 2;
@@ -5778,6 +5783,7 @@ fn execute_with_io(
         pc = first;
     }
     let trace_flutter = std::env::var_os("YCODE_TRACE_FLUTTER").is_some();
+    let app_console = crate::simulator_console::enabled();
     let report_steps = std::env::var_os("YCODE_TIMINGS").is_some();
     let mut input_trace = InputTrace::from_env();
     let touch_each_frame = std::env::var_os("YCODE_TOUCH_EACH_FRAME").is_some_and(|v| v != "0");
@@ -5963,6 +5969,11 @@ fn execute_with_io(
                     next_tid = Some(0);
                 }
             }
+            // Waits until a thread can run. While only host sockets can wake
+            // the app, such as a debugger's idle connection to the Dart VM
+            // service, it keeps waiting for them. (Body not reindented.)
+            loop {
+            let waited_from = guest_time_ns;
             // Host sockets wake the app without a guest deadline: while a host
             // connection is open, check them at least every IDLE_WAIT_NS, and
             // when only a listening socket can wake the app, wait for it.
@@ -6080,6 +6091,13 @@ fn execute_with_io(
                     run_dispatch(&mut dispatcher, &mut threads);
                     next_tid = SyncState::next_runnable(&threads, current_tid);
                 }
+            }
+            if next_tid.is_some()
+                || (network_deadline.is_none() && listener_deadline.is_none())
+                || guest_time_ns == waited_from
+            {
+                break;
+            }
             }
             let Some(next_tid) = next_tid else {
                 let summary: Vec<_> = threads
@@ -9479,6 +9497,9 @@ fn execute_with_io(
                             guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
                         });
                         last_log = String::from_utf8_lossy(&msg).into_owned();
+                        if app_console {
+                            crate::simulator_console::line(&last_log);
+                        }
                         if trace_flutter {
                             eprintln!("[guest-syslog] {}", last_log.trim());
                         }
@@ -9513,13 +9534,19 @@ fn execute_with_io(
                     0
                 }
                 "_vsyslog" | "_vfprintf" => {
-                    if trace_flutter
+                    let console = app_console && name == "_vsyslog";
+                    if (trace_flutter || console)
                         && let Ok(fmt) = guest_string(registers[1])
                     {
                         let msg = format_c_printf(fmt, registers[2], |addr| {
                             guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
                         });
-                        eprintln!("[guest-{name}] {}", String::from_utf8_lossy(&msg).trim());
+                        if console {
+                            crate::simulator_console::line(&String::from_utf8_lossy(&msg));
+                        }
+                        if trace_flutter {
+                            eprintln!("[guest-{name}] {}", String::from_utf8_lossy(&msg).trim());
+                        }
                     }
                     0
                 }
@@ -9530,7 +9557,7 @@ fn execute_with_io(
                     &mut data,
                 )?,
                 "_NSLog" => {
-                    if trace_flutter
+                    if (trace_flutter || app_console)
                         && let Ok(fmt) = read_nsstring(
                             registers[0],
                             &object_strings,
@@ -9540,7 +9567,11 @@ fn execute_with_io(
                             },
                         )
                     {
-                        eprintln!("[guest-NSLog] {}", String::from_utf8_lossy(&fmt));
+                        if app_console {
+                            crate::simulator_console::line(&String::from_utf8_lossy(&fmt));
+                        } else {
+                            eprintln!("[guest-NSLog] {}", String::from_utf8_lossy(&fmt));
+                        }
                     }
                     0
                 }
@@ -9597,7 +9628,7 @@ fn execute_with_io(
                     };
                     let count = usize::try_from(length)
                         .ok()
-                        .filter(|count| *count <= 1_048_576)
+                        .filter(|count| *count <= MAX_GUEST_MEMORY_COPY)
                         .ok_or("Guest memory fill exceeds the per-call memory budget.")?;
                     if count != 0 {
                         let end = address
@@ -9631,7 +9662,7 @@ fn execute_with_io(
                     } else {
                         let count = usize::try_from(length)
                             .ok()
-                            .filter(|count| *count <= 1_048_576)
+                            .filter(|count| *count <= MAX_GUEST_MEMORY_COPY)
                             .ok_or("Guest memory copy exceeds the per-call memory budget.")?;
                         let destination_end = destination
                             .checked_add(length)
@@ -12752,10 +12783,15 @@ fn execute_with_io(
                                         &mut object_strings,
                                         &mut data,
                                     )?;
-                                    foundation.alloc(
-                                        SyntheticObjectKind::Array { items: vec![arg0] },
-                                        false,
-                                    )?
+                                    let mut items = vec![arg0];
+                                    for launch_argument in crate::simulator_console::launch_arguments() {
+                                        items.push(intern_nsstring(
+                                            launch_argument.as_bytes(),
+                                            &mut object_strings,
+                                            &mut data,
+                                        )?);
+                                    }
+                                    foundation.alloc(SyntheticObjectKind::Array { items }, false)?
                                 }
                                 (SyntheticObjectKind::ProcessInfo, b"physicalMemory") => {
                                     4 * 1024 * 1024 * 1024
@@ -20732,8 +20768,18 @@ fn execute_with_io(
                 }
                 "_strncpy" => {
                     let dst = registers[0];
-                    let src = guest_string(registers[1])?.to_vec();
                     let n = usize::try_from(registers[2]).unwrap_or(0).min(1_048_576);
+                    // The source needs no terminator within its first n bytes.
+                    let src: Vec<u8> = guest_bytes_at(
+                        registers[1],
+                        readable_regions(&text, &threads, &heap, &data),
+                    )
+                    .ok_or_else(|| format!("Invalid guest string pointer {:#x}.", registers[1]))?
+                    .iter()
+                    .take(n)
+                    .take_while(|byte| **byte != 0)
+                    .copied()
+                    .collect();
                     if n > 0 {
                         let out = writable_slice(dst, n, &mut threads, &mut heap, &mut data)
                             .ok_or_else(|| {

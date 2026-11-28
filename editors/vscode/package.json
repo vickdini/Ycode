@@ -34,6 +34,14 @@
         "title": "Ycode: Run Flutter App"
       },
       {
+        "command": "ycode.runFlutterAppInTerminal",
+        "title": "Ycode: Run Flutter App in Terminal (No Hot Reload)"
+      },
+      {
+        "command": "ycode.setUpFlutterDevice",
+        "title": "Ycode: Add Ycode to Flutter Devices"
+      },
+      {
         "command": "ycode.openFlutterProject",
         "title": "Ycode: Open Flutter Project"
       },
@@ -88,7 +96,7 @@
             "",
             ""
           ],
-          "description": "Device for Ycode: Run Flutter App, passed as --device-profile. Leave empty for the default iPhone."
+          "description": "Device for Ycode: Run Flutter App (YCODE_DEVICE_PROFILE, or --device-profile in the terminal). Leave empty for the default iPhone."
         }
       }
     }

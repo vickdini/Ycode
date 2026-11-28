@@ -135,9 +135,11 @@ async function flutterFolder() {
 let flutterTerminal;
 
 // Runs `ycode flutter run` in a terminal, so the build output and errors
-// stay visible. Each run replaces the previous run's terminal.
-async function runFlutterApp() {
-  const folder = await flutterFolder();
+// stay visible. Each run replaces the previous run's terminal. This path has
+// no hot reload or debugger; runFlutterApp uses it when the Dart extension
+// is missing.
+async function runFlutterAppInTerminal(folder) {
+  folder ??= await flutterFolder();
   if (!folder) return;
   if (folder.scheme !== "file" || !(await hasFile(folder, "pubspec.yaml"))) {
     throw new Error("Choose a folder that contains pubspec.yaml.");
@@ -156,6 +158,58 @@ async function runFlutterApp() {
     cwd: folder,
   });
   flutterTerminal.show(true);
+}
+
+// Runs `ycode flutter setup-device`, which adds Ycode to Flutter's custom
+// devices (`flutter run -d ycode`) with this Ycode's path. It is quick and
+// safe to repeat. Resolves to whether it succeeded.
+async function setUpFlutterDevice(executable, output) {
+  const child = spawn(executable, ["flutter", "setup-device"], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  child.stdout.setEncoding("utf8").on("data", text => output.append(text));
+  child.stderr.setEncoding("utf8").on("data", text => output.append(text));
+  return new Promise(resolve => {
+    child.once("error", error => {
+      output.appendLine(`Could not run ${executable}: ${error.message}`);
+      resolve(false);
+    });
+    child.once("exit", code => resolve(code === 0));
+  });
+}
+
+// Debugs the app on the "ycode" Flutter device with the Dart extension, as
+// F5 does after picking Ycode in the device list: saving a Dart file hot
+// reloads, and breakpoints, the Debug Console, and DevTools work.
+async function runFlutterApp(output) {
+  const folder = await flutterFolder();
+  if (!folder) return;
+  if (folder.scheme !== "file" || !(await hasFile(folder, "pubspec.yaml"))) {
+    throw new Error("Choose a folder that contains pubspec.yaml.");
+  }
+  if (!vscode.extensions.getExtension("Dart-Code.dart-code")) {
+    vscode.window.showInformationMessage(
+      "Install the Flutter extension (Dart-Code.flutter) for hot reload and debugging in Ycode. Running without them for now.",
+    );
+    return runFlutterAppInTerminal(folder);
+  }
+  const executable = await resolveExecutable();
+  if (!executable) return;
+  if (!(await setUpFlutterDevice(executable, output))) {
+    output.show(true);
+    throw new Error("Could not add Ycode to Flutter's devices; see the Ycode output.");
+  }
+  await vscode.workspace.saveAll(false);
+  const profile = vscode.workspace.getConfiguration("ycode").get("deviceProfile");
+  const workspaceFolder = vscode.workspace.getWorkspaceFolder(folder);
+  const started = await vscode.debug.startDebugging(workspaceFolder, {
+    type: "dart",
+    name: "Flutter (Ycode)",
+    request: "launch",
+    cwd: folder.fsPath,
+    program: path.join(folder.fsPath, "lib", "main.dart"),
+    deviceId: "ycode",
+    ...(profile ? { env: { YCODE_DEVICE_PROFILE: profile } } : {}),
+  });
+  if (!started) throw new Error("The Flutter debug session did not start.");
 }
 
 function activeFolder() {
@@ -179,7 +233,18 @@ function activate(context) {
       }
     }));
 
-  register("ycode.runFlutterApp", runFlutterApp);
+  register("ycode.runFlutterApp", () => runFlutterApp(output));
+  register("ycode.runFlutterAppInTerminal", () => runFlutterAppInTerminal());
+  register("ycode.setUpFlutterDevice", async () => {
+    const executable = await resolveExecutable();
+    if (!executable) return;
+    if (await setUpFlutterDevice(executable, output)) {
+      vscode.window.showInformationMessage("Ycode is now a Flutter device. Pick Ycode in the device list in the status bar, then press F5.");
+    } else {
+      output.show(true);
+      throw new Error("Could not add Ycode to Flutter's devices; see the Ycode output.");
+    }
+  });
   context.subscriptions.push(vscode.window.onDidCloseTerminal(terminal => {
     if (terminal === flutterTerminal) flutterTerminal = undefined;
   }));

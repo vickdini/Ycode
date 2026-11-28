@@ -10,6 +10,7 @@ Sign in to GitHub with repository access. When a packaged preview is available, 
   - If Flutter isn't installed (on PATH, in `FLUTTER_ROOT`, or in a usual folder such as `C:\src\flutter`), it offers **Download and install Flutter**, checked by default. A console window shows the download (about 1 GB) and extraction into `%LOCALAPPDATA%\Ycode\flutter`, and the installer adds its `bin` folder to your user PATH.
   - Flutter needs Git. If Git is missing, it offers to install it with `winget install --id Git.Git`, which may ask for administrator approval. Without winget, it tells you to install Git from git-scm.com.
   - If it finds Visual Studio Code, it offers to install the Ycode extension and Flutter's Flutter and Dart extensions.
+  - It adds Ycode to Flutter's devices (`ycode flutter setup-device`), so `flutter run -d ycode` and the Flutter extension's device list can run the app with hot reload and the debugger (see [Hot reload and debugging](#hot-reload-and-debugging)).
 
   Open a new terminal or restart VS Code afterwards, so they see the new PATH.
 - On Ubuntu or Debian, install `ycode-linux-x64.deb` with your package installer or run `sudo apt install ./ycode-linux-x64.deb`. Open **Ycode** from the applications menu. Without Flutter, run `ycode flutter install` to download the current stable Flutter into `~/.local/share/ycode/flutter`.
@@ -295,13 +296,37 @@ Pure Dart packages and plugins work. Plugins with native iOS code, and packages 
    ```
    The script builds the bundle with `flutter build bundle --debug`, copies the shell to `build\ycode\Runner.app` with the new Dart code and assets, and opens it in the preview. Pass `-Screenshot frame.png` to run headless and save the first frame instead. Set `YCODE_FLUTTER_SHELL` and `YCODE_EXE` to leave out `-Shell` and `-Ycode`.
 
-Hot reload isn't available yet: close the preview and run the command again after each change.
+### Hot reload and debugging
+
+`ycode flutter run` builds and opens the app once. For hot reload, hot restart, breakpoints, `print` output, and DevTools, run the app with Flutter's own tools on the **Ycode** device instead. Ycode adds itself to Flutter as a custom device: the Windows installer and `ycode flutter install` do this for you, and you can do it yourself, or again after moving Ycode, with:
+
+```powershell
+ycode flutter setup-device
+```
+
+It turns on Flutter's custom devices (`enable-custom-devices` in Flutter's settings, as `flutter config --enable-custom-devices` does) and writes a device with the id `ycode` that runs this `ycode` executable to Flutter's `custom_devices.json` (`%APPDATA%\.flutter_custom_devices.json` on Windows, `~/.config/flutter/custom_devices.json` on macOS and Linux). Other custom devices stay as they are, and running it again replaces only the `ycode` entry. `ycode flutter setup-device --remove` takes the device out; the Windows uninstaller does this.
+
+Then `flutter devices` lists **Ycode (mobile)**, and from the project folder:
+
+```powershell
+flutter run -d ycode
+```
+
+builds the app, opens it in the simulator window, and connects Flutter's debugger. Press `r` to hot reload: the app shows your edited code and keeps its state, such as the counter's value. Press `R` to hot restart from `main()`, and `q` to quit. `print` output and the app's log appear in the terminal.
+
+In VS Code with the Flutter extension, pick **Ycode** in the device list at the right of the status bar (or run **Flutter: Select Device**), then press F5. Saving a Dart file hot reloads the app, breakpoints and `debugger()` stop it, `print` output appears in the Debug Console, and **Dart: Open DevTools** opens DevTools. **Ycode: Run Flutter App** does the same in one step (see [Use Ycode in Visual Studio Code](#use-ycode-in-visual-studio-code)). Set `YCODE_DEVICE_PROFILE` (in `launch.json`, `"env": { "YCODE_DEVICE_PROFILE": "iphone-se" }`) to pick the device.
+
+How it works: Flutter builds the debug bundle (`build\flutter_assets`) and runs `ycode flutter device install`, which assembles `build\ycode\Runner.app` as `ycode flutter run` does, and then `ycode flutter device run`, which opens the app with Flutter's engine switches and prints its log, including the line `The Dart VM service is listening on http://127.0.0.1:…`. The app's VM service listens on that port of your computer, and Flutter connects to it to send code changes. Custom devices only build for Linux targets (`linux-x64` or `linux-arm64`), which doesn't change the debug Dart code. One difference remains: Flutter registers Dart plugins' Linux implementations (such as `path_provider_linux`) instead of their iOS ones.
+
+Reload and restart times, measured on an Apple silicon Mac with a new `flutter create` counter: a hot reload of one edited file took about 1.4 to 2 s on Flutter 3.32.8 and a hot restart about 2.6 s (about 4 to 5 s from VS Code, which also restores breakpoints). Ycode on an x86-64 PC translates the app's ARM64 code, so expect them to take several times longer there.
 
 ## Use Ycode in Visual Studio Code
 
 In VS Code 1.85 or later, open the Command Palette and run **Extensions: Install from VSIX…**. Select `ycode.vsix` from the same Ycode release. If the Windows installer already connected VS Code, you can open the Command Palette and run a Ycode command immediately. The extension finds standard installations and offers a file picker for custom locations.
 
-- **Ycode: Run Flutter App** saves your files and runs `ycode flutter run` on the workspace folder with `pubspec.yaml` (it asks when there are several) in a terminal named **Ycode**, which shows the build output and errors and opens the preview. Each run replaces the previous run's terminal. Set **Ycode: Device Profile** in the settings to run on another device, such as `iphone-se`.
+- **Ycode: Run Flutter App** saves your files and debugs the workspace folder with `pubspec.yaml` (it asks when there are several) on the Ycode device with the Flutter extension, as F5 does after picking **Ycode** in the device list: saving a Dart file hot reloads, and breakpoints, the Debug Console, and DevTools work (see [Hot reload and debugging](#hot-reload-and-debugging)). It first runs `ycode flutter setup-device`, so the device always points at this Ycode. Without the Flutter extension it falls back to **Ycode: Run Flutter App in Terminal**. Set **Ycode: Device Profile** in the settings to run on another device, such as `iphone-se`.
+- **Ycode: Run Flutter App in Terminal (No Hot Reload)** runs `ycode flutter run` on the project in a terminal named **Ycode**, which shows the build output and errors and opens the preview. Each run replaces the previous run's terminal.
+- **Ycode: Add Ycode to Flutter Devices** runs `ycode flutter setup-device`.
 - **Ycode: Run Simulator Demo** opens the built-in interactive counter and verifies the connection.
 - **Ycode: Open Flutter Project** opens the active Flutter workspace folder in Ycode. If the extension cannot identify a project, select a folder with `pubspec.yaml`.
 - **Ycode: Preview iOS Simulator App** opens a folder picker for an existing `.app` and launches the simulator.

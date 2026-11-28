@@ -41,9 +41,18 @@ Name: "{group}\Ycode Simulator Demo"; Filename: "{app}\ycode.exe"; Parameters: "
 Filename: "{code:GetWinget}"; Parameters: "install --id Git.Git -e --silent --accept-source-agreements --accept-package-agreements"; StatusMsg: "Installing Git with winget…"; Tasks: installgit; Check: WingetInstalled; Flags: waituntilterminated
 ; A console window shows the download and extraction progress.
 Filename: "{app}\ycode.exe"; Parameters: "flutter install"; StatusMsg: "Downloading and installing Flutter. This takes a few minutes…"; Tasks: installflutter; AfterInstall: FlutterInstallFinished; Flags: waituntilterminated
+; Adds the "ycode" Flutter custom device (`flutter run -d ycode`, and the device
+; picker in VS Code) for hot reload and debugging. `flutter install` above does
+; this too; this also covers a Flutter installed before or after Ycode. It only
+; writes Flutter's settings, so it is safe to rerun.
+Filename: "{app}\ycode.exe"; Parameters: "flutter setup-device"; StatusMsg: "Adding Ycode to Flutter's devices…"; Flags: runhidden waituntilterminated
 Filename: "{code:GetCodeCli}"; Parameters: "--install-extension ""{app}\ycode.vsix"""; Description: "Connect Ycode to Visual Studio Code"; Check: CodeInstalled; Flags: shellexec waituntilterminated postinstall skipifsilent
 Filename: "{code:GetCodeCli}"; Parameters: "--install-extension Dart-Code.flutter"; Description: "Install the Flutter and Dart extensions for Visual Studio Code"; Check: CodeInstalled; Flags: shellexec waituntilterminated postinstall skipifsilent
 Filename: "{app}\ycode.exe"; Description: "Open Ycode"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+; Removes the "ycode" Flutter device, which would point at the removed ycode.exe.
+Filename: "{app}\ycode.exe"; Parameters: "flutter setup-device --remove"; RunOnceId: "RemoveFlutterDevice"; Flags: runhidden waituntilterminated
 
 [Code]
 function GetCodeCli(Param: String): String;
