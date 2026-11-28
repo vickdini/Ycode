@@ -39,6 +39,7 @@ use crate::{
         self, Dispatcher, Effects, MAX_WORKERS, QosOverride, SyncStart, Target, Work,
     },
     simulator_threads::{
+        self,
         Flags, GuestThread, MAX_GUEST_THREADS, QsortFrame, RunLoopRecord, SyncState,
         THREAD_STACK_SIZE, THREAD_STACK_STRIDE, TIME_SLICE_STEPS, ThreadState,
     },
@@ -304,6 +305,16 @@ pub enum TouchEvent {
     Cancelled { x: f64, y: f64 },
     /// Two fingers that go down, move, and lift together, as in a pinch.
     Pair { phase: TouchPhase, points: [(f64, f64); 2] },
+}
+
+impl TouchEvent {
+    /// Whether the touch moves fingers that are already down.
+    fn is_move(&self) -> bool {
+        matches!(
+            self,
+            Self::Moved { .. } | Self::Pair { phase: TouchPhase::Moved, .. }
+        )
+    }
 }
 
 /// A touch's `UITouchPhase`.
@@ -4924,22 +4935,138 @@ fn run_dispatch(dispatcher: &mut Dispatcher, threads: &mut Vec<GuestThread>) {
             ready -= 1;
         }
     }
-    while ready > 0 && dispatcher.workers.len() < MAX_WORKERS && threads.len() < MAX_GUEST_THREADS
-    {
-        let id = threads.len();
-        let mut worker = GuestThread::new(
-            id,
-            GUEST_MAIN_THREAD + id as u64 * 8,
-            STACK_TOP - id as u64 * THREAD_STACK_STRIDE,
-            THREAD_STACK_SIZE,
-            DISPATCH_WORKER_LOOP,
-            THREAD_EXIT_RETURN,
-            &[],
-        );
-        worker.name = format!("dispatch-worker-{}", dispatcher.workers.len() + 1);
-        threads.push(worker);
+    while ready > 0 && dispatcher.workers.len() < MAX_WORKERS {
+        let name = format!("dispatch-worker-{}", dispatcher.workers.len() + 1);
+        let Some(id) = simulator_threads::spawn_thread(threads, |id, stack| {
+            let mut worker = GuestThread::with_stack(
+                id,
+                GUEST_MAIN_THREAD + id as u64 * 8,
+                STACK_TOP - id as u64 * THREAD_STACK_STRIDE,
+                stack,
+                DISPATCH_WORKER_LOOP,
+                THREAD_EXIT_RETURN,
+                &[],
+            );
+            worker.name = name;
+            // Workers live for the whole run, so nothing joins them.
+            worker.detached = true;
+            worker
+        }) else {
+            break;
+        };
         dispatcher.workers.insert(id);
         ready -= 1;
+    }
+}
+
+/// `YCODE_TRACE_INPUT`: when touches arrive from the preview, reach the
+/// guest, and frames come out, in host milliseconds since the run started,
+/// with where the time between frames went.
+struct InputTrace {
+    last_frame: std::time::Instant,
+    last_step: u64,
+    last_guest_ns: u64,
+    /// Host time spent sleeping for input since the last frame.
+    slept: std::time::Duration,
+    /// Guest time skipped to the next deadline while every thread waited.
+    idle_ns: u64,
+    /// Host time each thread slot ran since the last frame, guest code and
+    /// the host work it called (such as drawing), and when the current slot
+    /// started running.
+    busy: Vec<std::time::Duration>,
+    switched: std::time::Instant,
+    /// A touch went in and the main thread has not come back for the next event.
+    touch_in_flight: bool,
+}
+
+/// Host milliseconds since the first `YCODE_TRACE_INPUT` timestamp, shared
+/// with the latency test that drives the app.
+pub fn input_trace_ms() -> f64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
+}
+
+impl InputTrace {
+    fn from_env() -> Option<Self> {
+        std::env::var_os("YCODE_TRACE_INPUT").filter(|v| v != "0").map(|_| {
+            let now = std::time::Instant::now();
+            input_trace_ms();
+            Self {
+                last_frame: now,
+                last_step: 0,
+                last_guest_ns: 0,
+                slept: std::time::Duration::ZERO,
+                idle_ns: 0,
+                busy: Vec::new(),
+                switched: now,
+                touch_in_flight: false,
+            }
+        })
+    }
+
+    fn event(&self, what: std::fmt::Arguments<'_>, guest_ns: u64) {
+        eprintln!("[input] {:9.1} ms  guest {:9.3} ms  {what}", input_trace_ms(), guest_ns as f64 / 1e6);
+    }
+
+    /// Charges the host time since the last switch to `tid`.
+    fn charge(&mut self, tid: usize) {
+        let now = std::time::Instant::now();
+        if self.busy.len() <= tid {
+            self.busy.resize(tid + 1, std::time::Duration::ZERO);
+        }
+        self.busy[tid] += now - self.switched;
+        self.switched = now;
+    }
+
+    fn frame(&mut self, number: u64, step: u64, guest_ns: u64, tid: usize, threads: &[GuestThread]) {
+        self.charge(tid);
+        let mut busy: Vec<_> = self
+            .busy
+            .iter()
+            .enumerate()
+            .filter(|(_, time)| time.as_millis() > 0)
+            .map(|(tid, time)| (*time, tid))
+            .collect();
+        busy.sort_unstable_by(|a, b| b.cmp(a));
+        let busy: Vec<_> = busy
+            .iter()
+            .map(|(time, tid)| {
+                let name = threads.get(*tid).map_or("?", |thread| thread.name.as_str());
+                format!("{name}[{tid}] {:.1}", time.as_secs_f64() * 1000.0)
+            })
+            .collect();
+        self.busy.clear();
+        let now = std::time::Instant::now();
+        let wall = now - self.last_frame;
+        let guest = guest_ns - self.last_guest_ns;
+        self.event(
+            format_args!(
+                "frame {number}: {:.1} ms since last frame: {:.1} ms asleep for input, {} steps ({:.1} M/s busy), guest {:.1} ms ({:.1} ms idle skip)",
+                wall.as_secs_f64() * 1000.0,
+                self.slept.as_secs_f64() * 1000.0,
+                step - self.last_step,
+                (step - self.last_step) as f64
+                    / (wall.saturating_sub(self.slept).as_secs_f64().max(1e-9) * 1e6),
+                guest as f64 / 1e6,
+                self.idle_ns as f64 / 1e6,
+            ),
+            guest_ns,
+        );
+        eprintln!("[input]              per thread (ms): {}", busy.join(", "));
+        self.last_frame = now;
+        self.last_step = step;
+        self.last_guest_ns = guest_ns;
+        self.slept = std::time::Duration::ZERO;
+        self.idle_ns = 0;
+    }
+}
+
+/// Whether `YCODE_TRACE_THREADS` asks for thread starts, exits and slot reuse
+/// on stderr.
+fn trace_threads(message: impl FnOnce() -> String) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENABLED.get_or_init(|| std::env::var_os("YCODE_TRACE_THREADS").is_some_and(|v| v != "0")) {
+        eprintln!("[threads] {}", message());
     }
 }
 
@@ -5652,6 +5779,8 @@ fn execute_with_io(
     }
     let trace_flutter = std::env::var_os("YCODE_TRACE_FLUTTER").is_some();
     let report_steps = std::env::var_os("YCODE_TIMINGS").is_some();
+    let mut input_trace = InputTrace::from_env();
+    let touch_each_frame = std::env::var_os("YCODE_TOUCH_EACH_FRAME").is_some_and(|v| v != "0");
     let headless_app = interactive.as_ref().is_some_and(|io| io.commands.is_none());
     let mut last_frame_ns = guest_time_ns;
     if trace_flutter {
@@ -5706,6 +5835,9 @@ fn execute_with_io(
     let mut last_data_write = SegmentHints::new();
     macro_rules! yield_to_next_thread {
         () => {{
+            if let Some(trace) = input_trace.as_mut() {
+                trace.charge(current_tid);
+            }
             threads[current_tid].pc = pc;
             threads[current_tid].sp = sp;
             threads[current_tid].registers = registers;
@@ -5731,7 +5863,18 @@ fn execute_with_io(
                 if !io.poll_commands() {
                     return Ok(0);
                 }
-                let has_touch = rendered_frame_count > last_touch_frame && !io.pending_taps.is_empty();
+                // Scripted touches each get a frame, so the frames a script
+                // waits for line up with its touches. In the preview a touch
+                // goes in once the main thread handled the last one, as on a
+                // device, so a tap's up does not wait for the frame its down
+                // produced; moves still wait for a frame, as iOS coalesces
+                // them per display refresh.
+                // `YCODE_TOUCH_EACH_FRAME=1` keeps the scripted pacing in the
+                // preview too, to compare.
+                let has_touch = io.pending_taps.front().is_some_and(|touch| {
+                    rendered_frame_count > last_touch_frame
+                        || (io.commands.is_some() && !touch.is_move() && !touch_each_frame)
+                });
                 let has_text = io.pending_taps.is_empty()
                     && !io.pending_text.is_empty()
                     && first_responder.is_some();
@@ -5799,6 +5942,9 @@ fn execute_with_io(
                 && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
             {
                 std::thread::sleep(std::time::Duration::from_millis(4));
+                if let Some(trace) = input_trace.as_mut() {
+                    trace.slept += std::time::Duration::from_millis(4);
+                }
                 if !io.poll_commands() {
                     return Ok(0);
                 }
@@ -5897,6 +6043,7 @@ fn execute_with_io(
                     }
                     // While a host connection is open, or only a host socket can
                     // wake the app, idle guest time follows real time.
+                    let idle_from = guest_time_ns;
                     guest_time_ns = if network_deadline.is_some()
                         || (listener_deadline.is_some() && Some(deadline) == listener_deadline)
                     {
@@ -5906,6 +6053,9 @@ fn execute_with_io(
                     } else {
                         guest_time_ns.max(deadline)
                     };
+                    if let Some(trace) = input_trace.as_mut() {
+                        trace.idle_ns += guest_time_ns.saturating_sub(idle_from);
+                    }
                     wake_kqueue_waiters(&mut threads, &mut vfs, guest_time_ns);
                     wake_run_loop_deadlines(&mut threads, &sync, &foundation, guest_time_ns);
                     if matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
@@ -5952,6 +6102,9 @@ fn execute_with_io(
             flags = threads[current_tid].flags.clone();
             cxx_frames = std::mem::take(&mut threads[current_tid].cxx_frames);
             slice_steps = 0;
+            if let Some(trace) = input_trace.as_mut() {
+                trace.switched = std::time::Instant::now();
+            }
         }};
     }
     // Releases a dispatched block once its work item returned, through its dispose
@@ -6434,6 +6587,9 @@ fn execute_with_io(
                     waiting_for_orientation_frame = false;
                     rendered_frame_count += 1;
                     last_frame_ns = guest_time_ns;
+                    if let Some(trace) = input_trace.as_mut() {
+                        trace.frame(rendered_frame_count, step, guest_time_ns, current_tid, &threads);
+                    }
                     if report_steps {
                         let per_thread: Vec<_> = threads
                             .iter()
@@ -7267,11 +7423,49 @@ fn execute_with_io(
             continue;
         }
         if pc == THREAD_EXIT_RETURN {
-            let exit_val = registers[0];
-            let finished_handle = threads[current_tid].handle;
-            threads[current_tid].state = ThreadState::Exited(exit_val);
+            let thread = &mut threads[current_tid];
+            let exit_val = *thread.exit_value.get_or_insert(registers[0]);
+            // pthread_key destructors run on the exiting thread first, each
+            // returning here for the next one.
+            if let Some((destructor, value)) =
+                simulator_threads::next_key_destructor(thread, &sync.key_destructors)
+            {
+                registers[0] = value;
+                registers[30] = THREAD_EXIT_RETURN;
+                pc = destructor;
+                continue;
+            }
+            let finished_handle = thread.handle;
+            thread.state = ThreadState::Exited(exit_val);
+            thread.reclaim_if_done();
+            trace_threads(|| {
+                format!(
+                    "thread {current_tid} ({}) exited{}",
+                    threads[current_tid].name,
+                    if threads[current_tid].reclaimed { ", slot free" } else { "" }
+                )
+            });
+            // Nothing keyed by this thread id may reach a thread that later
+            // takes the slot.
             jump_buffers.retain(|(id, _), _| *id != current_tid);
+            array_callbacks.remove(&current_tid);
+            sync_blocks.remove(&current_tid);
+            block_helpers.remove(&current_tid);
+            nested_run_loops.remove(&current_tid);
+            flutter_captures.remove(&current_tid);
+            if let Some(errno) = thread_errno_addrs.remove(&current_tid) {
+                heap.free(errno)?;
+            }
+            sync.forget_thread(current_tid);
+            dispatcher.forget_thread(current_tid);
+            swift.forget_thread(current_tid);
+            dispatch_queue.iter_mut().for_each(|work| {
+                if work.waiter == Some(current_tid) {
+                    work.waiter = None;
+                }
+            });
             let mut join_writes = Vec::new();
+            let mut joined = false;
             for thread in &mut threads {
                 if let ThreadState::BlockedOnJoin {
                     target,
@@ -7286,7 +7480,11 @@ fn execute_with_io(
                     thread.registers[0] = 0;
                     thread.pc = return_pc;
                     thread.state = ThreadState::Runnable;
+                    joined = true;
                 }
+            }
+            if joined {
+                threads[current_tid].reclaimed = true;
             }
             for addr in join_writes {
                 if let Some(slot) = writable_slice(addr, 8, &mut threads, &mut heap, &mut data) {
@@ -8136,6 +8334,11 @@ fn execute_with_io(
             }
         }
         if pc == MAIN_EVENT_LOOP_RETURN {
+            if let Some(trace) = input_trace.as_mut()
+                && std::mem::take(&mut trace.touch_in_flight)
+            {
+                trace.event(format_args!("touch handled"), guest_time_ns);
+            }
             // The preview lets text editing shortcuts through to a focused text field.
             simulator_keyboard::set_text_input_focused(first_responder.is_some());
             let rl = if let Some(rl) = threads[current_tid].run_loop {
@@ -8728,6 +8931,16 @@ fn execute_with_io(
                 && let Some(&(vc_class, _)) = objects.live.get(&vc_address)
             {
                 last_touch_frame = rendered_frame_count;
+                if let Some(trace) = input_trace.as_mut() {
+                    trace.touch_in_flight = true;
+                    trace.event(
+                        format_args!(
+                            "touch delivered: {touch_event:?} ({} steps since the last frame)",
+                            step - trace.last_step
+                        ),
+                        guest_time_ns,
+                    );
+                }
                 let (touch_phase, points, fingers) = match touch_event {
                     TouchEvent::Began { x, y } => (TouchPhase::Began, [(x, y); 2], 1),
                     TouchEvent::Moved { x, y } => (TouchPhase::Moved, [(x, y); 2], 1),
@@ -17807,9 +18020,15 @@ fn execute_with_io(
                     }
                     0
                 }
+                "_sched_yield" | "_pthread_yield_np" => {
+                    // Let the other threads run, as a spinning waiter expects.
+                    registers[0] = 0;
+                    pc = registers[30];
+                    yield_to_next_thread!();
+                    continue;
+                }
                 "_usleep"
                 | "_nanosleep"
-                | "_sched_yield"
                 | "_dlclose"
                 | "_dlerror"
                 | "_objc_sync_enter"
@@ -18885,11 +19104,51 @@ fn execute_with_io(
                         slot
                     }
                 }
-                "_pthread_attr_init"
-                | "_pthread_attr_destroy"
-                | "_pthread_attr_setdetachstate"
-                | "_pthread_attr_setstacksize"
-                | "_pthread_detach"
+                "_pthread_attr_init" | "_pthread_attr_destroy" => {
+                    sync.detached_attrs.remove(&registers[0]);
+                    0
+                }
+                "_pthread_attr_setdetachstate" => match registers[1] {
+                    // PTHREAD_CREATE_JOINABLE
+                    1 => {
+                        sync.detached_attrs.remove(&registers[0]);
+                        0
+                    }
+                    // PTHREAD_CREATE_DETACHED
+                    2 => {
+                        sync.detached_attrs.insert(registers[0]);
+                        0
+                    }
+                    _ => 22, // EINVAL
+                },
+                "_pthread_attr_getdetachstate" => {
+                    let state: u32 = if sync.detached_attrs.contains(&registers[0]) { 2 } else { 1 };
+                    if let Some(slot) =
+                        writable_slice(registers[1], 4, &mut threads, &mut heap, &mut data)
+                    {
+                        slot.copy_from_slice(&state.to_le_bytes());
+                    }
+                    0
+                }
+                "_pthread_detach" => {
+                    match threads
+                        .iter_mut()
+                        .find(|t| t.handle == registers[0] && t.joinable_handle())
+                    {
+                        Some(thread) if thread.detached => 22, // EINVAL
+                        Some(thread) => {
+                            thread.detached = true;
+                            thread.reclaim_if_done();
+                            0
+                        }
+                        None => 3, // ESRCH
+                    }
+                }
+                "_pthread_exit" => {
+                    pc = THREAD_EXIT_RETURN;
+                    continue;
+                }
+                "_pthread_attr_setstacksize"
                 | "_pthread_set_qos_class_self_np"
                 | "_pthread_getschedparam"
                 | "_pthread_setschedparam"
@@ -18930,23 +19189,29 @@ fn execute_with_io(
                 }
                 "_pthread_create" => {
                     let tid_out = registers[0];
+                    let detached = sync.detached_attrs.contains(&registers[1]);
                     let start_routine = registers[2];
                     let arg = registers[3];
-                    if threads.len() >= MAX_GUEST_THREADS {
-                        return Err("Guest thread count exceeds simulator budget.".into());
-                    }
-                    let id = threads.len();
-                    let handle = GUEST_MAIN_THREAD + id as u64 * 8;
-                    let stack_top = STACK_TOP - id as u64 * THREAD_STACK_STRIDE;
-                    threads.push(GuestThread::new(
-                        id,
-                        handle,
-                        stack_top,
-                        THREAD_STACK_SIZE,
-                        start_routine,
-                        THREAD_EXIT_RETURN,
-                        &[arg],
-                    ));
+                    let id = simulator_threads::spawn_thread(&mut threads, |id, stack| {
+                        let mut thread = GuestThread::with_stack(
+                            id,
+                            GUEST_MAIN_THREAD + id as u64 * 8,
+                            STACK_TOP - id as u64 * THREAD_STACK_STRIDE,
+                            stack,
+                            start_routine,
+                            THREAD_EXIT_RETURN,
+                            &[arg],
+                        );
+                        thread.detached = detached;
+                        thread
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "Guest thread count exceeds simulator budget: {MAX_GUEST_THREADS} threads are running or waiting to be joined."
+                        )
+                    })?;
+                    trace_threads(|| format!("pthread_create -> thread {id}{}", if detached { " (detached)" } else { "" }));
+                    let handle = threads[id].handle;
                     writable_slice(tid_out, 8, &mut threads, &mut heap, &mut data)
                         .ok_or_else(|| {
                             format!(
@@ -18959,29 +19224,37 @@ fn execute_with_io(
                 "_pthread_join" => {
                     let target = registers[0];
                     let retval_out = registers[1];
-                    if let Some(t) = threads.iter().find(|t| t.handle == target) {
-                        if let ThreadState::Exited(val) = t.state {
-                            if retval_out != 0 {
-                                writable_slice(retval_out, 8, &mut threads, &mut heap, &mut data)
-                                    .ok_or_else(|| {
-                                        format!(
-                                            "pthread_join output outside writable memory at {retval_out:#x}."
-                                        )
-                                    })?
-                                    .copy_from_slice(&val.to_le_bytes());
+                    match threads
+                        .iter()
+                        .position(|t| t.handle == target && t.joinable_handle())
+                    {
+                        None => 3, // ESRCH
+                        Some(index) if index == current_tid => 11, // EDEADLK
+                        Some(index) if threads[index].detached => 22, // EINVAL
+                        Some(index) => {
+                            if let ThreadState::Exited(val) = threads[index].state {
+                                threads[index].reclaimed = true;
+                                trace_threads(|| format!("pthread_join reclaims thread {index}"));
+                                if retval_out != 0 {
+                                    writable_slice(retval_out, 8, &mut threads, &mut heap, &mut data)
+                                        .ok_or_else(|| {
+                                            format!(
+                                                "pthread_join output outside writable memory at {retval_out:#x}."
+                                            )
+                                        })?
+                                        .copy_from_slice(&val.to_le_bytes());
+                                }
+                                0
+                            } else {
+                                threads[current_tid].state = ThreadState::BlockedOnJoin {
+                                    target,
+                                    retval_out,
+                                    return_pc: registers[30],
+                                };
+                                yield_to_next_thread!();
+                                continue;
                             }
-                            0
-                        } else {
-                            threads[current_tid].state = ThreadState::BlockedOnJoin {
-                                target,
-                                retval_out,
-                                return_pc: registers[30],
-                            };
-                            yield_to_next_thread!();
-                            continue;
                         }
-                    } else {
-                        3 // ESRCH
                     }
                 }
                 "_pthread_setname_np" => {
@@ -19020,6 +19293,9 @@ fn execute_with_io(
                 "_pthread_key_create" => {
                     sync.next_pthread_key += 1;
                     let key = sync.next_pthread_key;
+                    if registers[1] != 0 {
+                        sync.key_destructors.insert(key, registers[1]);
+                    }
                     writable_slice(registers[0], 8, &mut threads, &mut heap, &mut data)
                         .ok_or_else(|| {
                             format!(
@@ -19028,6 +19304,14 @@ fn execute_with_io(
                             )
                         })?
                         .copy_from_slice(&key.to_le_bytes());
+                    0
+                }
+                "_pthread_key_delete" => {
+                    // Destructors do not run for a deleted key.
+                    sync.key_destructors.remove(&registers[0]);
+                    for thread in &mut threads {
+                        thread.pthread_specific.remove(&registers[0]);
+                    }
                     0
                 }
                 "_pthread_getspecific" => threads[current_tid]
@@ -25724,6 +26008,156 @@ mod tests {
             pointer_imports: BTreeMap::new(),
         };
         assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 42);
+    }
+
+    /// Measures tap-to-frame latency the way the preview drives the app:
+    /// touches over the command channel at host times, frames back over the
+    /// frame channel. Run with
+    /// `YCODE_LATENCY_APP=path/Runner.app cargo test --release measures_tap_latency -- --ignored --nocapture`
+    /// (and `YCODE_TRACE_INPUT=1` for the simulator's side). Taps the stock
+    /// counter's + button on the default iPhone profile and reports when the
+    /// counter's pixels change and when frames stop.
+    #[test]
+    #[ignore = "needs a Flutter counter app in YCODE_LATENCY_APP"]
+    fn measures_tap_latency() {
+        use std::time::{Duration, Instant};
+        let Some(app) = std::env::var_os("YCODE_LATENCY_APP") else {
+            return;
+        };
+        let taps: usize = std::env::var("YCODE_LATENCY_TAPS")
+            .ok()
+            .and_then(|taps| taps.parse().ok())
+            .unwrap_or(5);
+        // How long each tap holds, in host milliseconds.
+        let hold_ms: u64 = std::env::var("YCODE_LATENCY_HOLD_MS")
+            .ok()
+            .and_then(|hold| hold.parse().ok())
+            .unwrap_or(80);
+        let (command_tx, command_rx) = mpsc::channel();
+        let (frame_tx, frame_rx) = mpsc::channel::<RenderedFrame>();
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let worker_cancelled = cancelled.clone();
+        let worker = std::thread::spawn(move || {
+            run_app_with_channels(
+                Path::new(&app),
+                command_rx,
+                frame_tx,
+                &worker_cancelled,
+                DeviceProfile::default(),
+                GuestSettings::default(),
+            )
+        });
+        // The counter's digits, centered in the body on the 1170x2532 frame.
+        let digest = |frame: &RenderedFrame| {
+            let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+            for y in 1330..1430 {
+                let row = (y * frame.width as usize + 500) * 4;
+                for &byte in &frame.pixels[row..row + 170 * 4] {
+                    hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+            hash
+        };
+        let started = Instant::now();
+        let first = frame_rx.recv_timeout(Duration::from_secs(600)).expect("first frame");
+        eprintln!("[harness] first frame after {:.1} s", started.elapsed().as_secs_f64());
+        let mut counter = digest(&first);
+        // Let launch animations finish.
+        while frame_rx.recv_timeout(Duration::from_millis(1500)).is_ok() {}
+        let (x, y) = (346.0, 766.0);
+        for tap in 1..=taps {
+            let sent = Instant::now();
+            eprintln!("[harness] {:9.1} ms  tap {tap} down", input_trace_ms());
+            command_tx.send(SimulatorCommand::Touch(TouchEvent::Began { x, y })).unwrap();
+            std::thread::sleep(Duration::from_millis(hold_ms));
+            eprintln!("[harness] {:9.1} ms  tap {tap} up", input_trace_ms());
+            command_tx.send(SimulatorCommand::Touch(TouchEvent::Ended { x, y })).unwrap();
+            let mut frames = 0;
+            let mut changed = None;
+            let mut last = sent.elapsed();
+            // Wait up to a minute for the counter, then until frames stop.
+            while let Ok(frame) = frame_rx.recv_timeout(Duration::from_millis(
+                if changed.is_none() { 60_000 } else { 2000 },
+            )) {
+                frames += 1;
+                last = sent.elapsed();
+                let now = digest(&frame);
+                if changed.is_none() && now != counter {
+                    changed = Some((last, frames));
+                }
+                counter = now;
+            }
+            let changed = changed.map_or("never".to_owned(), |(at, frame)| {
+                format!("{:.0} ms (frame {frame} after the tap)", at.as_secs_f64() * 1000.0)
+            });
+            eprintln!(
+                "[harness] tap {tap}: counter changed after {changed}; {frames} frames, the last {:.0} ms after the tap",
+                last.as_secs_f64() * 1000.0
+            );
+        }
+        cancelled.store(true, Ordering::Relaxed);
+        drop(command_tx);
+        let _ = worker.join();
+    }
+
+    #[test]
+    fn reuses_slots_of_joined_and_detached_threads_and_runs_key_destructors() {
+        // Starts 100 threads it joins and 100 it detaches, one after another,
+        // far past MAX_GUEST_THREADS slots. Each worker stores a pthread_key
+        // value whose destructor counts the exits; the main thread waits for
+        // each detached worker's destructor before starting the next.
+        // Returns exits * 1000 + the joined workers' results.
+        //
+        // Assembled from:
+        //   main: key_create(&key, destructor); 100x { create; join; sum += ret }
+        //         100x { create; detach; sched_yield until exits == i }
+        //         return exits * 1000 + sum
+        //   worker(shared): setspecific(shared->key, shared); return 1
+        //   destructor(shared): shared->exits += 1
+        let code: Vec<_> = [
+            0xa9bf_7bf3_u32, 0xa9bf_57f4, 0xd100_83ff, 0xf900_0fff,
+            0x9100_43e0, 0x1000_05c1, 0x9400_0031, 0xd280_0013,
+            0xd280_0014, 0x9100_03e0, 0xd280_0001, 0x1000_0402,
+            0x9100_03e3, 0x9400_002b, 0xf940_03e0, 0x9100_23e1,
+            0x9400_0029, 0xf940_07e8, 0x8b08_0294, 0x9100_0673,
+            0xf101_927f, 0x54ff_fe81, 0x9100_03e0, 0xd280_0001,
+            0x1000_0262, 0x9100_03e3, 0x9400_001e, 0xf940_03e0,
+            0x9400_001e, 0x9100_0673, 0x9400_001e, 0xf940_0fe8,
+            0xeb13_011f, 0x54ff_ffa3, 0xf103_227f, 0x54ff_fe61,
+            0xf940_0fe8, 0xd280_7d09, 0x9b09_5100, 0x9100_83ff,
+            0xa8c1_57f4, 0xa8c1_7bf3, 0xd65f_03c0, 0xa9bf_7bf3,
+            0xaa00_03f3, 0xf940_0a60, 0xaa13_03e1, 0x9400_000c,
+            0xd280_0020, 0xa8c1_7bf3, 0xd65f_03c0, 0xf940_0c08,
+            0x9100_0508, 0xf900_0c08, 0xd65f_03c0, 0xd503_201f,
+            0xd503_201f, 0xd503_201f, 0xd503_201f, 0xd503_201f,
+            0xd503_201f,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let image = Executable {
+            text: &code,
+            text_base: 0,
+            entry: 0,
+            imports: BTreeMap::from([
+                (0xdc, "_pthread_key_create"),
+                (0xe0, "_pthread_create"),
+                (0xe4, "_pthread_join"),
+                (0xe8, "_pthread_detach"),
+                (0xec, "_pthread_setspecific"),
+                (0xf0, "_sched_yield"),
+            ]),
+            data: Vec::new(),
+            exports: &[],
+            rebases: Vec::new(),
+            rpaths: Vec::new(),
+            dependencies: Vec::new(),
+            binding_ordinals: BTreeMap::new(),
+            pointer_addends: BTreeMap::new(),
+            flutter_hooks: FlutterHooks::default(),
+            pointer_imports: BTreeMap::new(),
+        };
+        assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 200_100);
     }
 
     #[test]

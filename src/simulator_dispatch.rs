@@ -947,6 +947,21 @@ impl Dispatcher {
         false
     }
 
+    /// Drops what refers to `tid` once its thread exited, so a thread that
+    /// takes the slot starts with none of it. An item the thread was running
+    /// stays running, as a queue whose worker died would.
+    pub fn forget_thread(&mut self, tid: usize) {
+        self.workers.remove(&tid);
+        self.jobs.remove(&tid);
+        self.sync_frames.remove(&tid);
+        for group in self.groups.values_mut() {
+            group.waiters.retain(|&waiter| waiter != tid);
+        }
+        for queue in self.queues.values_mut() {
+            queue.owners.retain(|&owner| owner != tid);
+        }
+    }
+
     /// Stops `tid` waiting on `group`, after its wait timed out.
     pub fn group_cancel_wait(&mut self, group: u64, tid: usize) {
         if let Some(state) = self.groups.get_mut(&group) {

@@ -1,8 +1,11 @@
 //! Deterministic cooperative multi-threaded guest scheduler for POSIX pthreads and CFRunLoop.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-pub const MAX_GUEST_THREADS: usize = 32;
+/// Threads that run or wait to be joined at once. Each takes a 4 MiB slot of
+/// guest address space below `STACK_TOP` and, once started, a 2 MiB host stack
+/// buffer; exited threads that were joined or detached give their slot back.
+pub const MAX_GUEST_THREADS: usize = 64;
 pub const THREAD_STACK_SIZE: usize = 2 * 1024 * 1024;
 pub const THREAD_STACK_STRIDE: u64 = 4 * 1024 * 1024;
 pub const TIME_SLICE_STEPS: u64 = 4_000;
@@ -262,6 +265,15 @@ pub struct GuestThread {
     pub state: ThreadState,
     /// The `qos_class_t` that `qos_class_self` reports.
     pub qos: u32,
+    /// Detached by `pthread_detach` or created detached: nobody joins it.
+    pub detached: bool,
+    /// Exited and joined (or detached), so a new thread may take the slot.
+    pub reclaimed: bool,
+    /// The start routine's result while `pthread_key` destructors run.
+    pub exit_value: Option<u64>,
+    /// Destructor progress: the pass (of `PTHREAD_DESTRUCTOR_ITERATIONS`) and
+    /// the last key whose destructor ran in it.
+    pub destructor_pass: (u32, u64),
 }
 
 impl GuestThread {
@@ -274,6 +286,21 @@ impl GuestThread {
         return_pc: u64,
         args: &[u64],
     ) -> Self {
+        Self::with_stack(id, handle, stack_top, vec![0; stack_size], entry_pc, return_pc, args)
+    }
+
+    /// A thread on `stack`, such as the zeroed stack of the exited thread
+    /// whose slot it takes.
+    pub fn with_stack(
+        id: usize,
+        handle: u64,
+        stack_top: u64,
+        stack: Vec<u8>,
+        entry_pc: u64,
+        return_pc: u64,
+        args: &[u64],
+    ) -> Self {
+        let stack_size = stack.len();
         let mut registers = [0_u64; 32];
         for (i, &val) in args.iter().enumerate() {
             registers[i] = val;
@@ -288,7 +315,7 @@ impl GuestThread {
             pc: entry_pc,
             sp: stack_top,
             stack_base: stack_top - stack_size as u64,
-            stack: vec![0; stack_size],
+            stack,
             registers,
             vectors: [[0; 16]; 32],
             flags: Flags::default(),
@@ -310,7 +337,90 @@ impl GuestThread {
             } else {
                 crate::simulator_dispatch::QOS_UNSPECIFIED
             },
+            detached: false,
+            reclaimed: false,
+            exit_value: None,
+            destructor_pass: (0, 0),
         }
+    }
+
+    /// Whether `pthread_join`, `pthread_detach` and friends still see this
+    /// thread: it runs, or it exited and waits to be joined.
+    pub fn joinable_handle(&self) -> bool {
+        !self.reclaimed
+    }
+
+    /// Marks an exited thread's slot free when nothing can join it anymore.
+    pub fn reclaim_if_done(&mut self) {
+        if self.detached && matches!(self.state, ThreadState::Exited(_)) {
+            self.reclaimed = true;
+        }
+    }
+}
+
+/// `PTHREAD_DESTRUCTOR_ITERATIONS` on Darwin.
+pub const DESTRUCTOR_ITERATIONS: u32 = 4;
+
+/// The slot for a new thread: the first exited thread's that was joined or
+/// detached, as a `pthread_t` may be reused then, or a new slot while fewer
+/// than [`MAX_GUEST_THREADS`] exist. The main thread's slot is never reused.
+pub fn free_thread_slot(threads: &[GuestThread]) -> Option<usize> {
+    threads
+        .iter()
+        .skip(1)
+        .position(|thread| thread.reclaimed)
+        .map(|index| index + 1)
+        .or_else(|| (threads.len() < MAX_GUEST_THREADS).then_some(threads.len()))
+}
+
+/// Starts `make(id, stack)` in [`free_thread_slot`]: a reused slot hands its
+/// zeroed stack buffer on, so the stack keeps its host address and guest range.
+pub fn spawn_thread(
+    threads: &mut Vec<GuestThread>,
+    make: impl FnOnce(usize, Vec<u8>) -> GuestThread,
+) -> Option<usize> {
+    let id = free_thread_slot(threads)?;
+    if id < threads.len() {
+        let mut stack = std::mem::take(&mut threads[id].stack);
+        stack.fill(0);
+        threads[id] = make(id, stack);
+    } else {
+        threads.push(make(id, vec![0; THREAD_STACK_SIZE]));
+    }
+    Some(id)
+}
+
+/// The next `pthread_key` destructor to run for an exiting thread, with the
+/// value it gets; the key's value is cleared first, as POSIX requires. Passes
+/// repeat while destructors set values again, up to [`DESTRUCTOR_ITERATIONS`].
+pub fn next_key_destructor(
+    thread: &mut GuestThread,
+    destructors: &BTreeMap<u64, u64>,
+) -> Option<(u64, u64)> {
+    loop {
+        let (pass, last) = thread.destructor_pass;
+        if pass >= DESTRUCTOR_ITERATIONS {
+            return None;
+        }
+        let next = thread
+            .pthread_specific
+            .range(last + 1..)
+            .find(|&(key, &value)| value != 0 && destructors.get(key).is_some_and(|&d| d != 0))
+            .map(|(&key, &value)| (key, value));
+        if let Some((key, value)) = next {
+            thread.pthread_specific.insert(key, 0);
+            thread.destructor_pass.1 = key;
+            return Some((destructors[&key], value));
+        }
+        let more = thread
+            .pthread_specific
+            .iter()
+            .any(|(key, &value)| value != 0 && destructors.get(key).is_some_and(|&d| d != 0));
+        if !more || last == 0 {
+            thread.destructor_pass = (DESTRUCTOR_ITERATIONS, 0);
+            return None;
+        }
+        thread.destructor_pass = (pass + 1, 0);
     }
 }
 
@@ -352,6 +462,30 @@ pub struct SyncState {
     pub timer_run_loop: BTreeMap<u64, u64>,
     pub next_pthread_key: u64,
     pub next_semaphore: u64,
+    /// `pthread_key_create` destructors by key.
+    pub key_destructors: BTreeMap<u64, u64>,
+    /// `pthread_attr_t`s set to `PTHREAD_CREATE_DETACHED`.
+    pub detached_attrs: BTreeSet<u64>,
+}
+
+/// Owner of the locks an exited thread still held: no thread, including one
+/// that later takes the slot, can unlock them, as with a dead pthread.
+pub const DEAD_OWNER: usize = usize::MAX;
+
+impl SyncState {
+    /// Hands the locks `tid` still holds to [`DEAD_OWNER`] when it exits.
+    pub fn forget_thread(&mut self, tid: usize) {
+        for mutex in self.mutexes.values_mut() {
+            if mutex.owner == Some(tid) {
+                mutex.owner = Some(DEAD_OWNER);
+            }
+        }
+        for lock in self.rwlocks.values_mut() {
+            if lock.writer == Some(tid) {
+                lock.writer = Some(DEAD_OWNER);
+            }
+        }
+    }
 }
 
 impl SyncState {
@@ -555,5 +689,77 @@ mod tests {
         let mut threads = vec![threads.remove(0), waiting(3, 2, Some(5))];
         sync.time_out_cond_waits(5, &mut threads);
         assert_eq!(threads[1].state, ThreadState::BlockedOnMutex { mutex: 2, return_pc: 0x40 });
+    }
+
+    fn exited(detached: bool) -> GuestThread {
+        let mut thread = GuestThread::new(1, 0, 0x1000, 0x1000, 0, 0, &[]);
+        thread.state = ThreadState::Exited(7);
+        thread.detached = detached;
+        thread.reclaim_if_done();
+        thread
+    }
+
+    #[test]
+    fn new_threads_take_the_slots_of_joined_or_detached_threads() {
+        let main = GuestThread::new(0, 0, 0x1000, 0x1000, 0, 0, &[]);
+        // An exited thread still waiting for its join keeps its slot.
+        let mut threads = vec![main, exited(false), exited(true)];
+        assert_eq!(free_thread_slot(&threads), Some(2));
+        threads[2].stack[0] = 0xaa;
+        let host = threads[2].stack.as_ptr();
+        let id = spawn_thread(&mut threads, |id, stack| {
+            GuestThread::with_stack(id, 0x50, 0x3000, stack, 0x40, 0, &[9])
+        });
+        assert_eq!(id, Some(2));
+        let reused = &threads[2];
+        assert_eq!((reused.pc, reused.registers[0], reused.state.clone()), (0x40, 9, ThreadState::Runnable));
+        assert!(!reused.reclaimed && !reused.detached && reused.pthread_specific.is_empty());
+        // The stack buffer moves to the new thread, zeroed.
+        assert_eq!((reused.stack.as_ptr(), reused.stack[0]), (host, 0));
+        // Joining frees the other slot; with none free a new one is added.
+        threads[1].reclaimed = true;
+        assert_eq!(free_thread_slot(&threads), Some(1));
+        threads[1].reclaimed = false;
+        assert_eq!(free_thread_slot(&threads), Some(3));
+        // The main thread's slot is never reused, and the budget holds.
+        threads[0].reclaimed = true;
+        while threads.len() < MAX_GUEST_THREADS {
+            threads.push(GuestThread::new(1, 0, 0x1000, 16, 0, 0, &[]));
+        }
+        assert_eq!(free_thread_slot(&threads), None);
+    }
+
+    #[test]
+    fn key_destructors_run_once_per_value_until_none_are_set() {
+        let mut thread = GuestThread::new(1, 0, 0x1000, 16, 0, 0, &[]);
+        let destructors = BTreeMap::from([(1, 0x100), (3, 0x300)]);
+        thread.pthread_specific = BTreeMap::from([(1, 11), (2, 22), (3, 0)]);
+        assert_eq!(next_key_destructor(&mut thread, &destructors), Some((0x100, 11)));
+        assert_eq!(thread.pthread_specific[&1], 0);
+        // A destructor that sets another value gets another pass.
+        thread.pthread_specific.insert(3, 33);
+        assert_eq!(next_key_destructor(&mut thread, &destructors), Some((0x300, 33)));
+        thread.pthread_specific.insert(1, 12);
+        assert_eq!(next_key_destructor(&mut thread, &destructors), Some((0x100, 12)));
+        // Key 2 has no destructor.
+        assert_eq!(next_key_destructor(&mut thread, &destructors), None);
+        // A destructor that keeps setting its value stops after four passes.
+        let mut thread = GuestThread::new(1, 0, 0x1000, 16, 0, 0, &[]);
+        let mut calls = 0;
+        thread.pthread_specific.insert(1, 1);
+        while next_key_destructor(&mut thread, &destructors).is_some() {
+            calls += 1;
+            thread.pthread_specific.insert(1, 1);
+        }
+        assert_eq!(calls, DESTRUCTOR_ITERATIONS);
+    }
+
+    #[test]
+    fn locks_of_an_exited_thread_stay_held() {
+        let mut sync = SyncState::default();
+        assert!(sync.try_acquire_mutex(0x10, 3, false).unwrap());
+        sync.forget_thread(3);
+        assert!(!sync.try_acquire_mutex(0x10, 3, false).unwrap());
+        assert!(sync.unlock_mutex(0x10, 3, &mut []).is_err());
     }
 }

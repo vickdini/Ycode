@@ -482,6 +482,11 @@ impl SwiftState {
         Some(outcome.and_then(|outcome| self.finish(call, outcome, return_pc)))
     }
 
+    /// Drops the host frames of a thread that exited.
+    pub fn forget_thread(&mut self, tid: usize) {
+        self.frames.retain(|frame| frame.tid != tid);
+    }
+
     /// Continues the innermost host frame after a guest callback returns to
     /// [`SWIFT_CONTINUATION_RETURN`].
     pub fn resume(&mut self, call: &mut SwiftCall<'_>) -> Result<u64, String> {
