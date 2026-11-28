@@ -8,7 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_GUEST_THREADS: usize = 64;
 pub const THREAD_STACK_SIZE: usize = 2 * 1024 * 1024;
 pub const THREAD_STACK_STRIDE: u64 = 4 * 1024 * 1024;
-pub const TIME_SLICE_STEPS: u64 = 4_000;
+/// Guest instructions a thread runs before the scheduler picks the next one,
+/// about 16 µs of guest time. Every switch wakes timers, run loops, kqueue
+/// waiters, and dispatch queues, which at 4,000 cost about 10% of a Flutter
+/// app's startup.
+pub const TIME_SLICE_STEPS: u64 = 16_000;
 
 #[derive(Clone, Default)]
 #[repr(C)]
