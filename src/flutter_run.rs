@@ -30,7 +30,7 @@ use std::{
 use crate::{simulator, simulator_http, simulator_net::NetworkMode, simulator_preview, zip_archive};
 
 const ARTIFACTS_URL: &str = "https://storage.googleapis.com/flutter_infra_release/flutter";
-const SHELL_RELEASE_URL: &str = "https://github.com/vickdini/Ycode/releases/latest/download";
+const SHELL_RELEASE_URL: &str = "https://github.com/vickdini/Ycode/releases/download/flutter-shells-1";
 /// The engine archive is about 100 MB.
 const MAX_DOWNLOAD: usize = 512 * 1024 * 1024;
 const FLUTTER_SLICE: &str = "Flutter.xcframework/ios-arm64_x86_64-simulator/Flutter.framework/";
