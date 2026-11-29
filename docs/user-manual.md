@@ -366,7 +366,7 @@ The agent then has these tools:
 | `open_url`, `press_home`, `open_app` | Deep links and the home screen. |
 | `stop_app` | Quits the app and `flutter run`. |
 
-It needs the Ycode device in Flutter (`ycode flutter setup-device`, which the installer runs). The simulator connects back to `ycode mcp` on a local port with a one-time password, so other programs can't drive it.
+In VS Code, the Ycode extension does this for you: Copilot's agent mode gets the tools on its own (VS Code 1.101 or later), and **Ycode: Connect Claude Code** adds them to Claude Code. It needs the Ycode device in Flutter (`ycode flutter setup-device`, which the installer runs). The simulator connects back to `ycode mcp` on a local port with a one-time password, so other programs can't drive it.
 
 ## Use Ycode in Visual Studio Code
 
@@ -375,6 +375,8 @@ In VS Code 1.85 or later, open the Command Palette and run **Extensions: Install
 - **Ycode: Run Flutter App** saves your files and debugs the workspace folder with `pubspec.yaml` (it asks when there are several) on the Ycode device with the Flutter extension, as F5 does after picking **Ycode** in the device list: saving a Dart file hot reloads, and breakpoints, the Debug Console, and DevTools work (see [Hot reload and debugging](#hot-reload-and-debugging)). It first runs `ycode flutter setup-device`, so the device always points at this Ycode. Without the Flutter extension it falls back to **Ycode: Run Flutter App in Terminal**. Set **Ycode: Device Profile** in the settings to run on another device, such as `iphone-se`.
 - **Ycode: Run Flutter App in Terminal (No Hot Reload)** runs `ycode flutter run` on the project in a terminal named **Ycode**, which shows the build output and errors and opens the preview. Each run replaces the previous run's terminal.
 - **Ycode: Add Ycode to Flutter Devices** runs `ycode flutter setup-device`.
+- **Ycode: Build for the App Store (IPA)** runs `ycode flutter build ipa` on the project in a terminal (see [Build for the App Store](#build-for-the-app-store)), and **Ycode: Create Apple Signing Request** runs `ycode ios signing-request`.
+- **Ycode: Connect Claude Code** registers `ycode mcp` with Claude Code for all your projects (`claude mcp add --scope user`), so Claude can run, see, and use the app (see [Let an AI agent use the app](#let-an-ai-agent-use-the-app)). In VS Code 1.101 or later, the extension also offers `ycode mcp` to Copilot's agent mode on its own: its tools appear in the chat's tool list with nothing to set up.
 - **Ycode: Run Simulator Demo** opens the built-in interactive counter and verifies the connection.
 - **Ycode: Open Flutter Project** opens the active Flutter workspace folder in Ycode. If the extension cannot identify a project, select a folder with `pubspec.yaml`.
 - **Ycode: Preview iOS Simulator App** opens a folder picker for an existing `.app` and launches the simulator.

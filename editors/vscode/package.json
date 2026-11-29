@@ -1,7 +1,7 @@
 {
   "name": "ycode",
   "displayName": "Ycode",
-  "description": "Run Flutter apps in Ycode's iOS simulator, open Flutter projects, and preview iOS simulator bundles.",
+  "description": "Run, debug, and hot reload Flutter apps in Ycode's iOS simulator, build App Store releases, and give AI agents (Copilot, Claude Code) tools to use the app.",
   "version": "0.2.0",
   "publisher": "vickdini",
   "repository": {
@@ -52,6 +52,18 @@
       {
         "command": "ycode.runSimulatorDemo",
         "title": "Ycode: Run Simulator Demo"
+      },
+      {
+        "command": "ycode.buildIpa",
+        "title": "Ycode: Build for the App Store (IPA)"
+      },
+      {
+        "command": "ycode.createSigningRequest",
+        "title": "Ycode: Create Apple Signing Request"
+      },
+      {
+        "command": "ycode.connectClaudeCode",
+        "title": "Ycode: Connect Claude Code"
       }
     ],
     "configuration": {
@@ -99,7 +111,15 @@
           "description": "Device for Ycode: Run Flutter App (YCODE_DEVICE_PROFILE, or --device-profile in the terminal). Leave empty for the default iPhone."
         }
       }
-    }
+    },
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "ycode",
+        "label": "Ycode"
+      }
+    ]
   },
-  "activationEvents": []
+  "activationEvents": [
+    "onStartupFinished"
+  ]
 }

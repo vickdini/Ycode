@@ -36,28 +36,33 @@ async function isExecutable(filename) {
   }
 }
 
+// The configured Ycode, else a standard installation or one on PATH, without
+// asking the user.
+async function locateExecutable() {
+  const configuredPath = vscode.workspace.getConfiguration("ycode").get("executablePath");
+  if (configuredPath) {
+    return path.isAbsolute(configuredPath) && await isExecutable(configuredPath) ? configuredPath : undefined;
+  }
+  const windows = process.platform === "win32";
+  const filename = windows ? "ycode.exe" : "ycode";
+  const directories = (process.env.PATH || "").split(path.delimiter);
+  if (windows && process.env.LOCALAPPDATA) {
+    directories.unshift(path.join(process.env.LOCALAPPDATA, "Programs", "Ycode"));
+  } else if (process.platform === "linux") {
+    directories.unshift("/usr/bin", "/usr/local/bin");
+  }
+  for (const directory of directories) {
+    if (!path.isAbsolute(directory)) continue;
+    const candidate = path.join(directory, filename);
+    if (await isExecutable(candidate)) return candidate;
+  }
+}
+
 async function resolveExecutable() {
+  const found = await locateExecutable();
+  if (found) return found;
   const config = vscode.workspace.getConfiguration("ycode");
   const configuredPath = config.get("executablePath");
-  if (configuredPath && path.isAbsolute(configuredPath) && await isExecutable(configuredPath)) {
-    return configuredPath;
-  }
-  if (!configuredPath) {
-    const windows = process.platform === "win32";
-    const filename = windows ? "ycode.exe" : "ycode";
-    const directories = (process.env.PATH || "").split(path.delimiter);
-    if (windows && process.env.LOCALAPPDATA) {
-      directories.unshift(path.join(process.env.LOCALAPPDATA, "Programs", "Ycode"));
-    } else if (process.platform === "linux") {
-      directories.unshift("/usr/bin", "/usr/local/bin");
-    }
-    for (const directory of directories) {
-      if (!path.isAbsolute(directory)) continue;
-      const candidate = path.join(directory, filename);
-      if (await isExecutable(candidate)) return candidate;
-    }
-  }
-
   const choice = await vscode.window.showWarningMessage(
     configuredPath
       ? "The configured Ycode executable could not be run."
@@ -212,6 +217,65 @@ async function runFlutterApp(output) {
   if (!started) throw new Error("The Flutter debug session did not start.");
 }
 
+// Runs `ycode <args>` in a terminal named title, in folder.
+async function runInTerminal(title, args, folder) {
+  const executable = await resolveExecutable();
+  if (!executable) return;
+  const terminal = vscode.window.createTerminal({ name: title, shellPath: executable, shellArgs: args, cwd: folder });
+  terminal.show(true);
+}
+
+// Builds the app the App Store takes: `ycode flutter build ipa`, which signs
+// it when the signing folder has the certificate and profile.
+async function buildIpa() {
+  const folder = await flutterFolder();
+  if (!folder) return;
+  if (folder.scheme !== "file" || !(await hasFile(folder, "pubspec.yaml"))) {
+    throw new Error("Choose a folder that contains pubspec.yaml.");
+  }
+  await vscode.workspace.saveAll(false);
+  await runInTerminal("Ycode: App Store build", ["flutter", "build", "ipa", folder.fsPath], folder);
+}
+
+// Registers `ycode mcp` with Claude Code for all projects (`claude mcp add
+// --scope user`), replacing an earlier registration.
+async function connectClaudeCode(output) {
+  const executable = await resolveExecutable();
+  if (!executable) return;
+  const claude = process.platform === "win32" ? "claude.cmd" : "claude";
+  const run = args => new Promise(resolve => {
+    const child = spawn(claude, args, { windowsHide: true, shell: process.platform === "win32", stdio: ["ignore", "pipe", "pipe"] });
+    child.stdout.setEncoding("utf8").on("data", text => output.append(text));
+    child.stderr.setEncoding("utf8").on("data", text => output.append(text));
+    child.once("error", () => resolve(undefined));
+    child.once("exit", code => resolve(code));
+  });
+  await run(["mcp", "remove", "--scope", "user", "ycode"]);
+  const quoted = process.platform === "win32" ? `"${executable}"` : executable;
+  const code = await run(["mcp", "add", "--scope", "user", "ycode", "--", quoted, "mcp"]);
+  if (code === undefined) {
+    throw new Error("Claude Code's `claude` command was not found. Install Claude Code, then run this again.");
+  }
+  if (code !== 0) {
+    output.show(true);
+    throw new Error("Claude Code did not add Ycode; see the Ycode output.");
+  }
+  vscode.window.showInformationMessage(
+    "Claude Code can now run, see, and use your Flutter app in Ycode (run_app, screenshot, tap, hot_reload…). Start a new Claude Code session to load the tools.",
+  );
+}
+
+// Offers `ycode mcp` to VS Code's agent mode (VS Code 1.101 and later).
+function registerMcpServer(context) {
+  if (typeof vscode.lm?.registerMcpServerDefinitionProvider !== "function" || !vscode.McpStdioServerDefinition) return;
+  context.subscriptions.push(vscode.lm.registerMcpServerDefinitionProvider("ycode", {
+    provideMcpServerDefinitions: async () => {
+      const executable = await locateExecutable();
+      return executable ? [new vscode.McpStdioServerDefinition("Ycode", executable, ["mcp"])] : [];
+    },
+  }));
+}
+
 function activeFolder() {
   const activeFile = vscode.window.activeTextEditor?.document.uri;
   if (activeFile) {
@@ -260,6 +324,10 @@ function activate(context) {
     if (folder) await launch("preview", folder, output);
   });
   register("ycode.runSimulatorDemo", () => launch("preview", undefined, output));
+  register("ycode.buildIpa", () => buildIpa());
+  register("ycode.createSigningRequest", () => runInTerminal("Ycode: signing request", ["ios", "signing-request"]));
+  register("ycode.connectClaudeCode", () => connectClaudeCode(output));
+  registerMcpServer(context);
 }
 
 module.exports = { activate };
