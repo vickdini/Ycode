@@ -42,6 +42,12 @@ jobs:
         run: |
           git clone --quiet --depth 1 --branch 3.32.8 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter-classic"
           git clone --quiet --depth 1 --branch 3.50.1 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter-scene"
+      # The App Store takes builds from recent Xcode and SDK versions only.
+      - name: Use the newest Xcode
+        run: |
+          xcode=$(ls -d /Applications/Xcode_*.app | grep -iv beta | sort -V | tail -1)
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
       - name: Build the shells
         env:
           YCODE_FLUTTER_CLASSIC: ${{ runner.temp }}/flutter-classic/bin

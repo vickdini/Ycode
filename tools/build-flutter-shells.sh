@@ -4,6 +4,10 @@
 #
 #   flutter-shell-classic.zip  Flutter before 3.38 (application delegate)
 #   flutter-shell-scene.zip    Flutter 3.38 and later (UIKit scenes)
+#   flutter-shell-scene-release.zip
+#                              the scene shell for iPhones and iPads, which
+#                              `ycode flutter build ipa` makes App Store builds
+#                              from (release Flutter 3.50 and later)
 #
 # Each holds Runner.app with a generic Runner executable, an empty plugin
 # registrant, the debug App.framework placeholder, and a default Info.plist.
@@ -73,5 +77,52 @@ build_shell() {
   print "built $OUT/flutter-shell-$kind.zip with Flutter $version"
 }
 
+# The device shell: the same launcher linked against the ios-release engine,
+# Flutter's template launch screen compiled, and the keys Xcode adds to a
+# device build's Info.plist (the App Store checks the SDK and Xcode versions).
+# It is unsigned: Ycode signs the finished app.
+build_release_shell() {
+  local bin=$1 root=${1:h}
+  "$bin/flutter" precache --ios >/dev/null
+  local slice=$root/bin/cache/artifacts/engine/ios-release/Flutter.xcframework/ios-arm64
+  [[ -d $slice/Flutter.framework ]] || { print -u2 "No Flutter.framework in $slice"; return 1; }
+  local version=$("$bin/flutter" --version --machine | python3 -c 'import json,sys; print(json.load(sys.stdin)["frameworkVersion"])')
+  local device_sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+  local sdk_version=$(xcrun --sdk iphoneos --show-sdk-version)
+  local sdk_build=$(xcrun --sdk iphoneos --show-sdk-build-version)
+  local xcode=(${(f)"$(xcodebuild -version)"})
+  local xcode_version=${xcode[1]#Xcode } xcode_build=${xcode[2]#Build version }
+  local parts=(${(s:.:)xcode_version} 0 0)
+  local dtxcode=$(printf '%d%d%d' $parts[1] $parts[2] $parts[3])
+  (( ${#dtxcode} < 4 )) && dtxcode=0$dtxcode
+  local app=$WORK/scene-release/Runner.app
+  mkdir -p $app/Base.lproj
+  xcrun clang -target arm64-apple-ios15.0 -isysroot $device_sdk -fobjc-arc -O2 -F $slice \
+    -framework Flutter -framework UIKit -framework Foundation \
+    -Wl,-rpath,@executable_path/Frameworks -o $app/Runner $SRC/scene.m
+  xcrun ibtool --compile $app/Base.lproj/LaunchScreen.storyboardc \
+    --minimum-deployment-target 15.0 --target-device iphone --target-device ipad \
+    $root/packages/flutter_tools/templates/app/ios.tmpl/Runner/Base.lproj/LaunchScreen.storyboard
+  plist $app/Info.plist \
+    CFBundleDevelopmentRegion en CFBundleExecutable Runner CFBundleIdentifier com.example.ycodeShell \
+    CFBundleInfoDictionaryVersion 6.0 CFBundleName Runner CFBundleDisplayName Runner \
+    CFBundlePackageType APPL CFBundleShortVersionString 1.0.0 CFBundleVersion 1 MinimumOSVersion 15.0 \
+    CFBundleSignature '????' UILaunchStoryboardName LaunchScreen \
+    BuildMachineOSBuild "$(sw_vers -buildVersion)" DTCompiler com.apple.compilers.llvm.clang.1_0 \
+    DTPlatformBuild $sdk_build DTPlatformName iphoneos DTPlatformVersion $sdk_version \
+    DTSDKBuild $sdk_build DTSDKName iphoneos$sdk_version DTXcode $dtxcode DTXcodeBuild $xcode_build
+  plutil -insert CFBundleSupportedPlatforms -json '["iPhoneOS"]' $app/Info.plist
+  plutil -insert LSRequiresIPhoneOS -bool YES $app/Info.plist
+  plutil -insert UIDeviceFamily -json '[1,2]' $app/Info.plist
+  plutil -insert UIRequiredDeviceCapabilities -json '["arm64"]' $app/Info.plist
+  plutil -insert UIApplicationSceneManifest -json '{"UIApplicationSupportsMultipleScenes":false,"UISceneConfigurations":{"UIWindowSceneSessionRoleApplication":[{"UISceneClassName":"UIWindowScene","UISceneConfigurationName":"flutter","UISceneDelegateClassName":"SceneDelegate"}]}}' $app/Info.plist
+  print -n 'APPL????' > $app/PkgInfo
+  print "{\"kind\": \"scene-release\", \"builtWithFlutter\": \"$version\", \"xcode\": \"$xcode_version\", \"sdk\": \"iphoneos$sdk_version\"}" > $app/YcodeFlutterShell.json
+  rm -f $OUT/flutter-shell-scene-release.zip
+  (cd $WORK/scene-release && ditto -c -k --norsrc --noextattr --noqtn --keepParent Runner.app $OUT/flutter-shell-scene-release.zip)
+  print "built $OUT/flutter-shell-scene-release.zip with Flutter $version, Xcode $xcode_version, iphoneos$sdk_version"
+}
+
 build_shell classic $CLASSIC
 build_shell scene $SCENE
+build_release_shell $SCENE

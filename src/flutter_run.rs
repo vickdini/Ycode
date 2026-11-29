@@ -42,7 +42,7 @@ pub fn canonical(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-const ARTIFACTS_URL: &str = "https://storage.googleapis.com/flutter_infra_release/flutter";
+pub(crate) const ARTIFACTS_URL: &str = "https://storage.googleapis.com/flutter_infra_release/flutter";
 const SHELL_RELEASE_URL: &str = "https://github.com/vickdini/Ycode/releases/download/flutter-shells-1";
 /// The engine archive is about 100 MB.
 const MAX_DOWNLOAD: usize = 512 * 1024 * 1024;
@@ -181,7 +181,7 @@ impl FlutterSdk {
     }
 
     /// The framework's major and minor version.
-    fn version(&self) -> Result<(u32, u32), String> {
+    pub(crate) fn version(&self) -> Result<(u32, u32), String> {
         let text = self
             .version_json()
             .and_then(|json| json["frameworkVersion"].as_str().map(str::to_owned))
@@ -192,7 +192,7 @@ impl FlutterSdk {
 
     /// The engine revision whose artifacts the SDK uses: `bin/cache/engine.stamp`
     /// (written when the tool downloads them), else `bin/internal/engine.version`.
-    fn engine_revision(&self) -> Result<String, String> {
+    pub(crate) fn engine_revision(&self) -> Result<String, String> {
         [
             self.root.join("bin/cache/engine.stamp"),
             self.root.join("bin/internal/engine.version"),
@@ -216,7 +216,7 @@ fn parse_version(text: &str) -> Option<(u32, u32)> {
 
 /// Fails with the names of plugins that need native iOS code, which the
 /// generic shells can't register.
-fn native_plugins_check(project: &Path) -> Result<(), String> {
+pub(crate) fn native_plugins_check(project: &Path) -> Result<(), String> {
     let Ok(text) = fs::read_to_string(project.join(".flutter-plugins-dependencies")) else {
         return Ok(());
     };
@@ -236,7 +236,7 @@ fn native_plugins_check(project: &Path) -> Result<(), String> {
 /// Fails with the names of packages with a build hook (`hook/build.dart`),
 /// which compiles or bundles native code as Dart native assets, such as
 /// `objective_c`, which `path_provider_foundation` 2.6 uses.
-fn native_assets_check(project: &Path) -> Result<(), String> {
+pub(crate) fn native_assets_check(project: &Path) -> Result<(), String> {
     let Ok(text) = fs::read_to_string(project.join(".dart_tool/package_config.json")) else {
         return Ok(());
     };
@@ -266,7 +266,7 @@ fn native_assets_check(project: &Path) -> Result<(), String> {
 }
 
 /// A package's folder from its `rootUri`, relative to `.dart_tool` or a `file:` URI.
-fn package_root(base: &Path, uri: &str) -> Option<PathBuf> {
+pub(crate) fn package_root(base: &Path, uri: &str) -> Option<PathBuf> {
     if uri.starts_with("file:") {
         return url::Url::parse(uri).ok()?.to_file_path().ok();
     }
@@ -301,7 +301,7 @@ pub(crate) fn cache_dir() -> Result<PathBuf, String> {
     base.ok_or_else(|| "Could not find a cache folder; set YCODE_CACHE_DIR.".into())
 }
 
-fn download(url: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn download(url: &str) -> Result<Vec<u8>, String> {
     let request = simulator_http::Request {
         method: "GET".into(),
         url: url.into(),
@@ -369,7 +369,7 @@ fn arm64_slice(bytes: &[u8]) -> Option<&[u8]> {
 
 /// The launcher shell archive: from `YCODE_FLUTTER_SHELLS`, next to the
 /// Ycode executable, from the cache, or downloaded from Ycode's latest release.
-fn shell_zip(cache: &Path, kind: &str) -> Result<PathBuf, String> {
+pub(crate) fn shell_zip(cache: &Path, kind: &str) -> Result<PathBuf, String> {
     let name = format!("flutter-shell-{kind}.zip");
     let mut dirs: Vec<PathBuf> = env::var_os("YCODE_FLUTTER_SHELLS").map(PathBuf::from).into_iter().collect();
     if let Some(exe_dir) = env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) {
@@ -392,7 +392,7 @@ fn shell_zip(cache: &Path, kind: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
+pub(crate) fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
     fs::create_dir_all(to).map_err(|error| format!("Could not create {}: {error}", to.display()))?;
     for entry in fs::read_dir(from).map_err(|error| format!("Could not read {}: {error}", from.display()))? {
         let entry = entry.map_err(|error| error.to_string())?;
@@ -458,7 +458,7 @@ fn xcode_bundle_identifier(project: &Path) -> Option<String> {
 
 /// Info.plist: the shell's, the keys of the project's `ios/Runner/Info.plist`
 /// that need no build settings, then the app's identity from the pubspec.
-fn info_plist(project: &Path, shell_plist: &Path, kind: &str) -> Result<plist::Dictionary, String> {
+pub(crate) fn info_plist(project: &Path, shell_plist: &Path, kind: &str) -> Result<plist::Dictionary, String> {
     let mut info = plist::Value::from_file(shell_plist)
         .ok()
         .and_then(plist::Value::into_dictionary)
@@ -484,7 +484,7 @@ fn info_plist(project: &Path, shell_plist: &Path, kind: &str) -> Result<plist::D
     }
     // The shell's scene configuration names its own scene delegate.
     match (kind, shell_scene) {
-        ("scene", Some(manifest)) => {
+        ("scene" | "scene-release", Some(manifest)) => {
             info.insert("UIApplicationSceneManifest".into(), manifest);
         }
         _ => {
@@ -495,7 +495,7 @@ fn info_plist(project: &Path, shell_plist: &Path, kind: &str) -> Result<plist::D
     // textures and spins for up to a second, burning emulated CPU time, when
     // none is free, which happens while the main thread is busy (a hot reload,
     // for one). A plain CAMetalLayer gets its drawables from Ycode at once.
-    if !info.contains_key("FLTUseFlutterMetalLayer") {
+    if kind != "scene-release" && !info.contains_key("FLTUseFlutterMetalLayer") {
         info.insert("FLTUseFlutterMetalLayer".into(), plist::Value::Boolean(false));
     }
     let text = fs::read_to_string(project.join("pubspec.yaml")).unwrap_or_default();

@@ -1,4 +1,5 @@
 mod desktop;
+mod flutter_build;
 mod flutter_device;
 mod flutter_install;
 mod flutter_run;
@@ -59,7 +60,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode flutter run [<project>] [--device-profile <name>] [--screenshot <png-path>]\n    ycode flutter install [--force]\n    ycode flutter setup-device [--remove]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o> [--screenshot <png-path>]\n        [--screenshot-with-frame <png-path>] [--launch-url <url>] [--open-url <url>]...\n        [--push <apns-json>]... [--tap-notification <identifier>]...\n        [--privacy <grant|revoke|reset services>]...\n        [--location <none|lat,lon[,alt[,accuracy]]|apple|city-run|city-bicycle-ride|freeway-drive|file.gpx[@m/s]>]\n        [--lifecycle <[seconds s:]home|open|lock|unlock|terminate;...>] [--home-screenshot <png-path>]\n    ycode preview [app-bundle]\n    ycode tool [--dir <folder>] <macos-arm64-tool> [arguments]...\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
+const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode flutter run [<project>] [--device-profile <name>] [--screenshot <png-path>]\n    ycode flutter build ipa [<project>]\n    ycode flutter install [--force]\n    ycode flutter setup-device [--remove]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o> [--screenshot <png-path>]\n        [--screenshot-with-frame <png-path>] [--launch-url <url>] [--open-url <url>]...\n        [--push <apns-json>]... [--tap-notification <identifier>]...\n        [--privacy <grant|revoke|reset services>]...\n        [--location <none|lat,lon[,alt[,accuracy]]|apple|city-run|city-bicycle-ride|freeway-drive|file.gpx[@m/s]>]\n        [--lifecycle <[seconds s:]home|open|lock|unlock|terminate;...>] [--home-screenshot <png-path>]\n    ycode preview [app-bundle]\n    ycode tool [--dir <folder>] <macos-arm64-tool> [arguments]...\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
     .NET MAUI: pass the app's .csproj to check support.\n\n    Set YCODE_XCROSS to the path of an xcross executable to override PATH.";
 
 fn main() -> ExitCode {
@@ -119,12 +120,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     if action == "flutter" {
         return match args.next() {
             Some(command) if command == "run" => flutter_run::run(args),
+            Some(command) if command == "build" => flutter_build::run(args),
             Some(command) if command == "install" => flutter_install::run(args),
             Some(command) if command == "device" => flutter_device::device(args),
             Some(command) if command == "setup-device" => flutter_device::setup_device(args),
             _ => Err(format!(
-                "Usage: {}\n       {}\n       {}",
+                "Usage: {}\n       {}\n       {}\n       {}",
                 flutter_run::USAGE,
+                flutter_build::USAGE,
                 flutter_install::USAGE,
                 flutter_device::USAGE
             )),
