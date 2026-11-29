@@ -66,6 +66,10 @@ cargo build --release --locked
 
 See [Developing Ycode](docs/development.md) for prerequisites, tests, and how to contribute, and [Testing Ycode](docs/testing.md) for the fixture apps. Older build backends that drive third-party iOS cross-compilers are described in [Build backends](docs/build-backends.md).
 
+## Support Ycode
+
+If Ycode helps you, you can support its development through [GitHub Sponsors](https://github.com/sponsors/vickdini).
+
 ## License
 
 Ycode is free software: you can redistribute it and modify it under the terms of the [GNU General Public License, version 3](LICENSE) or (at your option) any later version. It comes with no warranty. The code it adapts or ships from others is listed in [third-party notices](docs/third-party-notices.md).
