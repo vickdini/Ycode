@@ -35,7 +35,7 @@ use crate::{
     zip_archive,
 };
 
-pub const USAGE: &str = "ycode flutter build ipa [<project>]";
+pub const USAGE: &str = "ycode flutter build ipa [<project>]  (signs with the certificate and profile in YCODE_SIGNING_DIR or Ycode's signing folder)";
 /// The first Flutter version tested whose `gen_snapshot` writes Mach-O
 /// dynamic libraries (`app-aot-macho-dylib`) itself.
 const RELEASE_SINCE: (u32, u32) = (3, 50);
@@ -103,12 +103,13 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String>
     let app = out.join("Runner.app");
     assemble(&project, &shell, &release.join("Flutter.framework"), &aot, &assets, &app)?;
     eprintln!(
-        "Built {} (Flutter {}.{}, engine {}). It is not signed yet.",
+        "Built {} (Flutter {}.{}, engine {}).",
         app.display(),
         version.0,
         version.1,
         &engine[..engine.len().min(10)]
     );
+    sign(&project, &app, &out)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -482,6 +483,69 @@ fn app_framework_info(project: &Path) -> plist::Dictionary {
         });
     info.insert("MinimumOSVersion".into(), plist::Value::String(MINIMUM_OS_VERSION.into()));
     info
+}
+
+/// Signs `app` with the certificate and App Store profile for its bundle
+/// identifier in the signing folder (`YCODE_SIGNING_DIR`, else Ycode's) and
+/// writes `<out>/<name>.ipa`. Without them the app stays unsigned and the
+/// output says how to set signing up.
+fn sign(project: &Path, app: &Path, out: &Path) -> Result<(), String> {
+    let info = plist::Value::from_file(app.join("Info.plist"))
+        .ok()
+        .and_then(plist::Value::into_dictionary)
+        .unwrap_or_default();
+    let bundle_id = info
+        .get("CFBundleIdentifier")
+        .and_then(plist::Value::as_string)
+        .ok_or("The app has no CFBundleIdentifier.")?
+        .to_owned();
+    let dir = match std::env::var_os("YCODE_SIGNING_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => crate::ios_signing::signing_dir()?,
+    };
+    let (identity, profile) = match crate::ios_signing::find_signing(&dir, &bundle_id) {
+        Ok(found) => found,
+        Err(reason) if !dir.is_dir() || reason.starts_with("No App Store provisioning profile") => {
+            eprintln!(
+                "The app is not signed: {reason}\nTo sign it for the App Store, run `ycode ios signing-request` and follow its steps."
+            );
+            return Ok(());
+        }
+        Err(reason) => return Err(reason),
+    };
+    let entitlements = crate::ios_signing::entitlements(&profile, &bundle_id, project_entitlements(project))?;
+    eprintln!(
+        "Signing with {} and the profile {} ({})...",
+        identity.certificate.subject_common_name().unwrap_or_default(),
+        profile.name,
+        profile.path.display()
+    );
+    crate::ios_signing::sign_app(app, &identity, &profile, &entitlements)?;
+    let name = info
+        .get("CFBundleName")
+        .and_then(plist::Value::as_string)
+        .filter(|name| !name.is_empty() && !name.contains(['/', '\\']))
+        .unwrap_or("Runner");
+    let ipa = out.join(format!("{name}.ipa"));
+    crate::ios_signing::write_ipa(app, &ipa)?;
+    eprintln!("Wrote {}, ready for App Store Connect.", ipa.display());
+    Ok(())
+}
+
+/// The Runner target's entitlements file (`CODE_SIGN_ENTITLEMENTS`, else
+/// `ios/Runner/Runner.entitlements`), if the project has one.
+fn project_entitlements(project: &Path) -> Option<plist::Dictionary> {
+    let ios = project.join("ios");
+    let configured = fs::read_to_string(ios.join("Runner.xcodeproj/project.pbxproj"))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .filter_map(|line| line.trim().strip_prefix("CODE_SIGN_ENTITLEMENTS = "))
+                .map(|value| value.trim_end_matches(';').trim_matches('"').to_owned())
+                .find(|value| !value.contains('$') && !value.contains("Debug"))
+        });
+    let path = ios.join(configured.unwrap_or_else(|| "Runner/Runner.entitlements".into()));
+    plist::Value::from_file(path).ok().and_then(plist::Value::into_dictionary)
 }
 
 /// The app icon set's name: the Runner target's

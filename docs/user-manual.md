@@ -322,6 +322,24 @@ The first hot reload of a session used to be much slower than later ones, becaus
 
 Reload and restart times, measured on an Apple silicon Mac with a new `flutter create` counter: a hot reload of one edited file took about 1.4 to 2 s on Flutter 3.32.8 and a hot restart about 2.6 s (about 4 to 5 s from VS Code, which also restores breakpoints). Ycode on an x86-64 PC translates the app's ARM64 code, so they take several times longer there: on a 2019 Windows laptop (Core i7-9750H) a hot reload took about 4.5 s and a hot restart about 7.6 s.
 
+### Build for the App Store
+
+Ycode builds the release app the App Store takes, on Windows, without a Mac. It needs Flutter 3.50 or later and an app without plugins that have native iOS code. From the project folder:
+
+```powershell
+ycode flutter build ipa
+```
+
+Flutter compiles your Dart code and assets, and Ycode compiles the Dart code for iPhones with Flutter's iOS compiler, which it runs in its emulator (a few minutes on a laptop), adds the app icon from `ios\Runner\Assets.xcassets`, and puts the app together in `build\ycode-release\Runner.app`. The first build also downloads Flutter's iPhone engine (about 130 MB) once for your Flutter version.
+
+To submit the app, it must be signed with your Apple Distribution certificate, which needs a paid Apple Developer Program membership. Set signing up once:
+
+1. Run `ycode ios signing-request`. It writes a private key and a certificate signing request (`ycode-distribution.csr`) to Ycode's signing folder, `%LOCALAPPDATA%\Ycode\signing`. Keep the key private.
+2. At [developer.apple.com](https://developer.apple.com/account/resources/certificates/add), choose **Apple Distribution**, upload the `.csr` file, and download the certificate (`.cer`) into the signing folder.
+3. Register your app's bundle identifier (from `ios\Runner.xcodeproj`, or `com.example.<name>`) under **Identifiers**, then create an **App Store Connect** provisioning profile for it with that certificate under **Profiles**, and download it (`.mobileprovision`) into the signing folder.
+
+From then on, `ycode flutter build ipa` signs the app and writes `build\ycode-release\<name>.ipa`, ready to upload to App Store Connect. It uses the profile for the app's bundle identifier and the certificate with its key, and signs with the profile's entitlements plus the project's `Runner.entitlements`, if it has one. A `.p12` file works instead of the `.cer` and key, with its password in the `YCODE_P12_PASSWORD` environment variable; `YCODE_SIGNING_DIR` picks another signing folder.
+
 ## Use Ycode in Visual Studio Code
 
 In VS Code 1.85 or later, open the Command Palette and run **Extensions: Install from VSIX…**. Select `ycode.vsix` from the same Ycode release. If the Windows installer already connected VS Code, you can open the Command Palette and run a Ycode command immediately. The extension finds standard installations and offers a file picker for custom locations.

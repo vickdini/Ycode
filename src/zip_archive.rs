@@ -1,5 +1,5 @@
 //! Reads zip archives: the Flutter engine artifacts Ycode downloads and its
-//! Flutter launcher shells. Supports stored and deflated entries in archives
+//! Flutter launcher shells. [`Writer`] writes the IPAs of iOS release builds. Supports stored and deflated entries in archives
 //! up to 4 GiB without ZIP64, which is what these use.
 
 use std::cell::RefCell;
@@ -275,6 +275,104 @@ impl<S: Source> Archive<S> {
     }
 }
 
+/// Writes a zip archive in memory: deflated files and directories with Unix
+/// permissions, as an IPA needs for its executables. No ZIP64.
+#[derive(Default)]
+pub struct Writer {
+    data: Vec<u8>,
+    directory: Vec<u8>,
+    count: u16,
+}
+
+impl Writer {
+    /// A directory entry; `name` ends with `/`.
+    pub fn directory(&mut self, name: &str) {
+        self.entry(name, &[], 0o040_755, 0, 0);
+    }
+
+    pub fn file(&mut self, name: &str, contents: &[u8], mode: u32) {
+        let deflated = miniz_oxide::deflate::compress_to_vec(contents, 6);
+        let (method, stored) = if deflated.len() < contents.len() { (8, deflated) } else { (0, contents.to_vec()) };
+        self.entry(name, &stored, 0o100_000 | mode, method, crc32(contents)).set_size(contents.len());
+    }
+
+    fn entry(&mut self, name: &str, stored: &[u8], mode: u32, method: u16, crc: u32) -> PendingSize<'_> {
+        let offset = self.data.len() as u32;
+        // version 2.0; flags: UTF-8 names; time and date: 1980-01-01
+        let common = |out: &mut Vec<u8>| {
+            for value in [20_u16, 0x0800, method, 0, 0x21] {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(stored.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0_u32.to_le_bytes()); // size, set below
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes()); // extra length
+        };
+        let local_size_at = self.data.len() + 22;
+        self.data.extend_from_slice(&LOCAL_HEADER.to_le_bytes());
+        common(&mut self.data);
+        self.data.extend_from_slice(name.as_bytes());
+        self.data.extend_from_slice(stored);
+        let central_size_at = self.directory.len() + 24;
+        self.directory.extend_from_slice(&CENTRAL_DIRECTORY_ENTRY.to_le_bytes());
+        self.directory.extend_from_slice(&0x031e_u16.to_le_bytes()); // made by Unix, 3.0
+        common(&mut self.directory);
+        for value in [0_u16, 0, 0] {
+            self.directory.extend_from_slice(&value.to_le_bytes()); // comment, disk, internal attributes
+        }
+        self.directory.extend_from_slice(&(mode << 16).to_le_bytes());
+        self.directory.extend_from_slice(&offset.to_le_bytes());
+        self.directory.extend_from_slice(name.as_bytes());
+        self.count += 1;
+        PendingSize {
+            writer: self,
+            local_at: local_size_at,
+            central_at: central_size_at,
+        }
+    }
+
+    pub fn finish(mut self) -> Vec<u8> {
+        let directory_at = self.data.len() as u32;
+        self.data.extend_from_slice(&self.directory);
+        self.data.extend_from_slice(&END_OF_CENTRAL_DIRECTORY.to_le_bytes());
+        for value in [0_u16, 0, self.count, self.count] {
+            self.data.extend_from_slice(&value.to_le_bytes());
+        }
+        self.data.extend_from_slice(&(self.directory.len() as u32).to_le_bytes());
+        self.data.extend_from_slice(&directory_at.to_le_bytes());
+        self.data.extend_from_slice(&0_u16.to_le_bytes());
+        self.data
+    }
+}
+
+/// Fills in an entry's uncompressed size once it is known.
+struct PendingSize<'a> {
+    writer: &'a mut Writer,
+    local_at: usize,
+    central_at: usize,
+}
+
+impl PendingSize<'_> {
+    fn set_size(self, size: usize) {
+        let bytes = (size as u32).to_le_bytes();
+        self.writer.data[self.local_at..self.local_at + 4].copy_from_slice(&bytes);
+        self.writer.directory[self.central_at..self.central_at + 4].copy_from_slice(&bytes);
+    }
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        std::array::from_fn(|index| {
+            (0..8).fold(index as u32, |crc, _| if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 })
+        })
+    });
+    !bytes
+        .iter()
+        .fold(!0_u32, |crc, &byte| table[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8))
+}
+
 #[cfg(unix)]
 fn set_mode(path: &Path, mode: Option<u32>) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
@@ -343,6 +441,22 @@ fn safe_relative(name: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn writes_archives_it_can_read() {
+        let mut writer = Writer::default();
+        writer.directory("Payload/");
+        writer.file("Payload/App/Runner", &[0xcf; 100], 0o755);
+        writer.file("Payload/App/note.txt", b"x", 0o644);
+        let bytes = writer.finish();
+        let archive = Archive::from_bytes(&bytes).unwrap();
+        let names: Vec<&str> = archive.entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["Payload/", "Payload/App/Runner", "Payload/App/note.txt"]);
+        assert_eq!(archive.entries[1].mode, Some(0o100_755));
+        assert_eq!(archive.read(&archive.entries[1]).unwrap(), vec![0xcf; 100]);
+        assert_eq!(archive.read(&archive.entries[2]).unwrap(), b"x");
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+    }
+
     use super::*;
 
     /// A zip with a directory, a stored file, and a deflated one, as
