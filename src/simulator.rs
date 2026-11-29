@@ -296,6 +296,9 @@ struct NestedRunLoop {
 /// A block that a host call runs before it returns, such as
 /// `imageWithActions:` or `enumerateObjectsUsingBlock:`, returns here.
 const SYNC_BLOCK_RETURN: u64 = u64::MAX - 42;
+/// Where a release that ran `-dealloc` returns to, to release the next object
+/// of a popped autorelease pool.
+const RELEASE_QUEUE_RETURN: u64 = u64::MAX - 49;
 const DL_OP_TRAP_COUNT: u64 = 54;
 const DL_OP_TRAP_BASE: u64 = u64::MAX - 512;
 const DL_PATH_TRAP_COUNT: u64 = 12;
@@ -3935,6 +3938,52 @@ fn guest_superclass<'a>(
     Ok((value != 0).then_some(value))
 }
 
+/// How a guest object whose count reached zero is deallocated: the `-dealloc`
+/// its class or a guest ancestor implements, if any, and the `.cxx_destruct`
+/// methods along its class chain, most derived first. `None` for objects
+/// Ycode still keeps at a zero count: subclasses of UIKit and other classes
+/// it models itself, whose host state outlives them.
+struct DeallocPlan {
+    dealloc: Option<u64>,
+    destructors: Vec<u64>,
+}
+
+fn guest_dealloc_plan<'a>(
+    class: u64,
+    classes: &BTreeMap<u64, GuestClass>,
+    memory: impl Fn(u64) -> Option<&'a [u8]> + Copy,
+    pointer_imports: &BTreeMap<u64, String>,
+    bindings: &BTreeMap<u64, PathBuf>,
+    libraries: &[Library],
+) -> Result<Option<DeallocPlan>, String> {
+    let mut plan = DeallocPlan { dealloc: None, destructors: Vec::new() };
+    let mut current = class;
+    for _ in 0..256 {
+        let Some(record) = classes.get(&current) else {
+            return Ok(None);
+        };
+        if plan.dealloc.is_none()
+            && let Some((_, address)) = guest_class_method(record, b"dealloc", memory)?
+        {
+            plan.dealloc = Some(address);
+        }
+        if let Some((_, address)) = guest_class_method(record, b".cxx_destruct", memory)? {
+            plan.destructors.push(address);
+        }
+        let slot = current.checked_add(8).ok_or("Objective-C superclass address overflow.")?;
+        if let Some(symbol) = pointer_imports.get(&slot)
+            && let Some(synthetic) = SyntheticClass::from_symbol(symbol)
+        {
+            return Ok((synthetic == SyntheticClass::NsObject).then_some(plan));
+        }
+        match guest_superclass(current, memory, pointer_imports, bindings, libraries)? {
+            Some(parent) => current = parent,
+            None => return Ok(Some(plan)),
+        }
+    }
+    Ok(None)
+}
+
 /// A class method a guest class or one of its guest ancestors implements.
 fn inherited_guest_class_method<'a>(
     mut class: u64,
@@ -6104,6 +6153,10 @@ fn execute_with_io(
     let mut bitmap_bytes = 0usize;
     let mut objects = GuestObjects::default();
     let mut block_references = BTreeMap::<u64, usize>::new();
+    let mut arc = crate::simulator_arc::Arc::default();
+    // Thread → objects a popped autorelease pool still has to release, and
+    // where the pop returns to.
+    let mut release_queues = BTreeMap::<usize, Vec<(Vec<u64>, u64, u64)>>::new();
     let mut block_helpers = BTreeMap::<usize, Vec<(u64, BlockHelperResult)>>::new();
     let mut dispatch_queue = Vec::<MainWork>::new();
     let mut dispatch_active = Vec::<MainWork>::new();
@@ -6524,6 +6577,116 @@ fn execute_with_io(
         .filter(|_| flutter_hooks.is_ready())
         .unwrap_or(u64::MAX);
     let mut fast_stop_pc = u64::MAX;
+    // Deallocation of guest objects (see simulator_arc). These expand inside
+    // the step loop and end the step with `continue` when they start guest
+    // code.
+    //
+    // The objects ARC frees: guest instances whose classes descend from
+    // NSObject. `None` keeps the earlier model for the object.
+    let trace_dealloc = std::env::var_os("YCODE_TRACE_DEALLOC").is_some();
+    let trace_rc = std::env::var("YCODE_TRACE_RC")
+        .ok()
+        .and_then(|text| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok());
+    macro_rules! dealloc_plan_for {
+        ($object:expr) => {{
+            match objects.live.get(&$object).map(|&(class, _)| class) {
+                Some(class) => guest_dealloc_plan(
+                    class,
+                    &classes,
+                    |address| guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data)),
+                    &pointer_imports,
+                    &binding_libraries,
+                    &libraries,
+                )?,
+                None => None,
+            }
+        }};
+    }
+    // NSObject's -dealloc: clear weak references, forget the object, then run
+    // the .cxx_destruct methods, most derived first, which release its
+    // strong instance variables, and return to `$return_pc`.
+    macro_rules! finish_dealloc {
+        ($object:expr, $destructors:expr, $return_pc:expr) => {{
+            let object: u64 = $object;
+            let return_pc: u64 = $return_pc;
+            let mut destructors: Vec<u64> = $destructors;
+            for slot in arc.take_weak_slots(object) {
+                if let Some(cell) = writable_slice(slot, 8, &mut threads, &mut heap, &mut data) {
+                    cell.copy_from_slice(&0_u64.to_le_bytes());
+                }
+            }
+            objects.live.remove(&object);
+            foundation.observers.retain(|observer| observer.observer != object);
+            if destructors.is_empty() {
+                registers[0] = 0;
+                pc = return_pc;
+            } else {
+                let first = destructors.remove(0);
+                destructors.reverse();
+                cxx_frames.push((object, destructors, return_pc));
+                registers[0] = object;
+                registers[30] = HOST_CONTINUATION_RETURN;
+                pc = first;
+            }
+            continue;
+        }};
+    }
+    // Sends -dealloc to an object whose count reached zero, returning to
+    // `$return_pc`.
+    macro_rules! start_dealloc {
+        ($object:expr, $plan:expr, $return_pc:expr) => {{
+            let object: u64 = $object;
+            let return_pc: u64 = $return_pc;
+            let plan: DeallocPlan = $plan;
+            if trace_dealloc {
+                let class = objects.live.get(&object).and_then(|&(class, _)| classes.get(&class));
+                eprintln!(
+                    "[ycode-dealloc] {object:#x} {} (lr {return_pc:#x})",
+                    class.map_or("?".into(), |class| String::from_utf8_lossy(&class.name).into_owned())
+                );
+            }
+            arc.begin_dealloc(object);
+            if let Some(method) = plan.dealloc {
+                registers[0] = object;
+                registers[1] = guest_selector(b"dealloc", &mut foundation, &mut object_strings, &mut data)?;
+                registers[30] = return_pc;
+                pc = method;
+                continue;
+            }
+            finish_dealloc!(object, plan.destructors, return_pc);
+        }};
+    }
+    // One release of a guest or Foundation object. Deallocating a guest object
+    // runs its -dealloc and then returns to `$return_pc`.
+    macro_rules! release_object {
+        ($value:expr, $return_pc:expr) => {{
+            let value: u64 = $value;
+            if arc.is_deallocating(value) {
+                // As in the runtime, a deallocating object ignores releases.
+            } else if let Some((_, count)) = objects.live.get_mut(&value)
+                && *count > 1
+            {
+                *count -= 1;
+            } else if arc.enabled && objects.live.contains_key(&value) && foundation.held_by_container(value) {
+                // A Foundation array, set, or dictionary still holds it: its
+                // reference is the one left.
+            } else if arc.enabled
+                && objects.live.contains_key(&value)
+                && let Some(plan) = dealloc_plan_for!(value)
+            {
+                start_dealloc!(value, plan, $return_pc);
+            } else if objects.live.contains_key(&value) || foundation.objects.contains_key(&value) {
+                release_managed_reference(
+                    value,
+                    &mut view_hierarchy,
+                    &mut guest_views,
+                    &mut objects,
+                    &mut foundation,
+                    &mut heap,
+                )?;
+            }
+        }};
+    }
     let mut translator = jit::Jit::from_env();
     let mut next_step = 0;
     // Cancellation is checked at the first step at or after each multiple
@@ -6716,6 +6879,17 @@ fn execute_with_io(
             }
         }
         if pc >= SENTINEL_PC_MIN {
+        // The run loop and GCD drain an autorelease pool around each callout:
+        // release what the callout autoreleased before going on.
+        if arc.enabled
+            && matches!(pc, DISPATCH_BLOCK_RETURN | DISPATCH_WORKER_RETURN | MAIN_EVENT_LOOP_RETURN)
+            && arc.has_drainable(current_tid)
+        {
+            let mut pending = arc.drain(current_tid);
+            pending.reverse();
+            release_queues.entry(current_tid).or_default().push((pending, pc, registers[0]));
+            pc = RELEASE_QUEUE_RETURN;
+        }
         if pc == FLUTTER_IMAGE_DECODE_RETURN {
             pc = guest_bytes_at(sp + 32, readable_regions(&text, &threads, &heap, &data))
                 .and_then(|bytes| u64_at(bytes, 0).ok())
@@ -8120,6 +8294,21 @@ fn execute_with_io(
                 frames.pop();
                 registers[30] = frame.return_pc;
                 pc = frame.return_pc;
+            }
+            continue;
+        }
+        if pc == RELEASE_QUEUE_RETURN {
+            let frames = release_queues.entry(current_tid).or_default();
+            let Some((pending, return_pc, saved_x0)) = frames.last_mut() else {
+                return Err("Unexpected autorelease pool return.".into());
+            };
+            let (return_pc, saved_x0) = (*return_pc, *saved_x0);
+            if let Some(object) = pending.pop() {
+                release_object!(object, RELEASE_QUEUE_RETURN);
+            } else {
+                frames.pop();
+                registers[0] = saved_x0;
+                pc = return_pc;
             }
             continue;
         }
@@ -9701,6 +9890,24 @@ fn execute_with_io(
                 let value = u64_at(bytes, 0)?;
                 Ok((value != 0).then_some(value))
             };
+            if trace_rc.is_some_and(|object| registers[..4].contains(&object)) {
+                eprintln!(
+                    "[ycode-rc] {name} x0={:#x} x1={:#x} x2={:#x} count={:?} lr={:#x}",
+                    registers[0],
+                    registers[1],
+                    registers[2],
+                    objects.live.get(&trace_rc.unwrap()).map(|&(_, count)| count),
+                    registers[30]
+                );
+            }
+            if arc.enabled
+                && !matches!(
+                    name.as_str(),
+                    "_objc_retainAutoreleasedReturnValue" | "_objc_unsafeClaimAutoreleasedReturnValue"
+                )
+            {
+                arc.settle(current_tid);
+            }
             let alloc_init = name == "_objc_alloc_init";
             registers[0] = match name.as_str() {
                 "_setjmp" | "__setjmp" => {
@@ -10452,20 +10659,44 @@ fn execute_with_io(
                             | "_swift_unknownObjectRetain"
                             | "__Block_object_assign"
                     );
+                    // ARC's return-value hand-off and autorelease, for guest
+                    // objects when deallocation is on.
+                    let arc_object = arc.enabled
+                        && objects.live.contains_key(&value)
+                        && !arc.is_deallocating(value);
+                    let mut is_retain = is_retain;
+                    let mut is_release = is_release;
+                    if arc_object {
+                        match name.as_str() {
+                            "_objc_retainAutoreleasedReturnValue" => {
+                                is_retain = !arc.claim(current_tid, value);
+                            }
+                            "_objc_unsafeClaimAutoreleasedReturnValue" => {
+                                // A claimed hand-off gives up the callee's reference.
+                                is_retain = false;
+                                is_release = arc.claim(current_tid, value);
+                            }
+                            "_objc_autoreleaseReturnValue" | "_objc_retainAutoreleaseReturnValue" => {
+                                arc.autorelease_return_value(current_tid, value);
+                            }
+                            "_objc_retainAutorelease" => arc.autorelease(current_tid, value),
+                            _ => {}
+                        }
+                    }
                     if is_release
                         && (objects.live.contains_key(&value)
                             || foundation.objects.contains_key(&value))
                     {
-                        release_managed_reference(
-                            value,
-                            &mut view_hierarchy,
-                            &mut guest_views,
-                            &mut objects,
-                            &mut foundation,
-                            &mut heap,
-                        )?;
+                        let return_pc = registers[30];
+                        release_object!(value, return_pc);
+                    } else if arc.is_deallocating(value) && !objects.live.contains_key(&value) {
+                        // A deallocated object, whose memory Ycode keeps: a
+                        // late retain or release does nothing.
+                        if trace_dealloc {
+                            eprintln!("[ycode-dealloc] {name} of deallocated {value:#x} (lr {:#x})", registers[30]);
+                        }
                     } else if let Some((_, count)) = objects.live.get_mut(&value) {
-                        if is_retain {
+                        if is_retain && !arc.is_deallocating(value) {
                             *count = count
                                 .checked_add(1)
                                 .ok_or("Guest Objective-C reference count overflow.")?;
@@ -10598,8 +10829,27 @@ fn execute_with_io(
                     }
                     0
                 }
-                "_objc_autoreleasePoolPush" => 1,
-                "_objc_autoreleasePoolPop" => 0,
+                "_objc_autoreleasePoolPush" => {
+                    if arc.enabled { arc.push(current_tid) } else { 1 }
+                }
+                "_objc_autoreleasePoolPop" => {
+                    let mut pending = arc.pop(current_tid, registers[0]);
+                    if !pending.is_empty() {
+                        // Released newest first: the queue pops from its end.
+                        pending.reverse();
+                        release_queues.entry(current_tid).or_default().push((pending, registers[30], 0));
+                        pc = RELEASE_QUEUE_RETURN;
+                        continue;
+                    }
+                    0
+                }
+                "_objc_autorelease" => {
+                    let value = registers[0];
+                    if objects.live.contains_key(&value) && !arc.is_deallocating(value) {
+                        arc.autorelease(current_tid, value);
+                    }
+                    value
+                }
                 "_objc_storeStrong" => {
                     let location = registers[0];
                     let new_value = registers[1];
@@ -10609,7 +10859,7 @@ fn execute_with_io(
                             .ok_or_else(|| {
                                 format!("objc_storeStrong reads unmapped slot at {location:#x}.")
                             })?;
-                    if new_value != 0 {
+                    if new_value != 0 && !arc.is_deallocating(new_value) {
                         if let Some((_, count)) = objects.live.get_mut(&new_value) {
                             *count = count
                                 .checked_add(1)
@@ -10626,7 +10876,10 @@ fn execute_with_io(
                         })?
                         .copy_from_slice(&new_value.to_le_bytes());
                     if old_value != 0 {
-                        if let Some((_, count)) = objects.live.get_mut(&old_value) {
+                        if arc.enabled && objects.live.contains_key(&old_value) {
+                            let return_pc = registers[30];
+                            release_object!(old_value, return_pc);
+                        } else if let Some((_, count)) = objects.live.get_mut(&old_value) {
                             if *count > 1 {
                                 *count -= 1;
                             }
@@ -10638,7 +10891,7 @@ fn execute_with_io(
                 }
                 "_objc_initWeak" | "_objc_storeWeak" => {
                     let location = registers[0];
-                    let value = registers[1];
+                    let value = arc.store_weak(location, registers[1]);
                     writable_slice(location, 8, &mut threads, &mut heap, &mut data)
                         .ok_or_else(|| {
                             format!("{name} writes outside writable memory at {location:#x}.")
@@ -10648,6 +10901,7 @@ fn execute_with_io(
                 }
                 "_objc_destroyWeak" => {
                     let location = registers[0];
+                    arc.store_weak(location, 0);
                     writable_slice(location, 8, &mut threads, &mut heap, &mut data)
                         .ok_or_else(|| {
                             format!(
@@ -10667,6 +10921,7 @@ fn execute_with_io(
                                     "objc_loadWeakRetained reads unmapped slot at {location:#x}."
                                 )
                             })?;
+                    let value = arc.load_weak(value);
                     if value != 0 {
                         if let Some((_, count)) = objects.live.get_mut(&value) {
                             *count = count.saturating_add(1);
@@ -10683,6 +10938,10 @@ fn execute_with_io(
                         guest_bytes_at(src, readable_regions(&text, &threads, &heap, &data))
                             .and_then(|bytes| u64_at(bytes, 0).ok())
                             .ok_or_else(|| format!("{name} reads unmapped slot at {src:#x}."))?;
+                    let value = arc.store_weak(dst, arc.load_weak(value));
+                    if name == "_objc_moveWeak" {
+                        arc.store_weak(src, 0);
+                    }
                     writable_slice(dst, 8, &mut threads, &mut heap, &mut data)
                         .ok_or_else(|| {
                             format!("{name} writes outside writable memory at {dst:#x}.")
@@ -10705,7 +10964,18 @@ fn execute_with_io(
                             .ok_or_else(|| {
                                 format!("objc_getProperty reads unmapped slot at {slot:#x}.")
                             })?;
-                    if value != 0 {
+                    let atomic = registers[3] & 1 != 0;
+                    if arc.enabled && objects.live.contains_key(&value) {
+                        // As the runtime does: an atomic getter returns the
+                        // value retained and autoreleased, a nonatomic one
+                        // returns it as it is.
+                        if atomic && !arc.is_deallocating(value) {
+                            if let Some((_, count)) = objects.live.get_mut(&value) {
+                                *count = count.saturating_add(1);
+                            }
+                            arc.autorelease_return_value(current_tid, value);
+                        }
+                    } else if value != 0 {
                         if let Some((_, count)) = objects.live.get_mut(&value) {
                             *count = count.saturating_add(1);
                         } else {
@@ -10913,6 +11183,13 @@ fn execute_with_io(
                         }
                         let allocation = objects.allocate(class, &classes, memory, parent_class)?;
                         let address = allocation.address;
+                        if trace_dealloc {
+                            eprintln!(
+                                "[ycode-alloc] {address:#x} {} (lr {:#x})",
+                                classes.get(&class).map_or("?".into(), |c| String::from_utf8_lossy(&c.name).into_owned()),
+                                registers[30]
+                            );
+                        }
                         data.push(allocation);
                         if let Some(first_ctor) = ctors.pop() {
                             if then_init {
@@ -16582,6 +16859,13 @@ fn execute_with_io(
                     if super_symbol
                         .is_some_and(|symbol| SyntheticClass::from_symbol(symbol).is_some())
                     {
+                        if selector == b"dealloc" && arc.is_deallocating(receiver) {
+                            let return_pc = registers[30];
+                            let destructors = dealloc_plan_for!(receiver)
+                                .map(|plan| plan.destructors)
+                                .unwrap_or_default();
+                            finish_dealloc!(receiver, destructors, return_pc);
+                        }
                         if !objects.live.contains_key(&receiver) {
                             return Err(
                                 "Objective-C superclass initialization requires a live guest object."

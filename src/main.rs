@@ -8,6 +8,7 @@ mod flutter_warmup;
 mod ios_signing;
 mod mcp;
 mod simulator;
+mod simulator_arc;
 mod simulator_arm64;
 mod simulator_bezel;
 mod simulator_bitmap;

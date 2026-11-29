@@ -1030,7 +1030,7 @@ impl FoundationState {
         true
     }
 
-    fn held_by_container(&self, address: u64) -> bool {
+    pub fn held_by_container(&self, address: u64) -> bool {
         self.objects.iter().any(|(&holder, object)| {
             holder != address && members(&object.kind).contains(&address)
         })
