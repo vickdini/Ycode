@@ -90,8 +90,9 @@ fn run(
         }
         "tap" => {
             let (x, y) = (number(request, "x")?, number(request, "y")?);
+            // Back to back: on a slow host, a pause in real time can become
+            // a long press in the app's time.
             send(SimulatorCommand::Touch(TouchEvent::Began { x, y }))?;
-            thread::sleep(Duration::from_millis(50));
             send(SimulatorCommand::Touch(TouchEvent::Ended { x, y }))?;
             Ok(serde_json::json!({ "ok": true }))
         }
