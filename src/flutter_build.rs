@@ -321,11 +321,141 @@ fn compile_app(gen_snapshot: &Path, kernel: &Path, work: &Path) -> Result<(), St
         .args(gen_snapshot_arguments())
         .status()
         .map_err(|error| format!("Could not start gen_snapshot: {error}"))?;
-    if !status.success() || !work.join("App.framework/App").is_file() {
+    let binary = work.join("App.framework/App");
+    if !status.success() || !binary.is_file() {
         return Err(format!("gen_snapshot failed ({status})."));
+    }
+    let bytes = fs::read(&binary).map_err(|error| error.to_string())?;
+    match strip_local_symbols(&bytes) {
+        Ok(stripped) => fs::write(&binary, stripped).map_err(|error| error.to_string())?,
+        Err(reason) => eprintln!("Warning: App.framework/App keeps its local symbols: {reason}"),
     }
     let _ = fs::remove_file(work.join("app.dill"));
     Ok(())
+}
+
+const LC_CODE_SIGNATURE: u32 = 0x1d;
+const LC_SEGMENT_64: u32 = 0x19;
+const LC_SYMTAB: u32 = 0x2;
+const LC_DYSYMTAB: u32 = 0xb;
+/// Load commands that point at data in `__LINKEDIT` (`linkedit_data_command`).
+const LINKEDIT_DATA_COMMANDS: [u32; 8] =
+    [0x1d, 0x1e, 0x26, 0x29, 0x2b, 0x2e, 0x8000_0033, 0x8000_0034];
+
+/// `gen_snapshot`'s Mach-O with only its external symbols, as Xcode's
+/// `strip -x` leaves it, and without its ad-hoc signature, which signing
+/// replaces. The Dart code's local symbols take about a fifth of the file.
+/// Refuses layouts other than `gen_snapshot`'s: the symbol and string tables
+/// last in `__LINKEDIT`, before the signature, and no indirect symbols.
+fn strip_local_symbols(image: &[u8]) -> Result<Vec<u8>, String> {
+    let u32_at = |offset: usize| {
+        image
+            .get(offset..offset + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or("truncated Mach-O")
+    };
+    let u64_at = |offset: usize| {
+        image
+            .get(offset..offset + 8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+            .ok_or("truncated Mach-O")
+    };
+    if u32_at(0)? != 0xfeed_facf {
+        return Err("not a 64-bit Mach-O".into());
+    }
+    let command_count = u32_at(16)? as usize;
+    let commands_end = 32 + u32_at(20)? as usize;
+    let (mut symtab, mut dysymtab, mut linkedit, mut signature) = (None, None, None, None);
+    let mut data_ends = Vec::new();
+    let mut offset = 32;
+    for _ in 0..command_count {
+        let (kind, size) = (u32_at(offset)?, u32_at(offset + 4)? as usize);
+        if size < 8 || offset + size > commands_end {
+            return Err("bad load command".into());
+        }
+        match kind {
+            LC_SYMTAB => symtab = Some(offset),
+            LC_DYSYMTAB => dysymtab = Some(offset),
+            LC_SEGMENT_64 if image.get(offset + 8..offset + 24) == Some(b"__LINKEDIT\0\0\0\0\0\0") => {
+                linkedit = Some(offset);
+            }
+            LC_CODE_SIGNATURE => signature = Some(offset),
+            _ => {}
+        }
+        if LINKEDIT_DATA_COMMANDS.contains(&kind) && kind != LC_CODE_SIGNATURE {
+            data_ends.push(u32_at(offset + 8)? as usize + u32_at(offset + 12)? as usize);
+        }
+        offset += size;
+    }
+    let (symtab, dysymtab, linkedit) = match (symtab, dysymtab, linkedit) {
+        (Some(a), Some(b), Some(c)) => (a, b, c),
+        _ => return Err("no symbol table".into()),
+    };
+    let symbols_at = u32_at(symtab + 8)? as usize;
+    let strings_at = u32_at(symtab + 16)? as usize;
+    let strings_end = strings_at + u32_at(symtab + 20)? as usize;
+    // ntoc, nmodtab, nextrefsyms, nindirectsyms, nextrel, nlocrel
+    for field in [36, 44, 52, 60, 68, 76] {
+        if u32_at(dysymtab + field)? != 0 {
+            return Err("unexpected dynamic symbol tables".into());
+        }
+    }
+    let signature_at = match signature {
+        Some(command) => u32_at(command + 8)? as usize,
+        None => image.len(),
+    };
+    if data_ends.iter().any(|&end| end > symbols_at)
+        || strings_at < symbols_at
+        || strings_end > signature_at
+        || signature_at > image.len()
+    {
+        return Err("unexpected __LINKEDIT layout".into());
+    }
+    let strings = &image[strings_at..strings_end];
+    let mut kept_symbols = Vec::new();
+    let mut kept_strings = b" \0".to_vec();
+    let mut keep = |first: u32, count: u32| -> Result<u32, String> {
+        for index in first..first + count {
+            let entry = symbols_at + index as usize * 16;
+            let mut symbol = image.get(entry..entry + 16).ok_or("truncated symbol table")?.to_vec();
+            let name_at = u32::from_le_bytes(symbol[..4].try_into().unwrap()) as usize;
+            let name = strings.get(name_at..).ok_or("bad symbol name")?;
+            let name = &name[..name.iter().position(|&b| b == 0).ok_or("bad symbol name")?];
+            symbol[..4].copy_from_slice(&(kept_strings.len() as u32).to_le_bytes());
+            kept_strings.extend_from_slice(name);
+            kept_strings.push(0);
+            kept_symbols.extend_from_slice(&symbol);
+        }
+        Ok(count)
+    };
+    let defined = keep(u32_at(dysymtab + 16)?, u32_at(dysymtab + 20)?)?;
+    let undefined = keep(u32_at(dysymtab + 24)?, u32_at(dysymtab + 28)?)?;
+    kept_strings.resize(kept_strings.len().next_multiple_of(8), 0);
+
+    let mut out = image[..symbols_at].to_vec();
+    out.extend_from_slice(&kept_symbols);
+    let new_strings_at = out.len();
+    out.extend_from_slice(&kept_strings);
+    let put = |out: &mut Vec<u8>, at: usize, value: u32| out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    put(&mut out, symtab + 12, defined + undefined);
+    put(&mut out, symtab + 16, new_strings_at as u32);
+    put(&mut out, symtab + 20, kept_strings.len() as u32);
+    for (field, value) in [(8, 0), (12, 0), (16, 0), (20, defined), (24, defined), (28, undefined)] {
+        put(&mut out, dysymtab + field, value);
+    }
+    let linkedit_size = (out.len() as u64)
+        .checked_sub(u64_at(linkedit + 40)?)
+        .ok_or("bad __LINKEDIT offset")?;
+    out[linkedit + 48..linkedit + 56].copy_from_slice(&linkedit_size.to_le_bytes());
+    out[linkedit + 32..linkedit + 40].copy_from_slice(&linkedit_size.next_multiple_of(0x4000).to_le_bytes());
+    if let Some(command) = signature {
+        // Removes the 16-byte command, as `codesign --remove-signature` does.
+        out.copy_within(command + 16..commands_end, command);
+        out[commands_end - 16..commands_end].fill(0);
+        put(&mut out, 16, command_count as u32 - 1);
+        put(&mut out, 20, (commands_end - 32 - 16) as u32);
+    }
+    Ok(out)
 }
 
 /// App.framework's Info.plist: the project's `ios/Flutter/AppFrameworkInfo.plist`,
@@ -433,6 +563,70 @@ mod tests {
         assert_eq!(source("shaders/missing.frag"), None);
         assert!(is_compiled_shader(b"\x1c\0\0\0IPLR\0\0"));
         assert!(!is_compiled_shader(b"#version"));
+    }
+
+    /// A Mach-O dylib with `gen_snapshot`'s layout: __LINKEDIT holding an
+    /// export trie, two local and one external symbol, their strings, and a
+    /// signature.
+    fn snapshot_like_dylib() -> Vec<u8> {
+        let words = |values: &[u32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let commands_size = 72 + 16 + 24 + 80 + 16;
+        let linkedit = 0x4000_u32;
+        let (trie, symbols, strings) = (linkedit, linkedit + 8, linkedit + 8 + 48);
+        let names = b" \0_local1\0_local2\0_kDartSnapshotText\0\0\0\0";
+        let signature = strings + names.len() as u32;
+        let mut image = words(&[0xfeed_facf, 0x0100_000c, 0, 6, 5, commands_size, 0, 0]);
+        image.extend(words(&[LC_SEGMENT_64, 72]));
+        image.extend(b"__LINKEDIT\0\0\0\0\0\0");
+        image.extend(words(&[0, 0, 0x4000, 0, linkedit, 0, signature + 32 - linkedit, 0, 1, 1, 0, 0]));
+        image.extend(words(&[0x8000_0033, 16, trie, 8]));
+        image.extend(words(&[LC_SYMTAB, 24, symbols, 3, strings, names.len() as u32]));
+        let mut dysymtab = [0_u32; 20];
+        dysymtab[..8].copy_from_slice(&[LC_DYSYMTAB, 80, 0, 2, 2, 1, 3, 0]);
+        image.extend(words(&dysymtab));
+        image.extend(words(&[LC_CODE_SIGNATURE, 16, signature, 32]));
+        image.resize(linkedit as usize, 0);
+        image.extend([0xaa; 8]); // export trie
+        for (name, kind, value) in [(2_u32, 0x0e_u8, 0x10_u64), (10, 0x0e, 0x20), (18, 0x0f, 0x4000)] {
+            image.extend(name.to_le_bytes());
+            image.extend([kind, 1, 0, 0]);
+            image.extend(value.to_le_bytes());
+        }
+        image.extend(names);
+        image.extend([0xcc; 32]); // signature
+        image
+    }
+
+    #[test]
+    fn strips_local_symbols_and_the_signature() {
+        let image = snapshot_like_dylib();
+        let out = strip_local_symbols(&image).unwrap();
+        let word = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+        assert_eq!((word(16), word(20)), (4, 72 + 16 + 24 + 80));
+        // LC_SYMTAB: one symbol, renamed into the new string table.
+        let symtab = 32 + 72 + 16;
+        assert_eq!(word(symtab + 12), 1);
+        let (strings, size) = (word(symtab + 16) as usize, word(symtab + 20) as usize);
+        assert_eq!(&out[strings..strings + size], b" \0_kDartSnapshotText\0\0\0\0");
+        assert_eq!(word(0x4008), 2);
+        assert_eq!(&out[0x4008 + 4..0x4008 + 16], &image[0x4008 + 32 + 4..0x4008 + 48]);
+        // LC_DYSYMTAB: no locals, one defined external.
+        let dysymtab = symtab + 24;
+        assert_eq!(
+            (word(dysymtab + 12), word(dysymtab + 16), word(dysymtab + 20), word(dysymtab + 24)),
+            (0, 0, 1, 1)
+        );
+        // The export trie is kept; __LINKEDIT ends with the string table.
+        assert_eq!(&out[0x4000..0x4008], &[0xaa; 8]);
+        assert_eq!(out.len(), strings + size);
+        let linkedit_size = u64::from_le_bytes(out[32 + 48..32 + 56].try_into().unwrap());
+        assert_eq!(linkedit_size, (out.len() - 0x4000) as u64);
+        assert!(out[32 + 72 + 16 + 24 + 80..32 + 208].iter().all(|&b| b == 0));
+
+        let mut indirect = image.clone();
+        indirect[dysymtab + 60] = 1;
+        assert!(strip_local_symbols(&indirect).is_err());
+        assert!(strip_local_symbols(b"not a mach-o file").is_err());
     }
 
     #[test]
