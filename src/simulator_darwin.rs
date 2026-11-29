@@ -783,6 +783,88 @@ pub fn join_guest_posix_path(base: &str, component: &str) -> String {
     }
 }
 
+/// `path` without trailing slashes, keeping a lone `/`.
+fn trim_trailing_slashes(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() && path.starts_with('/') { "/" } else { trimmed }
+}
+
+/// `-[NSString lastPathComponent]`.
+pub fn last_path_component(path: &str) -> &str {
+    let path = trim_trailing_slashes(path);
+    if path == "/" {
+        return path;
+    }
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// `-[NSString stringByDeletingLastPathComponent]`.
+pub fn deleting_last_path_component(path: &str) -> &str {
+    let path = trim_trailing_slashes(path);
+    match path.rfind('/') {
+        Some(0) => "/",
+        Some(index) => trim_trailing_slashes(&path[..index]),
+        None => "",
+    }
+}
+
+/// `-[NSString pathExtension]`.
+pub fn path_extension(path: &str) -> &str {
+    let name = last_path_component(path);
+    match name.rfind('.') {
+        Some(index) if index > 0 => &name[index + 1..],
+        _ => "",
+    }
+}
+
+/// `-[NSString stringByDeletingPathExtension]`.
+pub fn deleting_path_extension(path: &str) -> &str {
+    let trimmed = trim_trailing_slashes(path);
+    let name = last_path_component(trimmed);
+    match name.rfind('.') {
+        Some(index) if index > 0 && trimmed != "/" => {
+            &trimmed[..trimmed.len() - name.len() + index]
+        }
+        _ => trimmed,
+    }
+}
+
+/// `-[NSString stringByAppendingPathExtension:]`.
+pub fn appending_path_extension(path: &str, extension: &str) -> String {
+    format!("{}.{extension}", trim_trailing_slashes(path))
+}
+
+/// `-[NSFileManager createDirectoryAtPath:withIntermediateDirectories:...]` in
+/// the app container: with intermediates, existing directories are fine.
+pub fn create_directories(
+    container: &mut crate::simulator_container::Container,
+    path: &str,
+    intermediates: bool,
+) -> bool {
+    let path = trim_trailing_slashes(path);
+    if !crate::simulator_container::is_container_path(path) {
+        return false;
+    }
+    let is_dir = |container: &crate::simulator_container::Container, path: &str| {
+        container.lookup(path).is_ok_and(|ino| container.is_dir(ino))
+    };
+    if !intermediates {
+        return container.mkdir(path, 0o755).is_ok();
+    }
+    let mut prefix = String::new();
+    for part in path.split('/').filter(|part| !part.is_empty()) {
+        prefix.push('/');
+        prefix.push_str(part);
+        if !crate::simulator_container::is_container_path(&prefix) || is_dir(container, &prefix) {
+            continue;
+        }
+        if container.mkdir(&prefix, 0o755).is_err() {
+            return false;
+        }
+    }
+    is_dir(container, path)
+}
+
 pub fn load_bundle_info(dir: &Path) -> Option<plist::Dictionary> {
     plist::Value::from_file(dir.join("Info.plist"))
         .ok()
@@ -841,6 +923,19 @@ pub struct FoundationState {
     /// Timers that `performSelector:withObject:afterDelay:` scheduled, which
     /// pass their object rather than themselves.
     pub delayed_performs: BTreeSet<u64>,
+    /// Objects kept alive only by the containers holding them: their last
+    /// outside reference went while an array, set, or dictionary held them.
+    adopted: BTreeSet<u64>,
+}
+
+/// The Foundation objects a container holds.
+fn members(kind: &SyntheticObjectKind) -> Vec<u64> {
+    match kind {
+        SyntheticObjectKind::Array { items } | SyntheticObjectKind::MutableSet { items } => items.clone(),
+        SyntheticObjectKind::MutableDictionary { entries } => entries.values().copied().collect(),
+        // CFDictionaries retain explicitly, per their callbacks.
+        _ => Vec::new(),
+    }
 }
 
 impl FoundationState {
@@ -851,6 +946,7 @@ impl FoundationState {
             free_addresses: VecDeque::new(),
             objects: BTreeMap::new(),
             display_links: BTreeSet::new(),
+            adopted: BTreeSet::new(),
             virtual_files: BTreeSet::new(),
             observers: Vec::new(),
             file_manager: None,
@@ -934,25 +1030,55 @@ impl FoundationState {
         true
     }
 
+    fn held_by_container(&self, address: u64) -> bool {
+        self.objects.iter().any(|(&holder, object)| {
+            holder != address && members(&object.kind).contains(&address)
+        })
+    }
+
+    /// A container dropped `address`: if only containers kept it alive and
+    /// none holds it now, it goes.
+    pub fn disown(&mut self, address: u64) {
+        if self.adopted.contains(&address) && !self.held_by_container(address) {
+            self.adopted.remove(&address);
+            self.release(address);
+        }
+    }
+
     pub fn release(&mut self, address: u64) -> bool {
         let Some(object) = self.objects.get_mut(&address) else {
             return false;
         };
         if !object.immortal {
             if object.refcount <= 1 {
-                let children = match object.kind {
+                // Foundation containers retain their members, so a member's
+                // last release while a container holds it leaves the
+                // container's reference.
+                if self.held_by_container(address) {
+                    self.adopted.insert(address);
+                    return true;
+                }
+                let object = self.objects.remove(&address).unwrap();
+                let mut children = match object.kind {
                     SyntheticObjectKind::View {
                         layer,
                         background_color,
                         ..
-                    } => [layer.unwrap_or(0), background_color],
-                    SyntheticObjectKind::ViewController { view } => [view, 0],
-                    _ => [0, 0],
+                    } => vec![layer.unwrap_or(0), background_color],
+                    SyntheticObjectKind::ViewController { view } => vec![view],
+                    ref kind => members(kind)
+                        .into_iter()
+                        .filter(|member| self.adopted.contains(member))
+                        .collect(),
                 };
-                self.objects.remove(&address);
+                self.adopted.remove(&address);
                 self.free_addresses.push_back(address);
+                children.sort_unstable();
+                children.dedup();
                 for child in children.into_iter().filter(|&child| child != 0) {
-                    self.release(child);
+                    if self.adopted.remove(&child) || self.objects.contains_key(&child) {
+                        self.release(child);
+                    }
                 }
             } else {
                 object.refcount -= 1;
@@ -964,6 +1090,23 @@ impl FoundationState {
 
 /// Global Foundation/UIKit constant pointer symbols backed by guest memory cells.
 pub const SYNTHETIC_STRING_GLOBALS: &[(&str, &[u8])] = &[
+    // NSError user-info keys.
+    ("_NSLocalizedDescriptionKey", b"NSLocalizedDescription"),
+    ("_NSLocalizedFailureReasonErrorKey", b"NSLocalizedFailureReason"),
+    ("_NSLocalizedRecoverySuggestionErrorKey", b"NSLocalizedRecoverySuggestion"),
+    ("_NSLocalizedRecoveryOptionsErrorKey", b"NSLocalizedRecoveryOptions"),
+    ("_NSLocalizedFailureErrorKey", b"NSLocalizedFailure"),
+    ("_NSUnderlyingErrorKey", b"NSUnderlyingError"),
+    ("_NSMultipleUnderlyingErrorsKey", b"NSMultipleUnderlyingErrorsKey"),
+    ("_NSDebugDescriptionErrorKey", b"NSDebugDescription"),
+    ("_NSFilePathErrorKey", b"NSFilePath"),
+    ("_NSURLErrorKey", b"NSURL"),
+    ("_NSHelpAnchorErrorKey", b"NSHelpAnchor"),
+    ("_NSStringEncodingErrorKey", b"NSStringEncodingErrorKey"),
+    ("_NSCocoaErrorDomain", b"NSCocoaErrorDomain"),
+    ("_NSPOSIXErrorDomain", b"NSPOSIXErrorDomain"),
+    ("_NSOSStatusErrorDomain", b"NSOSStatusErrorDomain"),
+    ("_NSMachErrorDomain", b"NSMachErrorDomain"),
     ("_NSLocaleLanguageCode", b"kCFLocaleLanguageCode"),
     ("_NSLocaleCountryCode", b"kCFLocaleCountryCode"),
     ("_NSLocaleScriptCode", b"kCFLocaleScriptCode"),
@@ -2667,6 +2810,38 @@ impl GuestHeap {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn edits_paths_like_nsstring() {
+        use super::*;
+        for (path, last, parent) in [
+            ("/tmp/scratch.tiff", "scratch.tiff", "/tmp"),
+            ("/tmp/lock/", "lock", "/tmp"),
+            ("/tmp/", "tmp", "/"),
+            ("/tmp", "tmp", "/"),
+            ("/", "/", "/"),
+            ("scratch.tiff", "scratch.tiff", ""),
+            ("a/b", "b", "a"),
+            ("", "", ""),
+        ] {
+            assert_eq!(last_path_component(path), last, "{path}");
+            assert_eq!(deleting_last_path_component(path), parent, "{path}");
+        }
+        for (path, extension, without) in [
+            ("/tmp/scratch.tiff", "tiff", "/tmp/scratch"),
+            (".scratch.tiff", "tiff", ".scratch"),
+            ("/tmp/scratch", "", "/tmp/scratch"),
+            ("/tmp/", "", "/tmp"),
+            ("/scratch..tiff", "tiff", "/scratch."),
+            ("scratch.bundle/", "bundle", "scratch"),
+            (".tiff", "", ".tiff"),
+            ("/", "", "/"),
+        ] {
+            assert_eq!(path_extension(path), extension, "{path}");
+            assert_eq!(deleting_path_extension(path), without, "{path}");
+        }
+        assert_eq!(appending_path_extension("/tmp/scratch.old", "tiff"), "/tmp/scratch.old.tiff");
+        assert_eq!(appending_path_extension("/tmp/", "tiff"), "/tmp.tiff");
+    }
     use super::*;
 
     #[test]

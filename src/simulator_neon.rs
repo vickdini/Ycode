@@ -257,6 +257,34 @@ pub fn execute(instruction: u32, v: &mut Vectors, x: &mut [u64; 32]) -> bool {
         v[rd] = out;
         return true;
     }
+    // SDOT / UDOT (vector, and by element): each 32-bit lane adds the
+    // products of four byte pairs.
+    let dot_vector = instruction & 0x9fe0_fc00 == 0x0e80_9400;
+    let dot_element = instruction & 0x9fc0_f400 == 0x0f80_e000;
+    if dot_vector || dot_element {
+        let (rm, index) = if dot_vector {
+            (rm, None)
+        } else {
+            let index = ((instruction >> 10) & 2) | ((instruction >> 21) & 1);
+            (((instruction >> 16) & 31) as usize, Some(index as usize))
+        };
+        let (a, b, mut out) = (v[rn], v[rm], v[rd]);
+        for i in 0..total / 4 {
+            let group = index.unwrap_or(i);
+            let mut sum = lane(&out, i, 4) as u32;
+            for j in 0..4 {
+                let x = extend(u64::from(a[i * 4 + j]), 1, u) as i32;
+                let y = extend(u64::from(b[group * 4 + j]), 1, u) as i32;
+                sum = sum.wrapping_add(x.wrapping_mul(y) as u32);
+            }
+            set_lane(&mut out, i, 4, u64::from(sum));
+        }
+        if !q {
+            out[8..].fill(0);
+        }
+        v[rd] = out;
+        return true;
+    }
     // Vector or scalar (bit 28) three registers of the same type.
     let vector_same = instruction & 0x9f20_0400 == 0x0e20_0400;
     let scalar_same = instruction & 0xdf20_0400 == 0x5e20_0400;
@@ -809,6 +837,30 @@ mod tests {
     fn run(instruction: u32, v: &mut Vectors) {
         let mut x = [0_u64; 32];
         assert!(execute(instruction, v, &mut x), "{instruction:#010x} not handled");
+    }
+
+    #[test]
+    fn dot_products() {
+        let mut v = [[0_u8; 16]; 32];
+        v[1] = std::array::from_fn(|i| i as u8 + 1);
+        v[2] = [0xff; 16];
+        v[0] = [0; 16];
+        set_lane(&mut v[0], 0, 4, 10);
+        run(0x6e82_9420, &mut v); // udot v0.4s, v1.16b, v2.16b
+        assert_eq!(lane(&v[0], 0, 4), 10 + 255 * (1 + 2 + 3 + 4));
+        assert_eq!(lane(&v[0], 3, 4), 255 * (13 + 14 + 15 + 16));
+        v[0] = [0; 16];
+        run(0x4e82_9420, &mut v); // sdot v0.4s, v1.16b, v2.16b
+        assert_eq!(lane(&v[0], 1, 4) as u32 as i32, -(5 + 6 + 7 + 8));
+        v[0] = [0xaa; 16];
+        run(0x2e82_9420, &mut v); // udot v0.2s, v1.8b, v2.8b
+        assert_eq!(&v[0][8..], &[0; 8]);
+        // udot v0.4s, v1.16b, v2.4b[1] with v2's second group 1, 2, 3, 4.
+        v[0] = [0; 16];
+        v[2] = [0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+        run(0x6fa2_e020, &mut v);
+        assert_eq!(lane(&v[0], 0, 4), 1 + 4 + 9 + 16);
+        assert_eq!(lane(&v[0], 1, 4), 5 + 12 + 21 + 32);
     }
 
     #[test]

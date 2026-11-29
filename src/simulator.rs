@@ -2,6 +2,7 @@ pub use crate::simulator_device::{DeviceOrientation, DeviceProfile};
 use crate::{
     simulator_arm64::{Opcode, OpcodeCache},
     simulator_bitmap::{Bitmap, MAX_BITMAP_BYTES},
+    simulator_format,
     simulator_canvas::{
         self, Affine2D, BitmapOptions, DrawStyle, FillRule, Gradient, GradientGeometry, Path2D,
         Rect, RenderedFrame, RgbaColor, RoundRect, SoftwareCanvas, TileMode,
@@ -1010,6 +1011,9 @@ fn resolve_guest_library(
     rpaths: &[&str],
     requested: &str,
 ) -> Result<PathBuf, String> {
+    if let Some(path) = crate::simulator_system_libs::path(requested) {
+        return Ok(path);
+    }
     let path = fs::canonicalize(executable)
         .map_err(|error| format!("Could not resolve guest executable: {error}"))?;
     let root = path
@@ -1709,6 +1713,31 @@ fn is_callable_pointer(name: &str) -> bool {
                 | "_CFRelease"
                 | "_pthread_mutex_lock"
                 | "_pthread_mutex_unlock"
+                // SQLite's Unix layer calls these through a table of pointers.
+                | "_open"
+                | "_close"
+                | "_access"
+                | "_getcwd"
+                | "_stat"
+                | "_fstat"
+                | "_lstat"
+                | "_ftruncate"
+                | "_fcntl"
+                | "_read"
+                | "_pread"
+                | "_write"
+                | "_pwrite"
+                | "_fchmod"
+                | "_unlink"
+                | "_mkdir"
+                | "_rmdir"
+                | "_fchown"
+                | "_geteuid"
+                | "_mmap"
+                | "_munmap"
+                | "_readlink"
+                | "_getpagesize"
+                | "_ioctl"
         )
 }
 
@@ -5377,6 +5406,68 @@ fn locale_component<'a>(identifier: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
         b"localeIdentifier" => Some(identifier),
         _ => None,
     }
+}
+
+/// Variadic arguments and `%@` descriptions for [`simulator_format::format`].
+struct GuestFormatArgs<'a, M: Fn(u64) -> Option<&'a [u8]>> {
+    sp: u64,
+    memory: &'a M,
+    object_strings: &'a BTreeMap<u64, Vec<u8>>,
+    pointer_imports: &'a BTreeMap<u64, String>,
+    foundation: &'a FoundationState,
+}
+
+impl<'a, M: Fn(u64) -> Option<&'a [u8]>> simulator_format::FormatArgs for GuestFormatArgs<'a, M> {
+    fn slot(&mut self, index: usize) -> u64 {
+        (self.memory)(self.sp + index as u64 * 8)
+            .and_then(|bytes| u64_at(bytes, 0).ok())
+            .unwrap_or(0)
+    }
+
+    fn object(&mut self, object: u64) -> Vec<u8> {
+        if let Ok(text) = read_nsstring(object, self.object_strings, self.pointer_imports, self.memory) {
+            return text;
+        }
+        if let Some(text) = foundation_description(self.foundation, object) {
+            return text.into_bytes();
+        }
+        match self.foundation.objects.get(&object) {
+            Some(found) => format!("<{}: {object:#x}>", synthetic_class_name(found.kind.class())).into_bytes(),
+            None => format!("<{object:#x}>").into_bytes(),
+        }
+    }
+
+    fn c_string(&mut self, address: u64) -> Option<Vec<u8>> {
+        let bytes = (self.memory)(address)?;
+        Some(bytes[..bytes.iter().position(|&b| b == 0)?].to_vec())
+    }
+}
+
+/// `-description` of Foundation objects that aren't strings, for `%@`.
+fn foundation_description(foundation: &FoundationState, object: u64) -> Option<String> {
+    use crate::simulator_services::ServiceObject;
+    Some(match &foundation.objects.get(&object)?.kind {
+        SyntheticObjectKind::NumberInt(value) => value.to_string(),
+        SyntheticObjectKind::NumberBool(value) => u8::from(*value).to_string(),
+        SyntheticObjectKind::NumberFloat(value) => format_double_g(*value),
+        SyntheticObjectKind::Null => "<null>".to_owned(),
+        SyntheticObjectKind::Service(ServiceObject::Error {
+            domain,
+            code,
+            description,
+        }) => crate::simulator_services::error_description(domain, *code, description),
+        _ => return None,
+    })
+}
+
+/// A double as `-[NSNumber description]` prints it: up to 17 significant
+/// digits, without trailing zeros.
+fn format_double_g(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() < 1e16 {
+        return format!("{value:.0}");
+    }
+    let text = format!("{value}");
+    if text.len() <= 18 { text } else { format!("{value:.17e}") }
 }
 
 fn cf_equal(
@@ -9784,16 +9875,21 @@ fn execute_with_io(
                     &mut data,
                 )?,
                 "_NSLog" => {
+                    let memory = |addr| guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data));
                     if (trace_flutter || app_console)
-                        && let Ok(fmt) = read_nsstring(
-                            registers[0],
-                            &object_strings,
-                            &pointer_imports,
-                            |addr| {
-                                guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
-                            },
-                        )
+                        && let Ok(fmt) = read_nsstring(registers[0], &object_strings, &pointer_imports, memory)
                     {
+                        let fmt = simulator_format::format(
+                            &fmt,
+                            0,
+                            &mut GuestFormatArgs {
+                                sp,
+                                memory: &memory,
+                                object_strings: &object_strings,
+                                pointer_imports: &pointer_imports,
+                                foundation: &foundation,
+                            },
+                        );
                         if app_console {
                             crate::simulator_console::line(&String::from_utf8_lossy(&fmt));
                         } else {
@@ -9859,7 +9955,7 @@ fn execute_with_io(
                     // The compatibility runtime has no host log sink enabled.
                     0
                 }
-                "_bzero" | "_memset" => {
+                "_bzero" | "_memset" | "___memset_chk" => {
                     let address = registers[0];
                     let (fill, length) = if name == "_bzero" {
                         (0, registers[1])
@@ -9895,7 +9991,7 @@ fn execute_with_io(
                     }
                     if name == "_bzero" { 0 } else { address }
                 }
-                "_memcpy" | "_memmove" => {
+                "_memcpy" | "_memmove" | "___memmove_chk" => {
                     let [destination, source, length] = [registers[0], registers[1], registers[2]];
                     if length == 0 {
                         destination
@@ -11103,101 +11199,25 @@ fn execute_with_io(
                                     intern_nsstring(&utf8, &mut object_strings, &mut data)?
                                 }
                                 (SyntheticClass::NsString, b"stringWithFormat:") => {
-                                    let fmt = read_nsstring(
-                                        registers[2],
-                                        &object_strings,
-                                        &pointer_imports,
-                                        |addr| {
-                                            guest_bytes_at(
-                                                addr,
-                                                readable_regions(&text, &threads, &heap, &data),
-                                            )
-                                        },
-                                    )?;
-                                    // ARM64 Darwin ABI passes variadic arguments on the stack at [sp + i*8].
-                                    let mut out = Vec::new();
-                                    let mut i = 0;
-                                    let mut arg_index = 0_u64;
-                                    while i < fmt.len() {
-                                        if fmt[i] != b'%' {
-                                            out.push(fmt[i]);
-                                            i += 1;
-                                            continue;
-                                        }
-                                        i += 1;
-                                        if i < fmt.len() && fmt[i] == b'%' {
-                                            out.push(b'%');
-                                            i += 1;
-                                            continue;
-                                        }
-                                        // Skip flags, width, precision, and length modifiers.
-                                        while i < fmt.len()
-                                            && matches!(
-                                                fmt[i],
-                                                b'-' | b'+' | b' ' | b'#' | b'0'
-                                                    ..=b'9' | b'.' | b'l' | b'z' | b'h'
-                                            )
-                                        {
-                                            i += 1;
-                                        }
-                                        let spec = fmt.get(i).copied().unwrap_or(0);
-                                        i += 1;
-                                        let raw_arg = guest_bytes_at(
-                                            sp + arg_index * 8,
+                                    let memory = |addr| {
+                                        guest_bytes_at(
+                                            addr,
                                             readable_regions(&text, &threads, &heap, &data),
                                         )
-                                        .and_then(|bytes| u64_at(bytes, 0).ok())
-                                        .unwrap_or(0);
-                                        arg_index += 1;
-                                        match spec {
-                                            b'@' => {
-                                                if raw_arg == 0 {
-                                                    out.extend_from_slice(b"(null)");
-                                                } else if let Ok(s) = read_nsstring(
-                                                    raw_arg,
-                                                    &object_strings,
-                                                    &pointer_imports,
-                                                    |addr| {
-                                                        guest_bytes_at(
-                                                            addr,
-                                                            readable_regions(
-                                                                &text, &threads, &heap, &data,
-                                                            ),
-                                                        )
-                                                    },
-                                                ) {
-                                                    out.extend_from_slice(&s);
-                                                } else {
-                                                    out.extend_from_slice(
-                                                        format!("<object {raw_arg:#x}>").as_bytes(),
-                                                    );
-                                                }
-                                            }
-                                            b's' => {
-                                                if raw_arg != 0
-                                                    && let Ok(s) = guest_string(raw_arg)
-                                                {
-                                                    out.extend_from_slice(s);
-                                                }
-                                            }
-                                            b'd' | b'i' => {
-                                                out.extend_from_slice(
-                                                    (raw_arg as i64).to_string().as_bytes(),
-                                                );
-                                            }
-                                            b'u' => {
-                                                out.extend_from_slice(
-                                                    raw_arg.to_string().as_bytes(),
-                                                );
-                                            }
-                                            b'x' | b'X' | b'p' => {
-                                                out.extend_from_slice(
-                                                    format!("{raw_arg:x}").as_bytes(),
-                                                );
-                                            }
-                                            _ => {}
-                                        }
-                                    }
+                                    };
+                                    let fmt = read_nsstring(registers[2], &object_strings, &pointer_imports, memory)?;
+                                    // ARM64 Darwin ABI passes variadic arguments on the stack at [sp + i*8].
+                                    let out = simulator_format::format(
+                                        &fmt,
+                                        0,
+                                        &mut GuestFormatArgs {
+                                            sp,
+                                            memory: &memory,
+                                            object_strings: &object_strings,
+                                            pointer_imports: &pointer_imports,
+                                            foundation: &foundation,
+                                        },
+                                    );
                                     intern_nsstring(&out, &mut object_strings, &mut data)?
                                 }
                                 (SyntheticClass::NsFileManager, b"defaultManager") => foundation
@@ -11843,6 +11863,10 @@ fn execute_with_io(
                                         &mut heap,
                                     )?
                                 }
+                                (
+                                    SyntheticClass::NsNumber,
+                                    b"valueWithNonretainedObject:" | b"valueWithPointer:",
+                                ) => foundation.alloc(SyntheticObjectKind::NumberInt(registers[2] as i64), false)?,
                                 (SyntheticClass::NsNumber, b"valueWithCGRect:") => foundation
                                     .alloc(SyntheticObjectKind::NumberInt(0), false)?,
                                 (SyntheticClass::UiStoryboard, b"storyboardWithName:bundle:") => {
@@ -12418,7 +12442,8 @@ fn execute_with_io(
                                                 )
                                             },
                                         )?;
-                                        let in_virtual = foundation.virtual_files.contains(&path);
+                                        let in_virtual = foundation.virtual_files.contains(&path)
+                                            || vfs.container.lookup(&String::from_utf8_lossy(&path)).is_ok();
                                         let in_bundle = if !in_virtual
                                             && let Some(root) = &app_bundle_dir
                                             && let Ok(canon) = fs::canonicalize(
@@ -12435,6 +12460,44 @@ fn execute_with_io(
                                         };
                                         u64::from(in_virtual || in_bundle)
                                     }
+                                }
+                                (
+                                    SyntheticObjectKind::FileManager,
+                                    b"createDirectoryAtPath:withIntermediateDirectories:attributes:error:"
+                                    | b"createDirectoryAtURL:withIntermediateDirectories:attributes:error:",
+                                ) => {
+                                    let path = match foundation.objects.get(&registers[2]).map(|o| &o.kind) {
+                                        Some(SyntheticObjectKind::Url { path }) => path.clone(),
+                                        _ => read_nsstring(
+                                            registers[2],
+                                            &object_strings,
+                                            &pointer_imports,
+                                            |addr| {
+                                                guest_bytes_at(
+                                                    addr,
+                                                    readable_regions(&text, &threads, &heap, &data),
+                                                )
+                                            },
+                                        )?,
+                                    };
+                                    let path = String::from_utf8_lossy(&path).into_owned();
+                                    let created = simulator_darwin::create_directories(
+                                        &mut vfs.container,
+                                        &path,
+                                        registers[3] != 0,
+                                    );
+                                    if registers[5] != 0
+                                        && let Some(slot) = writable_slice(
+                                            registers[5],
+                                            8,
+                                            &mut threads,
+                                            &mut heap,
+                                            &mut data,
+                                        )
+                                    {
+                                        slot.copy_from_slice(&0_u64.to_le_bytes());
+                                    }
+                                    u64::from(created)
                                 }
                                 (
                                     SyntheticObjectKind::FileManager,
@@ -13608,22 +13671,56 @@ fn execute_with_io(
                                 (SyntheticObjectKind::MutableSet { items }, b"allObjects") => {
                                     foundation.alloc(SyntheticObjectKind::Array { items }, false)?
                                 }
-                                (SyntheticObjectKind::MutableSet { .. }, b"addObject:") => {
+                                // Sets compare members with -isEqual:, as NSSet does.
+                                (SyntheticObjectKind::MutableSet { items }, b"addObject:" | b"removeObject:") => {
                                     let obj = registers[2];
+                                    let memory = |address| {
+                                        guest_bytes_at(
+                                            address,
+                                            readable_regions(&text, &threads, &heap, &data),
+                                        )
+                                    };
+                                    let equal: Vec<bool> = items
+                                        .iter()
+                                        .map(|&item| {
+                                            cf_equal(&foundation, item, obj, |address| {
+                                                read_nsstring(address, &object_strings, &pointer_imports, memory)
+                                            })
+                                        })
+                                        .collect();
+                                    let mut removed = Vec::new();
+                                    let mut added = false;
                                     if let Some(SyntheticObjectKind::MutableSet { items }) =
                                         foundation.objects.get_mut(&receiver).map(|o| &mut o.kind)
-                                        && !items.contains(&obj)
                                     {
-                                        items.push(obj);
+                                        if selector == b"addObject:" {
+                                            if obj != 0 && !equal.contains(&true) {
+                                                items.push(obj);
+                                                added = true;
+                                            }
+                                        } else {
+                                            let mut equal = equal.into_iter();
+                                            items.retain(|&item| {
+                                                let matches = equal.next().unwrap_or(false);
+                                                if matches {
+                                                    removed.push(item);
+                                                }
+                                                !matches
+                                            });
+                                        }
                                     }
-                                    0
-                                }
-                                (SyntheticObjectKind::MutableSet { .. }, b"removeObject:") => {
-                                    let obj = registers[2];
-                                    if let Some(SyntheticObjectKind::MutableSet { items }) =
-                                        foundation.objects.get_mut(&receiver).map(|o| &mut o.kind)
-                                    {
-                                        items.retain(|&item| item != obj);
+                                    // Guest objects and blocks stay alive like an
+                                    // array's; Foundation members are adopted when
+                                    // their last outside reference goes.
+                                    if added {
+                                        if let Some(count) = block_references.get_mut(&obj) {
+                                            *count += 1;
+                                        } else if let Some((_, count)) = objects.live.get_mut(&obj) {
+                                            *count += 1;
+                                        }
+                                    }
+                                    for item in removed {
+                                        foundation.disown(item);
                                     }
                                     0
                                 }
@@ -14573,6 +14670,26 @@ fn execute_with_io(
                                     | b"unsignedLongValue"
                                     | b"unsignedLongLongValue",
                                 ) => v as u64,
+                                (
+                                    SyntheticObjectKind::NumberInt(_)
+                                    | SyntheticObjectKind::NumberBool(_)
+                                    | SyntheticObjectKind::NumberFloat(_),
+                                    b"objCType",
+                                ) => {
+                                    // NSNumber's encodings: long long, BOOL (char), double.
+                                    let encoding: &[u8] = match foundation.objects[&receiver].kind {
+                                        SyntheticObjectKind::NumberInt(_) => b"q",
+                                        SyntheticObjectKind::NumberBool(_) => b"c",
+                                        _ => b"d",
+                                    };
+                                    intern_nsstring(encoding, &mut object_strings, &mut data)?
+                                        + simulator_strings::UTF8_BIAS
+                                }
+                                // NSValue boxes of pointers are integer numbers here.
+                                (
+                                    SyntheticObjectKind::NumberInt(v),
+                                    b"nonretainedObjectValue" | b"pointerValue",
+                                ) => v as u64,
                                 (SyntheticObjectKind::NumberInt(v), b"stringValue") => {
                                     intern_nsstring(
                                         v.to_string().as_bytes(),
@@ -15111,7 +15228,7 @@ fn execute_with_io(
                             let mutable = object_strings.contains_key(&receiver)
                                 && data.iter().any(|segment| segment.address == receiver && segment.writable);
                             match selector.as_slice() {
-                                b"UTF8String" => {
+                                b"UTF8String" | b"fileSystemRepresentation" => {
                                     if object_strings.contains_key(&receiver) {
                                         receiver + simulator_strings::UTF8_BIAS
                                     } else {
@@ -15502,6 +15619,43 @@ fn execute_with_io(
                                         memory,
                                     )?);
                                     intern_nsstring(&joined, &mut object_strings, &mut data)?
+                                }
+                                b"lastPathComponent"
+                                | b"stringByDeletingLastPathComponent"
+                                | b"pathExtension"
+                                | b"stringByDeletingPathExtension"
+                                | b"stringByAppendingPathExtension:" => {
+                                    let memory = |addr| {
+                                        guest_bytes_at(
+                                            addr,
+                                            readable_regions(&text, &threads, &heap, &data),
+                                        )
+                                    };
+                                    let path = read_nsstring(receiver, &object_strings, &pointer_imports, memory)?;
+                                    let path = String::from_utf8_lossy(&path);
+                                    let edited = match selector.as_slice() {
+                                        b"lastPathComponent" => simulator_darwin::last_path_component(&path).to_owned(),
+                                        b"stringByDeletingLastPathComponent" => {
+                                            simulator_darwin::deleting_last_path_component(&path).to_owned()
+                                        }
+                                        b"pathExtension" => simulator_darwin::path_extension(&path).to_owned(),
+                                        b"stringByDeletingPathExtension" => {
+                                            simulator_darwin::deleting_path_extension(&path).to_owned()
+                                        }
+                                        _ => {
+                                            let extension = read_nsstring(
+                                                registers[2],
+                                                &object_strings,
+                                                &pointer_imports,
+                                                memory,
+                                            )?;
+                                            simulator_darwin::appending_path_extension(
+                                                &path,
+                                                &String::from_utf8_lossy(&extension),
+                                            )
+                                        }
+                                    };
+                                    intern_nsstring(edited.as_bytes(), &mut object_strings, &mut data)?
                                 }
                                 b"stringByAppendingPathComponent:" => {
                                     let a = read_nsstring(
@@ -20000,6 +20154,17 @@ fn execute_with_io(
                 // `_dispatch_get_main_queue` is not a libdispatch export; the Swift
                 // `DispatchQueue.main` getter calls it.
                 "_dispatch_get_main_queue" => synthetic_globals["__dispatch_main_q"],
+                // Destructors (x3) aren't called: queues live until the app exits.
+                "_dispatch_queue_set_specific" => {
+                    dispatcher.set_specific(registers[0], registers[1], registers[2]);
+                    0
+                }
+                "_dispatch_queue_get_specific" => dispatcher.queue_specific(registers[0], registers[1]),
+                "_dispatch_get_specific" => dispatcher.get_specific(
+                    current_tid,
+                    synthetic_globals["__dispatch_main_q"],
+                    registers[0],
+                ),
                 "_dispatch_get_global_queue" => {
                     let qos = simulator_dispatch::global_qos(registers[0] as i64);
                     dispatcher.global(qos, || {
@@ -23172,6 +23337,20 @@ fn execute_with_io(
                     0
                 }
                 "_getpagesize" => 4096,
+                // Permissions, owners, and times aren't modelled in the
+                // container; SQLite sets them on journals as a courtesy.
+                "_fchmod" | "_fchown" | "_utimes" | "_futimes" => 0,
+                "_fstatfs" => {
+                    // struct statfs is 2168 bytes on Darwin; report no
+                    // particular file system.
+                    writable_slice(registers[1], 2168, &mut threads, &mut heap, &mut data)
+                        .ok_or("fstatfs writes outside writable memory.")?
+                        .fill(0);
+                    0
+                }
+                "___stack_chk_fail" => {
+                    return Err("The guest detected a stack buffer overflow (__stack_chk_fail).".into());
+                }
                 "_sysconf" => match registers[0] as i32 {
                     29 => 4096, // _SC_PAGESIZE on Darwin
                     58 => 4,    // _SC_NPROCESSORS_ONLN on Darwin

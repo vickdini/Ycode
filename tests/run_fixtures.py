@@ -54,6 +54,7 @@ STEPS = [
     ("shared_preferences_async", "shared-preferences-keys", "shared_preferences",
      [["frames/shared-preferences-async", "--async-preferences"]]),
     ("secure_storage", "secure-storage", "secure_storage", [["frames/secure-storage"]]),
+    ("sqflite", "sqflite", "sqflite", [["frames/sqflite"]]),
     ("rotation", "rotation", "rotation", [["frames"]]),
     ("device_profile", "device-profile", "device_profile",
      [["frames/device-profile", "--device-profile", p, "--landscape"] for p in DEVICE_PROFILES]),

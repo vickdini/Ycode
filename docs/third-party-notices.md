@@ -36,3 +36,10 @@ This repository vendors Apple's LZFSE reference implementation under
 license text and provenance are recorded at `Sources/CLZFSE/LICENSE` and
 `Sources/CLZFSE/UPSTREAM.md`.
 ```
+
+## SQLite
+
+`assets/guest/libsqlite3.dylib` is SQLite 3.54.1, compiled from the
+amalgamation published at https://sqlite.org by `tools/build-guest-sqlite.sh`.
+SQLite is in the public domain: "The author disclaims copyright to this source
+code."

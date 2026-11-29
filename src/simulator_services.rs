@@ -235,6 +235,33 @@ impl LocationValue {
     }
 }
 
+/// `-[NSError localizedDescription]`: the user-info description, or
+/// Foundation's generic sentence.
+pub fn error_localized_description(domain: &[u8], code: i64, description: &[u8]) -> String {
+    if description.is_empty() {
+        format!(
+            "The operation couldn’t be completed. ({} error {code}.)",
+            String::from_utf8_lossy(domain)
+        )
+    } else {
+        String::from_utf8_lossy(description).into_owned()
+    }
+}
+
+/// `-[NSError description]`, as `%@` prints an error.
+pub fn error_description(domain: &[u8], code: i64, description: &[u8]) -> String {
+    let localized = error_localized_description(domain, code, description);
+    let info = if description.is_empty() {
+        String::new()
+    } else {
+        format!(" UserInfo={{NSLocalizedDescription={localized}}}")
+    };
+    format!(
+        "Error Domain={} Code={code} \"{localized}\"{info}",
+        String::from_utf8_lossy(domain)
+    )
+}
+
 /// What the services need from the guest's Objective-C world.
 pub trait ServicesGuest {
     fn string(&mut self, bytes: &[u8]) -> Result<u64, String>;
@@ -1332,10 +1359,18 @@ impl Services {
             }
             (SyntheticClass::NsError, b"errorWithDomain:code:userInfo:") => {
                 let domain = guest.string_bytes(x[2]).unwrap_or_default();
+                let description = match guest.plist(x[4]) {
+                    Some(plist::Value::Dictionary(info)) => info
+                        .get("NSLocalizedDescription")
+                        .and_then(plist::Value::as_string)
+                        .map(|text| text.as_bytes().to_vec())
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
                 guest.alloc(ServiceObject::Error {
                     domain,
                     code: x[3] as i64,
-                    description: Vec::new(),
+                    description,
                 })?
             }
             _ => return Ok(None),
@@ -1723,16 +1758,25 @@ impl Services {
             (ServiceObject::Error { code, .. }, b"code") => *code as u64,
             (
                 ServiceObject::Error {
-                    description, code, ..
+                    domain,
+                    description,
+                    code,
                 },
-                b"localizedDescription" | b"description",
+                b"localizedDescription",
             ) => {
-                if description.is_empty() {
-                    let text = format!("The operation couldn’t be completed. (error {code}.)");
-                    string(guest, text.as_bytes())?
-                } else {
-                    string(guest, description)?
-                }
+                let text = error_localized_description(domain, *code, description);
+                string(guest, text.as_bytes())?
+            }
+            (
+                ServiceObject::Error {
+                    domain,
+                    description,
+                    code,
+                },
+                b"description" | b"debugDescription",
+            ) => {
+                let text = error_description(domain, *code, description);
+                string(guest, text.as_bytes())?
             }
             (
                 ServiceObject::Error { .. },

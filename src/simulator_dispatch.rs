@@ -349,6 +349,8 @@ pub struct Dispatcher {
     sync_frames: BTreeMap<usize, Vec<SyncFrame>>,
     /// Worker thread ids.
     pub workers: BTreeSet<usize>,
+    /// `dispatch_queue_set_specific` values: (queue, key) → context.
+    specifics: BTreeMap<(u64, u64), u64>,
 }
 
 /// Target chains longer than this are treated as cycles.
@@ -425,6 +427,43 @@ impl Dispatcher {
             current = self.queues.get(&queue).and_then(|queue| queue.target);
         }
         chain
+    }
+
+    /// `dispatch_queue_set_specific`; a null context removes the key.
+    pub fn set_specific(&mut self, queue: u64, key: u64, context: u64) {
+        if context == 0 {
+            self.specifics.remove(&(queue, key));
+        } else {
+            self.specifics.insert((queue, key), context);
+        }
+    }
+
+    /// `dispatch_queue_get_specific`.
+    pub fn queue_specific(&self, queue: u64, key: u64) -> u64 {
+        self.specifics.get(&(queue, key)).copied().unwrap_or(0)
+    }
+
+    /// The queue thread `tid` runs an item of: its innermost sync item, else its
+    /// async job, else the main queue on the main thread.
+    pub fn current_queue(&self, tid: usize, main_queue: u64) -> Option<u64> {
+        self.sync_frames
+            .get(&tid)
+            .and_then(|frames| frames.last())
+            .map(|frame| frame.queue)
+            .or_else(|| self.jobs.get(&tid).map(|job| job.queue))
+            .or((tid == 0).then_some(main_queue))
+    }
+
+    /// `dispatch_get_specific`: the key on the current queue, or on the queues it
+    /// targets.
+    pub fn get_specific(&self, tid: usize, main_queue: u64, key: u64) -> u64 {
+        let Some(queue) = self.current_queue(tid, main_queue) else {
+            return 0;
+        };
+        std::iter::once(queue)
+            .chain(self.ancestors(queue))
+            .find_map(|queue| self.specifics.get(&(queue, key)).copied())
+            .unwrap_or(0)
     }
 
     /// `dispatch_set_target_queue`: `target` of `None` is the default (global)
@@ -980,6 +1019,33 @@ impl Dispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_specifics_follow_the_current_queue_and_its_targets() {
+        let mut dispatcher = Dispatcher::default();
+        let main = 0x10;
+        dispatcher.create_queue(0x20, "outer", false, QOS_UNSPECIFIED);
+        dispatcher.create_queue(0x30, "inner", false, QOS_UNSPECIFIED);
+        dispatcher.set_target(0x30, Some(0x20)).unwrap();
+        dispatcher.set_specific(0x20, 7, 0x700);
+        dispatcher.set_specific(main, 8, 0x800);
+        assert_eq!(dispatcher.queue_specific(0x20, 7), 0x700);
+        assert_eq!(dispatcher.queue_specific(0x30, 7), 0);
+        // The main thread outside any item is on the main queue.
+        assert_eq!(dispatcher.get_specific(0, main, 8), 0x800);
+        assert_eq!(dispatcher.get_specific(0, main, 7), 0);
+        let work = Work::borrowed(0x1000, 0);
+        assert_eq!(
+            dispatcher.sync(0, 0x30, work, false, 0x2000, QOS_DEFAULT).unwrap(),
+            SyncStart::Run { qos: QOS_DEFAULT }
+        );
+        assert_eq!(dispatcher.get_specific(0, main, 7), 0x700);
+        assert_eq!(dispatcher.get_specific(0, main, 8), 0);
+        dispatcher.finish_sync(0).unwrap();
+        assert_eq!(dispatcher.get_specific(0, main, 8), 0x800);
+        dispatcher.set_specific(0x20, 7, 0);
+        assert_eq!(dispatcher.queue_specific(0x20, 7), 0);
+    }
 
     #[test]
     fn dispatch_times_cover_uptime_wall_clock_and_forever() {
