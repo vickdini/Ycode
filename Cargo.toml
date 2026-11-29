@@ -30,6 +30,8 @@ webpki-roots = "1.0.12"
 rustls-pki-types = "1.16"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 url = "2"
+# Compresses the app icon bitmaps in an iOS app's Assets.car.
+lzfse_rust = "0.2.1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 

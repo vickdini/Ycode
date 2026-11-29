@@ -484,6 +484,20 @@ fn app_framework_info(project: &Path) -> plist::Dictionary {
     info
 }
 
+/// The app icon set's name: the Runner target's
+/// `ASSETCATALOG_COMPILER_APPICON_NAME`, normally `AppIcon`.
+fn app_icon_name(project: &Path) -> String {
+    fs::read_to_string(project.join("ios/Runner.xcodeproj/project.pbxproj"))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .filter_map(|line| line.trim().strip_prefix("ASSETCATALOG_COMPILER_APPICON_NAME = "))
+                .map(|value| value.trim_end_matches(';').trim_matches('"').to_owned())
+                .find(|value| !value.is_empty() && !value.contains('$'))
+        })
+        .unwrap_or_else(|| "AppIcon".into())
+}
+
 /// Builds `app` from the release shell, the engine, the compiled App.framework
 /// binary in `aot`, the assets, and the project's Info.plist.
 fn assemble(
@@ -509,7 +523,16 @@ fn assemble(
         .to_file_xml(app_framework.join("Info.plist"))
         .map_err(|error| format!("Could not write App.framework's Info.plist: {error}"))?;
     flutter_run::copy_dir(assets, &app_framework.join("flutter_assets"))?;
-    let info = flutter_run::info_plist(project, &app.join("Info.plist"), "scene-release")?;
+    let mut info = flutter_run::info_plist(project, &app.join("Info.plist"), "scene-release")?;
+    let catalog = project.join("ios/Runner/Assets.xcassets");
+    if catalog.is_dir() {
+        let compiled = crate::assets_car::compile(&catalog, &app_icon_name(project), MINIMUM_OS_VERSION)?;
+        fs::write(app.join("Assets.car"), &compiled.car).map_err(|error| error.to_string())?;
+        for (name, png) in &compiled.loose_files {
+            fs::write(app.join(name), png).map_err(|error| error.to_string())?;
+        }
+        info.extend(compiled.info_plist);
+    }
     plist::Value::Dictionary(info)
         .to_file_xml(app.join("Info.plist"))
         .map_err(|error| format!("Could not write Info.plist: {error}"))

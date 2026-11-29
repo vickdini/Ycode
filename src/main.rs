@@ -1,3 +1,4 @@
+mod assets_car;
 mod desktop;
 mod flutter_build;
 mod flutter_device;
