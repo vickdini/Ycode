@@ -6804,6 +6804,7 @@ version = "0.2.0"
 dependencies = [
  "apple-codesign",
  "arboard",
+ "base64 0.22.1",
  "chrono",
  "cranelift-codegen",
  "cranelift-frontend",

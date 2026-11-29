@@ -1,0 +1,640 @@
+//! `ycode mcp`: a Model Context Protocol server (JSON-RPC over stdio) that
+//! lets an AI agent run a Flutter app in Ycode and use it: take screenshots,
+//! tap, swipe, type, hot reload, and read the app's log.
+//!
+//! `run_app` starts `flutter run -d ycode` in the project, which builds the
+//! app and opens it through Ycode's custom Flutter device. The simulator it
+//! starts connects back to this server (simulator_control.rs) with a one-time
+//! token, and takes the input and screenshot commands over that connection.
+//! Hot reload and restart go to `flutter run` as the `r` and `R` keys, and its
+//! output is the log.
+
+use std::{
+    collections::VecDeque,
+    io::{BufRead, BufReader, Write},
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
+    process::{Child, ChildStdin, Command, ExitCode, Stdio},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
+
+pub const USAGE: &str = "ycode mcp  (a Model Context Protocol server on stdin and stdout)";
+const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const MAX_LOG_LINES: usize = 5000;
+
+/// `ycode mcp`: serves requests until standard input closes.
+pub fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<ExitCode, String> {
+    if args.next().is_some() {
+        return Err(format!("Usage: {USAGE}"));
+    }
+    let mut server = Server::default();
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(reply) = server.handle(&line) {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{reply}");
+            let _ = out.flush();
+        }
+    }
+    server.stop();
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Default)]
+struct Server {
+    session: Option<Session>,
+}
+
+impl Server {
+    /// The reply to one JSON-RPC message, or `None` for a notification.
+    fn handle(&mut self, line: &str) -> Option<Value> {
+        let message: Value = match serde_json::from_str(line) {
+            Ok(message) => message,
+            Err(error) => {
+                return Some(json!({
+                    "jsonrpc": "2.0", "id": null,
+                    "error": { "code": -32700, "message": format!("Parse error: {error}") }
+                }));
+            }
+        };
+        let id = message.get("id").cloned()?;
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let result = match message["method"].as_str().unwrap_or("") {
+            "initialize" => Ok(initialize(&params)),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tools() })),
+            "tools/call" => Ok(self.call(&params)),
+            method => Err(json!({ "code": -32601, "message": format!("Method not found: {method}") })),
+        };
+        Some(match result {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error }),
+        })
+    }
+
+    /// A tool call's result; failures are tool errors the agent can read.
+    fn call(&mut self, params: &Value) -> Value {
+        let name = params["name"].as_str().unwrap_or("");
+        let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        match self.tool(name, &arguments) {
+            Ok(content) => json!({ "content": content, "isError": false }),
+            Err(error) => json!({ "content": [text(&error)], "isError": true }),
+        }
+    }
+
+    fn tool(&mut self, name: &str, arguments: &Value) -> Result<Vec<Value>, String> {
+        if name == "run_app" {
+            self.stop();
+            let mut session = Session::start(arguments)?;
+            return match session.wait_until_running(arguments["timeout_seconds"].as_u64().unwrap_or(900)) {
+                Ok(summary) => {
+                    self.session = Some(session);
+                    Ok(vec![text(&summary)])
+                }
+                Err(error) => {
+                    session.stop();
+                    Err(error)
+                }
+            };
+        }
+        if name == "stop_app" {
+            return match self.session.take() {
+                Some(mut session) => {
+                    session.stop();
+                    Ok(vec![text("Stopped the app.")])
+                }
+                None => Ok(vec![text("No app is running.")]),
+            };
+        }
+        let session = self
+            .session
+            .as_mut()
+            .ok_or("No app is running. Start one with run_app.")?;
+        let number = |key: &str| arguments[key].as_f64().ok_or_else(|| format!("{key} must be a number"));
+        let string = |key: &str| {
+            arguments[key]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{key} must be a string"))
+        };
+        let done = |what: &str| Ok(vec![text(what)]);
+        match name {
+            "screenshot" => {
+                let full = arguments["full_resolution"].as_bool().unwrap_or(false);
+                let reply = session.control(json!({ "cmd": "screenshot", "full": full }))?;
+                Ok(vec![
+                    json!({ "type": "image", "data": reply["png"], "mimeType": "image/png" }),
+                    text(&format!(
+                        "The screen is {} x {} points; tap and swipe take coordinates in these points (the image is {} x {} pixels).",
+                        reply["width_points"], reply["height_points"], reply["width_pixels"], reply["height_pixels"]
+                    )),
+                ])
+            }
+            "tap" => {
+                let (x, y) = (number("x")?, number("y")?);
+                session.control(json!({ "cmd": "tap", "x": x, "y": y }))?;
+                done(&format!("Tapped ({x}, {y})."))
+            }
+            "swipe" => {
+                session.control(json!({
+                    "cmd": "swipe",
+                    "x1": number("from_x")?, "y1": number("from_y")?,
+                    "x2": number("to_x")?, "y2": number("to_y")?,
+                    "ms": arguments["duration_ms"].as_u64().unwrap_or(300),
+                }))?;
+                done("Swiped.")
+            }
+            "type_text" => {
+                session.control(json!({ "cmd": "type", "text": string("text")? }))?;
+                done("Typed the text.")
+            }
+            "press_keys" => {
+                session.control(json!({ "cmd": "keys", "keys": string("keys")? }))?;
+                done("Pressed the keys.")
+            }
+            "open_url" => {
+                session.control(json!({ "cmd": "open_url", "url": string("url")? }))?;
+                done("Opened the URL.")
+            }
+            "press_home" => {
+                session.control(json!({ "cmd": "home" }))?;
+                done("Pressed Home. Use open_app to return to the app.")
+            }
+            "open_app" => {
+                session.control(json!({ "cmd": "open_app" }))?;
+                done("Opened the app from the home screen.")
+            }
+            "hot_reload" => session.flutter_key("r", "Reloaded", 180).map(|log| vec![text(&log)]),
+            "hot_restart" => session.flutter_key("R", "Restarted application", 300).map(|log| vec![text(&log)]),
+            "get_logs" => {
+                let lines = arguments["lines"].as_u64().unwrap_or(200) as usize;
+                let new_only = arguments["new_only"].as_bool().unwrap_or(true);
+                Ok(vec![text(&session.logs(lines, new_only))])
+            }
+            other => Err(format!("Unknown tool {other}.")),
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut session) = self.session.take() {
+            session.stop();
+        }
+    }
+}
+
+fn text(value: &str) -> Value {
+    json!({ "type": "text", "text": value })
+}
+
+fn initialize(params: &Value) -> Value {
+    let requested = params["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSIONS[0]);
+    let version = PROTOCOL_VERSIONS
+        .iter()
+        .find(|version| **version == requested)
+        .unwrap_or(&PROTOCOL_VERSIONS[0]);
+    json!({
+        "protocolVersion": version,
+        "capabilities": { "tools": {} },
+        "serverInfo": { "name": "ycode", "version": env!("CARGO_PKG_VERSION") },
+        "instructions": "Ycode runs Flutter apps in an iOS simulator on Windows, macOS, and Linux. Start the app with run_app (it builds the project, which can take minutes), look at it with screenshot, and use tap, swipe, type_text, and press_keys with coordinates in the screenshot's points. After editing Dart code, call hot_reload (or hot_restart to reset state) and take another screenshot. get_logs shows print output, errors, and build messages.",
+    })
+}
+
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": { "type": "object", "properties": properties, "required": required },
+    })
+}
+
+fn tools() -> Vec<Value> {
+    let point = |what: &str| json!({ "type": "number", "description": what });
+    vec![
+        tool(
+            "run_app",
+            "Build and start a Flutter project in Ycode's iOS simulator with `flutter run -d ycode`, replacing any app this server started. Returns once the app shows its first frame. The window opens on the user's screen unless headless is true.",
+            json!({
+                "project": { "type": "string", "description": "Folder with pubspec.yaml; defaults to the current folder." },
+                "device": { "type": "string", "description": "Device profile, such as iphone-16, iphone-se, or ipad-pro-13; defaults to the user's setting." },
+                "headless": { "type": "boolean", "description": "Run without a window." },
+                "flutter_args": { "type": "array", "items": { "type": "string" }, "description": "More arguments for flutter run, such as --dart-define=KEY=VALUE." },
+                "timeout_seconds": { "type": "integer", "description": "How long to wait for the first frame (default 900)." }
+            }),
+            &[],
+        ),
+        tool(
+            "screenshot",
+            "The app's screen as a PNG, sized in points so its coordinates are the ones tap and swipe take.",
+            json!({ "full_resolution": { "type": "boolean", "description": "Return the screen's full pixels instead." } }),
+            &[],
+        ),
+        tool(
+            "tap",
+            "Tap the screen at a point (screenshot coordinates).",
+            json!({ "x": point("Points from the left."), "y": point("Points from the top.") }),
+            &["x", "y"],
+        ),
+        tool(
+            "swipe",
+            "Drag one finger from one point to another, to scroll or swipe.",
+            json!({
+                "from_x": point("Start, points from the left."), "from_y": point("Start, points from the top."),
+                "to_x": point("End, points from the left."), "to_y": point("End, points from the top."),
+                "duration_ms": { "type": "integer", "description": "How long the drag takes (default 300; shorter flings)." }
+            }),
+            &["from_x", "from_y", "to_x", "to_y"],
+        ),
+        tool(
+            "type_text",
+            "Type text into the focused text field, as a hardware keyboard would. Tap the field first.",
+            json!({ "text": { "type": "string" } }),
+            &["text"],
+        ),
+        tool(
+            "press_keys",
+            "Press keys: steps separated by semicolons, each a key with optional modifiers joined by +, such as enter, backspace, tab, escape, left, cmd+a, or shift+tab.",
+            json!({ "keys": { "type": "string" } }),
+            &["keys"],
+        ),
+        tool(
+            "hot_reload",
+            "Hot reload the app's edited Dart code, keeping its state. Returns flutter run's output for the reload.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "hot_restart",
+            "Hot restart the app: reload the code and reset its state.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "get_logs",
+            "flutter run's output: the app's print output, errors and exceptions, and build messages.",
+            json!({
+                "lines": { "type": "integer", "description": "At most this many of the latest lines (default 200)." },
+                "new_only": { "type": "boolean", "description": "Only lines since the last get_logs call (default true)." }
+            }),
+            &[],
+        ),
+        tool(
+            "open_url",
+            "Open a URL in the app, as tapping a link in another app does (deep links).",
+            json!({ "url": { "type": "string" } }),
+            &["url"],
+        ),
+        tool("press_home", "Press the Home button: the app goes to the background.", json!({}), &[]),
+        tool("open_app", "Return to the app from the home screen.", json!({}), &[]),
+        tool("stop_app", "Stop the app and flutter run.", json!({}), &[]),
+    ]
+}
+
+/// The simulator's control connection, once it has connected.
+type ControlLink = Arc<Mutex<Option<(BufReader<TcpStream>, TcpStream)>>>;
+
+/// flutter run's output lines, numbered from the start.
+#[derive(Default)]
+struct Log {
+    lines: VecDeque<String>,
+    /// The number of the first line in `lines`.
+    first: usize,
+}
+
+impl Log {
+    fn push(&mut self, line: String) {
+        self.lines.push_back(line);
+        if self.lines.len() > MAX_LOG_LINES {
+            self.lines.pop_front();
+            self.first += 1;
+        }
+    }
+
+    fn end(&self) -> usize {
+        self.first + self.lines.len()
+    }
+
+    /// The lines numbered `from` on, at most `limit` of the latest.
+    fn since(&self, from: usize, limit: usize) -> Vec<String> {
+        let start = from.max(self.first).max(self.end().saturating_sub(limit));
+        self.lines.iter().skip(start - self.first).cloned().collect()
+    }
+}
+
+/// One `flutter run -d ycode` and the simulator's control connection.
+struct Session {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    log: Arc<Mutex<Log>>,
+    control: ControlLink,
+    /// The first log line `get_logs` hasn't returned.
+    read_up_to: usize,
+}
+
+impl Session {
+    fn start(arguments: &Value) -> Result<Self, String> {
+        let project = arguments["project"]
+            .as_str()
+            .map_or_else(|| std::env::current_dir().unwrap_or_default(), PathBuf::from);
+        let project = crate::flutter_run::canonical(&project)
+            .map_err(|error| format!("Could not open {}: {error}", project.display()))?;
+        if !project.join("pubspec.yaml").is_file() {
+            return Err(format!("No pubspec.yaml in {}.", project.display()));
+        }
+        let sdk = crate::flutter_run::FlutterSdk::find()?;
+        let listener =
+            TcpListener::bind("127.0.0.1:0").map_err(|error| format!("Could not listen for the simulator: {error}"))?;
+        let address = listener.local_addr().map_err(|error| error.to_string())?.to_string();
+        let token = token();
+        let control = Arc::new(Mutex::new(None));
+        accept_control(listener, token.clone(), Arc::clone(&control));
+
+        let mut command = Command::new(&sdk.executable);
+        command
+            .args(["run", "-d", "ycode"])
+            .args(
+                arguments["flutter_args"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            )
+            .current_dir(&project)
+            .env("YCODE_CONTROL", &address)
+            .env("YCODE_CONTROL_TOKEN", &token)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(device) = arguments["device"].as_str() {
+            command.env("YCODE_DEVICE_PROFILE", device);
+        }
+        if arguments["headless"].as_bool().unwrap_or(false) {
+            command.env("YCODE_HEADLESS", "1");
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("Could not start {}: {error}", sdk.executable.display()))?;
+        let log = Arc::new(Mutex::new(Log::default()));
+        for output in [
+            child.stdout.take().map(|out| Box::new(out) as Box<dyn std::io::Read + Send>),
+            child.stderr.take().map(|err| Box::new(err) as Box<dyn std::io::Read + Send>),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let log = Arc::clone(&log);
+            thread::spawn(move || {
+                for line in BufReader::new(output).lines() {
+                    let Ok(line) = line else { break };
+                    log.lock().unwrap().push(line);
+                }
+            });
+        }
+        Ok(Self {
+            stdin: child.stdin.take(),
+            child,
+            log,
+            control,
+            read_up_to: 0,
+        })
+    }
+
+    /// Waits until the app has drawn a frame, flutter run has stopped, or
+    /// `timeout` seconds have passed.
+    fn wait_until_running(&mut self, timeout: u64) -> Result<String, String> {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(timeout);
+        loop {
+            if self.control.lock().unwrap().is_some()
+                && self.control_once(json!({ "cmd": "screenshot" })).is_ok()
+            {
+                return Ok(format!(
+                    "The app is running ({} s). Recent output:\n{}",
+                    started.elapsed().as_secs(),
+                    self.tail(15)
+                ));
+            }
+            if let Ok(Some(_)) = self.child.try_wait() {
+                let mut message = format!("flutter run stopped before the app started. Output:\n{}", self.tail(40));
+                if message.contains("No supported devices") || message.contains("matching 'ycode'") {
+                    message.push_str("\nRun `ycode flutter setup-device` to add Ycode to Flutter's devices.");
+                }
+                return Err(message);
+            }
+            if Instant::now() > deadline {
+                return Err(format!(
+                    "The app didn't show a frame within {timeout} s. Output:\n{}",
+                    self.tail(40)
+                ));
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    fn tail(&self, count: usize) -> String {
+        let log = self.log.lock().unwrap();
+        log.since(0, count).join("\n")
+    }
+
+    fn control_once(&self, request: Value) -> Result<Value, String> {
+        let mut guard = self.control.lock().unwrap();
+        let (reader, writer) = guard.as_mut().ok_or("The simulator hasn't connected yet.")?;
+        writeln!(writer, "{request}").map_err(|error| format!("The simulator connection failed: {error}"))?;
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .map_err(|error| format!("The simulator didn't answer: {error}"))?;
+        if line.is_empty() {
+            *guard = None;
+            return Err("The simulator closed the connection.".into());
+        }
+        let reply: Value = serde_json::from_str(&line).map_err(|error| error.to_string())?;
+        if reply["ok"].as_bool() == Some(true) {
+            Ok(reply)
+        } else {
+            Err(reply["error"].as_str().unwrap_or("The simulator refused the command.").to_owned())
+        }
+    }
+
+    fn control(&mut self, request: Value) -> Result<Value, String> {
+        if let Ok(Some(status)) = self.child.try_wait() {
+            return Err(format!("flutter run has stopped ({status}). Start the app again with run_app."));
+        }
+        self.control_once(request)
+    }
+
+    /// Sends a key to flutter run and returns its output until a line with
+    /// `done`, an error, or `timeout` seconds.
+    fn flutter_key(&mut self, key: &str, done: &str, timeout: u64) -> Result<String, String> {
+        let from = self.log.lock().unwrap().end();
+        let stdin = self.stdin.as_mut().ok_or("flutter run's input is closed.")?;
+        stdin
+            .write_all(key.as_bytes())
+            .and_then(|()| stdin.flush())
+            .map_err(|error| format!("Could not reach flutter run: {error}"))?;
+        let deadline = Instant::now() + Duration::from_secs(timeout);
+        loop {
+            let lines = self.log.lock().unwrap().since(from, MAX_LOG_LINES);
+            let finished = lines.iter().any(|line| {
+                line.contains(done)
+                    || line.contains("rejected")
+                    || line.contains("Error:")
+                    || line.contains("failed")
+            });
+            if finished {
+                return Ok(lines.join("\n"));
+            }
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return Err(format!("flutter run stopped ({status}):\n{}", lines.join("\n")));
+            }
+            if Instant::now() > deadline {
+                return Err(format!("No answer from flutter run within {timeout} s:\n{}", lines.join("\n")));
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    fn logs(&mut self, limit: usize, new_only: bool) -> String {
+        let log = self.log.lock().unwrap();
+        let from = if new_only { self.read_up_to } else { 0 };
+        let lines = log.since(from, limit);
+        self.read_up_to = log.end();
+        if lines.is_empty() {
+            "(no new output)".into()
+        } else {
+            lines.join("\n")
+        }
+    }
+
+    /// Quits flutter run with `q`, then ends its process tree.
+    fn stop(&mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b"q");
+            let _ = stdin.flush();
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        kill_tree(&mut self.child);
+    }
+}
+
+/// Ends a process and its children: flutter.bat starts the Dart tool, which
+/// starts Ycode.
+fn kill_tree(child: &mut Child) {
+    if cfg!(windows) {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Accepts the simulator's connections, keeping the latest that knows the
+/// token: a restarted app connects again.
+fn accept_control(
+    listener: TcpListener,
+    token: String,
+    control: ControlLink,
+) {
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+            let Ok(writer) = stream.try_clone() else { continue };
+            let mut reader = BufReader::new(stream);
+            let mut hello = String::new();
+            if reader.read_line(&mut hello).is_err() {
+                continue;
+            }
+            let ok = serde_json::from_str::<Value>(&hello).is_ok_and(|hello| hello["hello"] == token.as_str());
+            if ok {
+                *control.lock().unwrap() = Some((reader, writer));
+            }
+        }
+    });
+}
+
+/// 128 random bits as hex, so other local programs can't drive the app.
+fn token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0_u8; 16];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ask(server: &mut Server, request: Value) -> Value {
+        server.handle(&request.to_string()).unwrap()
+    }
+
+    #[test]
+    fn answers_the_protocol_handshake_and_lists_tools() {
+        let mut server = Server::default();
+        let reply = ask(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+        );
+        assert_eq!(reply["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(reply["result"]["serverInfo"]["name"], "ycode");
+        assert!(server.handle(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+        let tools = ask(&mut server, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+        let names: Vec<&str> = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        for name in ["run_app", "screenshot", "tap", "swipe", "type_text", "hot_reload", "get_logs", "stop_app"] {
+            assert!(names.contains(&name), "{name}");
+        }
+        let unknown = ask(&mut server, json!({"jsonrpc": "2.0", "id": 3, "method": "resources/list"}));
+        assert_eq!(unknown["error"]["code"], -32601);
+        assert_eq!(ask(&mut server, json!({"jsonrpc": "2.0", "id": "x", "method": "ping"}))["result"], json!({}));
+    }
+
+    #[test]
+    fn tools_need_a_running_app() {
+        let mut server = Server::default();
+        let reply = ask(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "tap", "arguments": {"x": 1, "y": 2}}}),
+        );
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("run_app"));
+        let stop = ask(
+            &mut server,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "stop_app"}}),
+        );
+        assert_eq!(stop["result"]["isError"], false);
+    }
+
+    #[test]
+    fn log_keeps_the_latest_lines() {
+        let mut log = Log::default();
+        for index in 0..MAX_LOG_LINES + 10 {
+            log.push(index.to_string());
+        }
+        assert_eq!(log.first, 10);
+        assert_eq!(log.since(0, 2), ["5008", "5009"]);
+        assert_eq!(log.since(log.end() - 1, 100), ["5009"]);
+        assert!(log.since(log.end(), 100).is_empty());
+    }
+}

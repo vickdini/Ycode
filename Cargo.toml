@@ -39,6 +39,8 @@ x509-certificate = "0.24.0"
 rsa = "0.9.10"
 rand = "0.8.8"
 pem = "3.0.6"
+# Screenshots in `ycode mcp` replies; already in the build.
+base64 = "0.22.1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 

@@ -77,8 +77,9 @@ pub fn device(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, Stri
         }
         Some("run") => {
             let name = text(0).ok_or_else(|| format!("Usage: {USAGE}"))?;
-            let headless =
-                rest.iter().any(|arg| arg == "--headless") || env::var_os("YCODE_HEADLESS_COMMANDS").is_some();
+            let headless = rest.iter().any(|arg| arg == "--headless")
+                || env::var_os("YCODE_HEADLESS_COMMANDS").is_some()
+                || env::var_os("YCODE_HEADLESS").is_some_and(|value| value == "1");
             let switches: Vec<&str> = rest[1..]
                 .iter()
                 .filter_map(|arg| arg.to_str())
@@ -165,6 +166,12 @@ fn run_headless(app: PathBuf) -> Result<ExitCode, String> {
             *frame_store.lock().unwrap() = Some(frame);
         }
     });
+    let control_frames = Arc::clone(&latest);
+    crate::simulator_control::serve_from_env(
+        commands.clone(),
+        device_profile,
+        Box::new(move || control_frames.lock().unwrap().clone()),
+    );
     let input_cancelled = Arc::clone(&cancelled);
     thread::spawn(move || {
         match env::var_os("YCODE_HEADLESS_COMMANDS") {

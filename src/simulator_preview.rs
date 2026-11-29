@@ -60,6 +60,7 @@ pub fn launch_app(app_path: PathBuf) -> Result<ExitCode, String> {
     // host clipboard unless YCODE_PREVIEW_PASTEBOARD_SYNC is off.
     simulator_pasteboard::set_host_sync(simulator_bezel::env_switch("YCODE_PREVIEW_PASTEBOARD_SYNC"));
     let app = AppSimulatorWindow::spawn(app_path, DeviceProfile::from_env()?, GuestSettings::from_env()?);
+    app.serve_control();
     let size = initial_window_size(app.device_profile, app.view);
     eframe::run_native(
         &title,
@@ -73,6 +74,7 @@ pub fn launch_app(app_path: PathBuf) -> Result<ExitCode, String> {
         },
         Box::new(|cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            let _ = app.control_context.set(cc.egui_ctx.clone());
             Ok(Box::new(app))
         }),
     )
@@ -140,6 +142,12 @@ struct AppSimulatorWindow {
     screen_id: Option<egui::Id>,
     /// The photo picker or alert the app waits on.
     photo_sheet: PhotoSheet,
+    /// Screenshot requests from `ycode mcp` (simulator_control.rs), answered
+    /// with the latest frame.
+    control_requests: mpsc::Receiver<mpsc::Sender<Option<RenderedFrame>>>,
+    control_sender: mpsc::Sender<mpsc::Sender<Option<RenderedFrame>>>,
+    /// Wakes the window to answer a request while it is idle.
+    control_context: Arc<std::sync::OnceLock<egui::Context>>,
 }
 
 impl AppSimulatorWindow {
@@ -152,6 +160,7 @@ impl AppSimulatorWindow {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (frame_tx, frame_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
+        let (control_sender, control_requests) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
         let worker_path = app_path.clone();
@@ -206,13 +215,37 @@ impl AppSimulatorWindow {
             keyboard: KeyboardBridge::default(),
             screen_id: None,
             photo_sheet: PhotoSheet::default(),
+            control_requests,
+            control_sender,
+            control_context: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// Lets `ycode mcp` drive the app when it started the window.
+    fn serve_control(&self) {
+        let requests = self.control_sender.clone();
+        let context = Arc::clone(&self.control_context);
+        crate::simulator_control::serve_from_env(
+            self.commands.clone(),
+            self.device_profile,
+            Box::new(move || {
+                let (reply, answer) = mpsc::channel();
+                requests.send(reply).ok()?;
+                if let Some(context) = context.get() {
+                    context.request_repaint();
+                }
+                answer.recv_timeout(std::time::Duration::from_secs(10)).ok().flatten()
+            }),
+        );
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
         let mut latest = None;
         while let Ok(frame) = self.frames.try_recv() {
             latest = Some(frame);
+        }
+        while let Ok(reply) = self.control_requests.try_recv() {
+            let _ = reply.send(latest.clone().or_else(|| self.latest_frame.clone()));
         }
         let new_frame = latest.is_some();
         if let Some(frame) = latest {
@@ -292,7 +325,11 @@ impl AppSimulatorWindow {
             let (view, fitted) = (self.view, self.fitted);
             let new_app = self.next_app.take();
             let path = new_app.clone().unwrap_or_else(|| self.app_path.clone());
+            let context = Arc::clone(&self.control_context);
             *self = Self::spawn(path, profile, self.settings.clone());
+            // The restarted app has new channels: reconnect to `ycode mcp`.
+            self.control_context = context;
+            self.serve_control();
             self.show_system_ui = show_system_ui;
             (self.view, self.fitted) = (view, fitted);
             if new_app.is_some() {

@@ -340,6 +340,34 @@ To submit the app, it must be signed with your Apple Distribution certificate, w
 
 From then on, `ycode flutter build ipa` signs the app and writes `build\ycode-release\<name>.ipa`, ready to upload to App Store Connect. It uses the profile for the app's bundle identifier and the certificate with its key, and signs with the profile's entitlements plus the project's `Runner.entitlements`, if it has one. A `.p12` file works instead of the `.cer` and key, with its password in the `YCODE_P12_PASSWORD` environment variable; `YCODE_SIGNING_DIR` picks another signing folder.
 
+### Let an AI agent use the app
+
+`ycode mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server: an AI coding agent such as Claude Code or GitHub Copilot can run your Flutter app in Ycode, look at it, use it, and hot reload its own changes. Add it once, from your project folder:
+
+```powershell
+claude mcp add ycode -- ycode mcp
+```
+
+or, for VS Code's agent, in `.vscode\mcp.json`:
+
+```json
+{ "servers": { "ycode": { "command": "ycode", "args": ["mcp"] } } }
+```
+
+The agent then has these tools:
+
+| Tool | What it does |
+|---|---|
+| `run_app` | Builds and starts the project with `flutter run -d ycode` (optionally another device profile, headless, or extra `flutter run` arguments) and waits for its first frame. The simulator window opens on your screen unless the agent asks for a headless run. |
+| `screenshot` | The screen as an image sized in points, so its coordinates are the ones the input tools use. |
+| `tap`, `swipe`, `type_text`, `press_keys` | Touches and keyboard input. |
+| `hot_reload`, `hot_restart` | Sends `r` or `R` to `flutter run` and returns its output. |
+| `get_logs` | `flutter run`'s output: `print` output, exceptions, build errors. |
+| `open_url`, `press_home`, `open_app` | Deep links and the home screen. |
+| `stop_app` | Quits the app and `flutter run`. |
+
+It needs the Ycode device in Flutter (`ycode flutter setup-device`, which the installer runs). The simulator connects back to `ycode mcp` on a local port with a one-time password, so other programs can't drive it.
+
 ## Use Ycode in Visual Studio Code
 
 In VS Code 1.85 or later, open the Command Palette and run **Extensions: Install from VSIX…**. Select `ycode.vsix` from the same Ycode release. If the Windows installer already connected VS Code, you can open the Command Palette and run a Ycode command immediately. The extension finds standard installations and offers a file picker for custom locations.
