@@ -146,8 +146,60 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  macos:
+    needs: [extension, flutter-shells]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: ycode-vsix
+          path: extension-package
+      - uses: actions/download-artifact@v5
+        with:
+          name: flutter-shells
+          path: flutter-shells
+      - name: Build a universal binary
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
+          lipo -create -output ycode target/aarch64-apple-darwin/release/ycode target/x86_64-apple-darwin/release/ycode
+          lipo -info ycode
+      - name: Package for Homebrew
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          version=${RELEASE_TAG#v}
+          version=${version:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}
+          tools/package-macos.sh ycode flutter-shells "$version" dist extension-package/ycode.vsix
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Install with Homebrew and smoke-test
+        run: |
+          brew tap-new --no-git ycode-ci/test
+          tools/homebrew-formula.sh "$VERSION" "file://$PWD/dist" dist/ycode-macos.tar.gz "dist/ycode-$VERSION.all.bottle.tar.gz" \
+            > "$(brew --repository)/Library/Taps/ycode-ci/homebrew-test/Formula/ycode.rb"
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install ycode-ci/test/ycode
+          brew test ycode-ci/test/ycode
+          cargo run --locked --release --target aarch64-apple-darwin --example simulator_fixture -- simulator-demo.macho
+          test "$("$(brew --prefix)/bin/ycode" simulate simulator-demo.macho)" = 'Simulator entry point returned 42'
+          # The Intel slice, through Rosetta when the runner has it.
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then arch -x86_64 "$(brew --prefix)/bin/ycode" --version; fi
+      - name: Write the formula for the release
+        if: inputs.release_tag != ''
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          tools/homebrew-formula.sh "$VERSION" "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG" \
+            dist/ycode-macos.tar.gz "dist/ycode-$VERSION.all.bottle.tar.gz" > dist/ycode.rb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ycode-macos-packages
+          path: dist/
+          if-no-files-found: error
+
   publish:
-    needs: [extension, windows, linux]
+    needs: [extension, windows, linux, macos]
     if: inputs.publish_preview
     runs-on: ubuntu-latest
     permissions:
@@ -164,8 +216,10 @@ jobs:
         working-directory: release
         run: |
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9]+$ ]]
-          sha256sum Ycode-Setup-x64.exe ycode-linux-x64.deb ycode-linux-x64.tar.gz ycode.vsix > SHA256SUMS
+          version=${RELEASE_TAG#v}
+          bottle="ycode-$version.all.bottle.tar.gz"
+          sha256sum Ycode-Setup-x64.exe ycode-linux-x64.deb ycode-linux-x64.tar.gz ycode-macos.tar.gz "$bottle" ycode.vsix > SHA256SUMS
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --prerelease --latest=false --title "Ycode $RELEASE_TAG" \
-            --notes "Local iOS Simulator compatibility preview for x86-64 Windows and Linux. Install ycode.vsix in Visual Studio Code and run Ycode: Run Simulator Demo." \
-            Ycode-Setup-x64.exe ycode-linux-x64.deb ycode-linux-x64.tar.gz ycode.vsix SHA256SUMS
+            --notes "Local iOS Simulator compatibility preview for Windows, Linux, and macOS. Install ycode.vsix in Visual Studio Code and run Ycode: Run Simulator Demo." \
+            Ycode-Setup-x64.exe ycode-linux-x64.deb ycode-linux-x64.tar.gz ycode-macos.tar.gz "$bottle" ycode.rb ycode.vsix SHA256SUMS

@@ -16,6 +16,8 @@ Sign in to GitHub with repository access. When a packaged preview is available, 
 - On Ubuntu or Debian, install `ycode-linux-x64.deb` with your package installer or run `sudo apt install ./ycode-linux-x64.deb`. Open **Ycode** from the applications menu. Without Flutter, run `ycode flutter install` to download the current stable Flutter into `~/.local/share/ycode/flutter`.
 - On other Linux distributions, download `ycode-linux-x64.tar.gz`, extract it with `tar -xzf ycode-linux-x64.tar.gz`, then run `./ycode` from a graphical session.
 
+- On a Mac (Apple silicon or Intel, no Xcode needed), download `ycode-macos.tar.gz` with `gh release download <tag> --repo vickdini/Ycode --pattern ycode-macos.tar.gz` and extract it where you keep tools, for example `mkdir -p ~/.local && tar -xzf ycode-macos.tar.gz -C ~/.local`, which puts `ycode` in `~/.local/bin` and its launcher shells and VS Code extension in `~/.local/share/ycode`. Keep the two folders side by side. Then run `ycode flutter setup-device` and, for VS Code, `code --install-extension ~/.local/share/ycode/ycode.vsix`. The binary has an ad-hoc signature, not a notarized one: a copy downloaded with a browser is quarantined and macOS refuses to open it, so use `gh` or `curl`, or remove the quarantine with `xattr -d com.apple.quarantine ~/.local/bin/ycode`. Each release also carries a Homebrew formula, `ycode.rb`, and its bottle.
+
 The [Build Ycode runs](https://github.com/vickdini/Ycode/actions/workflows/build.yml) also provide portable builds for individual commits.
 
 ## Run an iOS Simulator App

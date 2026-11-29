@@ -158,3 +158,13 @@ fn runs_macos_tools_only_with_the_tool_command() {
     );
     assert!(tool.stdout.is_empty());
 }
+
+#[test]
+fn prints_its_version() {
+    let result = Command::new(env!("CARGO_BIN_EXE_ycode")).arg("--version").output().unwrap();
+    assert!(result.status.success());
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap().trim(),
+        format!("ycode {}", env!("CARGO_PKG_VERSION"))
+    );
+}
