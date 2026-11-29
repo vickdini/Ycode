@@ -602,6 +602,16 @@ impl Container {
             fs::create_dir_all(dir.join(layout))
                 .map_err(|error| format!("Could not create {}: {error}", dir.display()))?;
         }
+        self.mirror(dir)
+    }
+
+    /// Mirrors the container to a command-line tool's working folder, without
+    /// adding the iOS container folders to it.
+    pub fn mirror_work_dir(&mut self, dir: &Path) -> Result<(), String> {
+        self.mirror(dir)
+    }
+
+    fn mirror(&mut self, dir: &Path) -> Result<(), String> {
         let dir = fs::canonicalize(dir)
             .map_err(|error| format!("Could not open {}: {error}", dir.display()))?;
         self.load_host_dir(&dir, CONTAINER_ROOT, 0);

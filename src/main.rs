@@ -59,7 +59,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode flutter run [<project>] [--device-profile <name>] [--screenshot <png-path>]\n    ycode flutter install [--force]\n    ycode flutter setup-device [--remove]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o> [--screenshot <png-path>]\n        [--screenshot-with-frame <png-path>] [--launch-url <url>] [--open-url <url>]...\n        [--push <apns-json>]... [--tap-notification <identifier>]...\n        [--privacy <grant|revoke|reset services>]...\n        [--location <none|lat,lon[,alt[,accuracy]]|apple|city-run|city-bicycle-ride|freeway-drive|file.gpx[@m/s]>]\n        [--lifecycle <[seconds s:]home|open|lock|unlock|terminate;...>] [--home-screenshot <png-path>]\n    ycode preview [app-bundle]\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
+const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode flutter run [<project>] [--device-profile <name>] [--screenshot <png-path>]\n    ycode flutter install [--force]\n    ycode flutter setup-device [--remove]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o> [--screenshot <png-path>]\n        [--screenshot-with-frame <png-path>] [--launch-url <url>] [--open-url <url>]...\n        [--push <apns-json>]... [--tap-notification <identifier>]...\n        [--privacy <grant|revoke|reset services>]...\n        [--location <none|lat,lon[,alt[,accuracy]]|apple|city-run|city-bicycle-ride|freeway-drive|file.gpx[@m/s]>]\n        [--lifecycle <[seconds s:]home|open|lock|unlock|terminate;...>] [--home-screenshot <png-path>]\n    ycode preview [app-bundle]\n    ycode tool [--dir <folder>] <macos-arm64-tool> [arguments]...\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
     .NET MAUI: pass the app's .csproj to check support.\n\n    Set YCODE_XCROSS to the path of an xcross executable to override PATH.";
 
 fn main() -> ExitCode {
@@ -70,6 +70,32 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `ycode tool`: runs a macOS arm64 command-line tool with `--dir` (default:
+/// the current folder) as its home and working directory, `/home/ycode`.
+fn run_tool(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
+    const TOOL_USAGE: &str = "Usage: ycode tool [--dir <folder>] <macos-arm64-tool> [arguments]...";
+    let mut work_dir = None;
+    let binary = loop {
+        let arg = args.next().ok_or(TOOL_USAGE)?;
+        if arg == "--dir" && work_dir.is_none() {
+            work_dir = Some(PathBuf::from(args.next().ok_or(TOOL_USAGE)?));
+        } else {
+            break PathBuf::from(arg);
+        }
+    };
+    let arguments = args
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|arg| format!("Argument {} is not valid Unicode.", arg.to_string_lossy()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let work_dir = match work_dir {
+        Some(dir) => dir,
+        None => env::current_dir().map_err(|error| format!("No current folder: {error}"))?,
+    };
+    simulator::run_tool(&binary, arguments, &work_dir)
 }
 
 fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
@@ -103,6 +129,9 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 flutter_device::USAGE
             )),
         };
+    }
+    if action == "tool" {
+        return run_tool(args);
     }
     let path = PathBuf::from(args.next().ok_or(USAGE)?);
     if action == "simulate" {

@@ -1536,6 +1536,9 @@ pub struct GuestVfs {
     dir_streams: BTreeMap<u64, DirStream>,
     next_temp: u64,
     pub net: crate::simulator_net::NetState,
+    /// The working directory relative paths start from, when it is in the
+    /// container (`ycode tool`). Otherwise they resolve in the bundle.
+    pub cwd: Option<String>,
 }
 
 impl GuestVfs {
@@ -1550,6 +1553,7 @@ impl GuestVfs {
             dir_streams: BTreeMap::new(),
             next_temp: 0,
             net: crate::simulator_net::NetState::default(),
+            cwd: None,
         }
     }
 
@@ -1904,7 +1908,7 @@ impl GuestVfs {
                 .guest_path
                 .as_ref()
                 .map(|base| format!("{base}/{requested}")),
-            None => None,
+            None => self.cwd.as_ref().map(|cwd| format!("{cwd}/{requested}")),
         };
         if let Some(guest) = guest {
             let (path, trailing) = normalize_guest_path(&guest);
@@ -1919,7 +1923,7 @@ impl GuestVfs {
             if !in_bundle && is_container_ancestor(&path) {
                 return Ok(GuestTarget::Ancestor(path));
             }
-            if dir.is_some() {
+            if dir.is_some() || (!absolute && self.cwd.is_some()) {
                 return Ok(GuestTarget::Missing);
             }
         }
@@ -2345,6 +2349,25 @@ impl GuestVfs {
         }
     }
 
+    /// `chdir` within the container, once a working directory is set.
+    pub fn change_dir(&mut self, requested: &str) -> Result<(), i32> {
+        if self.cwd.is_none() {
+            return Ok(());
+        }
+        match self.locate(AT_FDCWD, requested, None)? {
+            GuestTarget::Container { path, .. } => {
+                let ino = self.container.lookup(&path)?;
+                if !self.container.is_dir(ino) {
+                    return Err(ENOTDIR);
+                }
+                self.cwd = Some(path);
+                Ok(())
+            }
+            GuestTarget::Missing => Err(ENOENT),
+            _ => Err(EACCES),
+        }
+    }
+
     /// `mkdtemp`: replaces the trailing `X`s of `template` with a deterministic
     /// unique suffix and creates that directory.
     pub fn make_temp_dir(
@@ -2645,6 +2668,27 @@ impl GuestHeap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_working_directory_resolves_relative_paths() {
+        const CREATE: i32 = O_CREAT | O_WRONLY | O_TRUNC;
+        let mut vfs = GuestVfs::new();
+        // Without a working directory, relative paths look in the bundle.
+        assert_eq!(vfs.real_path("out", None), Err(ENOENT));
+        vfs.cwd = Some("/home/ycode".to_owned());
+        assert_eq!(vfs.mkdir_at(AT_FDCWD, "out", 0o755, None), Ok(()));
+        let fd = vfs.open_with(AT_FDCWD, "out/App", CREATE, 0o644, None).unwrap();
+        vfs.close_fd(fd);
+        assert_eq!(vfs.real_path("out/App", None).unwrap(), "/home/ycode/out/App");
+        assert_eq!(vfs.change_dir("out/App"), Err(ENOTDIR));
+        assert_eq!(vfs.change_dir("missing"), Err(ENOENT));
+        assert_eq!(vfs.change_dir("out"), Ok(()));
+        assert_eq!(vfs.cwd.as_deref(), Some("/home/ycode/out"));
+        assert_eq!(vfs.real_path("App", None).unwrap(), "/home/ycode/out/App");
+        assert_eq!(vfs.change_dir(".."), Ok(()));
+        assert_eq!(vfs.cwd.as_deref(), Some("/home/ycode"));
+        assert_eq!(vfs.real_path("App", None), Err(ENOENT));
+    }
 
     #[test]
     fn reports_pipe_bytes_and_eof_as_kqueue_read_events() {

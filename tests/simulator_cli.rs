@@ -124,3 +124,37 @@ fn opens_an_app_bundle_and_rejects_an_executable_outside_it() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("must be a filename"));
 }
+
+#[test]
+fn runs_macos_tools_only_with_the_tool_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("tool");
+    let mut fixture = support::import_fixture("_abs");
+    // LC_BUILD_VERSION follows the header and the __TEXT segment command.
+    assert_eq!(fixture[184..188], 0x32_u32.to_le_bytes());
+    fixture[192..196].copy_from_slice(&1_u32.to_le_bytes()); // PLATFORM_MACOS
+    fs::write(&binary, fixture).unwrap();
+
+    let simulated = Command::new(env!("CARGO_BIN_EXE_ycode"))
+        .arg("simulate")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(!simulated.status.success());
+
+    // main's result, abs(-42), is the exit code.
+    let tool = Command::new(env!("CARGO_BIN_EXE_ycode"))
+        .args(["tool", "--dir"])
+        .arg(dir.path())
+        .arg(&binary)
+        .arg("ignored argument")
+        .output()
+        .unwrap();
+    assert_eq!(
+        tool.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&tool.stderr)
+    );
+    assert!(tool.stdout.is_empty());
+}

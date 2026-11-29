@@ -64,6 +64,7 @@ use std::{
 };
 
 const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+const PLATFORM_MACOS: u32 = 1;
 const PLATFORM_IOS_SIMULATOR: u32 = 7;
 const LC_SYMTAB: u32 = 2;
 const LC_DYSYMTAB: u32 = 0xb;
@@ -101,6 +102,29 @@ const LOG_HANDLE_BASE: u64 = STACK_GUARD_ADDRESS + 8;
 const MAX_LOG_HANDLES: usize = 64;
 const GUEST_ARGV: u64 = LOG_HANDLE_BASE + MAX_LOG_HANDLES as u64 * 8;
 const GUEST_ARGV_SIZE: usize = 1024;
+
+/// A macOS command-line tool run by `ycode tool`: its arguments after
+/// `argv[0]`, and the host folder the guest sees as its home and working
+/// directory.
+pub struct ToolRun {
+    pub arguments: Vec<String>,
+    pub work_dir: PathBuf,
+}
+
+static TOOL_RUN: std::sync::OnceLock<ToolRun> = std::sync::OnceLock::new();
+
+fn tool_run() -> Option<&'static ToolRun> {
+    TOOL_RUN.get()
+}
+
+fn tool_mode() -> bool {
+    TOOL_RUN.get().is_some()
+}
+
+fn tool_arguments() -> &'static [String] {
+    tool_run().map_or(&[], |tool| &tool.arguments)
+}
+
 /// The most `memcpy`, `memmove`, `memset`, or `bzero` handles in one call.
 /// The Dart VM service copies its DevTools archive (several MB) in one call.
 const MAX_GUEST_MEMORY_COPY: usize = 256 << 20;
@@ -827,6 +851,38 @@ pub fn run(
     Ok(ExitCode::SUCCESS)
 }
 
+/// Runs a macOS arm64 command-line tool, such as Flutter's iOS `gen_snapshot`,
+/// with `arguments` after `argv[0]`. The guest sees `work_dir` as its home and
+/// working directory, `/home/ycode`, and its writes land there. Output goes to
+/// the host's stdout and stderr; the exit code is the tool's.
+pub fn run_tool(binary: &Path, arguments: Vec<String>, work_dir: &Path) -> Result<ExitCode, String> {
+    let image =
+        fs::read(binary).map_err(|error| format!("Could not read {}: {error}", binary.display()))?;
+    if !work_dir.is_dir() {
+        return Err(format!("{} is not a folder.", work_dir.display()));
+    }
+    TOOL_RUN
+        .set(ToolRun {
+            arguments,
+            work_dir: work_dir.to_path_buf(),
+        })
+        .map_err(|_| "Only one tool can run per process.")?;
+    let loaded = load_executable(&image)?;
+    let step_limit = std::env::var("YCODE_MAX_STEPS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&value| value > 0)
+        .unwrap_or(u64::MAX);
+    let value = execute_with_limit(
+        &loaded,
+        [1 + tool_arguments().len() as u64, GUEST_ARGV],
+        call_import,
+        Some(binary),
+        step_limit,
+    )?;
+    Ok(ExitCode::from(value as u8))
+}
+
 /// Runs an iOS `.app` bundle interactively, streaming rendered RGBA frames over
 /// `frames` and consuming input from `commands`.
 pub fn run_app_with_channels(
@@ -1089,7 +1145,12 @@ fn load_image(image: &[u8], file_type: u32) -> Result<Executable<'_>, String> {
             segments.push((u64_at(command, 24)?, u64_at(command, 32)?));
         }
         match kind {
-            LC_BUILD_VERSION => ios_simulator = u32_at(command, 8)? == PLATFORM_IOS_SIMULATOR,
+            LC_BUILD_VERSION => {
+                let platform = u32_at(command, 8)?;
+                // macOS command-line tools run only under `ycode tool`.
+                ios_simulator = platform == PLATFORM_IOS_SIMULATOR
+                    || (platform == PLATFORM_MACOS && tool_mode());
+            }
             LC_SYMTAB => symbols = Some(command),
             LC_DYSYMTAB => dynamic_symbols = Some(command),
             LC_DYLD_INFO | LC_DYLD_INFO_ONLY => {
@@ -5495,11 +5556,22 @@ fn execute_with_io(
         .and_then(|name| name.to_str())
         .filter(|name| name.len() < GUEST_ARGV_SIZE - 16)
         .unwrap_or("Runner");
-    let mut argv = Vec::with_capacity(17 + argument.len());
-    argv.extend_from_slice(&(GUEST_ARGV + 16).to_le_bytes());
+    let argv_strings: Vec<&str> = std::iter::once(argument)
+        .chain(tool_arguments().iter().map(String::as_str))
+        .collect();
+    let pointers = (argv_strings.len() + 1) * 8;
+    let mut argv = Vec::with_capacity(GUEST_ARGV_SIZE);
+    let mut strings = Vec::new();
+    for argument in &argv_strings {
+        argv.extend_from_slice(&(GUEST_ARGV + (pointers + strings.len()) as u64).to_le_bytes());
+        strings.extend_from_slice(argument.as_bytes());
+        strings.push(0);
+    }
     argv.extend_from_slice(&0_u64.to_le_bytes());
-    argv.extend_from_slice(argument.as_bytes());
-    argv.push(0);
+    argv.extend_from_slice(&strings);
+    if argv.len() > GUEST_ARGV_SIZE {
+        return Err("The command-line arguments are too long.".into());
+    }
     data.push(MappedData {
         address: GUEST_ARGV,
         writable: false,
@@ -5789,7 +5861,25 @@ fn execute_with_io(
     let mut second_touch: Option<u64> = None;
     let mut sync = SyncState::default();
     let mut vfs = GuestVfs::new();
-    if let Some(dir) = std::env::var_os("YCODE_APP_CONTAINER").filter(|dir| !dir.is_empty()) {
+    // Returns the entry point's result. A tool's open files are written to
+    // the host first, as process exit would.
+    macro_rules! finish_entry {
+        ($value:expr) => {{
+            let value = $value;
+            if tool_mode() {
+                for fd in vfs.files.keys().copied().collect::<Vec<_>>() {
+                    vfs.close_fd(fd);
+                }
+            }
+            return Ok(value);
+        }};
+    }
+    if let Some(tool) = tool_run() {
+        vfs.container.mirror_work_dir(&tool.work_dir)?;
+        vfs.cwd = Some(crate::simulator_container::CONTAINER_ROOT.to_owned());
+    } else if let Some(dir) =
+        std::env::var_os("YCODE_APP_CONTAINER").filter(|dir| !dir.is_empty())
+    {
         vfs.container.persist_to(Path::new(&dir))?;
     }
     let mut user_defaults = UserDefaults::default();
@@ -7885,7 +7975,7 @@ fn execute_with_io(
                 },
             })?;
             if pc == HOST_RETURN {
-                return Ok(registers[0]);
+                finish_entry!(registers[0]);
             }
             continue;
         }
@@ -9501,7 +9591,7 @@ fn execute_with_io(
             if let Some(next) = swift.call(&mut swift_call) {
                 pc = next?;
                 if pc == HOST_RETURN {
-                    return Ok(registers[0]);
+                    finish_entry!(registers[0]);
                 }
                 continue;
             }
@@ -9633,6 +9723,7 @@ fn execute_with_io(
                     }
                     0
                 }
+                "_exit" | "__exit" if tool_mode() => finish_entry!(registers[0]),
                 "_abort" => {
                     return Err(if last_log.is_empty() {
                         format!("Guest called abort() from {:#x}.", registers[30])
@@ -9662,6 +9753,15 @@ fn execute_with_io(
                 }
                 "_vsyslog" | "_vfprintf" => {
                     let console = app_console && name == "_vsyslog";
+                    if tool_mode()
+                        && name == "_vfprintf"
+                        && let Ok(fmt) = guest_string(registers[1])
+                    {
+                        let msg = format_c_printf(fmt, registers[2], |addr| {
+                            guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                        });
+                        eprint!("{}", String::from_utf8_lossy(&msg));
+                    }
                     if (trace_flutter || console)
                         && let Ok(fmt) = guest_string(registers[1])
                     {
@@ -9703,6 +9803,19 @@ fn execute_with_io(
                     0
                 }
                 "_puts" | "_fputs" => {
+                    // `puts` writes to stdout. Ycode's `stdout` and `stderr`
+                    // are the same `FILE`, so `fputs` goes to stderr.
+                    if tool_mode()
+                        && let Ok(text_bytes) = guest_string(registers[0])
+                    {
+                        use std::io::Write;
+                        if name == "_puts" {
+                            let mut out = std::io::stdout().lock();
+                            let _ = out.write_all(text_bytes).and_then(|()| out.write_all(b"\n"));
+                        } else {
+                            let _ = std::io::stderr().write_all(text_bytes);
+                        }
+                    }
                     if trace_flutter
                         && let Ok(text_bytes) = guest_string(registers[0])
                     {
@@ -18237,7 +18350,6 @@ fn execute_with_io(
                 | "_rewind"
                 | "_setbuf"
                 | "_perror"
-                | "_chdir"
                 | "_readlink"
                 | "_symlink"
                 | "_copyfile"
@@ -18333,15 +18445,21 @@ fn execute_with_io(
                     }
                     0
                 }
+                "_chdir" => {
+                    let path = String::from_utf8_lossy(guest_string(registers[0])?).into_owned();
+                    posix_result!(vfs.change_dir(&path).map(|()| 0))
+                }
                 "_getcwd" => {
                     let buf = registers[0];
                     let size = usize::try_from(registers[1]).unwrap_or(0);
+                    let mut cwd = vfs.cwd.as_deref().unwrap_or("/").as_bytes().to_vec();
+                    cwd.push(0);
                     if buf != 0
-                        && size >= 2
+                        && size >= cwd.len()
                         && let Some(dst) =
-                            writable_slice(buf, 2, &mut threads, &mut heap, &mut data)
+                            writable_slice(buf, cwd.len(), &mut threads, &mut heap, &mut data)
                     {
-                        dst.copy_from_slice(b"/\0");
+                        dst.copy_from_slice(&cwd);
                         buf
                     } else {
                         0
@@ -20973,6 +21091,32 @@ fn execute_with_io(
                         u64::from(diff as u32)
                     }
                 }
+                // POSIX basename: the last component without trailing
+                // slashes, "/" for a path of slashes, "." for NULL or "".
+                "_basename" | "_basename$INODE64" => {
+                    let path = if registers[0] == 0 {
+                        Vec::new()
+                    } else {
+                        guest_string(registers[0])?.to_vec()
+                    };
+                    let trimmed = match path.iter().rposition(|&byte| byte != b'/') {
+                        Some(end) => &path[..=end],
+                        None if path.is_empty() => &b"."[..],
+                        None => &b"/"[..],
+                    };
+                    let name = match trimmed.iter().rposition(|&byte| byte == b'/') {
+                        Some(slash) if trimmed != b"/" => &trimmed[slash + 1..],
+                        _ => trimmed,
+                    }
+                    .to_vec();
+                    let ptr = heap.alloc(name.len() + 1, 16, true)?;
+                    let dst =
+                        writable_slice(ptr, name.len() + 1, &mut threads, &mut heap, &mut data)
+                            .ok_or("Guest basename heap write failed.")?;
+                    dst[..name.len()].copy_from_slice(&name);
+                    dst[name.len()] = 0;
+                    ptr
+                }
                 "_strdup" => {
                     let bytes = guest_string(registers[0])?.to_vec();
                     let ptr = heap.alloc(bytes.len() + 1, 16, true)?;
@@ -21445,6 +21589,20 @@ fn execute_with_io(
                     let buf_ptr = registers[1];
                     let count = usize::try_from(registers[2]).unwrap_or(0).min(1_048_576);
                     if fd == 1 || fd == 2 {
+                        if tool_mode()
+                            && let Some(bytes) = guest_bytes_at(
+                                buf_ptr,
+                                readable_regions(&text, &threads, &heap, &data),
+                            )
+                            && let Some(slice) = bytes.get(..count)
+                        {
+                            use std::io::Write;
+                            if fd == 1 {
+                                let _ = std::io::stdout().write_all(slice);
+                            } else {
+                                let _ = std::io::stderr().write_all(slice);
+                            }
+                        }
                         if trace_flutter && count > 0
                             && let Some(bytes) = guest_bytes_at(
                                 buf_ptr,
@@ -23067,7 +23225,7 @@ fn execute_with_io(
             }
             pc = registers[30];
             if pc == HOST_RETURN {
-                return Ok(registers[0]);
+                finish_entry!(registers[0]);
             }
             continue;
         }
@@ -23188,6 +23346,29 @@ fn execute_with_io(
         pc += 4;
         let destination = (instruction & 31) as usize;
         let source = ((instruction >> 5) & 31) as usize;
+        // The value a load of the pointer import `name`, bound at
+        // `address`, reads.
+        macro_rules! pointer_import_value {
+            ($address:expr, $name:expr) => {{
+                let address = $address;
+                match $name.as_str() {
+                    name if is_callable_pointer(name) => address,
+                    "___stack_chk_guard" => STACK_GUARD_ADDRESS,
+                    "__DefaultRuneLocale" => GUEST_DEFAULT_RUNE_LOCALE,
+                    name if SyntheticClass::from_symbol(name).is_some() => {
+                        SyntheticClass::from_symbol(name)
+                            .unwrap()
+                            .address(GUEST_SYNTHETIC_CLASS_BASE)
+                    }
+                    name if synthetic_globals.contains_key(name) => synthetic_globals[name],
+                    name if swift.data_symbol(name).is_some() => swift.data_symbol(name).unwrap(),
+                    name => bound_export(address, name, &binding_libraries, &libraries)?
+                        .ok_or_else(|| {
+                            format!("Unresolved iOS pointer import {name} at {address:#x}.")
+                        })?,
+                }
+            }};
+        }
         match opcode_cache.decode(current_pc, instruction) {
             // 32/64-bit scaled unsigned LDR/STR and signed unscaled or indexed loads and stores.
             Opcode::LoadStore => {
@@ -23241,24 +23422,7 @@ fn execute_with_io(
                                 "Partial read of iOS pointer import at {address:#x}."
                             ));
                         }
-                        match name.as_str() {
-                            name if is_callable_pointer(name) => address,
-                            "___stack_chk_guard" => STACK_GUARD_ADDRESS,
-                            "__DefaultRuneLocale" => GUEST_DEFAULT_RUNE_LOCALE,
-                            name if SyntheticClass::from_symbol(name).is_some() => {
-                                SyntheticClass::from_symbol(name)
-                                    .unwrap()
-                                    .address(GUEST_SYNTHETIC_CLASS_BASE)
-                            }
-                            name if synthetic_globals.contains_key(name) => synthetic_globals[name],
-                            name if swift.data_symbol(name).is_some() => {
-                                swift.data_symbol(name).unwrap()
-                            }
-                            _ => bound_export(address, name, &binding_libraries, &libraries)?
-                                .ok_or_else(|| {
-                                    format!("Unresolved iOS pointer import {name} at {address:#x}.")
-                                })?,
-                        }
+                        pointer_import_value!(address, name)
                     } else if address == STACK_GUARD_ADDRESS {
                         STACK_GUARD_VALUE
                     } else {
@@ -23350,7 +23514,7 @@ fn execute_with_io(
             Opcode::Return => {
                 pc = registers[source];
                 if pc == HOST_RETURN {
-                    return Ok(registers[0]);
+                    finish_entry!(registers[0]);
                 }
             }
             // LDR (literal) for general-purpose and SIMD/FP registers.
@@ -23388,16 +23552,27 @@ fn execute_with_io(
                             ));
                         }
                     };
-                    let bytes =
-                        guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
-                            .and_then(|bytes| bytes.get(..width))
-                            .ok_or_else(|| {
-                                format!("Guest literal read outside mapped memory at {address:#x}.")
-                            })?;
-                    let value = if opc == 2 {
-                        (u32_at(bytes, 0)? as i32 as i64) as u64
+                    // Linkers turn `adrp` and `ldr` of a GOT entry into a
+                    // literal load, as in macOS command-line tools.
+                    let value = if width == 8
+                        && pointer_import_bloom.may_contain(address)
+                        && let Some(name) = pointer_imports.get(&address)
+                    {
+                        pointer_import_value!(address, name)
                     } else {
-                        load_word(bytes, 0, width)?
+                        let bytes = guest_bytes_at(
+                            address,
+                            readable_regions(&text, &threads, &heap, &data),
+                        )
+                        .and_then(|bytes| bytes.get(..width))
+                        .ok_or_else(|| {
+                            format!("Guest literal read outside mapped memory at {address:#x}.")
+                        })?;
+                        if opc == 2 {
+                            (u32_at(bytes, 0)? as i32 as i64) as u64
+                        } else {
+                            load_word(bytes, 0, width)?
+                        }
                     };
                     if destination != 31 {
                         registers[destination] = value;
