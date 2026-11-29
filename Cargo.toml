@@ -2,6 +2,9 @@
 name = "ycode"
 version = "0.2.0"
 edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Run, debug, and build Flutter iOS apps on Windows, Linux, and macOS without Xcode"
+repository = "https://github.com/vickdini/Ycode"
 
 [dependencies]
 eframe = "0.32.3"

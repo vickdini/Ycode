@@ -4,6 +4,7 @@
   "description": "Run, debug, and hot reload Flutter apps in Ycode's iOS simulator, build App Store releases, and give AI agents (Copilot, Claude Code) tools to use the app.",
   "version": "0.2.0",
   "publisher": "vickdini",
+  "license": "GPL-3.0-or-later",
   "repository": {
     "type": "git",
     "url": "https://github.com/vickdini/Ycode.git"
@@ -16,7 +17,8 @@
   ],
   "main": "./extension.js",
   "files": [
-    "extension.js"
+    "extension.js",
+    "LICENSE"
   ],
   "extensionKind": [
     "ui"

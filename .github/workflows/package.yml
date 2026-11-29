@@ -24,7 +24,7 @@ jobs:
           node-version: '22'
       - name: Build VS Code extension
         working-directory: editors/vscode
-        run: npx --yes @vscode/vsce@3.6.2 package --no-dependencies --skip-license --out ycode.vsix
+        run: npx --yes @vscode/vsce@3.6.2 package --no-dependencies --out ycode.vsix
       - uses: actions/upload-artifact@v4
         with:
           name: ycode-vsix
@@ -75,6 +75,7 @@ jobs:
           name: flutter-shells
           path: flutter-shells
       - run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - run: python tools/third-party-licenses.py x86_64-pc-windows-msvc dist/THIRD-PARTY-LICENSES.txt
       - name: Build the per-user Windows installer
         shell: pwsh
         run: |
@@ -126,6 +127,8 @@ jobs:
         run: |
           install -Dm755 target/x86_64-unknown-linux-gnu/release/ycode package/usr/bin/ycode
           install -Dm644 packaging/ycode.desktop package/usr/share/applications/ycode.desktop
+          python3 tools/third-party-licenses.py x86_64-unknown-linux-gnu package/usr/share/doc/ycode/THIRD-PARTY-LICENSES.txt
+          install -Dm644 LICENSE package/usr/share/doc/ycode/copyright
           install -Dm644 -t package/usr/share/ycode/flutter-shells flutter-shells/flutter-shell-*.zip
           mkdir -p package/DEBIAN dist
           cp packaging/debian-control package/DEBIAN/control
@@ -137,9 +140,9 @@ jobs:
           test -f /usr/share/ycode/flutter-shells/flutter-shell-scene.zip
           # The tar.gz keeps the shells next to ycode, where it also looks.
           mkdir -p tarball/flutter-shells
-          cp package/usr/bin/ycode tarball/
+          cp package/usr/bin/ycode LICENSE package/usr/share/doc/ycode/THIRD-PARTY-LICENSES.txt tarball/
           cp flutter-shells/flutter-shell-*.zip tarball/flutter-shells/
-          tar -czf dist/ycode-linux-x64.tar.gz -C tarball ycode flutter-shells
+          tar -czf dist/ycode-linux-x64.tar.gz -C tarball ycode LICENSE THIRD-PARTY-LICENSES.txt flutter-shells
       - uses: actions/upload-artifact@v4
         with:
           name: ycode-linux-packages

@@ -25,6 +25,9 @@ ChangesEnvironment=yes
 [Files]
 Source: "..\target\x86_64-pc-windows-msvc\release\ycode.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\extension-package\ycode.vsix"; DestDir: "{app}"; Flags: ignoreversion
+; GPL-3.0 and the notices of the code ycode.exe contains.
+Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "..\dist\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; The launcher shells `ycode flutter run` builds apps from.
 Source: "..\flutter-shells\flutter-shell-*.zip"; DestDir: "{app}\flutter-shells"; Flags: ignoreversion
 

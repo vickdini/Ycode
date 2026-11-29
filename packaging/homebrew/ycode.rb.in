@@ -1,6 +1,7 @@
 class Ycode < Formula
   desc "Run, debug, and build Flutter iOS apps without Xcode"
   homepage "https://github.com/vickdini/Ycode"
+  license "GPL-3.0-or-later"
   url "@URL@/ycode-macos.tar.gz"
   version "@VERSION@"
   sha256 "@SHA256@"
@@ -18,6 +19,7 @@ class Ycode < Formula
     bin.install "bin/ycode"
     # ycode finds its launcher shells in ../share/ycode/flutter-shells.
     (share/"ycode").install Dir["share/ycode/*"]
+    (share/"doc/ycode").install Dir["share/doc/ycode/*"]
   end
 
   def caveats

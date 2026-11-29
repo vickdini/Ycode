@@ -5,5 +5,6 @@ Priority: optional
 Architecture: amd64
 Depends: libc6 (>= 2.34), libgcc-s1, xz-utils, libgl1, libwayland-client0, libx11-6, libxkbcommon0, libxkbcommon-x11-0
 Maintainer: Ycode <vickdini@users.noreply.github.com>
-Description: Flutter project launcher and local iOS Simulator compatibility preview
- Open Flutter projects and preview ARM64 iOS Simulator app bundles.
+Description: Run, debug, and build Flutter iOS apps without a Mac
+ Ycode runs iOS simulator builds of Flutter apps with hot reload and the
+ debugger, and builds signed App Store packages, on Linux.

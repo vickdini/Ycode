@@ -1,10 +1,10 @@
 # Ycode User Manual
 
-Use Ycode to preview an existing ARM64 iOS Simulator app on x86-64 Windows or Linux, or to configure the iOS side of a Flutter project. Building a signed app for an iPhone uses a separate device build workflow.
+Ycode runs iOS simulator builds of apps on Windows, Linux, and macOS without Xcode. With it you can develop a Flutter app for iOS on any of them: run it with hot reload and the debugger, from the command line or VS Code, let an AI agent use it, and build the signed package for the App Store. Ycode is an early preview; [simulator-features.md](simulator-features.md) lists what works and what doesn't yet.
 
 ## Get Ycode
 
-Sign in to GitHub with repository access. When a packaged preview is available, open [Ycode releases](https://github.com/vickdini/Ycode/releases) and choose a Ycode version preview.
+Download the package for your system from [Ycode releases](https://github.com/vickdini/Ycode/releases).
 
 - On Windows, run `Ycode-Setup-x64.exe`. It's the only thing to download: the installer adds **Ycode** and **Ycode Simulator Demo** to the Start menu and brings everything `ycode flutter run` needs to run a Flutter app without a Mac (see [Develop a Flutter App on Windows](#develop-a-flutter-app-on-windows)):
   - If Flutter isn't installed (on PATH, in `FLUTTER_ROOT`, or in a usual folder such as `C:\src\flutter`), it offers **Download and install Flutter**, checked by default. A console window shows the download (about 1 GB) and extraction into `%LOCALAPPDATA%\Ycode\flutter`, and the installer adds its `bin` folder to your user PATH.
@@ -15,8 +15,7 @@ Sign in to GitHub with repository access. When a packaged preview is available, 
   Open a new terminal or restart VS Code afterwards, so they see the new PATH.
 - On Ubuntu or Debian, install `ycode-linux-x64.deb` with your package installer or run `sudo apt install ./ycode-linux-x64.deb`. Open **Ycode** from the applications menu. Without Flutter, run `ycode flutter install` to download the current stable Flutter into `~/.local/share/ycode/flutter`.
 - On other Linux distributions, download `ycode-linux-x64.tar.gz`, extract it with `tar -xzf ycode-linux-x64.tar.gz`, then run `./ycode` from a graphical session.
-
-- On a Mac (Apple silicon or Intel, no Xcode needed), download `ycode-macos.tar.gz` with `gh release download <tag> --repo vickdini/Ycode --pattern ycode-macos.tar.gz` and extract it where you keep tools, for example `mkdir -p ~/.local && tar -xzf ycode-macos.tar.gz -C ~/.local`, which puts `ycode` in `~/.local/bin` and its launcher shells and VS Code extension in `~/.local/share/ycode`. Keep the two folders side by side. Then run `ycode flutter setup-device` and, for VS Code, `code --install-extension ~/.local/share/ycode/ycode.vsix`. The binary has an ad-hoc signature, not a notarized one: a copy downloaded with a browser is quarantined and macOS refuses to open it, so use `gh` or `curl`, or remove the quarantine with `xattr -d com.apple.quarantine ~/.local/bin/ycode`. Each release also carries a Homebrew formula, `ycode.rb`, and its bottle.
+- On a Mac (Apple silicon or Intel, no Xcode needed), download `ycode-macos.tar.gz` with `curl -LO https://github.com/vickdini/Ycode/releases/latest/download/ycode-macos.tar.gz` and extract it where you keep tools, for example `mkdir -p ~/.local && tar -xzf ycode-macos.tar.gz -C ~/.local`, which puts `ycode` in `~/.local/bin` and its launcher shells and VS Code extension in `~/.local/share/ycode`. Keep the two folders side by side. Then run `ycode flutter setup-device` and, for VS Code, `code --install-extension ~/.local/share/ycode/ycode.vsix`. The binary has an ad-hoc signature, not a notarized one: a copy downloaded with a browser is quarantined and macOS refuses to open it, so use `curl`, or remove the quarantine with `xattr -d com.apple.quarantine ~/.local/bin/ycode`. Each release also carries a Homebrew formula, `ycode.rb`, and its bottle.
 
 The [Build Ycode runs](https://github.com/vickdini/Ycode/actions/workflows/build.yml) also provide portable builds for individual commits.
 
@@ -255,9 +254,9 @@ To change settings while a headless `simulate` run is going, set `YCODE_SETTINGS
 
 ## Open a Flutter Project
 
-Choose the project folder containing `pubspec.yaml`. The desktop window shows the iOS bundle identifier, deployment target, and display name when the project has an `ios` directory. Use **Save display name** to update the project, then **Check toolchain** to diagnose the local device build setup. Follow the [Flutter device build instructions](../README.md#toolchain-and-cli) before choosing **Build release IPA**. To distribute an IPA, configure signing and provisioning for the target device or distribution channel.
+Choose the project folder containing `pubspec.yaml`. The desktop window shows the iOS bundle identifier, deployment target, and display name when the project has an `ios` directory. Use **Save display name** to update the project, then **Check toolchain** to diagnose the local device build setup. Follow the [Flutter device build instructions](build-backends.md#toolchain-and-cli) before choosing **Build release IPA**. To distribute an IPA, configure signing and provisioning for the target device or distribution channel.
 
-For Tauri 2 device builds, follow the [Tauri setup](../README.md#tauri-2). On Windows, that build workflow runs in WSL. Local .NET MAUI device builds are still pending.
+For Tauri 2 device builds, follow the [Tauri setup](build-backends.md#tauri-2). On Windows, that build workflow runs in WSL. Local .NET MAUI device builds are still pending.
 
 ## Develop a Flutter App on Windows
 
@@ -392,4 +391,4 @@ The commands run Ycode locally. To inspect process output, open the **Ycode** ch
 - Ycode translates frequently run app code to your computer's native code, which makes apps several times faster on a Mac. If an app behaves differently than expected, run it again with the environment variable `YCODE_JIT=0` to interpret every instruction instead, and mention whether that changes the result when you report the issue.
 - If rendering stops with an unsupported opcode or import, save the error text and include your Ycode build, operating system, and Flutter version when reporting the issue.
 
-To run the automated counter check and save the two frames, see the [Flutter counter compatibility test](../README.md#flutter-counter-compatibility-test).
+To run the automated counter check and save the two frames, see the [Flutter counter compatibility test](testing.md#flutter-counter-compatibility-test).

@@ -1,326 +1,73 @@
 # Ycode
 
-Ycode is a Rust desktop app and command-line tool for building Flutter and Tauri 2 iOS release packages locally. It uses `xcross` for Flutter and `tauri-xtool` with `xtool` for Tauri. Ycode has no hosted build service.
+Develop Flutter apps for iOS on Windows, Linux, or macOS, without Xcode or a Mac.
 
-See the [user manual](docs/user-manual.md) for downloads, simulator setup, and the Visual Studio Code extension.
+Ycode runs iOS simulator builds of apps on your computer. It executes the app's ARM64 code, provides the iOS system frameworks the app calls (UIKit, Foundation, Core Foundation, Grand Central Dispatch, the keychain, Core Location, and more), and draws its frames. For Flutter it adds what a development loop needs:
 
-## Flutter
+- **Run** your app with `flutter run -d ycode` or from VS Code, in a phone-sized window or headless.
+- **Hot reload, hot restart, and breakpoints**, through Flutter's own tooling and the Dart debugger.
+- **Device profiles**: iPhone SE to iPhone 16 Pro Max and iPads, with their screen sizes, safe areas, rotation, dark mode, text size, language, and time zone.
+- **System features**: permission prompts, notifications and push payloads, simulated location and GPX routes, a photo library, deep and universal links, networking, the keychain, and the home screen and app lifecycle.
+- **AI agents**: `ycode mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server, so Claude Code, GitHub Copilot, and other agents can run your app, see it, tap, type, and hot reload their changes.
+- **App Store builds**: `ycode flutter build ipa` compiles the release app, its asset catalog, and its icon, and signs the IPA with your Apple distribution certificate, all without macOS.
 
-From the Ycode source directory, launch the setup window with `cargo run --locked`.
-Choose the folder that contains `pubspec.yaml` or open it directly:
+> [!IMPORTANT]
+> Ycode is an **early preview**. Many Flutter apps run, but not all: see [What works](#what-works). It isn't affiliated with or endorsed by Apple.
 
-```sh
-cargo run --locked -- open "/path/to/flutter/project"
-```
+## Get started
 
-The window shows the Runner project, bundle identifiers and deployment targets declared in its build settings, and the display name from `ios/Runner/Info.plist`. **Save display name** applies that edit to the project. **Check toolchain** and **Build release IPA** stream the backend output in the window. If the project has no `ios/` folder, add the Flutter iOS platform before building.
+Download the package for your system from [Releases](https://github.com/vickdini/Ycode/releases):
 
-The desktop version needs a graphical session. On Debian or Ubuntu, install `pkg-config libgl1-mesa-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev` to build and run from source. The folder picker uses the desktop file chooser, and the path field can also open a project directly.
+| System | Package |
+|---|---|
+| Windows 11 (x64) | `Ycode-Setup-x64.exe`: installs Ycode, its VS Code extension, and, if needed, Git and Flutter |
+| Ubuntu and Debian (x64) | `ycode-linux-x64.deb` |
+| Other Linux (x64) | `ycode-linux-x64.tar.gz` |
+| macOS on Apple silicon | `ycode-macos.tar.gz` (also runs on Intel Macs, untested) |
 
-### Toolchain and CLI
-
-1. Install Flutter and follow the [xcross installation instructions](https://github.com/arxdeus/xcross#installation) for your OS and architecture.
-2. Follow the [xcross setup instructions](https://github.com/arxdeus/xcross#quick-start) to configure its local Swift/LLVM toolchain and import the iOS SDK from an Apple Xcode archive. The SDK is extracted locally. You do not need to run the Xcode application.
-3. Build Ycode with `cargo build --release --locked`. Run the resulting `target/release/ycode` executable (`target/release/ycode.exe` on Windows), or run the following from the Ycode source directory:
-
-   ```sh
-   cargo run --locked -- doctor "/path/to/flutter/project"
-   cargo run --locked -- build "/path/to/flutter/project"
-   ```
-
-   The path must contain `pubspec.yaml`. If needed, set `YCODE_XCROSS` to the path of your xcross executable.
-
-The build command requests an ARM64 iOS device release IPA. Packaging and distribution signing are separate. The backend's build IPA uses ad-hoc signing and may need to be re-signed with appropriate Apple credentials and provisioning before device installation or App Store submission. Project and plugin compatibility depends on the backend. See the [xcross documentation](https://github.com/arxdeus/xcross#flutter).
-
-## Tauri 2
-
-The Tauri backend runs on Linux. On Windows, run Ycode and its dependencies inside a local WSL2 Linux distribution. Use a Tauri 2 project with `src-tauri/Cargo.toml`, a mobile library target, and `src-tauri/tauri.conf.json`.
-
-1. Install Swift, Clang, `llvm-ar`, Bash, and Rust. Run `rustup target add aarch64-apple-ios` in the project's toolchain. Install the frontend dependencies with the project's package manager.
-2. Install [xtool](https://github.com/xtool-org/xtool) and its Darwin Swift SDK from your Apple SDK archive. Put `xtool` on PATH and set `YCODE_IOS_SDK_BUNDLE` to the absolute path of the installed `darwin.artifactbundle` containing `Developer/Platforms/iPhoneOS.platform`.
-3. Put the [tauri-xtool helper](https://gitlab.com/to-be-continuous/tauri/-/tree/main/tools/tauri-xtool) on PATH. From the helper checkout, you can package it as a Python zipapp:
-
-   ```sh
-   mkdir -p "$HOME/.local/bin"
-   python3 -m zipapp tools/tauri-xtool -m tauri_xtool.cli:main \
-     -p '/usr/bin/env python3' -o "$HOME/.local/bin/tauri-xtool"
-   export PATH="$HOME/.local/bin:$PATH"
-   ```
-
-4. From the Ycode source directory, run:
-
-   ```sh
-   cargo run --locked -- doctor "/path/to/tauri/project"
-   cargo run --locked -- build "/path/to/tauri/project"
-   ```
-
-Ycode runs the frontend build hook, compiles the Rust static library for ARM64 iOS, generates a SwiftPM app, and prints the IPA path under `src-tauri/gen/ycode-ios/`. The output requires signing and provisioning for distribution. Plugin and resource compatibility follow the [upstream Tauri cross-build pipeline](https://to-be-continuous.gitlab.io/doc/ref/tauri/#ios-without-a-mac-ios-builder-xtool).
-
-## .NET MAUI
-
-A local MAUI iOS backend is still missing. Passing a MAUI app's `.csproj` reports the limitation instead of starting a remote build. Microsoft's supported iOS workload requires Apple's build tools on macOS. Supporting MAUI locally would require a substitute for its iOS build tasks and validation against representative apps and devices. [Microsoft's iOS build requirements](https://learn.microsoft.com/en-us/dotnet/maui/ios/pair-to-mac)
-
-## Verification
-
-The Rust launcher can be tested independently of the iOS toolchain. Real IPA builds require a compatible iOS SDK, a configured backend, and a compatible input project.
-
-## Experimental iOS compatibility runtime
-
-The [simulator feature checklist](docs/simulator-features.md) tracks compatibility gaps and verified features.
-
-The primary host targets are x86-64 Windows and Linux. Build Ycode for the host and the test executable for the ARM64 iOS simulator target. Ycode decodes the guest instructions in software, so an x86-64 host does not need an ARM CPU. The CI workflow builds and runs the ARM64 guest fixture tests on both x86-64 host targets. The CLI test generates an ARM64 Mach-O fixture in Rust, then runs it with the Ycode executable. The test requires neither Apple’s Simulator nor an iOS SDK.
-
-Open **Open simulator demo** from the Ycode desktop app, or run `ycode preview`. The phone-sized window runs an embedded ARM64 Mach-O built for Ycode’s experimental UI import. Each click passes an event to the guest, which updates the counter and presents the result through the import. The host draws the widget. The demo needs neither Flutter nor Apple frameworks.
-
-To run an iOS simulator `.app` bundle (such as `build/ios/iphonesimulator/Runner.app` from a Flutter project) in an interactive simulator window on Windows or Linux, click **Run iOS .app…** (or **Run Runner.app in simulator** inside an open project) in the Ycode desktop app, or run:
+Then, in a Flutter project:
 
 ```sh
-cargo run --release --locked -- preview /path/to/Runner.app
+ycode flutter setup-device   # once; the Windows installer does it for you
+flutter run -d ycode
 ```
 
-The simulator window streams rendered RGBA frames from Ycode's portable 2D software rasterizer and forwards mouse/pointer clicks and drags into the guest as `UITouch` and `UIEvent` sequences (`touchesBegan:withEvent:`, `touchesMoved:withEvent:`, `touchesEnded:withEvent:`, `touchesCancelled:withEvent:`), plus keyboard text, backspace, and return events into the active first responder (`insertText:` and `deleteBackward`).
+or pick **Ycode** in the device list of VS Code's Flutter extension and press F5. The [user manual](docs/user-manual.md) covers installation, the simulator window, device settings, debugging, App Store builds, and AI agents.
 
-`ycode simulate <app-bundle | mach-o>` runs the entry point of an ARM64 Mach-O built for the iOS simulator platform headlessly. Give it a simulator `.app` bundle, the executable inside one, or a standalone fixture. Add `--screenshot <png-path>` to save the final rendered frame as a PNG, or set `YCODE_SCREENSHOT_PPM=/path/to/frame.ppm` for PPM output. Set `YCODE_TAP="x,y"` to inject a tap after the first frame and capture the updated frame. Coordinates use the default device's 390×844 logical points. Ycode selects the ARM64 slice from universal executables. Guest addresses are separate from host pointers. It does not launch the Mach-O as a host process or load Apple frameworks.
+## What works
+
+Flutter apps written in Dart run, along with these plugins, each checked by an automated test app:
+
+| Plugin | Notes |
+|---|---|
+| `path_provider` | App container folders |
+| `shared_preferences` | Kept across launches |
+| `flutter_secure_storage` | Per-app keychain, kept across launches |
+| `sqflite` | Real SQLite 3.54, kept across launches |
+| `url_launcher` | Including in-app Safari views |
+| `geolocator` | Simulated positions, routes, and GPX files |
+| `image_picker` | Simulated photo library |
+
+Plugins with other native iOS code, such as camera, maps, Firebase, or web views, don't run yet. Ycode reports which plugins it can't load. [simulator-features.md](docs/simulator-features.md) is the detailed list of what works and what's missing, with how each item was verified.
+
+Speed depends on the computer. On an Apple silicon Mac, the Flutter counter app starts in about 11 seconds and hot reloads in under 2. On an x86-64 laptop (Intel Core i7-9750H) it starts in about 45 seconds and hot reloads in 6 to 12, because ARM64 code has to be translated; making that faster is ongoing work.
+
+## How it works
+
+Ycode loads the app's Mach-O executable and frameworks like iOS's dynamic loader, then runs the ARM64 code with an interpreter and a just-in-time translator to the host's own instructions. Calls into iOS system libraries land in Ycode's own implementations, written in Rust from Apple's public documentation and from observing apps, without copying Apple's code. A few system libraries that apps call heavily, such as SQLite, run as guest code built from their public sources. Flutter's engine renders through Ycode's software rasterizer.
+
+`ycode flutter run` builds your Dart code with Flutter and places it in a prebuilt iOS app shell that ships with Ycode, with the Flutter engine for your Flutter version, which it downloads from Google's servers the first time.
+
+## Build from source
 
 ```sh
-cargo run --release --locked -- simulate /path/to/Runner.app
-YCODE_TAP="346,800" cargo run --release --locked -- simulate /path/to/Runner.app --screenshot frame.png
-cargo test --locked
+cargo build --release --locked
 ```
 
-### Flutter counter compatibility test
+See [Developing Ycode](docs/development.md) for prerequisites, tests, and how to contribute, and [Testing Ycode](docs/testing.md) for the fixture apps. Older build backends that drive third-party iOS cross-compilers are described in [Build backends](docs/build-backends.md).
 
-The test uses the unmodified Flutter 3.32.8 counter template built in debug mode for the iOS simulator with Xcode 16.4. Prepare the bundle on a local Mac with that toolchain:
+## License
 
-```sh
-flutter create --platforms=ios ycode_flutter_fixture
-cd ycode_flutter_fixture
-flutter build ios --simulator --debug
-```
+Ycode is free software: you can redistribute it and modify it under the terms of the [GNU General Public License, version 3](LICENSE) or (at your option) any later version. It comes with no warranty. The code it adapts or ships from others is listed in [third-party notices](docs/third-party-notices.md).
 
-Copy `build/ios/iphonesimulator/Runner.app` and remove any copied `libswift*.dylib` files from the copy's `Frameworks` directory. Keep the Flutter and app frameworks bundled with the template. On the host under test, use Python 3.9 or later:
-
-```sh
-python tests/flutter_counter.py /path/to/ycode /path/to/Runner.app frames
-```
-
-With Xcode 26 or later, which requires an iOS 15 deployment target, build outside folders that a file provider syncs, such as an iCloud Desktop, because code signing rejects the extended attributes those folders add. `flutter build ios --simulator` can fail to merge architectures, so generate the project and build the arm64 slice with `xcodebuild`:
-
-```sh
-flutter build ios --simulator --debug --config-only
-xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
-  -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-  -derivedDataPath build/DerivedData ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
-  IPHONEOS_DEPLOYMENT_TARGET=15.0
-```
-
-The deployment target on the command line also applies to plugin pods. The app is in `build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app`. Such builds link the app, its `Runner.debug.dylib`, and plugin frameworks with chained fixups (`LC_DYLD_CHAINED_FIXUPS` and `LC_DYLD_EXPORTS_TRIE`), which Ycode loads like classic dyld information, so no extra linker flags are needed.
-
-On Windows, pass the path to `ycode.exe`. The test checks 1170×2532 screenshots in `frames` for the AppBar title and counter digit before and after a tap. It captures both PPM frames and saves the final frame as a PNG. The GitHub Actions workflow **Flutter simulator compatibility** runs the same test on x86-64 Linux and Windows. It takes a repository release tag whose `flutter-counter.zip` asset contains a top-level `Runner.app` directory prepared as above.
-
-Use the same fixture to measure launch-to-first-frame time and the time from the first frame to the frame after a scripted tap. Build both executables in release mode with timing support, then run the comparison on the same host.
-
-```sh
-python3 tests/flutter_bench.py target/release/ycode /path/to/Runner.app --baseline /path/to/baseline/ycode
-```
-
-The script reports the median of three runs per executable. In GitHub Actions, set `benchmark_baseline` to a Git ref with timing support to build and compare both versions on each host. The workflow saves the measurements as `timings.txt` in each artifact.
-
-To check linear, radial, and sweep gradients, build a second copy of the template with [flutter_gradients.dart](tests/fixtures/flutter_gradients.dart) as its `lib/main.dart`. Run `python tests/flutter_gradients.py /path/to/ycode /path/to/Runner.app frames/gradients.ppm`. The GitHub Actions workflow can run this check when the same fixture release also contains `flutter-gradients.zip`.
-
-For bitmap rendering, build a template copy using [flutter_bitmaps.dart](tests/fixtures/flutter_bitmaps.dart) as its `lib/main.dart`. Run `python tests/flutter_bitmaps.py /path/to/ycode /path/to/Runner.app frames/bitmaps.ppm` to check a transformed raw image and a scaled PNG crop. The GitHub Actions workflow can run this check when the fixture release contains `flutter-bitmaps.zip`.
-
-For nine-patches and texture atlases, use [flutter_slices.dart](tests/fixtures/flutter_slices.dart) and run `python tests/flutter_slices.py /path/to/ycode /path/to/Runner.app frames/slices.ppm`. The CI fixture asset is `flutter-slices.zip`.
-
-For touch scrolling, use [flutter_scroll.dart](tests/fixtures/flutter_scroll.dart) and run `python tests/flutter_scroll.py /path/to/ycode /path/to/Runner.app frames`. The test sends a drag to a Flutter list and verifies its visible rows before and after. The CI fixture asset is `flutter-scroll.zip`. For a custom headless gesture, set `YCODE_DRAG="190,660;190,620;190,570;190,520"` with points in logical screen coordinates.
-
-For keyboard text input, use [flutter_text.dart](tests/fixtures/flutter_text.dart) and run `python tests/flutter_text.py /path/to/ycode /path/to/Runner.app frames`. The test taps the `TextField`, types `Ycode` via `YCODE_TEXT="Ycode"`, and verifies that the widget state updates. The CI fixture asset is `flutter-text.zip`.
-
-For live rotation, use [flutter_rotation.dart](tests/fixtures/flutter_rotation.dart) as the main file in a Flutter 3.32.8 template. Run `python tests/flutter_rotation.py /path/to/ycode /path/to/Runner.app frames` to verify a portrait frame, landscape layout, and a tap on a control visible only in landscape. The CI fixture asset is `flutter-rotation.zip`.
-
-For device profiles, build a template copy with [flutter_device_profile.dart](tests/fixtures/flutter_device_profile.dart) as its `lib/main.dart` and the native probe [flutter_device_profile.m](tests/fixtures/flutter_device_profile.m) as its plugin registrant. Build with `xcodebuild` so that Flutter keeps the custom registrant:
-
-```sh
-flutter create --platforms=ios ycode_device_profile_fixture
-cd ycode_device_profile_fixture
-cp /path/to/Ycode/tests/fixtures/flutter_device_profile.dart lib/main.dart
-flutter build ios --simulator --debug --config-only
-cp /path/to/Ycode/tests/fixtures/flutter_device_profile.m ios/Runner/GeneratedPluginRegistrant.m
-xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
-  -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-  -derivedDataPath build/DerivedData ARCHS=arm64 CODE_SIGNING_ALLOWED=NO
-```
-
-Copy `build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app`, prepare it as for the counter, and zip it with `Runner.app` at the top level as `flutter-device-profile.zip`. Run `python tests/flutter_device_profile.py /path/to/ycode /path/to/Runner.app frames --device-profile iphone-16-pro --landscape` for each profile. The app paints the safe area from `MediaQuery.padding` as a green box and encodes its size, pixel ratio, padding, view padding, and the native traits as rows of grey cells. The test checks the frame size, the box's edges, and every row in portrait and, with `--landscape`, after rotating. The native rows are the trait collection's and `UIDevice`'s idiom, the size classes, `UIDevice.model` and `name`, the `uname` and `hw.machine` values, `SIMULATOR_MODEL_IDENTIFIER`, `SIMULATOR_DEVICE_NAME`, the `UIApplication` status bar height, and the `UIWindowScene.statusBarManager` frame height, hidden state, and style.
-
-For device settings, build a template copy with [flutter_traits.dart](tests/fixtures/flutter_traits.dart) as its `lib/main.dart` and the native probe [flutter_traits.m](tests/fixtures/flutter_traits.m) as its plugin registrant, the same way as the device profile fixture. Build outside an iCloud-synced folder such as `~/Desktop`, whose file attributes break code signing. Xcode 26 and later require iOS 15:
-
-```sh
-flutter create --platforms=ios ycode_traits_fixture
-cd ycode_traits_fixture
-cp /path/to/Ycode/tests/fixtures/flutter_traits.dart lib/main.dart
-flutter build ios --simulator --debug --config-only
-cp /path/to/Ycode/tests/fixtures/flutter_traits.m ios/Runner/GeneratedPluginRegistrant.m
-xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
-  -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-  -derivedDataPath build/DerivedData ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
-  IPHONEOS_DEPLOYMENT_TARGET=15.0
-```
-
-Prepare `Runner.app` as for the counter and zip it with `Runner.app` at the top level as `flutter-traits.zip`. Run `python tests/flutter_traits.py /path/to/ycode /path/to/Runner.app frames --device-profile iphone`. The app encodes, as rows of grey cells, Flutter's platform brightness, text scale, bold text, reduce motion, high contrast, 24-hour clock, and disable animations flags, its locales, `Platform.localeName`, and `DateTime` time zone names and offsets now and in January, and the native trait collection, `UIApplication` content size category, `UIAccessibility` flags, `NSLocale`, `NSTimeZone`, preferred languages, and counts of the change notifications the app received. The test checks the default settings, a configured launch (dark, XXL text, bold text, reduce motion, increased contrast, French in France, and Paris time), and a live change after the first frame with `YCODE_SETTINGS_AFTER_FIRST_FRAME`.
-
-For the `path_provider` plugin, build a template copy with [flutter_path_provider.dart](tests/fixtures/flutter_path_provider.dart) as its `lib/main.dart` and pinned plugin versions:
-
-```sh
-flutter create --platforms=ios ycode_path_provider_fixture
-cd ycode_path_provider_fixture
-cp /path/to/Ycode/tests/fixtures/flutter_path_provider.dart lib/main.dart
-flutter pub add path_provider:2.1.5 path_provider_foundation:2.4.1
-flutter build ios --simulator --debug
-```
-
-Prepare `Runner.app` as for the counter and zip it with `Runner.app` at the top level as `flutter-path-provider.zip`. Run `python tests/flutter_path_provider.py /path/to/ycode /path/to/Runner.app frames`. The app writes a file to its Documents directory, reads it back, and shows the result with the Documents and Cache paths. The test checks the AppBar title and requires at least three result lines, with a short first line for `Read/write OK`, rather than the single `Loading` line. It captures frame 1 by default, where the result already shows. If the result arrives in a later frame, pass `--target-frames N`. The CI fixture asset is `flutter-path-provider.zip`.
-
-For Swift object lifetimes, build a template copy with [flutter_swift_lifetimes.dart](tests/fixtures/flutter_swift_lifetimes.dart) as its `lib/main.dart` and [flutter_swift_lifetimes.swift](tests/fixtures/flutter_swift_lifetimes.swift) as its `ios/Runner/AppDelegate.swift`:
-
-```sh
-flutter create --platforms=ios ycode_swift_lifetimes_fixture
-cd ycode_swift_lifetimes_fixture
-cp /path/to/Ycode/tests/fixtures/flutter_swift_lifetimes.dart lib/main.dart
-cp /path/to/Ycode/tests/fixtures/flutter_swift_lifetimes.swift ios/Runner/AppDelegate.swift
-flutter build ios --simulator --debug
-```
-
-Prepare `Runner.app` as for the counter. Run `python tests/flutter_swift_lifetimes.py /path/to/ycode /path/to/Runner.app frames`. During launch, the app delegate drops the last strong reference to an object that holds a child object. It then checks that both `deinit`s ran and that a weak local and a weak property read `nil`, and sends the result to Dart over a `FlutterMethodChannel`. The test requires the green `Swift lifetimes OK` panel; a failure shows a red panel with the reason.
-
-For platform channels, create two local plugins, an Objective-C one from [flutter_channels_objc_plugin.m](tests/fixtures/flutter_channels_objc_plugin.m) and a Swift one from [flutter_channels_swift_plugin.swift](tests/fixtures/flutter_channels_swift_plugin.swift). Then build an app that depends on both plugins, with [flutter_channels.dart](tests/fixtures/flutter_channels.dart) as its `lib/main.dart` and [flutter_channels.swift](tests/fixtures/flutter_channels.swift) as its `ios/Runner/AppDelegate.swift`. Build outside folders that a file provider syncs, such as an iCloud Desktop, because code signing rejects the extended attributes those folders add:
-
-```sh
-flutter create --template=plugin --platforms=ios -i objc ycode_objc_probe
-cp /path/to/Ycode/tests/fixtures/flutter_channels_objc_plugin.m ycode_objc_probe/ios/Classes/YcodeObjcProbePlugin.m
-flutter create --template=plugin --platforms=ios ycode_swift_probe
-cp /path/to/Ycode/tests/fixtures/flutter_channels_swift_plugin.swift ycode_swift_probe/ios/Classes/YcodeSwiftProbePlugin.swift
-flutter create --platforms=ios ycode_channels_fixture
-cd ycode_channels_fixture
-flutter pub add 'ycode_objc_probe:{"path":"../ycode_objc_probe"}' 'ycode_swift_probe:{"path":"../ycode_swift_probe"}'
-cp /path/to/Ycode/tests/fixtures/flutter_channels.dart lib/main.dart
-cp /path/to/Ycode/tests/fixtures/flutter_channels.swift ios/Runner/AppDelegate.swift
-flutter build ios --simulator --debug
-```
-
-Xcode 27 rejects the template's iOS 12 deployment target. With Xcode 27, run `flutter build ios --simulator --debug --config-only` and build with `xcodebuild`, `ARCHS=arm64`, and `IPHONEOS_DEPLOYMENT_TARGET=15.0` as described for the counter.
-
-Prepare `Runner.app` as for the counter and zip it with `Runner.app` at the top level as `flutter-channels.zip`. Run `python tests/flutter_channels.py /path/to/ycode /path/to/Runner.app frames`. `GeneratedPluginRegistrant` registers both plugins. The app delegate streams three events from a block-based `Timer`, reports an error from `DispatchQueue.main.asyncAfter`, and counts up on the main queue until Dart cancels the stream. It also calls into Dart with `invokeMethod` and checks the reply, keeps its stream handlers as `NSObject & FlutterStreamHandler` values, and runs dispatch work off the main thread on global, concurrent, and serial queues with a barrier, a semaphore, `sync` calls, and a group. It casts values to a Swift protocol and to class-bound compositions with it, and times out semaphore waits, waits on a group, and runs `concurrentPerform` and a `DispatchWorkItem`. Further probes cast with a conditional conformance, `Error`, `CustomStringConvertible`, `any Hashable`, and `AnyHashable`, and use inactive, suspended, and targeted queues, work item notifications and cancellation, and a timer source. The Objective-C plugin streams two events from an `NSTimer` and reports what constant `@[…]`, `@{…}`, and `@(n)` literals hold, which clang emits as static `NSConstantArray`, `NSConstantDictionary`, and `NSConstant*Number` objects. Dart listens to every stream and calls both plugins. When every result matches, it shows a green `Channels OK` panel; otherwise it shows a red panel with the mismatched keys and prints each mismatched result, which `YCODE_TRACE_FLUTTER=1` shows. The test checks that the first frame still shows the grey waiting panel, so later frames must come from the native events. It captures frame 20; the result shows by about frame 8, and Dart keeps redrawing a heartbeat after it.
-
-For the `url_launcher` plugin, build a template copy with [flutter_url_launcher.dart](tests/fixtures/flutter_url_launcher.dart) as its `lib/main.dart`, pinned plugin versions, and the `https` and `tel` schemes declared for querying:
-
-```sh
-flutter create --platforms=ios ycode_url_launcher_fixture
-cd ycode_url_launcher_fixture
-cp /path/to/Ycode/tests/fixtures/flutter_url_launcher.dart lib/main.dart
-flutter pub add url_launcher:6.3.2 url_launcher_ios:6.3.4
-/usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" \
-  -c "Add :LSApplicationQueriesSchemes:0 string https" \
-  -c "Add :LSApplicationQueriesSchemes:1 string tel" ios/Runner/Info.plist
-flutter build ios --simulator --debug
-```
-
-Prepare `Runner.app` as for the counter and zip it with `Runner.app` at the top level as `flutter-url-launcher.zip`. Run `python tests/flutter_url_launcher.py /path/to/ycode /path/to/Runner.app frames`. The app asks whether it can open an `https` URL, a `tel` URL, and a URL with an unregistered scheme, then opens `https://example.com/ycode`. It shows `https: true`, `tel: true`, `custom: false`, and `opened: true`. The test checks the AppBar title, the four result lines and their relative widths, and the `Guest opened URL: https://example.com/ycode` line that Ycode prints. The CI fixture asset is `flutter-url-launcher.zip`.
-
-For `url_launcher`'s in-app browser, build another template copy with [flutter_url_launcher_inapp.dart](tests/fixtures/flutter_url_launcher_inapp.dart) as its `lib/main.dart`:
-
-```sh
-flutter create --platforms=ios ycode_url_launcher_inapp_fixture
-cd ycode_url_launcher_inapp_fixture
-cp /path/to/Ycode/tests/fixtures/flutter_url_launcher_inapp.dart lib/main.dart
-flutter pub add url_launcher:6.3.2 url_launcher_ios:6.3.4
-/usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" \
-  -c "Add :LSApplicationQueriesSchemes:0 string https" ios/Runner/Info.plist
-flutter build ios --simulator --debug
-```
-
-Prepare `Runner.app` as for the counter and zip it with `Runner.app` at the top level as `flutter-url-launcher-inapp.zip`. Run `python tests/flutter_url_launcher_inapp.py /path/to/ycode /path/to/Runner.app frames`, then again with `--user-closes`. The app opens `https://example.com/in-app` in `SFSafariViewController`, closes it with `closeInAppWebView()`, and opens `https://example.com/in-app-2`. By default both pages load, and the app shows `in-app: true`, `closed`, and `again: true`. With `--user-closes`, Ycode runs with `YCODE_IN_APP_BROWSER=close`, so the simulated user closes each browser before its page loads and both lines end in `false`. The test checks the AppBar title, the three result lines and their widths, and the `Guest opened URL in app`, `User closed in-app browser`, and `Guest closed in-app browser` lines that Ycode prints. The CI fixture asset is `flutter-url-launcher-inapp.zip`.
-
-For URL schemes, universal links, and view controller presentation, build a template copy with [flutter_deep_links.dart](tests/fixtures/flutter_deep_links.dart) as its `lib/main.dart`, [flutter_deep_links.swift](tests/fixtures/flutter_deep_links.swift) as its `ios/Runner/AppDelegate.swift`, and the native probe [flutter_deep_links.m](tests/fixtures/flutter_deep_links.m) as its plugin registrant. The app declares the `ycode-deep-links` scheme and claims `links.ycode.example` for universal links. Build outside folders that a file provider syncs, with `xcodebuild` so that Flutter keeps the custom registrant. Xcode 26 and later need an iOS 15 deployment target:
-
-```sh
-flutter create --platforms=ios ycode_deep_links_fixture
-cd ycode_deep_links_fixture
-cp /path/to/Ycode/tests/fixtures/flutter_deep_links.dart lib/main.dart
-cp /path/to/Ycode/tests/fixtures/flutter_deep_links.swift ios/Runner/AppDelegate.swift
-/usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" -c "Add :CFBundleURLTypes:0 dict" \
-  -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" \
-  -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string ycode-deep-links" \
-  -c "Add :LSApplicationQueriesSchemes array" \
-  -c "Add :LSApplicationQueriesSchemes:0 string ycode-deep-links" ios/Runner/Info.plist
-/usr/libexec/PlistBuddy -c "Add :com.apple.developer.associated-domains array" \
-  -c "Add :com.apple.developer.associated-domains:0 string applinks:links.ycode.example" \
-  ios/Runner/Runner.entitlements
-flutter build ios --simulator --debug --config-only
-cp /path/to/Ycode/tests/fixtures/flutter_deep_links.m ios/Runner/GeneratedPluginRegistrant.m
-xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
-  -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-  -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
-  CODE_SIGN_ENTITLEMENTS=Runner/Runner.entitlements CODE_SIGN_IDENTITY=-
-```
-
-Copy `build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app`, prepare it as for the counter, and zip it with `Runner.app` at the top level as `flutter-deep-links.zip`. Run `python tests/flutter_deep_links.py /path/to/ycode /path/to/Runner.app frames`. The Objective-C app delegate registers the probe, which receives the launch options, `application:openURL:options:`, and `application:continueUserActivity:restorationHandler:` through `FlutterAppDelegate`, as plugins do. The test runs the app twice. The first run launches it with `--launch-url ycode-deep-links://launch/1`, then opens `ycode-deep-links://mid/2` and the universal link `https://links.ycode.example/universal/3` with `--open-url`. The second run launches it with the universal link `https://links.ycode.example/universal/launch` through `YCODE_LAUNCH_URL`. Each time the app also checks and opens its own scheme, tries to open its own universal link with `UIApplicationOpenURLOptionUniversalLinksOnly`, and presents two stacked view controllers, checking `presentedViewController` and `presentingViewController` as it dismisses them in three ways. Dart collects the probe's events and the links Flutter's router pushes, and shows a green `Deep links OK` panel when every expected event arrived, red for an unexpected one, and grey while waiting. The test checks the panel and the link lines that Ycode prints. The CI fixture asset is `flutter-deep-links.zip`.
-
-For privacy permissions and notifications, build a template copy with [flutter_permissions.dart](tests/fixtures/flutter_permissions.dart) as its `lib/main.dart`, [flutter_permissions.swift](tests/fixtures/flutter_permissions.swift) as its `ios/Runner/AppDelegate.swift`, and the native probe [flutter_permissions.m](tests/fixtures/flutter_permissions.m) as its plugin registrant. The Info.plist describes every permission the probe asks for except reminders, and the entitlements grant `aps-environment` for remote notifications. Build it like the deep links fixture:
-
-```sh
-flutter create --platforms=ios --project-name ycode_permissions_fixture app
-cd app
-cp /path/to/Ycode/tests/fixtures/flutter_permissions.dart lib/main.dart
-cp /path/to/Ycode/tests/fixtures/flutter_permissions.swift ios/Runner/AppDelegate.swift
-/usr/libexec/PlistBuddy \
-  -c "Add :NSCameraUsageDescription string 'Ycode checks camera access.'" \
-  -c "Add :NSMicrophoneUsageDescription string 'Ycode checks microphone access.'" \
-  -c "Add :NSPhotoLibraryUsageDescription string 'Ycode checks photo library access.'" \
-  -c "Add :NSLocationWhenInUseUsageDescription string 'Ycode checks location access.'" \
-  -c "Add :NSContactsUsageDescription string 'Ycode checks contacts access.'" \
-  -c "Add :NSCalendarsUsageDescription string 'Ycode checks calendar access.'" \
-  -c "Add :NSCalendarsFullAccessUsageDescription string 'Ycode checks calendar access.'" \
-  -c "Add :UIBackgroundModes array" \
-  -c "Add :UIBackgroundModes:0 string remote-notification" \
-  ios/Runner/Info.plist
-/usr/libexec/PlistBuddy -c "Add :aps-environment string development" ios/Runner/Runner.entitlements
-flutter build ios --simulator --debug --config-only
-cp /path/to/Ycode/tests/fixtures/flutter_permissions.m ios/Runner/GeneratedPluginRegistrant.m
-xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
-  -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-  -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
-  CODE_SIGN_ENTITLEMENTS=Runner/Runner.entitlements CODE_SIGN_IDENTITY=-
-```
-
-Copy `build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app`, prepare it as for the counter, and zip it with `Runner.app` at the top level as `flutter-permissions.zip`. The app delegate doesn't implement `application:didReceiveRemoteNotification:fetchCompletionHandler:`, so a background push reaches the probe only through `FlutterAppDelegate`'s forwarding to plugins registered as application delegates, which compares selector pointers across images. Earlier builds of the fixture passed the push on in the app delegate and linked with `-Wl,-no_fixup_chains`. Run `python tests/flutter_permissions.py /path/to/ycode /path/to/Runner.app frames`. After the first frame, the probe asks for each permission in turn from the previous one's completion handler or, for location, delegate callback, schedules a notification for one second later and another for an hour later, removes the second, and registers for remote notifications. Its delegate presents the notification as a banner with its badge, and reports the delivered notifications and a tapped notification's response. Dart draws each report as a row of grey cells. The test runs the app five times: the simulated user allows everything and taps the notification; a second launch with the same `YCODE_APP_CONTAINER` and `YCODE_PERMISSIONS=default=deny` still sees the stored answers, asks nothing, and receives an APNs payload through `--push`; a fresh container with `default=deny` sees every request denied and scheduling fail with `UNErrorDomain` code 1; `--privacy "reset all"` makes the app ask again; and a tap asks for reminders, which stops the app with iOS's missing usage description message. The CI fixture asset is `flutter-permissions.zip`.
-
-For the `shared_preferences` plugin, build a template copy with [flutter_shared_preferences.dart](tests/fixtures/flutter_shared_preferences.dart) as its `lib/main.dart` and pinned plugin versions:
-
-```sh
-flutter create --platforms=ios ycode_shared_preferences_fixture
-cd ycode_shared_preferences_fixture
-cp /path/to/Ycode/tests/fixtures/flutter_shared_preferences.dart lib/main.dart
-flutter pub add shared_preferences:2.5.3 shared_preferences_foundation:2.5.4
-flutter build ios --simulator --debug
-```
-
-Prepare `Runner.app` as for the counter and zip it with `Runner.app` at the top level as `flutter-shared-preferences.zip`. Run `python tests/flutter_shared_preferences.py /path/to/ycode /path/to/Runner.app frames`. After its first Flutter frame callback, the app stores a string, an integer, a Boolean, a double, and a string list, removes another key, reloads every value from `NSUserDefaults`, and shows them with a launch count. The test launches the app twice with `YCODE_APP_CONTAINER` set to a fresh folder in `frames`. Each time it checks the AppBar title and four result lines. The completed result can appear in either of the first two captured frames. It then reads the saved `Library/Preferences/<bundle id>.plist`, whose launch count must be 1, then 2. The CI fixture asset is `flutter-shared-preferences.zip`.
-
-For `SharedPreferencesAsync`, use [flutter_shared_preferences_async.dart](tests/fixtures/flutter_shared_preferences_async.dart) with the same pinned plugin versions. Add `--async-preferences` to the test command to check persistence, key listing, allow-list filtering, and both selective and full clearing. The CI fixture asset is `flutter-shared-preferences-keys.zip`.
-
-For the `flutter_secure_storage` plugin, build a template copy with [flutter_secure_storage.dart](tests/fixtures/flutter_secure_storage.dart) as its `lib/main.dart` and pinned plugin versions:
-
-```sh
-flutter create --platforms=ios ycode_secure_storage_fixture
-cd ycode_secure_storage_fixture
-cp /path/to/Ycode/tests/fixtures/flutter_secure_storage.dart lib/main.dart
-flutter pub add flutter_secure_storage:10.3.4 flutter_secure_storage_darwin:0.3.2
-flutter build ios --simulator --debug
-```
-
-Simulator builds need no keychain-sharing entitlement: Xcode embeds `application-identifier` (`FAKETEAMID.<bundle id>`), which becomes the app's default keychain access group. When building with `xcodebuild`, keep ad-hoc signing (`CODE_SIGN_IDENTITY=-`) rather than `CODE_SIGNING_ALLOWED=NO`, which leaves out the entitlements; the fixture then sees the bare bundle identifier as its access group and reports a mismatch. Prepare `Runner.app` as for the counter and zip it with `Runner.app` at the top level as `flutter-secure-storage.zip`. Run `python tests/flutter_secure_storage.py /path/to/ycode /path/to/Runner.app frames`. The app reads and increments a launch counter kept in the keychain, writes several keys, overwrites one, deletes another, and writes to a second keychain service with a different accessibility. It then checks `readAll`, `containsKey`, and `read`, clears the second service with `deleteAll`, and shows four result lines. The test launches the app twice with a fresh `YCODE_APP_CONTAINER`, checks the AppBar title and the result lines, and reads the saved `.ycode/keychain.plist`, whose launch counter must be 1, then 2. The CI fixture asset is `flutter-secure-storage.zip`.
-
-For networking, build a template copy with [flutter_network.dart](tests/fixtures/flutter_network.dart) as its `lib/main.dart`, add `http` 1.4.0 with `flutter pub add http:1.4.0`, and set `NSAppTransportSecurity` › `NSAllowsLocalNetworking` in `ios/Runner/Info.plist`. Run `flutter build ios --simulator --debug --config-only`, copy [flutter_network.m](tests/fixtures/flutter_network.m) over `ios/Runner/GeneratedPluginRegistrant.m`, and build with `xcodebuild` and ad-hoc signing as for the counter; `tests/fixtures/build-fixtures.sh network` does all of this. Prepare `Runner.app` as for the counter and zip it with `Runner.app` at the top level as `flutter-network.zip`. Run `python tests/flutter_network.py /path/to/ycode /path/to/Runner.app frames`. The test starts an HTTP server and an HTTPS server on `127.0.0.1` with the test certificate in [tests/fixtures/network](tests/fixtures/network), whose CA has no private key in the repository, and passes their ports to the app as `SIMCTL_CHILD_` environment variables. The app looks up `localhost`, makes a GET and a POST with `package:http`, fetches the CA and trusts it in a Dart `SecurityContext` for an HTTPS request, makes another HTTPS request that `badCertificateCallback` accepts, and makes a GET and a POST with `NSURLSession` through its native probe. It draws each result as a row of grey cells. The test runs the app online and with `YCODE_NETWORK=off`, where it also checks that `example.com` doesn't resolve, that `192.0.2.1` is unreachable, and that `NSURLSession` reports `NSURLErrorNotConnectedToInternet`. With `--external` or `YCODE_TEST_EXTERNAL_NETWORK=1`, the online run also fetches `https://example.com` with `package:http` and `NSURLSession`. The CI fixture asset is `flutter-network.zip`.
-
-Ycode resolves calls through Mach-O import stubs and function-pointer imports, supplies a guest-only stack guard, and implements bounded guest memory copies, a bounded guest heap (`malloc`/`calloc`/`realloc`/`free`/`posix_memalign`), bundle-confined POSIX VFS/pipes, TCP sockets backed by host sockets with `kqueue` readiness and DNS through the host resolver (see [Network](docs/user-manual.md#network)), virtual `/dev/urandom` and `/dev/null`, and page-granular `mmap`/`munmap`/`mprotect` (including `PROT_EXEC` JIT code pages), a portable Darwin C `_DefaultRuneLocale` table, `<math.h>` intrinsics, in-place guest `qsort`, cooperative multi-threaded `pthread` scheduling with per-thread stacks, TLS (`__tlv_bootstrap`), mutexes, condition variables, semaphores, and per-thread `CFRunLoop`/`CFRunLoopTimer` task wakeups, `dispatch_once`/`dispatch_once_f`, a guest-only environment with a virtual home directory, and logging handles. Reaching any other imported symbol reports its name. The runtime can look up regular symbols exported by the loaded executable through `dlsym` and preloads bundle-local `@rpath` dependencies for both executables and dynamically loaded libraries into guest memory. The loader applies legacy pointer rebases, identifies regular bindings by symbol name, resolves imported Objective-C superclasses against requested library exports, and executes Mach-O `__mod_init_func` C++ static initializers. Ycode indexes Objective-C classes and metaclasses declared by loaded images, runs `.cxx_construct` on allocated guest Objective-C++ objects, and provides guest-only Swift command-line arguments. A stock Flutter `.app` bundle reaches `UIApplicationMain`, runs all 363 `Flutter.framework` static initializers, initializes `AppDelegate`, `FlutterAppDelegate`, and `FlutterPluginAppLifeCycleDelegate`, completes `application:didFinishLaunchingWithOptions:` returning `YES`, parses its compiled `Main.storyboardc` (`NIBArchive`), instantiates `FlutterViewController` (`initWithCoder:` and `awakeFromNib`), configures `FlutterDartProject` from `App.framework` and `Flutter.framework`, initializes `FlutterEngine` and `FlutterView`, spawns Flutter's `ui`/`raster`/`io` threads via `flutter::ThreadHost`, initializes the Dart VM (snapshot deserialization, ARM64 JIT stub compilation, and VM isolate creation), creates a software-captured noop GPU surface on `io.flutter.1.raster`, drives `CADisplayLink` frame callbacks, shapes and lays out text via CoreText-compatible font descriptors and OpenType table/glyph/metric queries (including bundled fonts such as `MaterialIcons-Regular.otf`), intercepts `flutter::SurfaceFrame::Submit` to dispatch Flutter `DisplayList`, `DlPath`, and `TextFrame` operations into Ycode's portable software rasterizer, and delivers interactive `UITouch`/`UIEvent` taps to `FlutterViewController` to update application state and re-render frames. Ycode's existing Flutter and Tauri IPA build commands target devices and produce a different artifact.
+Apple, iPhone, iPad, iOS, Xcode, and App Store are trademarks of Apple Inc. Flutter is a trademark of Google LLC. Ycode is an independent project and is not affiliated with, sponsored by, or endorsed by Apple or Google.
