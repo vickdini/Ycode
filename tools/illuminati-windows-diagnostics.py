@@ -15,6 +15,7 @@ project = scratch / "illuminati"
 flutter = Path(os.environ["FLUTTER_ROOT"]) / "bin/flutter.bat"
 ycode = Path(os.environ["LOCALAPPDATA"]) / "Programs/Ycode/ycode.exe"
 mode = os.environ["PROBE_MODE"]
+tune_jit = os.environ.get("TUNE_JIT") == "1"
 capture_profile = os.environ.get("CAPTURE_VM_PROFILE") == "1"
 verify_settings = os.environ.get("VERIFY_SETTINGS") == "1"
 if verify_settings:
@@ -113,7 +114,8 @@ def run(label, command, timeout, screenshot=False):
                             profile = start_profile(log_path)
                         except Exception as error:
                             print(f"VM profile unavailable: {error}", flush=True)
-                    for index, (x, y) in enumerate([(310, 75), (195, 85), (310, 75), (195, 85)]):
+                    taps = [(310, 75)] if tune_jit else [(310, 75), (195, 85), (310, 75), (195, 85)]
+                    for index, (x, y) in enumerate(taps):
                         before = call({"cmd": "screenshot"})
                         origin = profile[0]("getVMTimelineMicros")["timestamp"] if profile and index in (0, 2) else None
                         tap_time = time.monotonic()
@@ -164,13 +166,19 @@ def run(label, command, timeout, screenshot=False):
     lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
     print("\n".join(line for line in lines if "No frame yet." not in line)[-14000:], flush=True)
 
-if capture_profile:
+if capture_profile or tune_jit:
     subprocess.run([os.environ["COMSPEC"], "/d", "/c", str(flutter), "build", "bundle", "--debug"],
                    cwd=project, env=env, check=True)
     subprocess.run([str(ycode), "flutter", "device", "install", "build/flutter_assets", "illuminati"],
                    cwd=project, env=env, check=True)
-    run("profile", [str(ycode), "flutter", "device", "run", "illuminati", "--headless",
-                    "enable-dart-profiling=true", "trace-startup=true"], 125, True)
+    command = [str(ycode), "flutter", "device", "run", "illuminati", "--headless"]
+    if tune_jit:
+        env["YCODE_JIT_STATS"] = "1"
+        for index, threshold in enumerate((50, 128, 256, 256, 128, 50), 1):
+            env["YCODE_JIT_THRESHOLD"] = str(threshold)
+            run(f"jit-{threshold}-{index}", command, 150, True)
+    else:
+        run("profile", command + ["enable-dart-profiling=true", "trace-startup=true"], 125, True)
 else:
     run("flutter-device", [os.environ["COMSPEC"], "/d", "/c", str(flutter), "run", "-d", "ycode"], 240, True)
     if (project / "build/ycode/Runner.app/Info.plist").exists():
