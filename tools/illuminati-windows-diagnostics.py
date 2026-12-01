@@ -15,6 +15,7 @@ project = scratch / "illuminati"
 flutter = Path(os.environ["FLUTTER_ROOT"]) / "bin/flutter.bat"
 ycode = Path(os.environ["LOCALAPPDATA"]) / "Programs/Ycode/ycode.exe"
 mode = os.environ["PROBE_MODE"]
+compare_asserts = os.environ.get("COMPARE_ASSERTS") == "1"
 tune_jit = os.environ.get("TUNE_JIT") == "1"
 capture_profile = os.environ.get("CAPTURE_VM_PROFILE") == "1"
 verify_settings = os.environ.get("VERIFY_SETTINGS") == "1"
@@ -114,7 +115,7 @@ def run(label, command, timeout, screenshot=False):
                             profile = start_profile(log_path)
                         except Exception as error:
                             print(f"VM profile unavailable: {error}", flush=True)
-                    taps = [(310, 75)] if tune_jit else [(310, 75), (195, 85), (310, 75), (195, 85)]
+                    taps = [(310, 75)] if (tune_jit or compare_asserts) else [(310, 75), (195, 85), (310, 75), (195, 85)]
                     for index, (x, y) in enumerate(taps):
                         before = call({"cmd": "screenshot"})
                         origin = profile[0]("getVMTimelineMicros")["timestamp"] if profile and index in (0, 2) else None
@@ -166,7 +167,7 @@ def run(label, command, timeout, screenshot=False):
     lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
     print("\n".join(line for line in lines if "No frame yet." not in line)[-14000:], flush=True)
 
-if capture_profile or tune_jit:
+if capture_profile or tune_jit or compare_asserts:
     subprocess.run([os.environ["COMSPEC"], "/d", "/c", str(flutter), "build", "bundle", "--debug"],
                    cwd=project, env=env, check=True)
     subprocess.run([str(ycode), "flutter", "device", "install", "build/flutter_assets", "illuminati"],
@@ -177,6 +178,10 @@ if capture_profile or tune_jit:
         for index, threshold in enumerate((50, 128, 256, 256, 128, 50), 1):
             env["YCODE_JIT_THRESHOLD"] = str(threshold)
             run(f"jit-{threshold}-{index}", command, 150, True)
+    elif compare_asserts:
+        for index, disabled in enumerate((False, True, True, False), 1):
+            run(f"asserts-{'off' if disabled else 'on'}-{index}",
+                command + (["--disable-dart-asserts"] if disabled else []), 150, True)
     else:
         run("profile", command + ["enable-dart-profiling=true", "trace-startup=true"], 125, True)
 else:
