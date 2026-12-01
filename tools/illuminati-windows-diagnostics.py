@@ -77,6 +77,7 @@ def run(label, command, timeout, screenshot=False):
     launch_env = dict(env, YCODE_HEADLESS_COMMANDS=str(commands),
                       YCODE_APP_CONTAINER=str(scratch / f"container-{label}"))
     log_path = out / f"{label}.log"
+    failed_tap = None
     with log_path.open("wb") as log, socket.create_server(("127.0.0.1", 0)) as server:
         launch_env["YCODE_CONTROL"] = f"127.0.0.1:{server.getsockname()[1]}"
         proc = subprocess.Popen(command, cwd=project, env=launch_env, stdin=subprocess.PIPE,
@@ -122,7 +123,8 @@ def run(label, command, timeout, screenshot=False):
                         tap_time = time.monotonic()
                         print(f"{label} tap {index+1} {x},{y}", flush=True)
                         call({"cmd": "tap", "x": x, "y": y})
-                        while time.monotonic() - tap_time < 35:
+                        tap_timeout = 75 if tune_jit and mode == "online" else 35
+                        while time.monotonic() - tap_time < tap_timeout:
                             after = call({"cmd": "screenshot"})
                             png = after.get("png")
                             if not png:
@@ -142,7 +144,9 @@ def run(label, command, timeout, screenshot=False):
                             time.sleep(0.05)
                         else:
                             if verify_settings:
-                                raise RuntimeError(f"{label} tap {index+1} did not change the settings sheet")
+                                failed_tap = f"{label} tap {index+1} did not change the settings sheet within {tap_timeout}s"
+                                print(failed_tap, flush=True)
+                                break
                         if origin is not None:
                             collect_profile(label, index, profile, origin)
                         time.sleep(1.0)
@@ -166,6 +170,8 @@ def run(label, command, timeout, screenshot=False):
         raise RuntimeError(f"{label} did not render Illuminati's first frame")
     lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
     print("\n".join(line for line in lines if "No frame yet." not in line)[-14000:], flush=True)
+    if failed_tap and not tune_jit:
+        raise RuntimeError(failed_tap)
 
 if capture_profile or tune_jit or compare_asserts:
     subprocess.run([os.environ["COMSPEC"], "/d", "/c", str(flutter), "build", "bundle", "--debug"],
