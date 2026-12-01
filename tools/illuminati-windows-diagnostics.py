@@ -3,8 +3,6 @@ import json
 from io import BytesIO
 import os
 import re
-import urllib.parse
-import urllib.request
 import socket
 from pathlib import Path
 import subprocess
@@ -31,25 +29,32 @@ def start_profile(log_path):
     address = re.search(r"The Dart VM service is listening on (http://127\.0\.0\.1:\d+/[^\s]+/)", text)
     if not address:
         raise RuntimeError("Dart VM service did not report a local address")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    from websocket import create_connection
+    url = address[1].replace("http://", "ws://", 1) + "ws"
+    connection = create_connection(url, timeout=45, http_proxy_host=None)
+    next_id = 0
 
     def rpc(method, **params):
-        query = urllib.parse.urlencode({k: json.dumps(v) if isinstance(v, list) else v for k, v in params.items()})
-        with opener.open(address[1] + method + ("?" + query if query else ""), timeout=45) as response:
-            result = json.load(response)
-        if "error" in result:
-            raise RuntimeError(f"{method}: {result['error']}")
-        return result.get("result", result)
+        nonlocal next_id
+        next_id += 1
+        connection.send(json.dumps(dict(jsonrpc="2.0", id=next_id, method=method, params=params)))
+        while True:
+            result = json.loads(connection.recv())
+            if result.get("id") != next_id:
+                continue
+            if "error" in result:
+                raise RuntimeError(f"{method}: {result['error']}")
+            return result["result"]
 
     flags = rpc("getVMTimelineFlags")
     streams = [s for s in ("Dart", "Compiler", "GC", "Embedder", "VM") if s in flags["availableStreams"]]
     rpc("setVMTimelineFlags", recordedStreams=streams)
     isolates = rpc("getVM")["isolates"]
     main = next(isolate["id"] for isolate in isolates if isolate["name"] == "main")
-    return rpc, main
+    return rpc, main, connection
 
 def collect_profile(label, index, session, start):
-    rpc, main = session
+    rpc, main, _ = session
     end = rpc("getVMTimelineMicros")["timestamp"]
     params = dict(timeOriginMicros=start, timeExtentMicros=end-start)
     for name, method, extra in [
@@ -138,6 +143,8 @@ def run(label, command, timeout, screenshot=False):
                         if origin is not None:
                             collect_profile(label, index, profile, origin)
                         time.sleep(1.0)
+                    if profile:
+                        profile[2].close()
         status = proc.poll()
         was_running = status is None
         if was_running:

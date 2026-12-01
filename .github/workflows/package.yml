@@ -70,7 +70,7 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item profiled-runtime/ycode.exe "$env:LOCALAPPDATA/Programs/Ycode/ycode.exe" -Force
-          python -m pip install pillow
+          python -m pip install pillow websocket-client
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run Illuminati and capture simulator diagnostics
         env:
