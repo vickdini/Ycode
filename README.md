@@ -50,6 +50,8 @@ Flutter apps written in Dart run, along with these plugins, each checked by an a
 
 Plugins with other native iOS code, such as camera, maps, Firebase, or web views, don't run yet. Ycode reports which plugins it can't load. [simulator-features.md](docs/simulator-features.md) is the detailed list of what works and what's missing, with how each item was verified.
 
+To launch a Flutter project directly from source, Ycode's simulator shells include `path_provider_foundation` 2.4.2 and `url_launcher_ios` 6.3.4. Ycode uses the versions resolved by Flutter. See the [user manual](docs/user-manual.md#develop-a-flutter-app-on-windows) for the launcher and plugin requirements.
+
 Speed depends on the computer. On an Apple silicon Mac, the Flutter counter app starts in about 11 seconds and hot reloads in under 2. On an x86-64 laptop (Intel Core i7-9750H) it starts in about 45 seconds and hot reloads in 6 to 12, because ARM64 code has to be translated; making that faster is ongoing work.
 
 ## How it works

@@ -50,6 +50,11 @@ The launcher shells in `flutter-shells/` hold a `Runner.app` built by
 [build-flutter-shells.sh](../tools/build-flutter-shells.sh) after Flutter's iOS
 app template, including its compiled launch screen.
 
+The simulator plugin shells also carry the Flutter Authors' BSD-licensed
+[`path_provider_foundation` 2.4.2](https://pub.dev/packages/path_provider_foundation/versions/2.4.2)
+and [`url_launcher_ios` 6.3.4](https://pub.dev/packages/url_launcher_ios/versions/6.3.4).
+Each bundle includes both upstream license texts in `Runner.app/PluginLicenses/`.
+
 ```
 Copyright 2014 The Flutter Authors. All rights reserved.
 

@@ -1042,13 +1042,36 @@ impl SoftwareCanvas {
             let y0 = (mapped.top.floor() as i32).clamp(0, self.height as i32) as u32;
             let x1 = (mapped.right.ceil() as i32).clamp(0, self.width as i32) as u32;
             let y1 = (mapped.bottom.ceil() as i32).clamp(0, self.height as i32) as u32;
+            // A solid rectangle can fill whole spans without blending each
+            // pixel. Leave the antialiased boundary to the coverage loop.
+            let solid = self.paint.gradient.is_none()
+                && (self.paint.blend_mode == 1
+                    || (self.paint.blend_mode == 3 && color.a >= 0.999));
+            let solid_start = ((mapped.left + 0.5).ceil() as i32)
+                .clamp(x0 as i32, x1.max(x0) as i32) as u32;
+            let solid_end = ((mapped.right - 1.5).floor() as i32).saturating_add(1)
+                .clamp(solid_start as i32, x1.max(solid_start) as i32) as u32;
+            let pixel = [
+                (color.r * 255.0).round() as u8,
+                (color.g * 255.0).round() as u8,
+                (color.b * 255.0).round() as u8,
+                if self.paint.blend_mode == 1 { (color.a * 255.0).round() as u8 } else { 255 },
+            ];
             for y in y0..y1 {
                 let cy = y as f32 + 0.5;
                 let cov_y = (cy - mapped.top).min(mapped.bottom - cy).clamp(0.0, 1.0);
                 if cov_y <= 0.0 {
                     continue;
                 }
-                for x in x0..x1 {
+                let (left_end, right_start) = if solid && cov_y == 1.0 && solid_start < solid_end {
+                    let row = y as usize * self.width as usize;
+                    self.pixels.as_chunks_mut::<4>().0
+                        [row + solid_start as usize .. row + solid_end as usize].fill(pixel);
+                    (solid_start, solid_end)
+                } else {
+                    (x1, x1)
+                };
+                for x in (x0..left_end).chain(right_start..x1) {
                     let cx = x as f32 + 0.5;
                     let cov_x = (cx - mapped.left).min(mapped.right - cx).clamp(0.0, 1.0);
                     let cov = (cov_x * cov_y).min(1.0);
@@ -1677,6 +1700,35 @@ impl ttf_parser::OutlineBuilder for GlyphPathBuilder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solid_rect_spans_match_pixel_blending_at_fractional_edges() {
+        let rect = Rect { left: 0.25, top: 0.4, right: 6.7, bottom: 4.8 };
+        for (mode, alpha) in [(1, 0.4), (3, 0.999), (3, 1.0)] {
+            let mut canvas = SoftwareCanvas::new(8, 6);
+            canvas.pixels.fill(42);
+            canvas.paint.color = RgbaColor { r: 0.45, g: 0.7, b: 0.2, a: alpha };
+            canvas.paint.blend_mode = mode;
+            let mut reference = SoftwareCanvas::new(8, 6);
+            reference.pixels.fill(42);
+            reference.paint.color = canvas.paint.color;
+            reference.paint.blend_mode = mode;
+            for y in 0..reference.height {
+                let cy = y as f32 + 0.5;
+                let cov_y = (cy - rect.top).min(rect.bottom - cy).clamp(0.0, 1.0);
+                for x in 0..reference.width {
+                    let cx = x as f32 + 0.5;
+                    let cov_x = (cx - rect.left).min(rect.right - cx).clamp(0.0, 1.0);
+                    let coverage = cov_x * cov_y;
+                    if coverage > 0.0 {
+                        reference.blend_paint_pixel(x, y, coverage);
+                    }
+                }
+            }
+            canvas.draw_rect(rect);
+            assert_eq!(canvas.pixels, reference.pixels, "mode {mode}, alpha {alpha}");
+        }
+    }
 
     #[test]
     fn screenshot_keeps_framebuffer_dimensions_and_rgba_pixels() {

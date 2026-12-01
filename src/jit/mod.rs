@@ -46,7 +46,8 @@ const TLB_BITS: u32 = 14;
 const TLB_ENTRIES: usize = 1 << TLB_BITS;
 const CACHE_BITS: u32 = 17;
 const COUNTER_BITS: u32 = 18;
-const CODE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+const MIB: usize = 1024 * 1024;
+const CODE_BUFFER_BYTES: usize = 64 * MIB;
 /// An invalid tag; guest page numbers stay below 2^52.
 const NO_PAGE: u64 = u64::MAX;
 
@@ -563,6 +564,7 @@ struct Stats {
     interpreted: u64,
     guard_failures: u64,
     flushes: u64,
+    capacity_flushes: u64,
     guarded_runs: u64,
     verified: u64,
     /// Interpreted instructions: a block too long for the budget, a block
@@ -736,6 +738,16 @@ impl Jit {
     }
 
     pub(super) fn new(threshold: u32) -> Option<Self> {
+        let code_bytes = std::env::var("YCODE_JIT_CACHE_MIB")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|value| (1..=512).contains(value))
+            .map_or(CODE_BUFFER_BYTES, |value| value * MIB);
+        let code = if code_bytes == CODE_BUFFER_BYTES {
+            CodeBuffer::new(CODE_BUFFER_BYTES)?
+        } else {
+            CodeBuffer::new(code_bytes).or_else(|| CodeBuffer::new(CODE_BUFFER_BYTES))?
+        };
         let mem = Box::new(MemCache::new());
         let cache = empty_cache();
         let mut translator = translate::Translator::new(cache.as_ptr() as u64, mem.tables())?;
@@ -744,7 +756,7 @@ impl Jit {
         let trampoline = entry.append(&translator.compile_trampoline()?)?;
         Some(Self {
             translator,
-            code: CodeBuffer::new(CODE_BUFFER_BYTES)?,
+            code,
             trampoline: unsafe { std::mem::transmute::<*const u8, Trampoline>(trampoline) },
             _entry: entry,
             blocks: HashMap::default(),
@@ -977,6 +989,14 @@ impl Jit {
             Some(func) => func,
             None => {
                 // The buffer is full: start over with only this block.
+                if self.report {
+                    eprintln!(
+                        "Ycode JIT: {:.1} ms: code cache full at {} KiB",
+                        super::input_trace_ms(),
+                        self.code.used() / 1024
+                    );
+                }
+                self.stats.capacity_flushes += 1;
                 self.flush();
                 let Some(func) = self.code.append(&code) else {
                     return false;
@@ -1173,7 +1193,7 @@ impl Drop for Jit {
             eprintln!(
                 "Ycode JIT: {} blocks ({} instructions, {:.1} ms to compile, {} KiB of code), \
                  {} block runs, {} of {} instructions in blocks ({:.1}%), {} guard failures, \
-                 {} flushes, {} pages looked up, {} page table flushes",
+                 {} flushes ({} for capacity), {} pages looked up, {} page table flushes",
                 stats.blocks,
                 stats.translated_instructions,
                 stats.compile_time.as_secs_f64() * 1000.0,
@@ -1184,6 +1204,7 @@ impl Drop for Jit {
                 stats.block_instructions as f64 * 100.0 / total.max(1) as f64,
                 stats.guard_failures,
                 stats.flushes,
+                stats.capacity_flushes,
                 self.mem.misses,
                 self.mem.flushes,
             );

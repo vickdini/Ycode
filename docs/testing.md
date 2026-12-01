@@ -26,6 +26,28 @@ YCODE_TAP="346,800" cargo run --release --locked -- simulate /path/to/Runner.app
 cargo test --locked
 ```
 
+### Flutter native plugins from source
+
+This test exercises Ycode's package selection and registration as well as the plugins.
+Build Ycode and its shell archives with `tools/build-flutter-shells.sh` on a Mac,
+or install a Ycode package that includes the native plugin shells. Use Flutter
+3.32.8 for the classic shell or Flutter 3.50.1 for the scene shell.
+
+```sh
+flutter create --platforms=android ycode_native_plugins_probe
+cd ycode_native_plugins_probe
+flutter pub add path_provider:2.1.5 path_provider_foundation:2.4.2 url_launcher:6.3.2 url_launcher_ios:6.3.4
+cp /path/to/Ycode/tests/fixtures/flutter_native_plugins.dart lib/main.dart
+YCODE_APP_LOG=1 ycode flutter run . --screenshot native-plugins.png
+```
+
+The launcher prints `classic-plugins shell` or `scene-plugins shell`, then
+`YCODE_NATIVE_PLUGINS_OK` and a frame with “Native plugins passed”. The test
+gets the Documents and Application Support paths, writes and reads a file,
+checks that an unregistered URL scheme fails, and opens an HTTPS URL externally
+and in Ycode's simulated in-app browser. Set `YCODE_APP_LOG` in your shell
+before running Ycode on Windows.
+
 ### Flutter counter compatibility test
 
 The test uses the unmodified Flutter 3.32.8 counter template built in debug mode for the iOS simulator with Xcode 16.4. Prepare the bundle on a local Mac with that toolchain:

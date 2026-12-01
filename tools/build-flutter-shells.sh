@@ -4,13 +4,15 @@
 #
 #   flutter-shell-classic.zip  Flutter before 3.38 (application delegate)
 #   flutter-shell-scene.zip    Flutter 3.38 and later (UIKit scenes)
+#   flutter-shell-{classic,scene}-plugins.zip
+#                              corresponding shells with native plugins
 #   flutter-shell-scene-release.zip
 #                              the scene shell for iPhones and iPads, which
 #                              `ycode flutter build ipa` makes App Store builds
 #                              from (release Flutter 3.50 and later)
 #
-# Each holds Runner.app with a generic Runner executable, an empty plugin
-# registrant, the debug App.framework placeholder, and a default Info.plist.
+# Each simulator shell holds Runner.app with a generic Runner executable,
+# the debug App.framework placeholder, and a default Info.plist.
 # Flutter.framework is left out: Ycode downloads the one for each engine
 # revision. Needs macOS with Xcode's iOS simulator SDK. The shells link against
 # Flutter.framework's Objective-C classes only, so a shell built against one
@@ -44,17 +46,43 @@ plist() {
   } > $file
 }
 
+build_plugin() {
+  local app=$1 slice=$2 name=$3 version=$4 platform=$5
+  local package=${PUB_CACHE:-$HOME/.pub-cache}/hosted/pub.dev/$name-$version
+  local sources=$package/$platform/$name/Sources/$name
+  local framework=$app/Frameworks/$name.framework
+  [[ -d $sources ]] || "$CLASSIC/dart" pub cache add "$name" --version "$version"
+  mkdir -p "$framework" "$app/PluginLicenses"
+  SDKROOT=$SDK xcrun swiftc -emit-library -emit-objc-header-path "$WORK/$name-Swift.h" \
+    -module-cache-path "$WORK/module-cache" -target "$TARGET" -sdk "$SDK" -F "$slice" \
+    -module-name "$name" -Xlinker -install_name -Xlinker "@rpath/$name.framework/$name" \
+    -o "$framework/$name" "$sources"/*.swift
+  plist "$framework/Info.plist" CFBundleExecutable "$name" \
+    CFBundleIdentifier "dev.flutter.$name" CFBundlePackageType FMWK \
+    CFBundleShortVersionString "$version" CFBundleVersion "$version"
+  cp "$package/LICENSE" "$app/PluginLicenses/$name.txt"
+  codesign --force --sign - "$framework" >/dev/null 2>&1
+}
+
 build_shell() {
-  local kind=$1 bin=$2
+  local kind=$1 bin=$2 variant=${3:-$1}
   "$bin/flutter" precache --ios >/dev/null
   local root=${bin:h}
   local slice=$root/bin/cache/artifacts/engine/ios/Flutter.xcframework/ios-arm64_x86_64-simulator
   [[ -d $slice/Flutter.framework ]] || { print -u2 "No Flutter.framework in $slice"; return 1; }
   local version=$("$bin/flutter" --version --machine | python3 -c 'import json,sys; print(json.load(sys.stdin)["frameworkVersion"])')
-  local app=$WORK/$kind/Runner.app
+  local app=$WORK/$variant/Runner.app
   mkdir -p $app/Frameworks/App.framework
+  local -a plugin_flags=()
+  if [[ $variant == *-plugins ]]; then
+    build_plugin "$app" "$slice" path_provider_foundation 2.4.2 darwin
+    build_plugin "$app" "$slice" url_launcher_ios 6.3.4 ios
+    plugin_flags=(-DYCODE_NATIVE_PLUGINS -I "$WORK" -F "$app/Frameworks"
+      -framework path_provider_foundation -framework url_launcher_ios)
+  fi
   xcrun clang -target $TARGET -isysroot $SDK -fobjc-arc -O2 -F $slice \
     -framework Flutter -framework UIKit -framework Foundation \
+    "${plugin_flags[@]}" \
     -Wl,-rpath,@executable_path/Frameworks -o $app/Runner $SRC/$kind.m
   xcrun clang -target $TARGET -isysroot $SDK -dynamiclib \
     -install_name @rpath/App.framework/App -o $app/Frameworks/App.framework/App $SRC/app_stub.c
@@ -69,12 +97,12 @@ build_shell() {
   if [[ $kind == scene ]]; then
     plutil -insert UIApplicationSceneManifest -json '{"UIApplicationSupportsMultipleScenes":false,"UISceneConfigurations":{"UIWindowSceneSessionRoleApplication":[{"UISceneClassName":"UIWindowScene","UISceneConfigurationName":"flutter","UISceneDelegateClassName":"SceneDelegate"}]}}' $app/Info.plist
   fi
-  print "{\"kind\": \"$kind\", \"builtWithFlutter\": \"$version\"}" > $app/YcodeFlutterShell.json
+  print "{\"kind\": \"$variant\", \"builtWithFlutter\": \"$version\"}" > $app/YcodeFlutterShell.json
   codesign --force --sign - $app/Frameworks/App.framework >/dev/null 2>&1
   codesign --force --sign - $app >/dev/null 2>&1
-  rm -f $OUT/flutter-shell-$kind.zip
-  (cd $WORK/$kind && ditto -c -k --norsrc --noextattr --noqtn --keepParent Runner.app $OUT/flutter-shell-$kind.zip)
-  print "built $OUT/flutter-shell-$kind.zip with Flutter $version"
+  rm -f $OUT/flutter-shell-$variant.zip
+  (cd $WORK/$variant && ditto -c -k --norsrc --noextattr --noqtn --keepParent Runner.app $OUT/flutter-shell-$variant.zip)
+  print "built $OUT/flutter-shell-$variant.zip with Flutter $version"
 }
 
 # The device shell: the same launcher linked against the ios-release engine,
@@ -125,4 +153,6 @@ build_release_shell() {
 
 build_shell classic $CLASSIC
 build_shell scene $SCENE
+build_shell classic $CLASSIC classic-plugins
+build_shell scene $SCENE scene-plugins
 build_release_shell $SCENE

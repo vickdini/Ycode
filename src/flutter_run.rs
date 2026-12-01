@@ -16,8 +16,8 @@
 //!
 //! The shells come from `tools/build-flutter-shells.sh`: one with an
 //! application delegate for Flutter before 3.38, and one with a scene delegate
-//! for 3.38 and later. Projects with plugins that need native iOS code still
-//! need a Mac-built app (`tools/flutter-ycode.ps1`).
+//! for 3.38 and later. Plugin-enabled variants carry prebuilt native code for
+//! specific plugin versions and register only the plugins the project uses.
 
 use std::{
     env,
@@ -99,17 +99,18 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
 /// Builds `app` from the project's Flutter bundle in `assets`, the engine for
 /// `sdk`, and the launcher shell for its Flutter version.
 pub(crate) fn assemble_app(project: &Path, assets: &Path, app: &Path, sdk: &FlutterSdk) -> Result<(), String> {
-    native_plugins_check(project)?;
+    let plugins = simulator_plugins(project)?;
     native_assets_check(project)?;
     let version = sdk.version()?;
     let engine = sdk.engine_revision()?;
     let kind = if version >= SCENE_SHELL_SINCE { "scene" } else { "classic" };
     let cache = cache_dir()?;
     let framework = engine_framework(&cache, &engine)?;
-    let shell = shell_zip(&cache, kind)?;
-    assemble(project, assets, &shell, &framework, app, kind)?;
+    let shell_kind = if plugins.is_empty() { kind.to_owned() } else { format!("{kind}-plugins") };
+    let shell = shell_zip(&cache, &shell_kind)?;
+    assemble(project, assets, &shell, &framework, app, kind, &plugins)?;
     eprintln!(
-        "Assembled {} (Flutter {}.{}, engine {}, {kind} shell).",
+        "Assembled {} (Flutter {}.{}, engine {}, {shell_kind} shell).",
         app.display(),
         version.0,
         version.1,
@@ -214,22 +215,50 @@ fn parse_version(text: &str) -> Option<(u32, u32)> {
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
-/// Fails with the names of plugins that need native iOS code, which the
-/// generic shells can't register.
-pub(crate) fn native_plugins_check(project: &Path) -> Result<(), String> {
-    let Ok(text) = fs::read_to_string(project.join(".flutter-plugins-dependencies")) else {
-        return Ok(());
+fn read_native_plugins(project: &Path) -> Result<Vec<NativePlugin>, String> {
+    let path = project.join(".flutter-plugins-dependencies");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("Could not read {}: {error}", path.display())),
     };
     let json: serde_json::Value =
         serde_json::from_str(&text).map_err(|error| format!("Could not read .flutter-plugins-dependencies: {error}"))?;
-    let native = native_ios_plugins(&json);
+    Ok(native_ios_plugins(&json))
+}
+
+/// The device release shell does not contain simulator plugin frameworks.
+pub(crate) fn native_plugins_check(project: &Path) -> Result<(), String> {
+    let native = read_native_plugins(project)?;
     if native.is_empty() {
         return Ok(());
     }
     Err(format!(
-        "{} uses plugins with native iOS code ({}), which `ycode flutter run` can't build without a Mac. Build the app on a Mac and run it with `ycode preview`, or use tools/flutter-ycode.ps1 with a Mac-built shell.",
+        "{} uses plugins with native iOS code ({}). Ycode's IPA builder does not support native plugins yet.",
         project.display(),
-        native.join(", ")
+        native.iter().map(|plugin| plugin.name.as_str()).collect::<Vec<_>>().join(", ")
+    ))
+}
+
+fn simulator_plugins(project: &Path) -> Result<Vec<String>, String> {
+    let mut supported = Vec::new();
+    let mut unsupported = Vec::new();
+    for NativePlugin { name, version } in read_native_plugins(project)? {
+        match (name.as_str(), version.as_deref()) {
+            ("path_provider_foundation", Some("2.4.2")) | ("url_launcher_ios", Some("6.3.4")) => {
+                supported.push(name);
+            }
+            (_, Some(version)) => unsupported.push(format!("{name} {version}")),
+            _ => unsupported.push(name),
+        }
+    }
+    if unsupported.is_empty() {
+        return Ok(supported);
+    }
+    Err(format!(
+        "{} uses iOS plugins unsupported by Ycode's Flutter simulator shells ({}). Supported native plugin versions: path_provider_foundation 2.4.2 and url_launcher_ios 6.3.4. A prebuilt iOS simulator app can be opened with `ycode preview`.",
+        project.display(),
+        unsupported.join(", ")
     ))
 }
 
@@ -273,13 +302,28 @@ pub(crate) fn package_root(base: &Path, uri: &str) -> Option<PathBuf> {
     Some(base.join(uri))
 }
 
-fn native_ios_plugins(json: &serde_json::Value) -> Vec<String> {
+#[derive(Debug, PartialEq, Eq)]
+struct NativePlugin {
+    name: String,
+    version: Option<String>,
+}
+
+fn native_ios_plugins(json: &serde_json::Value) -> Vec<NativePlugin> {
     json["plugins"]["ios"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|plugin| plugin["native_build"].as_bool() != Some(false))
-        .filter_map(|plugin| plugin["name"].as_str().map(str::to_owned))
+        .filter_map(|plugin| {
+            let name = plugin["name"].as_str()?.to_owned();
+            let version = plugin["path"].as_str()
+                .and_then(|path| fs::read_to_string(Path::new(path).join("pubspec.yaml")).ok())
+                .and_then(|pubspec| {
+                    let (package_name, version) = pubspec_fields(&pubspec);
+                    version.filter(|_| package_name.as_deref() == Some(&name))
+                });
+            Some(NativePlugin { name, version })
+        })
         .collect()
 }
 
@@ -382,6 +426,9 @@ pub(crate) fn shell_zip(cache: &Path, kind: &str) -> Result<PathBuf, String> {
     if let Some(found) = dirs.iter().map(|dir| dir.join(&name)).find(|path| path.is_file()) {
         return Ok(found);
     }
+    if kind.ends_with("-plugins") {
+        return Err(format!("Missing {name}. Install a Ycode package that includes native Flutter plugins, or provide the shell through YCODE_FLUTTER_SHELLS."));
+    }
     let url = format!("{SHELL_RELEASE_URL}/{name}");
     eprintln!("Downloading the {kind} Flutter shell...");
     let bytes = download(&url)?;
@@ -416,6 +463,7 @@ fn assemble(
     framework: &Path,
     app: &Path,
     kind: &str,
+    plugins: &[String],
 ) -> Result<(), String> {
     if !assets.join("kernel_blob.bin").is_file() {
         return Err(format!("{} has no kernel_blob.bin.", assets.display()));
@@ -428,7 +476,16 @@ fn assemble(
     }
     copy_dir(framework, &app.join("Frameworks/Flutter.framework"))?;
     copy_dir(assets, &app.join("Frameworks/App.framework/flutter_assets"))?;
-    let info = info_plist(project, &app.join("Info.plist"), kind)?;
+    let mut info = info_plist(project, &app.join("Info.plist"), kind)?;
+    for (name, registration_key) in [
+        ("path_provider_foundation", "YcodeRegisterPathProvider"),
+        ("url_launcher_ios", "YcodeRegisterUrlLauncher"),
+    ] {
+        info.insert(
+            registration_key.into(),
+            plist::Value::Boolean(plugins.iter().any(|plugin| plugin == name)),
+        );
+    }
     plist::Value::Dictionary(info)
         .to_file_xml(app.join("Info.plist"))
         .map_err(|error| format!("Could not write Info.plist: {error}"))
@@ -572,8 +629,33 @@ mod tests {
             ],"android":[{"name":"x","native_build":true}]}}"#,
         )
         .unwrap();
-        assert_eq!(native_ios_plugins(&json), ["shared_preferences_foundation"]);
+        assert_eq!(
+            native_ios_plugins(&json),
+            [NativePlugin { name: "shared_preferences_foundation".into(), version: None }]
+        );
         assert!(native_ios_plugins(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn selects_only_the_native_versions_in_the_simulator_shells() {
+        let project = tempfile::tempdir().unwrap();
+        let project = project.path();
+        let plugin = project.join("resolved-package");
+        fs::create_dir(&plugin).unwrap();
+        fs::write(
+            project.join(".flutter-plugins-dependencies"),
+            serde_json::json!({"plugins": {"ios": [{
+                "name": "path_provider_foundation",
+                "path": plugin,
+                "native_build": true
+            }]}}).to_string(),
+        ).unwrap();
+        let pubspec = plugin.join("pubspec.yaml");
+        fs::write(&pubspec, "name: path_provider_foundation\nversion: 2.4.2\n").unwrap();
+        assert_eq!(simulator_plugins(project).unwrap(), ["path_provider_foundation"]);
+        assert!(native_plugins_check(project).is_err());
+        fs::write(&pubspec, "name: path_provider_foundation\nversion: 2.5.0\n").unwrap();
+        assert!(simulator_plugins(project).unwrap_err().contains("path_provider_foundation 2.5.0"));
     }
 
     #[test]

@@ -95,7 +95,7 @@ jobs:
           $setup = Start-Process -FilePath ./dist/Ycode-Setup-x64.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MERGETASKS="!installgit,!installflutter"' -Wait -PassThru
           if ($setup.ExitCode -ne 0) { throw "Installer failed: $($setup.ExitCode)" }
           $installed = Join-Path $env:LOCALAPPDATA 'Programs\Ycode\ycode.exe'
-          foreach ($kind in 'classic', 'scene') {
+          foreach ($kind in 'classic', 'scene', 'classic-plugins', 'scene-plugins') {
             $shell = Join-Path $env:LOCALAPPDATA "Programs\Ycode\flutter-shells\flutter-shell-$kind.zip"
             if (!(Test-Path $shell)) { throw "The installer did not install $shell." }
           }
@@ -138,6 +138,8 @@ jobs:
           test "$(ycode simulate simulator-demo.macho)" = 'Simulator entry point returned 42'
           test -f /usr/share/ycode/flutter-shells/flutter-shell-classic.zip
           test -f /usr/share/ycode/flutter-shells/flutter-shell-scene.zip
+          test -f /usr/share/ycode/flutter-shells/flutter-shell-classic-plugins.zip
+          test -f /usr/share/ycode/flutter-shells/flutter-shell-scene-plugins.zip
           # The tar.gz keeps the shells next to ycode, where it also looks.
           mkdir -p tarball/flutter-shells
           cp package/usr/bin/ycode LICENSE package/usr/share/doc/ycode/THIRD-PARTY-LICENSES.txt tarball/
