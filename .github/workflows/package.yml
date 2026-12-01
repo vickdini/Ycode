@@ -1,6 +1,11 @@
 name: Diagnose Illuminati on Windows
 on:
   workflow_dispatch:
+    inputs:
+      warmup:
+        description: Run automatic debugger warm-up
+        type: boolean
+        default: true
 permissions:
   actions: read
   contents: read
@@ -36,6 +41,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run Illuminati and capture simulator diagnostics
         env:
+          YCODE_FLUTTER_WARM_UP: ${{ inputs.warmup && '1' || '0' }}
           PROBE_MODE: ${{ matrix.mode }}
         run: python tools/illuminati-windows-diagnostics.py
       - uses: actions/upload-artifact@v4
