@@ -1,262 +1,45 @@
-name: Package Ycode
-
+name: Diagnose Illuminati on Windows
 on:
   workflow_dispatch:
-    inputs:
-      publish_preview:
-        description: Publish a GitHub prerelease after smoke tests
-        default: false
-        type: boolean
-      release_tag:
-        description: New preview release tag such as v0.2.0-preview.1
-        type: string
-
 permissions:
+  actions: read
   contents: read
-
 jobs:
-  extension:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Build VS Code extension
-        working-directory: editors/vscode
-        run: npx --yes @vscode/vsce@3.6.2 package --no-dependencies --out ycode.vsix
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ycode-vsix
-          path: editors/vscode/ycode.vsix
-          if-no-files-found: error
-
-  # The launcher shells `ycode flutter run` builds apps from, which the
-  # installer and the Linux packages ship. Building them needs Xcode's iOS
-  # simulator SDK and one Flutter of each generation.
-  flutter-shells:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v5
-      - name: Get Flutter 3.32.8 and 3.50.1
-        run: |
-          git clone --quiet --depth 1 --branch 3.32.8 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter-classic"
-          git clone --quiet --depth 1 --branch 3.50.1 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter-scene"
-      # The App Store takes builds from recent Xcode and SDK versions only.
-      - name: Use the newest Xcode
-        run: |
-          xcode=$(ls -d /Applications/Xcode_*.app | grep -iv beta | sort -V | tail -1)
-          sudo xcode-select -s "$xcode"
-          xcodebuild -version
-      - name: Build the shells
-        env:
-          YCODE_FLUTTER_CLASSIC: ${{ runner.temp }}/flutter-classic/bin
-          YCODE_FLUTTER_SCENE: ${{ runner.temp }}/flutter-scene/bin
-        run: tools/build-flutter-shells.sh "$RUNNER_TEMP/flutter-shells"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: flutter-shells
-          path: ${{ runner.temp }}/flutter-shells/flutter-shell-*.zip
-          if-no-files-found: error
-
-  windows:
-    needs: [extension, flutter-shells]
+  diagnose:
     runs-on: windows-latest
-    env:
-      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [online, offline]
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v5
-        with:
-          name: ycode-vsix
-          path: extension-package
-      - uses: actions/download-artifact@v5
-        with:
-          name: flutter-shells
-          path: flutter-shells
-      - run: cargo build --locked --release --target x86_64-pc-windows-msvc
-      - run: python tools/third-party-licenses.py x86_64-pc-windows-msvc dist/THIRD-PARTY-LICENSES.txt
-      - name: Build the per-user Windows installer
-        shell: pwsh
-        run: |
-          choco install innosetup --yes --no-progress
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $compiler = Get-ChildItem -Path ${env:ProgramFiles(x86)}, $env:ProgramFiles -Directory -Filter 'Inno Setup *' |
-            ForEach-Object { Join-Path $_.FullName 'ISCC.exe' } |
-            Where-Object { Test-Path $_ } |
-            Select-Object -First 1
-          if (!$compiler) { throw 'Inno Setup compiler was not found.' }
-          & $compiler packaging/windows.iss
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Install silently and smoke-test
-        shell: pwsh
-        run: |
-          # Leave out the Git and Flutter downloads, which take minutes.
-          $setup = Start-Process -FilePath ./dist/Ycode-Setup-x64.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MERGETASKS="!installgit,!installflutter"' -Wait -PassThru
-          if ($setup.ExitCode -ne 0) { throw "Installer failed: $($setup.ExitCode)" }
-          $installed = Join-Path $env:LOCALAPPDATA 'Programs\Ycode\ycode.exe'
-          foreach ($kind in 'classic', 'scene', 'classic-plugins', 'scene-plugins') {
-            $shell = Join-Path $env:LOCALAPPDATA "Programs\Ycode\flutter-shells\flutter-shell-$kind.zip"
-            if (!(Test-Path $shell)) { throw "The installer did not install $shell." }
-          }
-          cargo run --locked --release --target x86_64-pc-windows-msvc --example simulator_fixture -- simulator-demo.macho
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $result = & $installed simulate simulator-demo.macho
-          if ($LASTEXITCODE -ne 0 -or $result -ne 'Simulator entry point returned 42') {
-            throw "Installed simulator smoke test failed: $result"
-          }
-      - name: Run Flutter native plugins with the installed custom device
-        shell: pwsh
-        run: |
-          $env:FLUTTER_ROOT = Join-Path $env:RUNNER_TEMP flutter
-          git clone --quiet --depth 1 --branch 3.32.8 https://github.com/flutter/flutter.git $env:FLUTTER_ROOT
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $flutter = Join-Path $env:FLUTTER_ROOT 'bin\flutter.bat'
-          $installed = Join-Path $env:LOCALAPPDATA 'Programs\Ycode\ycode.exe'
-          $fixture = Join-Path $PWD 'tests\fixtures\flutter_native_plugins.dart'
-          $probe = Join-Path $env:RUNNER_TEMP ycode_native_plugins_probe
-          $env:FLUTTER_SUPPRESS_ANALYTICS = 'true'
-          & $flutter create --no-pub --platforms=android $probe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Push-Location $probe
-          try {
-            & $flutter pub add path_provider:2.1.5 path_provider_foundation:2.4.2 url_launcher:6.3.2 url_launcher_ios:6.3.4
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Copy-Item $fixture lib/main.dart
-            & $flutter build bundle --debug
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & $installed flutter device install build/flutter_assets ycode_native_plugins_probe
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $env:YCODE_APP_LOG = '1'
-            $env:YCODE_NETWORK = 'off'
-            & $installed simulate build/ycode/Runner.app --screenshot native-plugins.png 2>&1 |
-              Tee-Object -Variable probeOutput
-            if ($LASTEXITCODE -ne 0 -or !($probeOutput -match 'YCODE_NATIVE_PLUGINS_OK') -or !(Test-Path native-plugins.png)) {
-              throw 'The installed Ycode failed the Flutter native plugin probe.'
-            }
-          } finally {
-            Pop-Location
-          }
-      - uses: actions/upload-artifact@v4
         with:
           name: ycode-windows-installer
-          path: dist/Ycode-Setup-x64.exe
-          if-no-files-found: error
-
-  linux:
-    needs: flutter-shells
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v5
-        with:
-          name: flutter-shells
-          path: flutter-shells
-      - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libwayland-dev
-      - run: cargo build --locked --release --target x86_64-unknown-linux-gnu
-      - name: Build and install the Debian package
+          run-id: 46609546633
+          github-token: ${{ github.token }}
+          path: installer
+      - name: Install Ycode and Flutter
+        shell: pwsh
         run: |
-          install -Dm755 target/x86_64-unknown-linux-gnu/release/ycode package/usr/bin/ycode
-          install -Dm644 packaging/ycode.desktop package/usr/share/applications/ycode.desktop
-          python3 tools/third-party-licenses.py x86_64-unknown-linux-gnu package/usr/share/doc/ycode/THIRD-PARTY-LICENSES.txt
-          install -Dm644 LICENSE package/usr/share/doc/ycode/copyright
-          install -Dm644 -t package/usr/share/ycode/flutter-shells flutter-shells/flutter-shell-*.zip
-          mkdir -p package/DEBIAN dist
-          cp packaging/debian-control package/DEBIAN/control
-          dpkg-deb --root-owner-group --build package dist/ycode-linux-x64.deb
-          sudo apt-get install -y ./dist/ycode-linux-x64.deb
-          cargo run --locked --release --target x86_64-unknown-linux-gnu --example simulator_fixture -- simulator-demo.macho
-          test "$(ycode simulate simulator-demo.macho)" = 'Simulator entry point returned 42'
-          test -f /usr/share/ycode/flutter-shells/flutter-shell-classic.zip
-          test -f /usr/share/ycode/flutter-shells/flutter-shell-scene.zip
-          test -f /usr/share/ycode/flutter-shells/flutter-shell-classic-plugins.zip
-          test -f /usr/share/ycode/flutter-shells/flutter-shell-scene-plugins.zip
-          # The tar.gz keeps the shells next to ycode, where it also looks.
-          mkdir -p tarball/flutter-shells
-          cp package/usr/bin/ycode LICENSE package/usr/share/doc/ycode/THIRD-PARTY-LICENSES.txt tarball/
-          cp flutter-shells/flutter-shell-*.zip tarball/flutter-shells/
-          tar -czf dist/ycode-linux-x64.tar.gz -C tarball ycode LICENSE THIRD-PARTY-LICENSES.txt flutter-shells
+          $setup = Start-Process ./installer/Ycode-Setup-x64.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MERGETASKS="!installgit,!installflutter"' -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { exit $setup.ExitCode }
+          git clone --quiet --depth 1 --branch 3.32.8 https://github.com/flutter/flutter.git "$env:RUNNER_TEMP/flutter"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "FLUTTER_ROOT=$env:RUNNER_TEMP/flutter" >> $env:GITHUB_ENV
+          git clone --quiet https://github.com/vickdini/illuminati.git "$env:RUNNER_TEMP/illuminati"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C "$env:RUNNER_TEMP/illuminati" checkout --detach 24f20cc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:LOCALAPPDATA/Programs/Ycode/ycode.exe" flutter setup-device
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run Illuminati and capture simulator diagnostics
+        env:
+          PROBE_MODE: ${{ matrix.mode }}
+        run: python tools/illuminati-windows-diagnostics.py
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: ycode-linux-packages
-          path: dist/
-          if-no-files-found: error
-
-  macos:
-    needs: [extension, flutter-shells]
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v5
-        with:
-          name: ycode-vsix
-          path: extension-package
-      - uses: actions/download-artifact@v5
-        with:
-          name: flutter-shells
-          path: flutter-shells
-      - name: Build a universal binary
-        run: |
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
-          cargo build --locked --release --target aarch64-apple-darwin
-          cargo build --locked --release --target x86_64-apple-darwin
-          lipo -create -output ycode target/aarch64-apple-darwin/release/ycode target/x86_64-apple-darwin/release/ycode
-          lipo -info ycode
-      - name: Package for Homebrew
-        env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          version=${RELEASE_TAG#v}
-          version=${version:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}
-          tools/package-macos.sh ycode flutter-shells "$version" dist extension-package/ycode.vsix
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-      - name: Install with Homebrew and smoke-test
-        run: |
-          brew tap-new --no-git ycode-ci/test
-          tools/homebrew-formula.sh "$VERSION" "file://$PWD/dist" dist/ycode-macos.tar.gz "dist/ycode-$VERSION.all.bottle.tar.gz" \
-            > "$(brew --repository)/Library/Taps/ycode-ci/homebrew-test/Formula/ycode.rb"
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install ycode-ci/test/ycode
-          brew test ycode-ci/test/ycode
-          cargo run --locked --release --target aarch64-apple-darwin --example simulator_fixture -- simulator-demo.macho
-          test "$("$(brew --prefix)/bin/ycode" simulate simulator-demo.macho)" = 'Simulator entry point returned 42'
-          # The Intel slice, through Rosetta when the runner has it.
-          if arch -x86_64 /usr/bin/true 2>/dev/null; then arch -x86_64 "$(brew --prefix)/bin/ycode" --version; fi
-      - name: Write the formula for the release
-        if: inputs.release_tag != ''
-        env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          tools/homebrew-formula.sh "$VERSION" "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG" \
-            dist/ycode-macos.tar.gz "dist/ycode-$VERSION.all.bottle.tar.gz" > dist/ycode.rb
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ycode-macos-packages
-          path: dist/
-          if-no-files-found: error
-
-  publish:
-    needs: [extension, windows, linux, macos]
-    if: inputs.publish_preview
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v5
-        with:
-          path: release
-          merge-multiple: true
-      - name: Publish checksummed preview packages
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        working-directory: release
-        run: |
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9]+$ ]]
-          version=${RELEASE_TAG#v}
-          bottle="ycode-$version.all.bottle.tar.gz"
-          sha256sum Ycode-Setup-x64.exe ycode-linux-x64.deb ycode-linux-x64.tar.gz ycode-macos.tar.gz "$bottle" ycode.vsix > SHA256SUMS
-          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --prerelease --latest=false --title "Ycode $RELEASE_TAG" \
-            --notes "Local iOS Simulator compatibility preview for Windows, Linux, and macOS. Install ycode.vsix in Visual Studio Code and run Ycode: Run Simulator Demo." \
-            Ycode-Setup-x64.exe ycode-linux-x64.deb ycode-linux-x64.tar.gz ycode-macos.tar.gz "$bottle" ycode.rb ycode.vsix SHA256SUMS
+          name: illuminati-${{ matrix.mode }}
+          path: diagnostics/
