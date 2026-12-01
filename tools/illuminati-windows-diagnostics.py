@@ -2,6 +2,9 @@ import base64
 import json
 from io import BytesIO
 import os
+import re
+import urllib.parse
+import urllib.request
 import socket
 from pathlib import Path
 import subprocess
@@ -14,6 +17,7 @@ project = scratch / "illuminati"
 flutter = Path(os.environ["FLUTTER_ROOT"]) / "bin/flutter.bat"
 ycode = Path(os.environ["LOCALAPPDATA"]) / "Programs/Ycode/ycode.exe"
 mode = os.environ["PROBE_MODE"]
+capture_profile = os.environ.get("CAPTURE_VM_PROFILE") == "1"
 verify_settings = os.environ.get("VERIFY_SETTINGS") == "1"
 if verify_settings:
     from PIL import Image
@@ -21,6 +25,43 @@ env = dict(os.environ, YCODE_TRACE_WARM_UP="1", YCODE_TRACE_INPUT="1", RUST_BACK
            FLUTTER_SUPPRESS_ANALYTICS="true", YCODE_APP_LOG="1")
 if mode == "offline":
     env["YCODE_NETWORK"] = "off"
+
+def start_profile(log_path):
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    address = re.search(r"The Dart VM service is listening on (http://127\.0\.0\.1:\d+/[^\s]+/)", text)
+    if not address:
+        raise RuntimeError("Dart VM service did not report a local address")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def rpc(method, **params):
+        query = urllib.parse.urlencode({k: json.dumps(v) if isinstance(v, list) else v for k, v in params.items()})
+        with opener.open(address[1] + method + ("?" + query if query else ""), timeout=45) as response:
+            result = json.load(response)
+        if "error" in result:
+            raise RuntimeError(f"{method}: {result['error']}")
+        return result.get("result", result)
+
+    flags = rpc("getVMTimelineFlags")
+    streams = [s for s in ("Dart", "Compiler", "GC", "Embedder", "VM") if s in flags["availableStreams"]]
+    rpc("setVMTimelineFlags", recordedStreams=streams)
+    isolates = rpc("getVM")["isolates"]
+    main = next(isolate["id"] for isolate in isolates if isolate["name"] == "main")
+    return rpc, main
+
+def collect_profile(label, index, session, start):
+    rpc, main = session
+    end = rpc("getVMTimelineMicros")["timestamp"]
+    params = dict(timeOriginMicros=start, timeExtentMicros=end-start)
+    for name, method, extra in [
+        ("timeline", "getVMTimeline", {}),
+        ("cpu", "getCpuSamples", {"isolateId": main}),
+    ]:
+        try:
+            result = rpc(method, **params, **extra)
+            (out / f"{label}-tap{index+1}-{name}.json").write_text(json.dumps(result), encoding="utf-8")
+            print(f"{label} tap {index+1} {name}: {len(result.get('traceEvents', result.get('samples', [])))} records", flush=True)
+        except Exception as error:
+            print(f"{label} tap {index+1} {name}: {error}", flush=True)
 
 def run(label, command, timeout, screenshot=False):
     commands = scratch / f"{label}-commands.txt"
@@ -61,8 +102,15 @@ def run(label, command, timeout, screenshot=False):
                     time.sleep(0.25)
                 if reply.get("ok"):
                     frame.write_bytes(base64.b64decode(reply["png"]))
+                    profile = None
+                    if capture_profile:
+                        try:
+                            profile = start_profile(log_path)
+                        except Exception as error:
+                            print(f"VM profile unavailable: {error}", flush=True)
                     for index, (x, y) in enumerate([(310, 75), (195, 85), (310, 75), (195, 85)]):
                         before = call({"cmd": "screenshot"})
+                        origin = profile[0]("getVMTimelineMicros")["timestamp"] if profile and index in (0, 2) else None
                         tap_time = time.monotonic()
                         print(f"{label} tap {index+1} {x},{y}", flush=True)
                         call({"cmd": "tap", "x": x, "y": y})
@@ -87,6 +135,8 @@ def run(label, command, timeout, screenshot=False):
                         else:
                             if verify_settings:
                                 raise RuntimeError(f"{label} tap {index+1} did not change the settings sheet")
+                        if origin is not None:
+                            collect_profile(label, index, profile, origin)
                         time.sleep(1.0)
         status = proc.poll()
         was_running = status is None
@@ -107,8 +157,16 @@ def run(label, command, timeout, screenshot=False):
     lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
     print("\n".join(line for line in lines if "No frame yet." not in line)[-14000:], flush=True)
 
-run("flutter-device", [os.environ["COMSPEC"], "/d", "/c", str(flutter), "run", "-d", "ycode"], 240, True)
-if (project / "build/ycode/Runner.app/Info.plist").exists():
-    run("direct-device", [str(ycode), "flutter", "device", "run", "illuminati", "--headless"], 100, True)
+if capture_profile:
+    subprocess.run([os.environ["COMSPEC"], "/d", "/c", str(flutter), "build", "bundle", "--debug"],
+                   cwd=project, env=env, check=True)
+    subprocess.run([str(ycode), "flutter", "device", "install", "build/flutter_assets", "illuminati"],
+                   cwd=project, env=env, check=True)
+    run("profile", [str(ycode), "flutter", "device", "run", "illuminati", "--headless",
+                    "enable-dart-profiling=true", "trace-startup=true"], 125, True)
 else:
-    print("Flutter did not assemble a simulator bundle.")
+    run("flutter-device", [os.environ["COMSPEC"], "/d", "/c", str(flutter), "run", "-d", "ycode"], 240, True)
+    if (project / "build/ycode/Runner.app/Info.plist").exists():
+        run("direct-device", [str(ycode), "flutter", "device", "run", "illuminati", "--headless"], 100, True)
+    else:
+        print("Flutter did not assemble a simulator bundle.")

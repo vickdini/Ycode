@@ -2,6 +2,10 @@ name: Diagnose Illuminati on Windows
 on:
   workflow_dispatch:
     inputs:
+      profile:
+        description: Profile the guest timeline with the tested executable
+        type: boolean
+        default: false
       optimized:
         description: Build and verify the updated simulator runtime
         type: boolean
@@ -54,10 +58,25 @@ jobs:
           Copy-Item target/x86_64-pc-windows-msvc/release/ycode.exe "$env:LOCALAPPDATA/Programs/Ycode/ycode.exe" -Force
           python -m pip install pillow
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/download-artifact@v5
+        if: inputs.profile
+        with:
+          name: ycode-windows-tap-latency
+          run-id: 46636889387
+          github-token: ${{ github.token }}
+          path: profiled-runtime
+      - name: Set up profile capture
+        if: inputs.profile
+        shell: pwsh
+        run: |
+          Copy-Item profiled-runtime/ycode.exe "$env:LOCALAPPDATA/Programs/Ycode/ycode.exe" -Force
+          python -m pip install pillow
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run Illuminati and capture simulator diagnostics
         env:
           YCODE_FLUTTER_WARM_UP: ${{ inputs.warmup && '1' || '0' }}
-          VERIFY_SETTINGS: ${{ inputs.optimized && '1' || '0' }}
+          VERIFY_SETTINGS: ${{ (inputs.optimized || inputs.profile) && '1' || '0' }}
+          CAPTURE_VM_PROFILE: ${{ inputs.profile && '1' || '0' }}
           PROBE_MODE: ${{ matrix.mode }}
         run: python tools/illuminati-windows-diagnostics.py
       - uses: actions/upload-artifact@v4
