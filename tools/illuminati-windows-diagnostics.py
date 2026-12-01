@@ -1,5 +1,6 @@
 import base64
 import json
+from io import BytesIO
 import os
 import socket
 from pathlib import Path
@@ -13,6 +14,9 @@ project = scratch / "illuminati"
 flutter = Path(os.environ["FLUTTER_ROOT"]) / "bin/flutter.bat"
 ycode = Path(os.environ["LOCALAPPDATA"]) / "Programs/Ycode/ycode.exe"
 mode = os.environ["PROBE_MODE"]
+verify_settings = os.environ.get("VERIFY_SETTINGS") == "1"
+if verify_settings:
+    from PIL import Image
 env = dict(os.environ, YCODE_TRACE_WARM_UP="1", YCODE_TRACE_INPUT="1", RUST_BACKTRACE="1",
            FLUTTER_SUPPRESS_ANALYTICS="true", YCODE_APP_LOG="1")
 if mode == "offline":
@@ -62,13 +66,27 @@ def run(label, command, timeout, screenshot=False):
                         tap_time = time.monotonic()
                         print(f"{label} tap {index+1} {x},{y}", flush=True)
                         call({"cmd": "tap", "x": x, "y": y})
-                        while time.monotonic() - tap_time < 25:
+                        while time.monotonic() - tap_time < 35:
                             after = call({"cmd": "screenshot"})
-                            if after.get("png") and after["png"] != before.get("png"):
+                            png = after.get("png")
+                            if not png:
+                                time.sleep(0.05)
+                                continue
+                            pixels = base64.b64decode(png)
+                            if verify_settings:
+                                with Image.open(BytesIO(pixels)) as image:
+                                    r, g, b = image.convert("RGB").getpixel((8, 20))
+                                changed = (max(r, g, b) < 180) == (index % 2 == 0)
+                            else:
+                                changed = png != before.get("png")
+                            if changed:
                                 print(f"{label} tap {index+1} first changed frame: {(time.monotonic()-tap_time)*1000:.0f} ms", flush=True)
                                 (out / f"{label}-tap{index+1}.png").write_bytes(base64.b64decode(after["png"]))
                                 break
                             time.sleep(0.05)
+                        else:
+                            if verify_settings:
+                                raise RuntimeError(f"{label} tap {index+1} did not change the settings sheet")
                         time.sleep(1.0)
         status = proc.poll()
         was_running = status is None
@@ -84,6 +102,8 @@ def run(label, command, timeout, screenshot=False):
     (out / f"{label}-status.txt").write_text(summary + "\n", encoding="utf-8")
     if frame.exists():
         (out / frame.name).write_bytes(frame.read_bytes())
+    elif verify_settings:
+        raise RuntimeError(f"{label} did not render Illuminati's first frame")
     lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
     print("\n".join(line for line in lines if "No frame yet." not in line)[-14000:], flush=True)
 

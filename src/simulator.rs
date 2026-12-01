@@ -348,6 +348,15 @@ impl TouchEvent {
             Self::Moved { .. } | Self::Pair { phase: TouchPhase::Moved, .. }
         )
     }
+
+    fn lifts_fingers(&self) -> bool {
+        matches!(
+            self,
+            Self::Ended { .. }
+                | Self::Cancelled { .. }
+                | Self::Pair { phase: TouchPhase::Ended | TouchPhase::Cancelled, .. }
+        )
+    }
 }
 
 /// A touch's `UITouchPhase`.
@@ -6416,15 +6425,45 @@ fn execute_with_io(
                     // While a host connection is open, or only a host socket can
                     // wake the app, idle guest time follows real time.
                     let idle_from = guest_time_ns;
+                    let mut input_ready = false;
+                    let mut preview_closed = false;
                     guest_time_ns = if network_deadline.is_some()
                         || (listener_deadline.is_some() && Some(deadline) == listener_deadline)
                     {
                         simulator_net::wait_for_host(&mut vfs, guest_time_ns, deadline, |vfs| {
-                            kqueue_waiter_ready(&threads, vfs) || services.network_results()
+                            if let Some(io) = interactive.as_deref_mut().filter(|io| io.commands.is_some()) {
+                                preview_closed = io.cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+                                    || !io.poll_commands();
+                                input_ready = rendered_frame_count >= 1
+                                    && !waiting_for_orientation_frame
+                                    && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
+                                    && (io.pending_taps.front().is_some_and(|touch| {
+                                        rendered_frame_count > last_touch_frame
+                                            || (!touch.is_move() && !touch_each_frame)
+                                    })
+                                        || (io.pending_taps.is_empty()
+                                            && ((first_responder.is_some() && !io.pending_text.is_empty())
+                                                || (io.keyboard.has_input(rendered_frame_count)
+                                                    && nested_run_loops.get(&0).is_none_or(Vec::is_empty))))
+                                        || io.pending_orientation.is_some()
+                                        || !io.pending_motion.is_empty()
+                                        || !io.pending_links.is_empty()
+                                        || io.pending_settings.is_some()
+                                        || (app_launched && (!io.service_commands.is_empty()
+                                            || !io.lifecycle.commands.is_empty())));
+                            }
+                            preview_closed || input_ready
+                                || kqueue_waiter_ready(&threads, vfs) || services.network_results()
                         })
                     } else {
                         guest_time_ns.max(deadline)
                     };
+                    if preview_closed {
+                        return Ok(0);
+                    }
+                    if input_ready {
+                        threads[0].state = ThreadState::Runnable;
+                    }
                     if let Some(trace) = input_trace.as_mut() {
                         trace.idle_ns += guest_time_ns.saturating_sub(idle_from);
                     }
@@ -8866,6 +8905,16 @@ fn execute_with_io(
             };
             let next_timer = next_run_loop_timer(&sync, &foundation, rl);
             let next_dl = next_display_link_tick(&foundation, rl);
+            // Finish an already queued live tap before starting a timer or
+            // a dispatch callback that could delay its release for seconds.
+            let finish_touch = current_tid == 0
+                && active_touch.is_some()
+                && !touch_each_frame
+                && !waiting_for_orientation_frame
+                && interactive.as_deref().is_some_and(|io| {
+                    io.commands.is_some()
+                        && io.pending_taps.front().is_some_and(TouchEvent::lifts_fingers)
+                });
             let rec = sync.run_loops.entry(rl).or_insert_with(RunLoopRecord::new);
             if rec.stopped {
                 rec.stopped = false;
@@ -9087,15 +9136,15 @@ fn execute_with_io(
                 } else {
                     pc = MAIN_EVENT_LOOP_RETURN;
                 }
-            } else if let Some(idx) = dispatch_queue
-                .iter()
-                .position(|item| item.deadline <= guest_time_ns)
+            } else if !finish_touch
+                && let Some(idx) = dispatch_queue.iter().position(|item| item.deadline <= guest_time_ns)
             {
                 let item = dispatch_queue.remove(idx);
                 dispatch_active.push(item);
                 set_work_registers(&mut registers, item.work, DISPATCH_BLOCK_RETURN);
                 pc = item.work.pc;
-            } else if let Some((fire_date, timer)) = next_timer
+            } else if !finish_touch
+                && let Some((fire_date, timer)) = next_timer
                 && fire_date <= guest_time_ns
             {
                 let Some(SyntheticObjectKind::RunLoopTimer {

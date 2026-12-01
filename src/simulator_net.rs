@@ -862,7 +862,7 @@ pub fn wait_for_host(
     vfs: &mut GuestVfs,
     now: u64,
     deadline: u64,
-    ready: impl Fn(&GuestVfs) -> bool,
+    mut ready: impl FnMut(&GuestVfs) -> bool,
 ) -> u64 {
     let start = Instant::now();
     let budget = deadline.saturating_sub(now);

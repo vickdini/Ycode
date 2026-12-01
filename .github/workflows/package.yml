@@ -2,6 +2,10 @@ name: Diagnose Illuminati on Windows
 on:
   workflow_dispatch:
     inputs:
+      optimized:
+        description: Build and verify the updated simulator runtime
+        type: boolean
+        default: false
       warmup:
         description: Run automatic debugger warm-up
         type: boolean
@@ -12,11 +16,13 @@ permissions:
 jobs:
   diagnose:
     runs-on: windows-latest
-    timeout-minutes: 18
+    timeout-minutes: 35
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     strategy:
       fail-fast: false
       matrix:
-        mode: [online, offline]
+        mode: ${{ fromJSON(inputs.optimized && '["online"]' || '["online","offline"]') }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v5
@@ -39,9 +45,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:LOCALAPPDATA/Programs/Ycode/ycode.exe" flutter setup-device
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and install the updated runtime
+        if: inputs.optimized
+        shell: pwsh
+        run: |
+          cargo build --locked --release --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item target/x86_64-pc-windows-msvc/release/ycode.exe "$env:LOCALAPPDATA/Programs/Ycode/ycode.exe" -Force
+          python -m pip install pillow
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run Illuminati and capture simulator diagnostics
         env:
           YCODE_FLUTTER_WARM_UP: ${{ inputs.warmup && '1' || '0' }}
+          VERIFY_SETTINGS: ${{ inputs.optimized && '1' || '0' }}
           PROBE_MODE: ${{ matrix.mode }}
         run: python tools/illuminati-windows-diagnostics.py
       - uses: actions/upload-artifact@v4
@@ -49,3 +65,10 @@ jobs:
         with:
           name: illuminati-${{ matrix.mode }}
           path: diagnostics/
+
+      - uses: actions/upload-artifact@v4
+        if: inputs.optimized
+        with:
+          name: ycode-windows-tap-latency
+          path: target/x86_64-pc-windows-msvc/release/ycode.exe
+          if-no-files-found: error

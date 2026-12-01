@@ -16,7 +16,9 @@
 //! once DDS is up, and then talks to DDS like DevTools does. Without DDS
 //! (`ycode flutter run`, `flutter run --no-dds`) nothing happens.
 //!
-//! `YCODE_FLUTTER_WARM_UP=0` turns it off.
+//! Opt in with `YCODE_FLUTTER_WARM_UP=1` on x86-64 Windows, where an automatic
+//! reassemble can block input for several seconds. `YCODE_FLUTTER_WARM_UP=0`
+//! disables it on any host.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Read, Write};
@@ -34,9 +36,10 @@ const LISTENING: &str = "The Dart VM service is listening on ";
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
 
-/// Turns warming up on for this process unless `YCODE_FLUTTER_WARM_UP=0`.
+/// Enables warming up for this process according to the host default and override.
 pub fn enable() {
-    if std::env::var("YCODE_FLUTTER_WARM_UP").map_or(true, |value| value != "0") {
+    let enabled_by_default = !cfg!(all(windows, target_arch = "x86_64"));
+    if std::env::var("YCODE_FLUTTER_WARM_UP").map_or(enabled_by_default, |value| value != "0") {
         ENABLED.store(true, Ordering::Relaxed);
     }
 }
