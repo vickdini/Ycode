@@ -2,6 +2,10 @@ name: Diagnose Illuminati on Windows
 on:
   workflow_dispatch:
     inputs:
+      networked:
+        description: Run the paired benchmark with live catalogs
+        type: boolean
+        default: false
       asserts:
         description: Compare regular and assertion-free debug previews
         type: boolean
@@ -34,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: ${{ fromJSON((inputs.tune || inputs.asserts) && '["offline"]' || (inputs.optimized && '["online"]' || '["online","offline"]')) }}
+        mode: ${{ fromJSON(inputs.networked && '["online"]' || (inputs.tune || inputs.asserts) && '["offline"]' || (inputs.optimized && '["online"]' || '["online","offline"]')) }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v5
