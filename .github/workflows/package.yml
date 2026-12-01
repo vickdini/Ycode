@@ -95,7 +95,7 @@ jobs:
           $setup = Start-Process -FilePath ./dist/Ycode-Setup-x64.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MERGETASKS="!installgit,!installflutter"' -Wait -PassThru
           if ($setup.ExitCode -ne 0) { throw "Installer failed: $($setup.ExitCode)" }
           $installed = Join-Path $env:LOCALAPPDATA 'Programs\Ycode\ycode.exe'
-          foreach ($kind in 'classic', 'scene') {
+          foreach ($kind in 'classic', 'scene', 'classic-plugins', 'scene-plugins') {
             $shell = Join-Path $env:LOCALAPPDATA "Programs\Ycode\flutter-shells\flutter-shell-$kind.zip"
             if (!(Test-Path $shell)) { throw "The installer did not install $shell." }
           }
@@ -104,6 +104,38 @@ jobs:
           $result = & $installed simulate simulator-demo.macho
           if ($LASTEXITCODE -ne 0 -or $result -ne 'Simulator entry point returned 42') {
             throw "Installed simulator smoke test failed: $result"
+          }
+      - name: Run Flutter native plugins with the installed custom device
+        shell: pwsh
+        run: |
+          $env:FLUTTER_ROOT = Join-Path $env:RUNNER_TEMP flutter
+          git clone --quiet --depth 1 --branch 3.32.8 https://github.com/flutter/flutter.git $env:FLUTTER_ROOT
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $flutter = Join-Path $env:FLUTTER_ROOT 'bin\flutter.bat'
+          $installed = Join-Path $env:LOCALAPPDATA 'Programs\Ycode\ycode.exe'
+          $fixture = Join-Path $PWD 'tests\fixtures\flutter_native_plugins.dart'
+          $probe = Join-Path $env:RUNNER_TEMP ycode_native_plugins_probe
+          $env:FLUTTER_SUPPRESS_ANALYTICS = 'true'
+          & $flutter create --no-pub --platforms=android $probe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location $probe
+          try {
+            & $flutter pub add path_provider:2.1.5 path_provider_foundation:2.4.2 url_launcher:6.3.2 url_launcher_ios:6.3.4
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Copy-Item $fixture lib/main.dart
+            & $flutter build bundle --debug
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $installed flutter device install build/flutter_assets ycode_native_plugins_probe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:YCODE_APP_LOG = '1'
+            $env:YCODE_NETWORK = 'off'
+            & $installed simulate build/ycode/Runner.app --screenshot native-plugins.png 2>&1 |
+              Tee-Object -Variable probeOutput
+            if ($LASTEXITCODE -ne 0 -or !($probeOutput -match 'YCODE_NATIVE_PLUGINS_OK') -or !(Test-Path native-plugins.png)) {
+              throw 'The installed Ycode failed the Flutter native plugin probe.'
+            }
+          } finally {
+            Pop-Location
           }
       - uses: actions/upload-artifact@v4
         with:
@@ -138,6 +170,8 @@ jobs:
           test "$(ycode simulate simulator-demo.macho)" = 'Simulator entry point returned 42'
           test -f /usr/share/ycode/flutter-shells/flutter-shell-classic.zip
           test -f /usr/share/ycode/flutter-shells/flutter-shell-scene.zip
+          test -f /usr/share/ycode/flutter-shells/flutter-shell-classic-plugins.zip
+          test -f /usr/share/ycode/flutter-shells/flutter-shell-scene-plugins.zip
           # The tar.gz keeps the shells next to ycode, where it also looks.
           mkdir -p tarball/flutter-shells
           cp package/usr/bin/ycode LICENSE package/usr/share/doc/ycode/THIRD-PARTY-LICENSES.txt tarball/

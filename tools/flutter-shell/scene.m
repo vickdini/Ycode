@@ -1,18 +1,12 @@
 // The launcher shell for Flutter 3.38 and later, which uses UIKit scenes: an
 // application delegate that is a FlutterImplicitEngineDelegate and a scene
 // delegate that makes the window and FlutterViewController in code, as
-// xcross's generic runner does, with an empty plugin registrant. Ycode adds
+// xcross's generic runner does. Ycode adds
 // Flutter.framework, the project's flutter_assets, and Info.plist with
 // UIApplicationSceneManifest (see `ycode flutter run`).
 #import <UIKit/UIKit.h>
 #import <Flutter/Flutter.h>
-
-@interface GeneratedPluginRegistrant : NSObject
-+ (void)registerWithRegistry:(NSObject<FlutterPluginRegistry>*)registry;
-@end
-@implementation GeneratedPluginRegistrant
-+ (void)registerWithRegistry:(NSObject<FlutterPluginRegistry>*)registry {}
-@end
+#import "register_plugins.h"
 
 @interface AppDelegate : FlutterAppDelegate <FlutterImplicitEngineDelegate>
 @end
@@ -21,7 +15,7 @@
   return [super application:application didFinishLaunchingWithOptions:launchOptions];
 }
 - (void)didInitializeImplicitFlutterEngine:(NSObject<FlutterImplicitEngineBridge>*)engineBridge {
-  [GeneratedPluginRegistrant registerWithRegistry:engineBridge.pluginRegistry];
+  RegisterPlugins(engineBridge.pluginRegistry);
 }
 @end
 
