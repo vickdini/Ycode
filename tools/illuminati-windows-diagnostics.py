@@ -1,4 +1,7 @@
+import base64
+import json
 import os
+import socket
 from pathlib import Path
 import subprocess
 import time
@@ -10,7 +13,7 @@ project = scratch / "illuminati"
 flutter = Path(os.environ["FLUTTER_ROOT"]) / "bin/flutter.bat"
 ycode = Path(os.environ["LOCALAPPDATA"]) / "Programs/Ycode/ycode.exe"
 mode = os.environ["PROBE_MODE"]
-env = dict(os.environ, YCODE_TRACE_WARM_UP="1", RUST_BACKTRACE="1",
+env = dict(os.environ, YCODE_TRACE_WARM_UP="1", YCODE_TRACE_INPUT="1", RUST_BACKTRACE="1",
            FLUTTER_SUPPRESS_ANALYTICS="true", YCODE_APP_LOG="1")
 if mode == "offline":
     env["YCODE_NETWORK"] = "off"
@@ -18,28 +21,59 @@ if mode == "offline":
 def run(label, command, timeout, screenshot=False):
     commands = scratch / f"{label}-commands.txt"
     frame = scratch / f"{label}.png"
-    commands.write_text(f"screenshot {frame.as_posix()}\n" if screenshot else "", encoding="utf-8")
+    commands.write_text("", encoding="utf-8")
     launch_env = dict(env, YCODE_HEADLESS_COMMANDS=str(commands),
                       YCODE_APP_CONTAINER=str(scratch / f"container-{label}"))
     log_path = out / f"{label}.log"
-    with log_path.open("wb") as log:
+    with log_path.open("wb") as log, socket.create_server(("127.0.0.1", 0)) as server:
+        launch_env["YCODE_CONTROL"] = f"127.0.0.1:{server.getsockname()[1]}"
         proc = subprocess.Popen(command, cwd=project, env=launch_env, stdin=subprocess.PIPE,
                                 stdout=log, stderr=subprocess.STDOUT)
         start = time.monotonic()
         status = None
-        while time.monotonic() - start < timeout:
-            status = proc.poll()
-            if status is not None:
+        server.settimeout(1)
+        while time.monotonic() - start < timeout and proc.poll() is None:
+            try:
+                control, _ = server.accept()
                 break
-            if screenshot and frame.exists() and frame.stat().st_size:
-                commands.write_text("", encoding="utf-8")
-            time.sleep(1)
+            except TimeoutError:
+                continue
+        else:
+            control = None
+        if control is not None:
+            with control, control.makefile("rwb") as channel:
+                control.settimeout(12)
+                channel.readline()
+                def call(request):
+                    channel.write(json.dumps(request).encode() + b"\n")
+                    channel.flush()
+                    return json.loads(channel.readline())
+                until = start + timeout
+                reply = {}
+                while time.monotonic() < until and proc.poll() is None:
+                    reply = call({"cmd": "screenshot"})
+                    if reply.get("ok"):
+                        break
+                    time.sleep(0.25)
+                if reply.get("ok"):
+                    frame.write_bytes(base64.b64decode(reply["png"]))
+                    for index, (x, y) in enumerate([(310, 75), (195, 85), (310, 75), (195, 85)]):
+                        before = call({"cmd": "screenshot"})
+                        tap_time = time.monotonic()
+                        print(f"{label} tap {index+1} {x},{y}", flush=True)
+                        call({"cmd": "tap", "x": x, "y": y})
+                        while time.monotonic() - tap_time < 25:
+                            after = call({"cmd": "screenshot"})
+                            if after.get("png") and after["png"] != before.get("png"):
+                                print(f"{label} tap {index+1} first changed frame: {(time.monotonic()-tap_time)*1000:.0f} ms", flush=True)
+                                (out / f"{label}-tap{index+1}.png").write_bytes(base64.b64decode(after["png"]))
+                                break
+                            time.sleep(0.05)
+                        time.sleep(1.0)
+        status = proc.poll()
         was_running = status is None
         if was_running:
-            if screenshot:
-                commands.write_text("quit\n", encoding="utf-8")
-            else:
-                proc.terminate()
+            commands.write_text("quit\n", encoding="utf-8")
             try:
                 status = proc.wait(timeout=12)
             except subprocess.TimeoutExpired:
