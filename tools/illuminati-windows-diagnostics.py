@@ -179,9 +179,14 @@ if capture_profile or tune_jit or compare_asserts:
             env["YCODE_JIT_THRESHOLD"] = str(threshold)
             run(f"jit-{threshold}-{index}", command, 150, True)
     elif compare_asserts:
+        use_setting = os.environ.get("USE_PREVIEW_SETTING") == "1"
         for index, disabled in enumerate((False, True, True, False), 1):
-            run(f"asserts-{'off' if disabled else 'on'}-{index}",
-                command + (["--disable-dart-asserts"] if disabled else []), 150, True)
+            switches = []
+            if use_setting:
+                env["YCODE_FLUTTER_DISABLE_ASSERTS"] = "1" if disabled else "0"
+            elif disabled:
+                switches.append("--disable-dart-asserts")
+            run(f"asserts-{'off' if disabled else 'on'}-{index}", command + switches, 150, True)
     else:
         run("profile", command + ["enable-dart-profiling=true", "trace-startup=true"], 125, True)
 else:

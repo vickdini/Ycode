@@ -9,6 +9,8 @@
 //! - `YCODE_APP_LOG` (any value) turns the console on.
 //! - `YCODE_APP_ARGUMENTS` holds whitespace-separated launch arguments, such as
 //!   the Flutter engine switches (`--enable-checked-mode=true --start-paused=true`).
+//! - `YCODE_FLUTTER_DISABLE_ASSERTS=1` asks the Flutter debug engine to skip
+//!   Dart assertions during preview.
 
 use std::io::Write;
 
@@ -39,11 +41,19 @@ fn is_noise(message: &str) -> bool {
 
 /// The launch arguments after the executable's name.
 pub fn launch_arguments() -> Vec<String> {
-    parse_arguments(&std::env::var("YCODE_APP_ARGUMENTS").unwrap_or_default())
+    let text = std::env::var("YCODE_APP_ARGUMENTS").unwrap_or_default();
+    let disable_asserts = std::env::var_os("YCODE_FLUTTER_DISABLE_ASSERTS")
+        .is_some_and(|value| value == "1");
+    parse_arguments(&text, disable_asserts)
 }
 
-fn parse_arguments(text: &str) -> Vec<String> {
-    text.split_whitespace().map(str::to_owned).collect()
+fn parse_arguments(text: &str, disable_asserts: bool) -> Vec<String> {
+    const DISABLE_ASSERTS: &str = "--disable-dart-asserts";
+    let mut arguments: Vec<_> = text.split_whitespace().map(str::to_owned).collect();
+    if disable_asserts && !arguments.iter().any(|arg| arg == DISABLE_ASSERTS) {
+        arguments.push(DISABLE_ASSERTS.to_owned());
+    }
+    arguments
 }
 
 #[cfg(test)]
@@ -53,10 +63,22 @@ mod tests {
     #[test]
     fn splits_launch_arguments_on_whitespace() {
         assert_eq!(
-            parse_arguments(" --enable-checked-mode=true\t--start-paused=true \n"),
+            parse_arguments(" --enable-checked-mode=true\t--start-paused=true \n", false),
             ["--enable-checked-mode=true", "--start-paused=true"]
         );
-        assert!(parse_arguments("").is_empty());
+        assert!(parse_arguments("", false).is_empty());
+    }
+
+    #[test]
+    fn disables_dart_assertions_only_when_requested() {
+        assert_eq!(
+            parse_arguments("--start-paused=true", true),
+            ["--start-paused=true", "--disable-dart-asserts"]
+        );
+        assert_eq!(
+            parse_arguments("--disable-dart-asserts", true),
+            ["--disable-dart-asserts"]
+        );
     }
 
     #[test]
