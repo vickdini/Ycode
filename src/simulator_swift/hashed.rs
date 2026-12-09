@@ -363,7 +363,8 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         }
         KEYS_MAKE_ITERATOR => make_iterator(state, call),
         KEYS_ITERATOR_NEXT => next_key(state, call),
-        ARRAY_FROM_SEQUENCE => array_from_keys(state, call),
+        ARRAY_FROM_SEQUENCE => super::collections::array_from_contiguous(state, call)
+            .unwrap_or_else(|| array_from_keys(state, call)),
         KEYS_WITNESS => Err("Dictionary.Keys requires a native sequence operation.".into()),
         SET_FROM_SEQUENCE => set_from_array(state, call),
         SET_CONTAINS => set_contains(state, call),

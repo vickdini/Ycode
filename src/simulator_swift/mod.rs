@@ -19,6 +19,7 @@ mod dispatch;
 mod foundation;
 mod hashed;
 mod metadata;
+mod network;
 mod runtime;
 mod strings;
 mod varargs;
@@ -410,6 +411,7 @@ pub struct SwiftState {
     pub metadata: metadata::State,
     pub dispatch: dispatch::State,
     pub cryptokit: cryptokit::State,
+    pub network: network::State,
     pub varargs: varargs::State,
 }
 
@@ -428,6 +430,7 @@ impl SwiftState {
         metadata::install(&mut state, &mut data);
         dispatch::install(&mut state, &mut data);
         cryptokit::install(&mut state, &mut data);
+        network::install(&mut state, &mut data);
         varargs::install(&mut state, &mut data);
         casts::finish_install(&mut state, &data);
         if data.bytes.len() > SWIFT_DATA_LIMIT {
@@ -472,6 +475,7 @@ impl SwiftState {
             .or_else(|| metadata::call(self, call))
             .or_else(|| dispatch::call(self, call))
             .or_else(|| cryptokit::call(self, call))
+            .or_else(|| network::call(self, call))
             .or_else(|| varargs::call(self, call))?;
         if let Err(error) = &outcome
             && trace_swift()
@@ -994,7 +998,8 @@ mod tests {
                 || foundation::call(&mut state, &mut call).is_some()
                 || metadata::call(&mut state, &mut call).is_some()
                 || dispatch::call(&mut state, &mut call).is_some()
-                || cryptokit::call(&mut state, &mut call).is_some();
+                || cryptokit::call(&mut state, &mut call).is_some()
+                || network::call(&mut state, &mut call).is_some();
             assert!(!claimed, "{name}");
         }
     }

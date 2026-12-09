@@ -37,6 +37,7 @@ prefs() { cp $REPO/tests/fixtures/flutter_shared_preferences.dart lib/main.dart;
 sqflite() { cp $REPO/tests/fixtures/flutter_sqflite.dart lib/main.dart; flutter pub add sqflite:2.4.2 sqflite_darwin:2.4.2 path:1.9.1 >/dev/null; }
 device_info() { cp $REPO/tests/fixtures/flutter_device_info.dart lib/main.dart; flutter pub add device_info_plus:12.4.0 >/dev/null; }
 package_info() { cp $REPO/tests/fixtures/flutter_package_info.dart lib/main.dart; sed -i '' 's/^version: .*/version: 1.2.3+45/' pubspec.yaml; flutter pub add package_info_plus:9.0.1 >/dev/null; }
+connectivity() { cp $REPO/tests/fixtures/flutter_connectivity.dart lib/main.dart; flutter pub add connectivity_plus:7.3.2 >/dev/null; }
 secure_storage() { cp $REPO/tests/fixtures/flutter_secure_storage.dart lib/main.dart; flutter pub add flutter_secure_storage:10.3.4 flutter_secure_storage_darwin:0.3.2 >/dev/null; }
 
 # The settings fixture keeps a custom plugin registrant, so it builds with
@@ -311,6 +312,7 @@ build_fixture() {
     sqflite) build sqflite sqflite ;;
     device-info) build device-info device_info ;;
     package-info) build package-info package_info ;;
+    connectivity) build connectivity connectivity ;;
     traits) build_traits ;;
     deep-links) build_deep_links ;;
     permissions) build_permissions ;;
@@ -324,7 +326,7 @@ build_fixture() {
   esac
 }
 
-all=(counter path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info traits deep-links permissions location lifecycle network keyboard photos counter-350 shared-preferences-350 bitmaps-350)
+all=(counter path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity traits deep-links permissions location lifecycle network keyboard photos counter-350 shared-preferences-350 bitmaps-350)
 for fixture in ${@:-$all}; do
   (build_fixture $fixture)
 done

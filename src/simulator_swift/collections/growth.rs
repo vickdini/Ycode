@@ -79,6 +79,57 @@ pub(super) fn count(call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
 }
 
 /// `Array.append(_:)`: x0 the element to take, x1 Array metadata, x20 the array.
+/// `ContiguousArray.reserveCapacity(_:)`: x0 the minimum capacity, x1 Self, x20
+/// self (inout). Moves a unique buffer's elements, or copies plain-data ones,
+/// into a buffer with room for at least that many.
+pub(super) fn reserve_capacity(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+) -> Result<Outcome, String> {
+    let [minimum, metadata, array] = [call.x[0], call.x[1], call.x[20]];
+    let element = array_element(&state.collections.layout, call.host, metadata)?;
+    let layout = TypeLayout::read(call.host, element)?;
+    let buffer = native_buffer(call.host.read_u64(array)?)?;
+    let count = call.host.read_u64(buffer + abi::ARRAY_COUNT_OFFSET)?;
+    let capacity = call.host.read_u64(buffer + abi::ARRAY_CAPACITY_OFFSET)? >> 1;
+    let empty = buffer == state.collections.layout.empty_storage;
+    let unique = !empty && is_unique(call.host, buffer)?;
+    if minimum as i64 <= 0 || (unique && capacity >= minimum) {
+        return Ok(Outcome::Return);
+    }
+    if count > 0 && !(unique && layout.flags & VW_IS_NON_BITWISE_TAKABLE == 0) && !layout.is_pod() {
+        return Err("ContiguousArray.reserveCapacity of a shared array of non-trivial elements is unsupported.".into());
+    }
+    let grown = allocate_buffer(state, call.host, element, &layout, minimum.max(count))?;
+    let offset = elements_offset(&layout);
+    let bytes = usize::try_from(count * layout.stride).map_err(|_| "Swift array overflow.")?;
+    if bytes > 0 {
+        let moved = call
+            .host
+            .read(buffer + offset, bytes)
+            .ok_or("Swift array elements outside mapped memory.")?;
+        call.host.write(grown + offset, &moved)?;
+    }
+    call.host.write_u64(grown + abi::ARRAY_COUNT_OFFSET, count)?;
+    call.host.write_u64(array, grown)?;
+    if empty {
+        return Ok(Outcome::Return);
+    }
+    if unique {
+        // The elements moved out; free the old storage without destroying them.
+        super::super::runtime::dealloc_host_object(state, call.host, buffer)?;
+        return Ok(Outcome::Return);
+    }
+    // Plain-data elements were copied; drop this array's reference to the old buffer.
+    Ok(Outcome::Call {
+        target: state.collections.layout.release,
+        args: vec![buffer],
+        context: None,
+        resume: finish,
+        data: Vec::new(),
+    })
+}
+
 pub(super) fn append(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
     let [value, metadata, array] = [call.x[0], call.x[1], call.x[20]];
     let element = array_element(&state.collections.layout, call.host, metadata)?;

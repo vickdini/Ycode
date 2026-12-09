@@ -38,8 +38,8 @@ use super::{Outcome, SwiftCall, SwiftData, SwiftState, abi};
 mod objects;
 use objects::{WORK_ITEM_BLOCK, WORK_ITEM_GROUP, WORK_ITEM_SIZE};
 
-const KIND_STRUCT: u64 = 0x200;
-const KIND_ENUM: u64 = 0x201;
+pub(super) const KIND_STRUCT: u64 = 0x200;
+pub(super) const KIND_ENUM: u64 = 0x201;
 
 // Value witness table layout and flags.
 const VWT_SIZE: u64 = 64;
@@ -50,9 +50,9 @@ const ENUM_VWT_BYTES: usize = 112;
 const VW_HAS_ENUM_WITNESSES: u32 = 0x20_0000;
 
 // Context descriptor flags: kind, then `IsUnique` (0x40).
-const CONTEXT_MODULE: u32 = 0;
-const CONTEXT_STRUCT: u32 = 0x51;
-const CONTEXT_ENUM: u32 = 0x52;
+pub(super) const CONTEXT_MODULE: u32 = 0;
+pub(super) const CONTEXT_STRUCT: u32 = 0x51;
+pub(super) const CONTEXT_ENUM: u32 = 0x52;
 
 /// `dispatch_time` deltas saturate at `Int64.max`, which libdispatch reads as forever.
 const NSEC_PER_SEC: f64 = 1e9;
@@ -237,14 +237,14 @@ const AUTORELEASE_CASES: [&str; 3] = [
 /// A POD value whose extra inhabitants are the invalid values of one tag byte, as
 /// for a no-payload enum or a struct that starts with one.
 #[derive(Clone, Copy)]
-struct TaggedPod {
-    size: u64,
+pub(super) struct TaggedPod {
+    pub(super) size: u64,
     /// Offset of the byte whose values from `valid` up are extra inhabitants.
-    tag_offset: u64,
-    valid: u8,
+    pub(super) tag_offset: u64,
+    pub(super) valid: u8,
     /// Enum cases with a payload; empty cases share the next tag value and store
     /// their index in the payload.
-    payload_cases: u8,
+    pub(super) payload_cases: u8,
 }
 
 impl TaggedPod {
@@ -582,7 +582,7 @@ fn set_algebra_conformance(data: &mut SwiftData, symbol: &'static str, descripto
 
 /// A struct or enum descriptor: flags, parent, name, access function, fields, then
 /// two kind-specific words the caller fills in.
-fn descriptor(
+pub(super) fn descriptor(
     data: &mut SwiftData,
     symbol: &'static str,
     flags: u32,
@@ -601,7 +601,7 @@ fn descriptor(
 }
 
 /// Full metadata (value witness table, kind, descriptor); returns the address point.
-fn metadata(data: &mut SwiftData, vwt: u64, kind: u64, descriptor: u64) -> u64 {
+pub(super) fn metadata(data: &mut SwiftData, vwt: u64, kind: u64, descriptor: u64) -> u64 {
     let full = data.anonymous(24);
     data.set_u64(full, vwt);
     data.set_u64(full + 8, kind);
@@ -609,7 +609,7 @@ fn metadata(data: &mut SwiftData, vwt: u64, kind: u64, descriptor: u64) -> u64 {
     full + 8
 }
 
-fn tagged_witnesses(
+pub(super) fn tagged_witnesses(
     data: &mut SwiftData,
     names: &[&'static str; 11],
     layout: TaggedPod,
@@ -982,7 +982,7 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
 }
 
 /// Calls a guest import, then runs `resume` with `slot` in its data.
-fn forward(target: u64, args: Vec<u64>, resume: super::Resume, slot: u64) -> Outcome {
+pub(super) fn forward(target: u64, args: Vec<u64>, resume: super::Resume, slot: u64) -> Outcome {
     Outcome::Call {
         target,
         args,
@@ -1085,7 +1085,7 @@ fn free_work_item(
 }
 
 /// Returns the import's result in x0.
-fn returned(_: &mut SwiftState, _: &mut SwiftCall<'_>, _: &[u64]) -> Result<Outcome, String> {
+pub(super) fn returned(_: &mut SwiftState, _: &mut SwiftCall<'_>, _: &[u64]) -> Result<Outcome, String> {
     Ok(Outcome::Return)
 }
 
@@ -1173,7 +1173,7 @@ fn option_set_from_sequence(
     ))
 }
 
-fn tagged_witness(
+pub(super) fn tagged_witness(
     call: &mut SwiftCall<'_>,
     index: usize,
     layout: TaggedPod,

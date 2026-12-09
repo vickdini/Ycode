@@ -58,6 +58,7 @@ STEPS = [
     ("device_info", "device-info", "device_info",
      [["frames/device-info", "--device-profile", p] for p in BOTH_PHONES]),
     ("package_info", "package-info", "package_info", [["frames/package-info"]]),
+    ("connectivity", "connectivity", "connectivity", [["frames/connectivity"]]),
     ("rotation", "rotation", "rotation", [["frames"]]),
     ("device_profile", "device-profile", "device_profile",
      [["frames/device-profile", "--device-profile", p, "--landscape"] for p in DEVICE_PROFILES]),

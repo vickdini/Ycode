@@ -226,7 +226,7 @@ Apps reach the network through the host computer, as apps in Xcode's simulator u
 
 While the app waits for the network, its clock follows real time, so request timeouts and animations take as long as on a device. Apps that don't open network connections keep running on simulated time.
 
-To try the app without connectivity, set `YCODE_NETWORK=off`. As on a device in Airplane Mode, connections to addresses other than the loopback address fail with `ENETUNREACH` ("Network is unreachable"), names other than `localhost` don't resolve ("Failed host lookup" in Dart), and `NSURLSession` requests fail with `NSURLErrorNotConnectedToInternet` (-1009). Connections to servers on your computer at `127.0.0.1` or `localhost` still work.
+To try the app without connectivity, set `YCODE_NETWORK=off`. As on a device in Airplane Mode, connections to addresses other than the loopback address fail with `ENETUNREACH` ("Network is unreachable"), names other than `localhost` don't resolve ("Failed host lookup" in Dart), and `NSURLSession` requests fail with `NSURLErrorNotConnectedToInternet` (-1009). Connections to servers on your computer at `127.0.0.1` or `localhost` still work. `NWPathMonitor`, which `connectivity_plus` uses, reports an unsatisfied path with no interface; with host networking it reports a satisfied path over Wi-Fi.
 
 To give the app values at launch, as `xcrun simctl launch` does, set host environment variables named `SIMCTL_CHILD_<name>`: the app's `getenv("<name>")` returns their values. Ycode doesn't simulate network latency, packet loss, or link conditions yet, and datagram (UDP) sockets and `poll` and `select` don't reach the host.
 
