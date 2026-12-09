@@ -163,6 +163,7 @@ fn run_headless(app: PathBuf) -> Result<ExitCode, String> {
     let frame_store = Arc::clone(&latest);
     thread::spawn(move || {
         for frame in frames {
+            crate::simulator_record::offer(&frame);
             *frame_store.lock().unwrap() = Some(frame);
         }
     });
@@ -191,8 +192,10 @@ fn run_headless(app: PathBuf) -> Result<ExitCode, String> {
         }
         input_cancelled.store(true, Ordering::Relaxed);
     });
-    simulator::run_app_with_channels(&app, command_rx, frame_tx, &cancelled, device_profile, settings)
-        .map(|()| ExitCode::SUCCESS)
+    crate::simulator_record::start_from_env(device_profile)?;
+    let result = simulator::run_app_with_channels(&app, command_rx, frame_tx, &cancelled, device_profile, settings);
+    crate::simulator_record::finish_and_report();
+    result.map(|()| ExitCode::SUCCESS)
 }
 
 /// Runs headless commands until the input ends (true) or says `quit` (false).

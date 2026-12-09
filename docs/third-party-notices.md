@@ -86,6 +86,20 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 Ycode downloads the Flutter engine (`Flutter.framework`) and Flutter itself
 from Google's servers when it needs them; it doesn't redistribute them.
 
+## OpenH264
+
+Screen recordings ([simulator_record.rs](../src/simulator_record.rs)) are
+encoded with Cisco's OpenH264 (https://github.com/cisco/openh264, revision
+1bca623), which the `openh264-sys2` crate compiles from source into Ycode. Its
+BSD 2-Clause license, copyright (c) 2013 Cisco Systems, is with the crates' in
+`THIRD-PARTY-LICENSES.txt`, under `openh264-sys2`.
+
+H.264 is covered by patents in some countries. Cisco pays the royalties for the
+OpenH264 binaries it distributes itself, but that license does not extend to
+copies compiled from source, such as the one in Ycode. Ycode's license grants
+no patent rights for H.264; check whether they matter where you distribute
+Ycode or the videos it makes.
+
 ## Standard license texts
 
 [tools/licenses](../tools/licenses) holds standard license texts from the SPDX

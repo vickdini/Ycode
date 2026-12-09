@@ -174,6 +174,31 @@ impl Server {
             }
             "hot_reload" => session.flutter_key("r", "Reloaded", 180).map(|log| vec![text(&log)]),
             "hot_restart" => session.flutter_key("R", "Restarted application", 300).map(|log| vec![text(&log)]),
+            "start_recording" => {
+                let path = PathBuf::from(string("path")?);
+                let path = if path.is_absolute() { path } else { session.project.join(path) };
+                let with_frame = arguments["with_frame"].as_bool().unwrap_or(false);
+                let reply = session.control(json!({
+                    "cmd": "start_recording", "path": path.to_string_lossy(), "with_frame": with_frame,
+                }))?;
+                session.recording = true;
+                done(&format!(
+                    "Recording the screen to {}. Use the app, then call stop_recording.",
+                    reply["path"].as_str().unwrap_or_default()
+                ))
+            }
+            "stop_recording" => {
+                session.recording = false;
+                let reply = session.control(json!({ "cmd": "stop_recording" }))?;
+                done(&format!(
+                    "Saved {} ({} s, {} frames, {} x {} pixels).",
+                    reply["path"].as_str().unwrap_or_default(),
+                    reply["seconds"],
+                    reply["frames"],
+                    reply["width"],
+                    reply["height"]
+                ))
+            }
             "get_logs" => {
                 let lines = arguments["lines"].as_u64().unwrap_or(200) as usize;
                 let new_only = arguments["new_only"].as_bool().unwrap_or(true);
@@ -204,7 +229,7 @@ fn initialize(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "ycode", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "Ycode runs Flutter apps in an iOS simulator on Windows, macOS, and Linux. Start the app with run_app (it builds the project, which can take minutes), look at it with screenshot, and use tap, swipe, type_text, and press_keys with coordinates in the screenshot's points. After editing Dart code, call hot_reload (or hot_restart to reset state) and take another screenshot. get_logs shows print output, errors, and build messages.",
+        "instructions": "Ycode runs Flutter apps in an iOS simulator on Windows, macOS, and Linux. Start the app with run_app (it builds the project, which can take minutes), look at it with screenshot, and use tap, swipe, type_text, and press_keys with coordinates in the screenshot's points. After editing Dart code, call hot_reload (or hot_restart to reset state) and take another screenshot. get_logs shows print output, errors, and build messages. start_recording and stop_recording save a video of the screen.",
     })
 }
 
@@ -292,6 +317,21 @@ fn tools() -> Vec<Value> {
             json!({ "url": { "type": "string" } }),
             &["url"],
         ),
+        tool(
+            "start_recording",
+            "Start recording the app's screen to a video file, as the iOS Simulator's recordVideo does: an H.264 .mp4 (or an animated .gif), in real time, until stop_recording.",
+            json!({
+                "path": { "type": "string", "description": "Where to save it: a .mp4 or .gif path, relative to the project folder or absolute." },
+                "with_frame": { "type": "boolean", "description": "Draw the device around the screen." }
+            }),
+            &["path"],
+        ),
+        tool(
+            "stop_recording",
+            "Stop the recording and save the video. Returns its path, length in seconds, frame count, and size.",
+            json!({}),
+            &[],
+        ),
         tool("press_home", "Press the Home button: the app goes to the background.", json!({}), &[]),
         tool("open_app", "Return to the app from the home screen.", json!({}), &[]),
         tool("stop_app", "Stop the app and flutter run.", json!({}), &[]),
@@ -337,6 +377,10 @@ struct Session {
     control: ControlLink,
     /// The first log line `get_logs` hasn't returned.
     read_up_to: usize,
+    /// The project folder, which relative recording paths start from.
+    project: PathBuf,
+    /// A recording is running, to save before the app stops.
+    recording: bool,
 }
 
 impl Session {
@@ -404,6 +448,8 @@ impl Session {
             log,
             control,
             read_up_to: 0,
+            project,
+            recording: false,
         })
     }
 
@@ -516,6 +562,9 @@ impl Session {
 
     /// Quits flutter run with `q`, then ends its process tree.
     fn stop(&mut self) {
+        if std::mem::take(&mut self.recording) {
+            let _ = self.control(json!({ "cmd": "stop_recording" }));
+        }
         if let Some(mut stdin) = self.stdin.take() {
             let _ = stdin.write_all(b"q");
             let _ = stdin.flush();
@@ -602,7 +651,10 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        for name in ["run_app", "screenshot", "tap", "swipe", "type_text", "hot_reload", "get_logs", "stop_app"] {
+        for name in [
+            "run_app", "screenshot", "tap", "swipe", "type_text", "hot_reload", "get_logs", "stop_app",
+            "start_recording", "stop_recording",
+        ] {
             assert!(names.contains(&name), "{name}");
         }
         let unknown = ask(&mut server, json!({"jsonrpc": "2.0", "id": 3, "method": "resources/list"}));

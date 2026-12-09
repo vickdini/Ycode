@@ -49,6 +49,7 @@ mod simulator_preview_keyboard;
 mod simulator_preview_location;
 mod simulator_preview_photos;
 mod simulator_rebase;
+mod simulator_record;
 mod simulator_services;
 mod simulator_system_libs;
 mod simulator_settings;
@@ -67,7 +68,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode flutter run [<project>] [--device-profile <name>] [--screenshot <png-path>]\n    ycode flutter build ipa [<project>]\n    ycode flutter install [--force]\n    ycode ios signing-request [<folder>]\n    ycode mcp  (Model Context Protocol server for AI agents)\n    ycode flutter setup-device [--remove]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o> [--screenshot <png-path>]\n        [--screenshot-with-frame <png-path>] [--launch-url <url>] [--open-url <url>]...\n        [--push <apns-json>]... [--tap-notification <identifier>]...\n        [--privacy <grant|revoke|reset services>]...\n        [--location <none|lat,lon[,alt[,accuracy]]|apple|city-run|city-bicycle-ride|freeway-drive|file.gpx[@m/s]>]\n        [--lifecycle <[seconds s:]home|open|lock|unlock|terminate;...>] [--home-screenshot <png-path>]\n    ycode preview [app-bundle]\n    ycode tool [--dir <folder>] <macos-arm64-tool> [arguments]...\n    ycode --version\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
+const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode flutter run [<project>] [--device-profile <name>] [--screenshot <png-path>] [--record <mp4-path>]\n    ycode flutter build ipa [<project>]\n    ycode flutter install [--force]\n    ycode ios signing-request [<folder>]\n    ycode mcp  (Model Context Protocol server for AI agents)\n    ycode flutter setup-device [--remove]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o> [--screenshot <png-path>]\n        [--screenshot-with-frame <png-path>] [--record <mp4-or-gif-path>]\n        [--record-with-frame <mp4-or-gif-path>] [--launch-url <url>] [--open-url <url>]...\n        [--push <apns-json>]... [--tap-notification <identifier>]...\n        [--privacy <grant|revoke|reset services>]...\n        [--location <none|lat,lon[,alt[,accuracy]]|apple|city-run|city-bicycle-ride|freeway-drive|file.gpx[@m/s]>]\n        [--lifecycle <[seconds s:]home|open|lock|unlock|terminate;...>] [--home-screenshot <png-path>]\n    ycode preview [app-bundle]\n    ycode tool [--dir <folder>] <macos-arm64-tool> [arguments]...\n    ycode --version\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
     .NET MAUI: pass the app's .csproj to check support.\n\n    Set YCODE_XCROSS to the path of an xcross executable to override PATH.";
 
 fn main() -> ExitCode {
@@ -157,6 +158,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     if action == "simulate" {
         let mut screenshot = None;
         let mut framed_screenshot = None;
+        let mut record = None;
         let mut links = simulator::ScriptedLinks::default();
         while let Some(flag) = args.next() {
             let mut value = |message: &str| {
@@ -174,6 +176,10 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                     framed_screenshot = Some(PathBuf::from(value(
                         "--screenshot-with-frame requires an output path.",
                     )?));
+                }
+                Some(flag @ ("--record" | "--record-with-frame")) if record.is_none() => {
+                    let path = PathBuf::from(value(&format!("{flag} requires an output path."))?);
+                    record = Some((path, flag == "--record-with-frame"));
                 }
                 Some("--launch-url") if links.launch.is_none() => {
                     let url = value("--launch-url requires a URL.")?;
@@ -213,6 +219,12 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 }
                 _ => return Err(USAGE.into()),
             }
+        }
+        if let Some((out, framed)) = record {
+            let device = simulator::DeviceProfile::from_env()?;
+            let options = simulator_record::RecordOptions::new(out, framed.then_some(device));
+            let out = simulator_record::start(options, None)?;
+            eprintln!("Recording the screen to {}.", out.display());
         }
         return simulator::run(
             &path,

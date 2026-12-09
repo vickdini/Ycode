@@ -672,6 +672,24 @@ pub fn run(
     framed_png: Option<&Path>,
     links: ScriptedLinks,
 ) -> Result<ExitCode, String> {
+    if !crate::simulator_record::is_recording() {
+        crate::simulator_record::start_from_env(DeviceProfile::from_env()?)?;
+    }
+    let result = run_scripted(path, screenshot_png, framed_png, links);
+    if crate::simulator_record::is_recording() {
+        // Hold the final screen for a moment at the end of the video.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        crate::simulator_record::finish_and_report();
+    }
+    result
+}
+
+fn run_scripted(
+    path: &Path,
+    screenshot_png: Option<&Path>,
+    framed_png: Option<&Path>,
+    links: ScriptedLinks,
+) -> Result<ExitCode, String> {
     let timing = std::env::var_os("YCODE_TIMINGS").map(|_| std::time::Instant::now());
     let service_script = ServiceScript::new(
         links.pushes.clone(),
@@ -788,6 +806,7 @@ pub fn run(
                 {
                     let _ = fs::write(out, frame.to_ppm());
                 }
+                crate::simulator_record::offer(&frame);
                 let done = frame.frame_number >= target_frames
                     && ((drag_spec.is_none()
                         && pinch_spec.is_none()

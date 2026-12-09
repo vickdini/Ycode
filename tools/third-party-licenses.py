@@ -25,7 +25,7 @@ TEXTS = REPO / "tools" / "licenses"
 LICENSE_NAME = re.compile(r"^(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE|UNLICENSE|OFL|UFL)", re.I)
 # The license to show for a crate without files, in order of preference
 # among the ones its expression offers.
-PREFERENCE = ["MIT", "Apache-2.0", "Zlib", "BSL-1.0", "CC0-1.0", "BSD-3-Clause", "ISC"]
+PREFERENCE = ["MIT", "Apache-2.0", "Zlib", "BSL-1.0", "CC0-1.0", "BSD-3-Clause", "BSD-2-Clause", "ISC"]
 
 
 def shipped_packages(target):

@@ -51,13 +51,14 @@ const FLUTTER_SLICE: &str = "Flutter.xcframework/ios-arm64_x86_64-simulator/Flut
 const SCENE_SHELL_SINCE: (u32, u32) = (3, 38);
 
 pub const USAGE: &str =
-    "ycode flutter run <project> [--device-profile <name>] [--screenshot <png-path>]";
+    "ycode flutter run <project> [--device-profile <name>] [--screenshot <png-path>] [--record <mp4-or-gif-path>]";
 
 #[derive(Debug, Default)]
 struct Options {
     project: Option<PathBuf>,
     device_profile: Option<OsString>,
     screenshot: Option<PathBuf>,
+    record: Option<PathBuf>,
 }
 
 /// `ycode flutter run …`, with the arguments after `run`.
@@ -84,6 +85,10 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     if let Some(profile) = options.device_profile {
         // SAFETY: Ycode is single-threaded until the simulator starts.
         unsafe { env::set_var("YCODE_DEVICE_PROFILE", profile) };
+    }
+    if let Some(video) = options.record {
+        // SAFETY: as above.
+        unsafe { env::set_var("YCODE_RECORD", video) };
     }
     match options.screenshot {
         Some(png) => simulator::run(
@@ -130,6 +135,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Options, String> {
         match arg.to_str() {
             Some("--device-profile") => options.device_profile = Some(value("--device-profile")?),
             Some("--screenshot") => options.screenshot = Some(PathBuf::from(value("--screenshot")?)),
+            Some("--record") => options.record = Some(PathBuf::from(value("--record")?)),
             Some(flag) if flag.starts_with("--") => return Err(format!("Usage: {USAGE}")),
             _ if options.project.is_none() => options.project = Some(PathBuf::from(arg)),
             _ => return Err(format!("Usage: {USAGE}")),
