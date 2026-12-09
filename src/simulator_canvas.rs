@@ -576,6 +576,9 @@ struct PaintState {
     stroke_width: f32,
     blend_mode: u8,
     gradient: Option<Gradient>,
+    /// A normal-style blur mask filter: (sigma, whether it scales with the
+    /// transform), as `BoxShadow` and `MaskFilter.blur` set.
+    mask_blur: Option<(f32, bool)>,
 }
 
 impl Default for PaintState {
@@ -586,6 +589,7 @@ impl Default for PaintState {
             stroke_width: 1.0,
             blend_mode: 3, // SrcOver
             gradient: None,
+            mask_blur: None,
         }
     }
 }
@@ -697,6 +701,12 @@ impl SoftwareCanvas {
 
     pub fn set_draw_style(&mut self, style: DrawStyle) {
         self.paint.style = style;
+    }
+
+    /// `setMaskFilter`: a blur of `sigma` (in local units when
+    /// `respect_transform`), or none.
+    pub fn set_mask_blur(&mut self, blur: Option<(f32, bool)>) {
+        self.paint.mask_blur = blur.filter(|&(sigma, _)| sigma.is_finite() && sigma > 0.0);
     }
 
     pub fn set_stroke_width(&mut self, width: f32) {
@@ -1032,7 +1042,8 @@ impl SoftwareCanvas {
             self.stroke_path(&path);
             return;
         }
-        if self.transform.is_axis_aligned() {
+        // A blurred rectangle goes through the path rasterizer, which blurs.
+        if self.transform.is_axis_aligned() && self.paint.mask_blur.is_none() {
             let color = self.paint.color;
             if color.a <= 0.0 && self.paint.blend_mode == 3 {
                 return;
@@ -1094,7 +1105,10 @@ impl SoftwareCanvas {
     pub fn draw_round_rect(&mut self, rrect: RoundRect) {
         self.draw_ops += 1;
         let rect = rrect.rect.normalized();
-        if self.paint.style == DrawStyle::Fill && self.transform.is_axis_aligned() {
+        if self.paint.style == DrawStyle::Fill
+            && self.transform.is_axis_aligned()
+            && self.paint.mask_blur.is_none()
+        {
             let color = self.paint.color;
             if color.a <= 0.0 && self.paint.blend_mode == 3 {
                 return;
@@ -1224,10 +1238,12 @@ impl SoftwareCanvas {
 
     /// Rasterizes a single glyph outline from `descriptor` at `(origin_x, origin_y)`
     /// (in local coordinates, where `y` is the baseline).
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_glyph(
         &mut self,
         descriptor: &FontDescriptor,
         variations: &BTreeMap<u32, f64>,
+        style: GlyphStyle,
         point_size: f32,
         glyph_id: u16,
         origin_x: f32,
@@ -1244,9 +1260,13 @@ impl SoftwareCanvas {
             .with_face(variations, |face| {
                 let upem = f32::from(face.units_per_em()).max(1.0);
                 let scale = point_size / upem;
+                let scale_x = if style.scale_x.is_finite() && style.scale_x > 0.0 { style.scale_x } else { 1.0 };
+                let skew_x = if style.skew_x.is_finite() { style.skew_x } else { 0.0 };
                 let mut builder = GlyphPathBuilder {
                     path: &mut path,
                     scale,
+                    scale_x,
+                    skew_x,
                     ox: origin_x,
                     oy: origin_y,
                 };
@@ -1254,6 +1274,21 @@ impl SoftwareCanvas {
                     .is_some()
             })
             .unwrap_or(false);
+        // A face that can't take the requested weight is emboldened, as Skia
+        // and FreeType do for fake bold, by growing its outline.
+        if outlined {
+            let strength = if style.embolden {
+                // Skia chose fake bold for this run.
+                synthetic_bold_strength(point_size, 700.0, 400.0)
+            } else if let Some(weight) = descriptor.missing_weight(variations) {
+                synthetic_bold_strength(point_size, weight, f64::from(descriptor.weight))
+            } else {
+                0.0
+            };
+            if strength > 0.0 {
+                embolden(&mut path, strength);
+            }
+        }
         if outlined && !path.segments.is_empty() {
             self.text_glyphs += 1;
             self.draw_ops += 1;
@@ -1359,6 +1394,12 @@ impl SoftwareCanvas {
         if edges.is_empty() {
             return;
         }
+        if let Some((sigma, respect_transform)) = self.paint.mask_blur {
+            let sigma = if respect_transform { sigma * self.transform.avg_scale() } else { sigma };
+            let bounds = Rect { left: min_x, top: min_y, right: max_x, bottom: max_y };
+            self.fill_blurred(&edges, fill_rule, bounds, sigma, color);
+            return;
+        }
         let bounds = Rect {
             left: min_x,
             top: min_y,
@@ -1421,6 +1462,99 @@ impl SoftwareCanvas {
                         self.blend_pixel(x, y, color, cov, self.paint.blend_mode);
                     } else {
                         self.blend_paint_pixel(x, y, cov);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fills edges through a Gaussian blur of `sigma` device pixels: the
+    /// shape's coverage, blurred, then blended as the paint.
+    fn fill_blurred(
+        &mut self,
+        edges: &[(f32, f32, f32, f32, i32)],
+        fill_rule: FillRule,
+        bounds: Rect,
+        sigma: f32,
+        color: Option<RgbaColor>,
+    ) {
+        let pad = (sigma * 3.0).ceil();
+        // The blurred result can reach `pad` beyond the shape; what lands
+        // inside the clip can come from up to `pad` outside it.
+        let out = Rect {
+            left: bounds.left - pad,
+            top: bounds.top - pad,
+            right: bounds.right + pad,
+            bottom: bounds.bottom + pad,
+        }
+        .intersect(self.clip)
+        .intersect(Rect { left: 0.0, top: 0.0, right: self.width as f32, bottom: self.height as f32 });
+        if out.right <= out.left || out.bottom <= out.top {
+            return;
+        }
+        let area = Rect {
+            left: (out.left - pad).floor(),
+            top: (out.top - pad).floor(),
+            right: (out.right + pad).ceil(),
+            bottom: (out.bottom + pad).ceil(),
+        };
+        let (ax, ay) = (area.left as i32, area.top as i32);
+        let width = (area.right - area.left) as usize;
+        let height = (area.bottom - area.top) as usize;
+        if width == 0 || height == 0 || width.saturating_mul(height) > 16 << 20 {
+            return;
+        }
+        let mut mask = vec![0.0_f32; width * height];
+        const SUB_Y: usize = 4;
+        let mut crossings: Vec<(f32, i32)> = Vec::new();
+        for row in 0..height {
+            let y = ay + row as i32;
+            if (y as f32) + 1.0 < bounds.top || (y as f32) > bounds.bottom {
+                continue;
+            }
+            let line = &mut mask[row * width..(row + 1) * width];
+            for sub in 0..SUB_Y {
+                let sy = y as f32 + (sub as f32 + 0.5) / SUB_Y as f32;
+                crossings.clear();
+                for &(ex0, ey0, ex1, ey1, dir) in edges {
+                    if sy >= ey0 && sy < ey1 {
+                        let t = (sy - ey0) / (ey1 - ey0);
+                        crossings.push((ex0 + t * (ex1 - ex0) - ax as f32, dir));
+                    }
+                }
+                crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let mut winding = 0i32;
+                let mut inside = false;
+                let mut span_start = 0.0_f32;
+                for &(cx, dir) in &crossings {
+                    let was_inside = inside;
+                    winding += dir;
+                    inside = match fill_rule {
+                        FillRule::NonZero => winding != 0,
+                        FillRule::EvenOdd => (winding & 1) != 0,
+                    };
+                    if !was_inside && inside {
+                        span_start = cx;
+                    } else if was_inside && !inside {
+                        accumulate_span(line, 0, span_start.max(0.0), cx.min(width as f32), 1.0 / SUB_Y as f32);
+                    }
+                }
+            }
+        }
+        gaussian_blur(&mut mask, width, height, sigma);
+        let x0 = out.left.floor() as u32;
+        let y0 = out.top.floor() as u32;
+        let x1 = (out.right.ceil() as u32).min(self.width);
+        let y1 = (out.bottom.ceil() as u32).min(self.height);
+        for y in y0..y1 {
+            let row = (y as i32 - ay) as usize;
+            for x in x0..x1 {
+                let coverage = mask[row * width + (x as i32 - ax) as usize].min(1.0);
+                if coverage > 1.0 / 512.0 {
+                    if let Some(color) = color {
+                        self.blend_pixel(x, y, color, coverage, self.paint.blend_mode);
+                    } else {
+                        self.blend_paint_pixel(x, y, coverage);
                     }
                 }
             }
@@ -1527,6 +1661,55 @@ impl SoftwareCanvas {
                 self.pixels[idx + 2] = (out_b.clamp(0.0, 1.0) * 255.0).round() as u8;
                 self.pixels[idx + 3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
             }
+        }
+    }
+}
+
+/// Approximates a Gaussian blur of `sigma` with three box blurs in each
+/// direction, whose widths come from W3C's filter effects recommendation.
+fn gaussian_blur(mask: &mut [f32], width: usize, height: usize, sigma: f32) {
+    let d = (sigma * 3.0 * (2.0 * std::f32::consts::PI).sqrt() / 4.0 + 0.5).floor().max(1.0) as usize;
+    let mut scratch = vec![0.0_f32; width.max(height)];
+    let mut line = vec![0.0_f32; width.max(height)];
+    // Three passes of a box of width d. For an even d, as the recommendation
+    // says, two boxes of width d sit half a pixel left and right of the
+    // output pixel and the third, of width d + 1, is centred on it.
+    let offsets: [(usize, usize); 3] = if d % 2 == 1 {
+        [(d / 2, d / 2); 3]
+    } else {
+        [(d / 2, d / 2 - 1), (d / 2 - 1, d / 2), (d / 2, d / 2)]
+    };
+    let pass = |values: &mut [f32], out: &mut [f32], (left, right): (usize, usize)| {
+        let n = values.len();
+        let scale = 1.0 / (left + right + 1) as f32;
+        let mut sum = 0.0_f32;
+        // Sum of values[i - left ..= i + right], zero outside.
+        sum += values.iter().take(right + 1).sum::<f32>();
+        for i in 0..n {
+            out[i] = sum * scale;
+            if i + right + 1 < n {
+                sum += values[i + right + 1];
+            }
+            if i >= left {
+                sum -= values[i - left];
+            }
+        }
+        values.copy_from_slice(&out[..n]);
+    };
+    for row in mask.chunks_mut(width) {
+        for &offset in &offsets {
+            pass(row, &mut scratch[..width], offset);
+        }
+    }
+    for x in 0..width {
+        for y in 0..height {
+            line[y] = mask[y * width + x];
+        }
+        for &offset in &offsets {
+            pass(&mut line[..height], &mut scratch[..height], offset);
+        }
+        for y in 0..height {
+            mask[y * width + x] = line[y];
         }
     }
 }
@@ -1657,43 +1840,258 @@ fn round_rect_to_path(rrect: RoundRect) -> Path2D {
 struct GlyphPathBuilder<'a> {
     path: &'a mut Path2D,
     scale: f32,
+    /// Horizontal scale and skew (fake italic), as in Skia fonts.
+    scale_x: f32,
+    skew_x: f32,
     ox: f32,
     oy: f32,
 }
 
+/// How a text run asks its glyphs to be drawn beyond the font itself: Skia's
+/// fake bold and fake italic.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlyphStyle {
+    pub embolden: bool,
+    pub skew_x: f32,
+    pub scale_x: f32,
+}
+
+impl Default for GlyphStyle {
+    fn default() -> Self {
+        Self { embolden: false, skew_x: 0.0, scale_x: 1.0 }
+    }
+}
+
+/// How much wider, in total, a glyph at `point_size` grows to look `weight`
+/// when its face is `face_weight`. Regular to bold (+300) matches Skia's fake
+/// bold, whose outline grows by 1/24 of the size at 9 points and 1/32 at 36
+/// points and above; other differences scale with it. Lighter weights aren't
+/// thinned.
+pub fn synthetic_bold_strength(point_size: f32, weight: f64, face_weight: f64) -> f32 {
+    let steps = ((weight - face_weight) / 300.0).clamp(0.0, 2.0) as f32;
+    if steps <= 0.0 {
+        return 0.0;
+    }
+    let ratio = if point_size <= 9.0 {
+        1.0 / 24.0
+    } else if point_size >= 36.0 {
+        1.0 / 32.0
+    } else {
+        let t = (point_size - 9.0) / 27.0;
+        1.0 / 24.0 + (1.0 / 32.0 - 1.0 / 24.0) * t
+    };
+    point_size * ratio * steps
+}
+
+/// Grows a glyph outline by `strength` in total (half on each side), as
+/// FreeType's `FT_Outline_Embolden` does: each point moves outward along the
+/// bisector of its edges' normals, so outer contours grow and holes shrink.
+pub fn embolden(path: &mut Path2D, strength: f32) {
+    let half = strength / 2.0;
+    if !half.is_finite() || half <= 0.0 {
+        return;
+    }
+    // The points of each contour, as (segment, coordinate pair) references.
+    let mut contours: Vec<Vec<(usize, usize)>> = Vec::new();
+    for (index, segment) in path.segments.iter().enumerate() {
+        match segment {
+            PathSegment::MoveTo(..) => contours.push(vec![(index, 0)]),
+            PathSegment::LineTo(..) => contours.last_mut().into_iter().for_each(|c| c.push((index, 0))),
+            PathSegment::QuadTo(..) => contours.last_mut().into_iter().for_each(|c| c.extend([(index, 0), (index, 1)])),
+            PathSegment::CubicTo(..) => {
+                contours.last_mut().into_iter().for_each(|c| c.extend([(index, 0), (index, 1), (index, 2)]))
+            }
+            PathSegment::Close => {}
+        }
+    }
+    let point = |segments: &[PathSegment], (index, pair): (usize, usize)| -> (f32, f32) {
+        match segments[index] {
+            PathSegment::MoveTo(x, y) | PathSegment::LineTo(x, y) => (x, y),
+            PathSegment::QuadTo(a, b, c, d) => [(a, b), (c, d)][pair],
+            PathSegment::CubicTo(a, b, c, d, e, f) => [(a, b), (c, d), (e, f)][pair],
+            PathSegment::Close => (0.0, 0.0),
+        }
+    };
+    // The fill's orientation: in y-down coordinates a positive area turns
+    // clockwise, and the outward normal of an edge (dx, dy) is (dy, -dx).
+    let mut area = 0.0_f32;
+    for contour in &contours {
+        let points: Vec<_> = contour.iter().map(|&r| point(&path.segments, r)).collect();
+        for (i, &(x0, y0)) in points.iter().enumerate() {
+            let (x1, y1) = points[(i + 1) % points.len()];
+            area += x0 * y1 - x1 * y0;
+        }
+    }
+    let sign = if area >= 0.0 { 1.0 } else { -1.0 };
+    let mut moved = Vec::new();
+    for contour in &contours {
+        let mut points: Vec<(f32, f32)> = contour.iter().map(|&r| point(&path.segments, r)).collect();
+        // A closing point that repeats the start shares its offset.
+        let repeats = points.len() > 1 && points.first() == points.last();
+        if repeats {
+            points.pop();
+        }
+        let count = points.len();
+        if count < 3 {
+            continue;
+        }
+        let normal = |from: (f32, f32), to: (f32, f32)| {
+            let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+            let length = (dx * dx + dy * dy).sqrt();
+            (length > 1e-6).then(|| (sign * dy / length, -sign * dx / length))
+        };
+        let mut offsets = Vec::with_capacity(count);
+        for i in 0..count {
+            // The nearest distinct neighbours on each side.
+            let here = points[i];
+            let previous = (1..count).map(|k| points[(i + count - k) % count]).find(|&p| p != here);
+            let next = (1..count).map(|k| points[(i + k) % count]).find(|&p| p != here);
+            let (Some(previous), Some(next)) = (previous, next) else {
+                offsets.push((0.0, 0.0));
+                continue;
+            };
+            let (Some(n1), Some(n2)) = (normal(previous, here), normal(here, next)) else {
+                offsets.push((0.0, 0.0));
+                continue;
+            };
+            // Move along the bisector far enough that both edges move by
+            // `half`; limit spikes at very sharp corners.
+            let cosine = n1.0 * n2.0 + n1.1 * n2.1;
+            let scale = half / (1.0 + cosine).max(0.25);
+            offsets.push(((n1.0 + n2.0) * scale, (n1.1 + n2.1) * scale));
+        }
+        for (i, &reference) in contour.iter().enumerate() {
+            let offset = offsets[if repeats && i == count { 0 } else { i % count }];
+            moved.push((reference, offset));
+        }
+    }
+    for ((index, pair), (dx, dy)) in moved {
+        let shift = |x: &mut f32, y: &mut f32| {
+            *x += dx;
+            *y += dy;
+        };
+        match &mut path.segments[index] {
+            PathSegment::MoveTo(x, y) | PathSegment::LineTo(x, y) => shift(x, y),
+            PathSegment::QuadTo(a, b, c, d) => {
+                if pair == 0 { shift(a, b) } else { shift(c, d) }
+            }
+            PathSegment::CubicTo(a, b, c, d, e, f) => match pair {
+                0 => shift(a, b),
+                1 => shift(c, d),
+                _ => shift(e, f),
+            },
+            PathSegment::Close => {}
+        }
+    }
+}
+
+impl GlyphPathBuilder<'_> {
+    /// A point in font units, in the canvas's local coordinates: y grows
+    /// down, and skew leans the glyph by `skew_x` per unit of height.
+    fn map(&self, x: f32, y: f32) -> (f32, f32) {
+        let (x, y) = (x * self.scale, y * self.scale);
+        (self.ox + x * self.scale_x - self.skew_x * y, self.oy - y)
+    }
+}
+
 impl ttf_parser::OutlineBuilder for GlyphPathBuilder<'_> {
     fn move_to(&mut self, x: f32, y: f32) {
-        self.path
-            .move_to(self.ox + x * self.scale, self.oy - y * self.scale);
+        let (x, y) = self.map(x, y);
+        self.path.move_to(x, y);
     }
 
     fn line_to(&mut self, x: f32, y: f32) {
-        self.path
-            .line_to(self.ox + x * self.scale, self.oy - y * self.scale);
+        let (x, y) = self.map(x, y);
+        self.path.line_to(x, y);
     }
 
     fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
-        self.path.quad_to(
-            self.ox + x1 * self.scale,
-            self.oy - y1 * self.scale,
-            self.ox + x * self.scale,
-            self.oy - y * self.scale,
-        );
+        let (x1, y1) = self.map(x1, y1);
+        let (x, y) = self.map(x, y);
+        self.path.quad_to(x1, y1, x, y);
     }
 
     fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
-        self.path.cubic_to(
-            self.ox + x1 * self.scale,
-            self.oy - y1 * self.scale,
-            self.ox + x2 * self.scale,
-            self.oy - y2 * self.scale,
-            self.ox + x * self.scale,
-            self.oy - y * self.scale,
-        );
+        let (x1, y1) = self.map(x1, y1);
+        let (x2, y2) = self.map(x2, y2);
+        let (x, y) = self.map(x, y);
+        self.path.cubic_to(x1, y1, x2, y2, x, y);
     }
 
     fn close(&mut self) {
         self.path.close();
+    }
+}
+
+#[cfg(test)]
+mod embolden_tests {
+    use super::*;
+
+    fn square(path: &mut Path2D, x0: f32, y0: f32, x1: f32, y1: f32, clockwise: bool) {
+        let corners = if clockwise {
+            [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        } else {
+            [(x0, y0), (x0, y1), (x1, y1), (x1, y0)]
+        };
+        path.move_to(corners[0].0, corners[0].1);
+        for &(x, y) in &corners[1..] {
+            path.line_to(x, y);
+        }
+        path.line_to(corners[0].0, corners[0].1);
+        path.close();
+    }
+
+    fn points(path: &Path2D) -> Vec<(f32, f32)> {
+        path.segments
+            .iter()
+            .filter_map(|segment| match *segment {
+                PathSegment::MoveTo(x, y) | PathSegment::LineTo(x, y) => Some((x, y)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn grows_outer_contours_and_shrinks_holes() {
+        for clockwise in [true, false] {
+            let mut path = Path2D::default();
+            square(&mut path, 0.0, 0.0, 10.0, 10.0, clockwise);
+            square(&mut path, 3.0, 3.0, 7.0, 7.0, !clockwise);
+            embolden(&mut path, 2.0);
+            let moved = points(&path);
+            let close = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4;
+            // The outer square grows by 1 on each side, the hole shrinks by 1.
+            assert!(moved[..5].iter().any(|&p| close(p, (-1.0, -1.0))), "{moved:?}");
+            assert!(moved[..5].iter().any(|&p| close(p, (11.0, 11.0))), "{moved:?}");
+            assert!(moved[5..].iter().any(|&p| close(p, (4.0, 4.0))), "{moved:?}");
+            assert!(moved[5..].iter().any(|&p| close(p, (6.0, 6.0))), "{moved:?}");
+            // The repeated closing point moves with the start.
+            assert!(close(moved[0], moved[4]));
+        }
+    }
+
+    #[test]
+    fn blur_keeps_coverage_and_spreads_it() {
+        let (width, height) = (61, 61);
+        let mut mask = vec![0.0_f32; width * height];
+        mask[30 * width + 30] = 1.0;
+        gaussian_blur(&mut mask, width, height, 4.0);
+        let total: f32 = mask.iter().sum();
+        assert!((total - 1.0).abs() < 1e-3, "{total}");
+        // Symmetric around the centre, highest there, and spread over ~sigma.
+        assert!((mask[30 * width + 26] - mask[30 * width + 34]).abs() < 1e-4);
+        assert!((mask[26 * width + 30] - mask[34 * width + 30]).abs() < 1e-4);
+        assert!(mask[30 * width + 30] > mask[30 * width + 34]);
+        assert!(mask[30 * width + 34] > 0.0);
+        assert!(mask[30 * width + 50] < 1e-4);
+    }
+
+    #[test]
+    fn bold_strength_follows_skia_fake_bold() {
+        assert!((synthetic_bold_strength(9.0, 700.0, 400.0) - 9.0 / 24.0).abs() < 1e-6);
+        assert!((synthetic_bold_strength(48.0, 700.0, 400.0) - 48.0 / 32.0).abs() < 1e-6);
+        assert_eq!(synthetic_bold_strength(17.0, 300.0, 400.0), 0.0);
+        assert!(synthetic_bold_strength(17.0, 400.0, 300.0) > 0.0);
     }
 }
 
@@ -1919,7 +2317,7 @@ mod tests {
             .unwrap()
             .unwrap();
         canvas.set_color(RgbaColor::BLACK);
-        canvas.draw_glyph(font, &BTreeMap::new(), 32.0, glyph_id, 14.0, 62.0);
+        canvas.draw_glyph(font, &BTreeMap::new(), GlyphStyle::default(), 32.0, glyph_id, 14.0, 62.0);
 
         let frame = canvas.into_frame(1);
         assert_eq!(frame.pixel(10, 10).unwrap(), [102, 51, 204, 255]);

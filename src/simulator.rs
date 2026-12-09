@@ -7368,6 +7368,25 @@ fn execute_with_io(
                         canvas.set_gradient(gradient);
                     }
                 }
+                11 => {
+                    // setMaskFilter(const DlMaskFilter*): DlBlurMaskFilter keeps
+                    // its style, sigma, and respect_ctm after the vtable.
+                    let blur = guest_bytes_at(registers[1], readable_regions(&text, &threads, &heap, &data))
+                        .filter(|_| registers[1] != 0)
+                        .filter(|bytes| bytes.len() >= 17)
+                        .map(|bytes| {
+                            (
+                                f32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+                                bytes[16] != 0,
+                            )
+                        });
+                    if let Some(canvas) = flutter_captures
+                        .get_mut(&current_tid)
+                        .and_then(|c| c.canvas.as_mut())
+                    {
+                        canvas.set_mask_blur(blur);
+                    }
+                }
                 13 | 14 => {
                     // save() / save(uint32_t)
                     if let Some(canvas) = flutter_captures
@@ -7849,6 +7868,20 @@ fn execute_with_io(
                                 .and_then(|b| u32_at(b, 0).ok())
                                 .map(f32::from_bits)
                                 .unwrap_or(14.0);
+                                // impeller::Font::Metrics after the point size:
+                                // embolden (bool), skewX, and scaleX, which Skia
+                                // sets for fake bold and fake italic.
+                                let style = guest_bytes_at(
+                                    run_addr.wrapping_add(0x1c),
+                                    readable_regions(&text, &threads, &heap, &data),
+                                )
+                                .filter(|b| b.len() >= 12)
+                                .map(|b| simulator_canvas::GlyphStyle {
+                                    embolden: b[0] != 0,
+                                    skew_x: f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                                    scale_x: f32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+                                })
+                                .unwrap_or_default();
                                 let mut font_idx = 0usize;
                                 let mut variations = BTreeMap::new();
                                 if typeface_ptr != 0 {
@@ -7888,6 +7921,7 @@ fn execute_with_io(
                                         glyphs_to_draw.push((
                                             font_idx,
                                             variations.clone(),
+                                            style,
                                             point_size,
                                             glyph_id,
                                             origin_x + gx,
@@ -7902,12 +7936,13 @@ fn execute_with_io(
                                 .get_mut(&current_tid)
                                 .and_then(|c| c.canvas.as_mut())
                             {
-                                for (font_idx, vars, point_size, glyph_id, gx, gy) in
+                                for (font_idx, vars, style, point_size, glyph_id, gx, gy) in
                                     glyphs_to_draw
                                 {
                                     canvas.draw_glyph(
                                         &catalog[font_idx],
                                         &vars,
+                                        style,
                                         point_size,
                                         glyph_id,
                                         gx,
@@ -10925,7 +10960,13 @@ fn execute_with_io(
                         })?
                         .copy_from_slice(&new_value.to_le_bytes());
                     if old_value != 0 {
-                        if arc.enabled && objects.live.contains_key(&old_value) {
+                        // Objects of classes Ycode models itself (operations,
+                        // views, ...) can sit in its own structures, which
+                        // don't count references: those keep their last one.
+                        if arc.enabled
+                            && objects.live.contains_key(&old_value)
+                            && dealloc_plan_for!(old_value).is_some()
+                        {
                             let return_pc = registers[30];
                             release_object!(old_value, return_pc);
                         } else if let Some((_, count)) = objects.live.get_mut(&old_value) {
@@ -19078,6 +19119,13 @@ fn execute_with_io(
                     let mut postscript_name = None;
                     let mut variations = BTreeMap::new();
                     for &(key, value) in entries {
+                        if std::env::var_os("YCODE_TRACE_FONTS").is_some() {
+                            eprintln!(
+                                "[ycode-font] attribute {} = {:?}",
+                                String::from_utf8_lossy(&string(key)?),
+                                string(value).map(|v| String::from_utf8_lossy(&v).into_owned()).ok().or_else(|| foundation.objects.get(&value).map(|o| format!("{:?}", o.kind).chars().take(200).collect()))
+                            );
+                        }
                         match string(key)?.as_slice() {
                             b"NSFontFamilyAttribute" => family = Some(string(value)?),
                             b"NSFontNameAttribute" => postscript_name = Some(string(value)?),
@@ -19204,8 +19252,21 @@ fn execute_with_io(
                             _ => return Err("Invalid CoreText font descriptor.".into()),
                         }
                     }
+                    // Apple's system font varies its weight; a substitute
+                    // without a weight axis takes the family's closest face,
+                    // and drawing emboldens it for the rest.
+                    let weight_axis = crate::simulator_fonts::WEIGHT_AXIS;
+                    if let Some(&weight) = variations.get(&weight_axis)
+                        && weight.is_finite()
+                    {
+                        index = crate::simulator_fonts::closest_weight(catalog, index, weight);
+                    }
+                    let keeps_weight = !catalog[index].has_axis(weight_axis);
                     variations.retain(|&tag, value| {
-                        if let Some(axis) =
+                        if tag == weight_axis && keeps_weight {
+                            *value = value.clamp(1.0, 1000.0);
+                            true
+                        } else if let Some(axis) =
                             catalog[index].axes.iter().find(|axis| axis.tag.0 == tag)
                         {
                             *value =
@@ -19216,6 +19277,12 @@ fn execute_with_io(
                         }
                     });
                     let size = if size == 0.0 { default_size } else { size };
+                    if std::env::var_os("YCODE_TRACE_FONTS").is_some() {
+                        eprintln!(
+                            "[ycode-font] {name} -> {} ({}) size {size} variations {variations:?}",
+                            catalog[index].postscript_name, catalog[index].weight
+                        );
+                    }
                     foundation.alloc(
                         SyntheticObjectKind::Font {
                             index,

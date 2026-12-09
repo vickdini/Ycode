@@ -11,6 +11,8 @@ pub struct FontDescriptor {
     pub full_name: String,
     pub postscript_name: String,
     pub axes: Vec<ttf_parser::VariationAxis>,
+    /// The face's own weight class (OS/2 `usWeightClass`, 100–900).
+    pub weight: u16,
     source: FontSource,
     face_index: u32,
 }
@@ -50,6 +52,47 @@ impl FontDescriptor {
     }
 }
 
+/// The `wght` variation axis tag.
+pub const WEIGHT_AXIS: u32 = u32::from_be_bytes(*b"wght");
+
+impl FontDescriptor {
+    pub fn has_axis(&self, tag: u32) -> bool {
+        self.axes.iter().any(|axis| axis.tag.0 == tag)
+    }
+
+    /// The weight `variations` ask this face for when it can't vary its own
+    /// weight: Core Text clients such as Flutter ask for weights through the
+    /// `wght` axis of Apple's variable system font.
+    pub fn missing_weight(&self, variations: &std::collections::BTreeMap<u32, f64>) -> Option<f64> {
+        if self.has_axis(WEIGHT_AXIS) {
+            return None;
+        }
+        variations.get(&WEIGHT_AXIS).copied().filter(|weight| weight.is_finite())
+    }
+}
+
+/// The face of `catalog[index]`'s family whose weight is closest to `weight`,
+/// heavier on a tie, for a font whose face can't vary its weight.
+pub fn closest_weight(catalog: &[FontDescriptor], index: usize, weight: f64) -> usize {
+    let Some(chosen) = catalog.get(index) else {
+        return index;
+    };
+    if chosen.has_axis(WEIGHT_AXIS) {
+        return index;
+    }
+    catalog
+        .iter()
+        .enumerate()
+        .filter(|(_, face)| face.family.eq_ignore_ascii_case(&chosen.family) && !face.has_axis(WEIGHT_AXIS))
+        // Keep upright and italic faces apart.
+        .filter(|(_, face)| face.postscript_name.to_ascii_lowercase().contains("italic") == chosen.postscript_name.to_ascii_lowercase().contains("italic"))
+        .min_by(|(_, a), (_, b)| {
+            let distance = |face: &FontDescriptor| (f64::from(face.weight) - weight).abs();
+            distance(a).total_cmp(&distance(b)).then(b.weight.cmp(&a.weight))
+        })
+        .map_or(index, |(found, _)| found)
+}
+
 fn read_font_file(path: &std::path::Path) -> Option<Vec<u8>> {
     use std::io::Read;
     let file = fs::File::open(path).ok()?;
@@ -78,6 +121,7 @@ fn font_names(bytes: &[u8], face_index: u32, source: FontSource) -> Option<FontD
             .unwrap_or_else(|| family.clone()),
         family,
         axes: face.variation_axes().into_iter().collect(),
+        weight: face.weight().to_number(),
         source,
         face_index,
     })
@@ -161,6 +205,40 @@ pub fn discover() -> Vec<FontDescriptor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn face(family: &str, name: &str, weight: u16) -> FontDescriptor {
+        FontDescriptor {
+            family: family.into(),
+            full_name: name.into(),
+            postscript_name: name.into(),
+            axes: Vec::new(),
+            weight,
+            source: FontSource::Embedded(&[]),
+            face_index: 0,
+        }
+    }
+
+    #[test]
+    fn picks_the_closest_weight_in_the_family() {
+        let catalog = [
+            face("Segoe UI", "SegoeUI", 400),
+            face("Segoe UI", "SegoeUI-Bold", 700),
+            face("Segoe UI", "SegoeUI-Semibold", 600),
+            face("Segoe UI", "SegoeUI-Italic", 400),
+            face("Arial", "Arial-Black", 900),
+        ];
+        assert_eq!(closest_weight(&catalog, 0, 700.0), 1);
+        assert_eq!(closest_weight(&catalog, 0, 590.0), 2);
+        assert_eq!(closest_weight(&catalog, 1, 350.0), 0);
+        assert_eq!(closest_weight(&catalog, 3, 700.0), 3);
+        // A tie goes to the heavier face.
+        assert_eq!(closest_weight(&catalog, 0, 650.0), 1);
+        let mut variations = std::collections::BTreeMap::new();
+        variations.insert(WEIGHT_AXIS, 700.0);
+        assert_eq!(catalog[0].missing_weight(&variations), Some(700.0));
+        let ubuntu = font_names(epaint_default_fonts::UBUNTU_LIGHT, 0, FontSource::Embedded(epaint_default_fonts::UBUNTU_LIGHT)).unwrap();
+        assert_eq!(ubuntu.weight, 300);
+    }
+
     #[test]
     fn extracts_metadata_from_a_real_open_font() {
         let bytes = epaint_default_fonts::UBUNTU_LIGHT;
