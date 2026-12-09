@@ -1352,22 +1352,6 @@ pub const SYNTHETIC_STRING_GLOBALS: &[(&str, &[u8])] = &[
         b"UISceneDidDisconnectNotification",
     ),
     (
-        "_UIAccessibilityAnnouncementNotification",
-        b"UIAccessibilityAnnouncementNotification",
-    ),
-    (
-        "_UIAccessibilityLayoutChangedNotification",
-        b"UIAccessibilityLayoutChangedNotification",
-    ),
-    (
-        "_UIAccessibilityPageScrolledNotification",
-        b"UIAccessibilityPageScrolledNotification",
-    ),
-    (
-        "_UIAccessibilityScreenChangedNotification",
-        b"UIAccessibilityScreenChangedNotification",
-    ),
-    (
         "_UIAccessibilitySpeechAttributeLanguage",
         b"UIAccessibilitySpeechAttributeLanguage",
     ),

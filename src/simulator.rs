@@ -417,11 +417,31 @@ pub enum SimulatorCommand {
     /// Read the app's accessibility tree (simulator_accessibility.rs) and
     /// send it back.
     AccessibilityTree(AccessibilityReply),
+    /// Send UIAccessibility messages (actions) on the main thread between
+    /// events, one after another, stopping at the first `YES` if
+    /// `until_yes`, and send back the answers.
+    AccessibilityMessages {
+        messages: Vec<simulator_accessibility::Message>,
+        until_yes: bool,
+        reply: mpsc::Sender<Vec<simulator_accessibility::Answer>>,
+    },
 }
 
 /// Where the accessibility tree goes: the raw tree and whether it was cut short.
 pub type AccessibilityReply =
     mpsc::Sender<Result<(Vec<simulator_accessibility::RawNode>, bool), String>>;
+
+/// A queued accessibility request.
+enum AccessibilityRequest {
+    Tree(AccessibilityReply),
+    /// The replies a running walk answers.
+    Trees(Vec<AccessibilityReply>),
+    Messages {
+        messages: Vec<simulator_accessibility::Message>,
+        until_yes: bool,
+        reply: mpsc::Sender<Vec<simulator_accessibility::Answer>>,
+    },
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct FlutterHooks {
@@ -518,7 +538,7 @@ struct InteractiveIo<'a> {
     /// Hardware keyboard input.
     keyboard: KeyboardIo,
     /// Requests for the accessibility tree, answered together by the next walk.
-    accessibility_requests: Vec<AccessibilityReply>,
+    accessibility_requests: Vec<AccessibilityRequest>,
 }
 
 impl InteractiveIo<'_> {
@@ -541,7 +561,12 @@ impl InteractiveIo<'_> {
                 }
                 Ok(SimulatorCommand::Shake) => self.pending_motion.extend([true, false]),
                 Ok(SimulatorCommand::Lifecycle(event)) => self.lifecycle.commands.push_back(event),
-                Ok(SimulatorCommand::AccessibilityTree(reply)) => self.accessibility_requests.push(reply),
+                Ok(SimulatorCommand::AccessibilityTree(reply)) => {
+                    self.accessibility_requests.push(AccessibilityRequest::Tree(reply))
+                }
+                Ok(SimulatorCommand::AccessibilityMessages { messages, until_yes, reply }) => self
+                    .accessibility_requests
+                    .push(AccessibilityRequest::Messages { messages, until_yes, reply }),
                 Err(mpsc::TryRecvError::Disconnected) => return false,
                 Err(mpsc::TryRecvError::Empty) => return true,
             }
@@ -4897,6 +4922,16 @@ struct CfArrayCallback {
     return_pc: u64,
 }
 
+/// UIKit's part of a `UIAccessibilityCustomAction`: the object's class when
+/// it was initialized (so a later object at a reused address isn't taken
+/// for it), its name, and its target and selector.
+struct HostCustomAction {
+    class: u64,
+    name: u64,
+    target: u64,
+    selector: u64,
+}
+
 #[derive(Default)]
 struct GuestViewProperties {
     frame: [u64; 4],
@@ -6137,6 +6172,12 @@ fn execute_with_io(
     let cf_null_slot = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
     global_bytes.extend_from_slice(&cf_null_obj.to_le_bytes());
     synthetic_globals.insert("_kCFNull", cf_null_slot);
+    // `UIAccessibilityNotifications` are integers (uint32_t).
+    for &(value, symbol, _) in &simulator_accessibility::NOTIFICATIONS {
+        let slot = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
+        global_bytes.extend_from_slice(&u64::from(value).to_le_bytes());
+        synthetic_globals.insert(symbol, slot);
+    }
     for (trait_sym, trait_bits) in [
         ("_UIAccessibilityTraitNone", 0_u64),
         ("_UIAccessibilityTraitButton", 1 << 0),
@@ -6278,13 +6319,19 @@ fn execute_with_io(
     // Flutter's switch and check box semantics answer with a UISwitch's
     // accessibility value and traits.
     let mut switch_states = BTreeMap::<u64, (bool, bool)>::new();
-    // A walk of the accessibility tree for the control channel, with the
-    // kind of answer its last message returns.
-    let mut accessibility_walk: Option<(
-        simulator_accessibility::Walk,
+    // A walk of the accessibility tree or a batch of actions for the control
+    // channel, with the kind of answer its last message returns and where
+    // the result goes.
+    let mut accessibility_job: Option<(
+        simulator_accessibility::Job,
         Option<simulator_accessibility::Want>,
-        Vec<AccessibilityReply>,
+        AccessibilityRequest,
     )> = None;
+    // UIAccessibilityCustomAction objects (UIKit's part: the class the
+    // object had, its name string, target, and selector) and the arrays
+    // given to `setAccessibilityCustomActions:` (retained), by object.
+    let mut custom_actions = BTreeMap::<u64, HostCustomAction>::new();
+    let mut custom_action_lists = BTreeMap::<u64, (u64, u64)>::new();
     let mut pasteboards = simulator_pasteboard::Pasteboards::from_env();
     let mut pasteboard_objects = BTreeMap::<usize, u64>::new();
     let mut root_view_lifecycle = ROOT_VIEW_LIFECYCLE.iter();
@@ -6865,6 +6912,24 @@ fn execute_with_io(
             }
             objects.live.remove(&object);
             foundation.observers.retain(|observer| observer.observer != object);
+            // UIKit's accessibility state for the object goes with it.
+            let released: Vec<u64> = custom_actions
+                .remove(&object)
+                .map(|action| action.name)
+                .into_iter()
+                .chain(custom_action_lists.remove(&object).map(|(_, list)| list))
+                .filter(|&reference| reference != 0)
+                .collect();
+            for reference in released {
+                release_managed_reference(
+                    reference,
+                    &mut view_hierarchy,
+                    &mut guest_views,
+                    &mut objects,
+                    &mut foundation,
+                    &mut heap,
+                )?;
+            }
             if destructors.is_empty() {
                 registers[0] = 0;
                 pc = return_pc;
@@ -9201,38 +9266,59 @@ fn execute_with_io(
                     None => forward_delete = None,
                 }
             } else if current_tid == 0
-                && (accessibility_walk.is_some()
+                && (accessibility_job.is_some()
                     || (app_launched
                         && rendered_frame_count >= 1
                         && active_touch.is_none()
                         && interactive.as_deref().is_some_and(|io| !io.accessibility_requests.is_empty())))
             {
-                // Read the accessibility tree one message at a time, between
-                // events, as assistive technologies do.
-                use simulator_accessibility::{Answer, Step, Walk, Want};
-                let (walk, want, _) = accessibility_walk.get_or_insert_with(|| {
-                    let replies = interactive
+                // Read the accessibility tree, or perform actions, one
+                // message at a time, between events, as assistive
+                // technologies do.
+                use simulator_accessibility::{Answer, CustomAction, Finished, Job, Walk, Want};
+                let (job, want, _) = accessibility_job.get_or_insert_with(|| {
+                    let queue = interactive
                         .as_deref_mut()
-                        .map(|io| std::mem::take(&mut io.accessibility_requests))
-                        .unwrap_or_default();
-                    // The root view controller's view first, then any other
-                    // view with accessibility elements.
-                    let root_view = root_controller_view;
-                    let mut views: Vec<(&u64, &GuestViewProperties)> = guest_views
-                        .iter()
-                        .filter(|(_, view)| view.accessibility_elements != 0)
-                        .collect();
-                    views.sort_by_key(|(view, _)| **view != root_view);
-                    let roots: Vec<u64> = views
-                        .iter()
-                        .flat_map(|(_, view)| {
-                            match foundation.objects.get(&view.accessibility_elements).map(|o| &o.kind) {
-                                Some(SyntheticObjectKind::Array { items }) => items.clone(),
-                                _ => Vec::new(),
-                            }
-                        })
-                        .collect();
-                    (Walk::new(roots), None, replies)
+                        .map(|io| &mut io.accessibility_requests)
+                        .expect("accessibility requests come from the control channel");
+                    let request = queue.remove(0);
+                    match request {
+                        AccessibilityRequest::Tree(first) => {
+                            // Every tree request waiting shares one walk.
+                            let mut replies = vec![first];
+                            queue.retain(|request| match request {
+                                AccessibilityRequest::Tree(reply) => {
+                                    replies.push(reply.clone());
+                                    false
+                                }
+                                _ => true,
+                            });
+                            // The root view controller's view first, then any
+                            // other view with accessibility elements.
+                            let root_view = root_controller_view;
+                            let mut views: Vec<(&u64, &GuestViewProperties)> = guest_views
+                                .iter()
+                                .filter(|(_, view)| view.accessibility_elements != 0)
+                                .collect();
+                            views.sort_by_key(|(view, _)| **view != root_view);
+                            let roots: Vec<u64> = views
+                                .iter()
+                                .flat_map(|(_, view)| {
+                                    match foundation.objects.get(&view.accessibility_elements).map(|o| &o.kind) {
+                                        Some(SyntheticObjectKind::Array { items }) => items.clone(),
+                                        _ => Vec::new(),
+                                    }
+                                })
+                                .collect();
+                            (Job::Walk(Walk::new(roots)), None, AccessibilityRequest::Trees(replies))
+                        }
+                        AccessibilityRequest::Messages { messages, until_yes, reply } => (
+                            Job::Batch(simulator_accessibility::Batch::new(messages, until_yes)),
+                            None,
+                            AccessibilityRequest::Messages { messages: Vec::new(), until_yes, reply },
+                        ),
+                        AccessibilityRequest::Trees(_) => unreachable!("only jobs hold a reply list"),
+                    }
                 });
                 let memory = |address| {
                     guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
@@ -9240,40 +9326,79 @@ fn execute_with_io(
                 let parent_lookup = |class| {
                     guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
                 };
+                let read_text = |object: u64| {
+                    (object != 0)
+                        .then(|| read_nsstring(object, &object_strings, &pointer_imports, memory).ok())
+                        .flatten()
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                };
+                // A UIAccessibilityCustomAction array, as names and what
+                // invoking each one sends.
+                let read_actions = |array: u64| -> Vec<CustomAction> {
+                    let items = match foundation.objects.get(&array).map(|o| &o.kind) {
+                        Some(SyntheticObjectKind::Array { items }) => items.clone(),
+                        _ => Vec::new(),
+                    };
+                    items
+                        .into_iter()
+                        .filter_map(|item| {
+                            let action = custom_actions.get(&item).filter(|action| {
+                                objects.live.get(&item).is_some_and(|&(class, _)| class == action.class)
+                            })?;
+                            Some(CustomAction {
+                                name: read_text(action.name).unwrap_or_default(),
+                                object: item,
+                                target: action.target,
+                                selector: read_guest_string(action.selector, readable_regions(&text, &threads, &heap, &data))
+                                    .map(|name| String::from_utf8_lossy(name).into_owned())
+                                    .unwrap_or_default(),
+                            })
+                        })
+                        .collect()
+                };
                 let mut answer = want.take().map(|want| match want {
                     Want::Word | Want::Implements => Answer::Word(registers[0]),
                     Want::Rect => Answer::Rect(read_rect(&vectors).map(f64::from_bits)),
-                    Want::Text => Answer::Text(
-                        (registers[0] != 0)
-                            .then(|| read_nsstring(registers[0], &object_strings, &pointer_imports, memory).ok())
-                            .flatten()
-                            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
-                    ),
+                    Want::Point => {
+                        let rect = read_rect(&vectors).map(f64::from_bits);
+                        Answer::Point([rect[0], rect[1]])
+                    }
+                    Want::Text => Answer::Text(read_text(registers[0])),
+                    Want::CustomActions => Answer::Actions(read_actions(registers[0])),
                 });
                 loop {
-                    match walk.next(answer.take()) {
-                        Step::Done(tree) => {
-                            let truncated = walk.truncated;
-                            if let Some((_, _, replies)) = accessibility_walk.take() {
-                                for reply in replies {
-                                    let _ = reply.send(Ok((tree.clone(), truncated)));
+                    match job.next(answer.take()) {
+                        Err(finished) => {
+                            if let Some((_, _, request)) = accessibility_job.take() {
+                                match (request, finished) {
+                                    (AccessibilityRequest::Trees(replies), Finished::Tree(tree, truncated)) => {
+                                        for reply in replies {
+                                            let _ = reply.send(Ok((tree.clone(), truncated)));
+                                        }
+                                    }
+                                    (AccessibilityRequest::Messages { reply, .. }, Finished::Answers(answers)) => {
+                                        let _ = reply.send(answers);
+                                    }
+                                    _ => {}
                                 }
                             }
                             break;
                         }
-                        Step::Send(message) => {
+                        Ok(message) => {
                             if std::env::var_os("YCODE_TRACE_ACCESSIBILITY").is_some() {
                                 eprintln!(
-                                    "accessibility: {:#x} {} (class {:?})",
+                                    "accessibility: {:#x} {} {:?} (class {:?})",
                                     message.receiver,
-                                    String::from_utf8_lossy(message.selector),
+                                    String::from_utf8_lossy(&message.selector),
+                                    message.argument,
                                     objects.live.get(&message.receiver).map(|&(class, _)| class)
                                 );
                             }
-                            let method = match objects.live.get(&message.receiver) {
-                                Some(&(class, _)) => inherited_guest_method(
+                            let live_class = objects.live.get(&message.receiver).map(|&(class, _)| class);
+                            let method = match live_class {
+                                Some(class) => inherited_guest_method(
                                     class,
-                                    message.selector,
+                                    &message.selector,
                                     &classes,
                                     memory,
                                     parent_lookup,
@@ -9291,6 +9416,15 @@ fn execute_with_io(
                                     break;
                                 }
                                 (found, Want::Implements) => answer = Some(Answer::Word(u64::from(found.is_some()))),
+                                // UIKit's own `accessibilityCustomActions`:
+                                // the array the object was given.
+                                (None, Want::CustomActions) => {
+                                    let list = custom_action_lists
+                                        .get(&message.receiver)
+                                        .filter(|(class, _)| Some(*class) == live_class)
+                                        .map_or(0, |&(_, list)| list);
+                                    answer = Some(Answer::Actions(read_actions(list)));
+                                }
                                 (None, _) | (Some(_), _) => answer = Some(Answer::Missing),
                             }
                         }
@@ -17052,6 +17186,72 @@ fn execute_with_io(
                             match selector.as_slice() {
                                 b"class" => *class,
                                 b"isKindOfClass:" => u64::from(is_kind),
+                                // UIAccessibilityCustomAction (Flutter's
+                                // FlutterCustomAccessibilityAction subclasses it).
+                                b"initWithName:target:selector:"
+                                | b"initWithAttributedName:target:selector:"
+                                | b"initWithName:actionHandler:"
+                                | b"initWithAttributedName:actionHandler:" => {
+                                    let with_target = selector.ends_with(b"selector:");
+                                    let name = registers[2];
+                                    if name != 0
+                                        && !foundation.retain(name)
+                                        && let Some((_, count)) = objects.live.get_mut(&name)
+                                    {
+                                        *count = count.saturating_add(1);
+                                    }
+                                    custom_actions.insert(
+                                        receiver,
+                                        HostCustomAction {
+                                            class: *class,
+                                            name,
+                                            target: if with_target { registers[3] } else { 0 },
+                                            selector: if with_target { registers[4] } else { 0 },
+                                        },
+                                    );
+                                    receiver
+                                }
+                                b"name" | b"target" | b"selector"
+                                    if custom_actions.get(&receiver).is_some_and(|action| action.class == *class) =>
+                                {
+                                    let action = &custom_actions[&receiver];
+                                    match selector.as_slice() {
+                                        b"name" => action.name,
+                                        b"target" => action.target,
+                                        _ => action.selector,
+                                    }
+                                }
+                                b"setAccessibilityCustomActions:" => {
+                                    let list = registers[2];
+                                    if list != 0
+                                        && !foundation.retain(list)
+                                        && let Some((_, count)) = objects.live.get_mut(&list)
+                                    {
+                                        *count = count.saturating_add(1);
+                                    }
+                                    let old = if list == 0 {
+                                        custom_action_lists.remove(&receiver)
+                                    } else {
+                                        custom_action_lists.insert(receiver, (*class, list))
+                                    };
+                                    if let Some((_, old)) = old
+                                        && old != 0
+                                    {
+                                        release_managed_reference(
+                                            old,
+                                            &mut view_hierarchy,
+                                            &mut guest_views,
+                                            &mut objects,
+                                            &mut foundation,
+                                            &mut heap,
+                                        )?;
+                                    }
+                                    0
+                                }
+                                b"accessibilityCustomActions" => custom_action_lists
+                                    .get(&receiver)
+                                    .filter(|(owner, _)| owner == class)
+                                    .map_or(0, |&(_, list)| list),
                                 b"conformsToProtocol:" => {
                                     let name = memory(registers[2])
                                         .and_then(|bytes| u64_at(bytes, 8).ok())
@@ -17310,7 +17510,6 @@ fn execute_with_io(
                                 | b"setAccessibilityElementsHidden:"
                                 | b"setAccessibilityViewIsModal:"
                                 | b"setAccessibilityIdentifier:"
-                                | b"setAccessibilityCustomActions:"
                                 | b"setAccessibilityLanguage:"
                                 | b"setAccessibilityAttributedLabel:"
                                 | b"setAccessibilityAttributedValue:"
@@ -17323,7 +17522,6 @@ fn execute_with_io(
                                 | b"accessibilityElementsHidden"
                                 | b"accessibilityViewIsModal"
                                 | b"accessibilityIdentifier"
-                                | b"accessibilityCustomActions"
                                 | b"accessibilityLanguage"
                                 | b"setNeedsLayout"
                                 | b"layoutIfNeeded"
@@ -17604,6 +17802,15 @@ fn execute_with_io(
                                     .accessibility_container = registers[2];
                             }
                             registers[0] = receiver;
+                            pc = registers[30];
+                            continue;
+                        }
+                        if selector == b"accessibilityFrame" || selector == b"accessibilityFrameInContainerSpace" {
+                            // UIAccessibilityElement's: the frame it was
+                            // given, CGRectZero by default. Flutter's engine
+                            // asks it for hidden nodes.
+                            return_rect(&mut vectors, [0; 4]);
+                            registers[0] = 0;
                             pc = registers[30];
                             continue;
                         }
@@ -19215,7 +19422,6 @@ fn execute_with_io(
                 | "_CGPathCloseSubpath"
                 | "_CGPathApply"
                 | "_UIGraphicsGetCurrentContext"
-                | "_UIAccessibilityPostNotification"
                 | "_os_signpost_enabled"
                 | "__os_signpost_emit_with_name_impl"
                 | "_os_release"
@@ -19233,6 +19439,27 @@ fn execute_with_io(
                             &mut heap,
                         )?;
                     }
+                    0
+                }
+                "_UIAccessibilityPostNotification" => {
+                    // Kept for agents (simulator_accessibility.rs): the
+                    // argument is what to speak (a string or attributed
+                    // string) or the element VoiceOver should move to.
+                    let argument = registers[1];
+                    let (text, element) = if argument == 0 {
+                        (None, 0)
+                    } else if objects.live.contains_key(&argument) {
+                        (None, argument)
+                    } else {
+                        let memory = |address| {
+                            guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                        };
+                        let text = read_nsstring(argument, &object_strings, &pointer_imports, memory)
+                            .ok()
+                            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                        (text, 0)
+                    };
+                    simulator_accessibility::post(registers[0] as u32, text, element);
                     0
                 }
                 "_UIAccessibilityConvertFrameToScreenCoordinates" => 0,

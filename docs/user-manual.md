@@ -454,7 +454,11 @@ The agent then has these tools:
 | `screenshot` | The screen as an image sized in points, so its coordinates are the ones the input tools use. |
 | `tap`, `swipe`, `type_text`, `press_keys` | Touches and keyboard input. |
 | `get_ui_tree` | The app's accessibility tree, as VoiceOver and UI tests see it: one line per element with a short id, a role (button, text field, toggle, header, text, image, ...), its label, its value or on/off state, the point to tap, and its frame in points. `format: "json"` returns every field. |
-| `tap_element` | Taps an element from the tree at its centre, by `label` (exact, ignoring case, else part of the label), by `id` from the latest `get_ui_tree`, or by `identifier`, optionally narrowed by `role` and `index`. If no element or more than one matches, it lists the candidates instead of tapping. |
+| `tap_element` | Taps an element from the tree at its centre, by `label` (exact, ignoring case, else part of the label), by `id` from the latest `get_ui_tree`, or by `identifier`, optionally narrowed by `role` and `index`. An element below or above the screen, or a row of a long list that Flutter hasn't built yet, is scrolled into view first (`scroll: false` turns that off). If no element or more than one matches, it lists the candidates instead of tapping. |
+| `perform_action` | Performs an accessibility action on an element as VoiceOver does, then reports what changed in the tree and what the app announced: `activate` (the element's default action, or a tap at its activation point when it has none), `increment` and `decrement` (sliders and steppers), `scroll` with a `direction`, `escape` (dismisses a dialog, menu, or anything with a dismiss action; no element needed), `custom` with the `name` of one of the element's custom actions (listed as `actions=[...]` in the tree), and `set_text` with the new `text` for a text field. |
+| `scroll` | Scrolls a page `up`, `down`, `left`, `right`, `next`, or `previous`, as VoiceOver's three-finger swipes do: the named element's scroll view, or the first scrollable content on the screen. `down` shows what is further down. |
+| `focus` | Moves VoiceOver's focus to a named element, or with `move: next` or `previous` (VoiceOver's swipe right and left), `first`, or `last` through the elements in reading order, and returns what VoiceOver would say. The app learns about it as it would from VoiceOver, so Flutter scrolls a focused element into view. |
+| `get_announcements` | What the app announced to VoiceOver: `SemanticsService.announce`, live regions, and screen changes (`all: true` adds layout and scroll notifications). By default, only those since the last call. |
 | `hot_reload`, `hot_restart` | Sends `r` or `R` to `flutter run` and returns its output. |
 | `get_logs` | `flutter run`'s output: `print` output, exceptions, build errors. |
 | `open_url`, `press_home`, `open_app` | Deep links and the home screen. |
@@ -472,7 +476,16 @@ e5 text field "Name" @ (195, 313) [16,285 358x56]
 e6 toggle "Accept terms" off @ (195, 369) [16,341 358x56]
 ```
 
-and `tap_element` with `label: "Add one"` taps (195, 189). The tree comes from the accessibility elements Flutter's engine creates for its semantics tree (`Semantics` widgets and the labels Material widgets add), which iOS simulator builds of the engine always create, so reading it costs the app nothing until an agent asks. `#tap-count` is a `Semantics(identifier: ...)`. Ids number the elements in reading order and change when the screen does; labels are the stable way to name an element. Apps that draw with UIKit's own views instead of Flutter don't have a tree in Ycode yet.
+and `tap_element` with `label: "Add one"` taps (195, 189). On a screen with a slider, `perform_action` with `label: "Volume"` and `action: "increment"` returns:
+
+```text
+increment on e10 adjustable: sent accessibilityIncrement.
+Changes:
+- e10 adjustable: value "50%" -> "60%"
+- e11 text "Volume is 60": label "Volume is 50" -> "Volume is 60"
+```
+
+(the label is on a node around the slider, so the action goes to the slider inside it), and `activate` on a Save button that calls `SemanticsService.announce` adds lines such as `Announced #83 announcement: "Saved your changes"`. The tree comes from the accessibility elements Flutter's engine creates for its semantics tree (`Semantics` widgets and the labels Material widgets add), which iOS simulator builds of the engine always create, so reading it costs the app nothing until an agent asks. `#tap-count` is a `Semantics(identifier: ...)`. Ids number the elements in reading order and change when the screen does; labels are the stable way to name an element. Flutter keeps a few rows just outside a list's viewport in the tree as well; they show as `(off screen)` with an empty frame, and focusing or tapping one scrolls it into view. Apps that draw with UIKit's own views instead of Flutter don't have a tree in Ycode yet.
 
 In VS Code, the Ycode extension does this for you: Copilot's agent mode gets the tools on its own (VS Code 1.101 or later), and **Ycode: Connect Claude Code** adds them to Claude Code. It needs the Ycode device in Flutter (`ycode flutter setup-device`, which the installer runs). The simulator connects back to `ycode mcp` on a local port with a one-time password, so other programs can't drive it.
 
