@@ -10148,7 +10148,9 @@ fn execute_with_io(
                     .filter(|bytes| bytes.len() >= count * 8)
                     .ok_or("Unmapped _availability_version_check versions.")?;
                     let versions: Vec<(u32, u32)> = bytes[..count * 8]
-                        .chunks_exact(8)
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
                         .map(|entry| {
                             (
                                 u32::from_le_bytes(entry[..4].try_into().unwrap()),
@@ -25713,7 +25715,7 @@ mod tests {
         assert_eq!(key(SyntheticObjectKind::NumberInt(-12)), Some("NumberInt(-12)".into()));
         assert_eq!(key(SyntheticObjectKind::NumberBool(true)), Some("NumberBool(true)".into()));
         assert_eq!(key(SyntheticObjectKind::NumberFloat(0.25)), Some("NumberFloat(0.25)".into()));
-        assert_eq!(number_key(b"int:3"), None);
+        assert!(number_key(b"int:3").is_none());
     }
 
     #[test]

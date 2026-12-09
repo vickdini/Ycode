@@ -44,7 +44,7 @@ pub fn parse(text: &[u8]) -> Option<[u8; 16]> {
         }
     }
     let mut bytes = [0_u8; 16];
-    for (byte, pair) in bytes.iter_mut().zip(digits.chunks_exact(2)) {
+    for (byte, pair) in bytes.iter_mut().zip(digits.as_chunks::<2>().0) {
         *byte = pair[0] << 4 | pair[1];
     }
     Some(bytes)
