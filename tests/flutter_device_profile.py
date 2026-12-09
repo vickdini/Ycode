@@ -109,7 +109,8 @@ def expected_rows(profile, landscape):
         horizontal,
         vertical,
         spec["model"],
-        spec["model"],
+        # UIDevice.name: the iOS Simulator reports the simulated device's name.
+        spec["name"],
         "arm64",
         "arm64",
         spec["identifier"],

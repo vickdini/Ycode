@@ -27,6 +27,7 @@ use crate::{
     simulator_photos::{self, PhotoCommand, PhotoObject, Photos},
     simulator_privacy::{self, Access, Outcome, Privacy, Request, Service},
     simulator_urlsession::{self, UrlObject, UrlSessions},
+    simulator_uuid,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -89,6 +90,7 @@ pub fn is_service_class(class: SyntheticClass) -> bool {
             | SyntheticClass::ClLocationManager
             | SyntheticClass::ClLocation
             | SyntheticClass::NsDate
+            | SyntheticClass::NsUuid
             | SyntheticClass::CnContactStore
             | SyntheticClass::EkEventStore
             | SyntheticClass::NsError
@@ -164,6 +166,8 @@ pub enum ServiceObject {
     Date {
         unix: f64,
     },
+    /// An `NSUUID`.
+    Uuid([u8; 16]),
     ContactStore,
     EventStore,
     AudioSession,
@@ -202,6 +206,7 @@ impl ServiceObject {
             Self::Location(_) => SyntheticClass::ClLocation,
             Self::LocationSource => SyntheticClass::NsObject,
             Self::Date { .. } => SyntheticClass::NsDate,
+            Self::Uuid(_) => SyntheticClass::NsUuid,
             Self::ContactStore => SyntheticClass::CnContactStore,
             Self::EventStore => SyntheticClass::EkEventStore,
             Self::AudioSession => SyntheticClass::AvAudioSession,
@@ -1345,6 +1350,7 @@ impl Services {
                 SyntheticClass::ClLocationManager,
                 b"headingAvailable" | b"isRangingAvailable" | b"isMonitoringAvailableForClass:",
             ) => 0,
+            (SyntheticClass::NsUuid, b"UUID") => guest.alloc(ServiceObject::Uuid(simulator_uuid::random()))?,
             (SyntheticClass::NsDate, _) => match date_class_message(selector, args) {
                 Some(unix) => guest.alloc(ServiceObject::Date { unix })?,
                 None => return Ok(None),
@@ -2127,6 +2133,53 @@ impl Services {
                 b"isProducedByAccessory" => 0,
                 _ => return Ok(None),
             },
+            ServiceObject::Uuid(bytes) => {
+                let bytes = *bytes;
+                match selector {
+                    b"initWithUUIDString:" => {
+                        match guest.string_bytes(x[2]).as_deref().and_then(simulator_uuid::parse) {
+                            Some(parsed) => {
+                                if let Some(ServiceObject::Uuid(stored)) = guest.object_mut(receiver) {
+                                    *stored = parsed;
+                                }
+                                receiver
+                            }
+                            None => 0,
+                        }
+                    }
+                    b"initWithUUIDBytes:" => {
+                        let parsed: [u8; 16] = guest
+                            .read_bytes(x[2], 16)
+                            .and_then(|read| read.try_into().ok())
+                            .ok_or("NSUUID read its bytes outside guest memory.")?;
+                        if let Some(ServiceObject::Uuid(stored)) = guest.object_mut(receiver) {
+                            *stored = parsed;
+                        }
+                        receiver
+                    }
+                    b"UUIDString" | b"description" | b"debugDescription" => {
+                        guest.string(simulator_uuid::format(&bytes).as_bytes())?
+                    }
+                    b"getUUIDBytes:" => {
+                        guest.write_bytes(x[2], &bytes)?;
+                        0
+                    }
+                    b"isEqual:" => u64::from(
+                        matches!(guest.object(x[2]), Some(ServiceObject::Uuid(other)) if *other == bytes),
+                    ),
+                    b"compare:" => match guest.object(x[2]) {
+                        Some(ServiceObject::Uuid(other)) => match bytes.cmp(other) {
+                            std::cmp::Ordering::Less => u64::MAX,
+                            std::cmp::Ordering::Equal => 0,
+                            std::cmp::Ordering::Greater => 1,
+                        },
+                        _ => 1,
+                    },
+                    b"hash" => u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                    b"copy" | b"copyWithZone:" => receiver,
+                    _ => return Ok(None),
+                }
+            }
             ServiceObject::Date { unix } => {
                 let unix = *unix;
                 let set = |guest: &mut dyn ServicesGuest, value: f64| {
@@ -2327,6 +2380,8 @@ fn new_instance(class: SyntheticClass) -> Option<ServiceObject> {
         SyntheticClass::NsDate => ServiceObject::Date {
             unix: simulator_location::CLOCK_START_UNIX,
         },
+        // `init` keeps this random UUID; the other initializers replace it.
+        SyntheticClass::NsUuid => ServiceObject::Uuid(simulator_uuid::random()),
         SyntheticClass::CnContactStore => ServiceObject::ContactStore,
         SyntheticClass::EkEventStore => ServiceObject::EventStore,
         _ => {

@@ -35,6 +35,7 @@ lifetimes() { cp $REPO/tests/fixtures/flutter_swift_lifetimes.dart lib/main.dart
 url_launcher() { cp $REPO/tests/fixtures/flutter_url_launcher.dart lib/main.dart; flutter pub add url_launcher:6.3.2 url_launcher_ios:6.3.4 >/dev/null; /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" -c "Add :LSApplicationQueriesSchemes:0 string https" -c "Add :LSApplicationQueriesSchemes:1 string tel" ios/Runner/Info.plist; }
 prefs() { cp $REPO/tests/fixtures/flutter_shared_preferences.dart lib/main.dart; flutter pub add shared_preferences:2.5.3 shared_preferences_foundation:2.5.4 >/dev/null; }
 sqflite() { cp $REPO/tests/fixtures/flutter_sqflite.dart lib/main.dart; flutter pub add sqflite:2.4.2 sqflite_darwin:2.4.2 path:1.9.1 >/dev/null; }
+device_info() { cp $REPO/tests/fixtures/flutter_device_info.dart lib/main.dart; flutter pub add device_info_plus:12.4.0 >/dev/null; }
 secure_storage() { cp $REPO/tests/fixtures/flutter_secure_storage.dart lib/main.dart; flutter pub add flutter_secure_storage:10.3.4 flutter_secure_storage_darwin:0.3.2 >/dev/null; }
 
 # The settings fixture keeps a custom plugin registrant, so it builds with
@@ -307,6 +308,7 @@ build_fixture() {
     shared-preferences) build shared-preferences prefs ;;
     secure-storage) build secure-storage secure_storage ;;
     sqflite) build sqflite sqflite ;;
+    device-info) build device-info device_info ;;
     traits) build_traits ;;
     deep-links) build_deep_links ;;
     permissions) build_permissions ;;
@@ -320,7 +322,7 @@ build_fixture() {
   esac
 }
 
-all=(counter path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite traits deep-links permissions location lifecycle network keyboard photos counter-350 shared-preferences-350 bitmaps-350)
+all=(counter path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info traits deep-links permissions location lifecycle network keyboard photos counter-350 shared-preferences-350 bitmaps-350)
 for fixture in ${@:-$all}; do
   (build_fixture $fixture)
 done

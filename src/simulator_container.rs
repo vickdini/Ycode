@@ -111,6 +111,8 @@ pub struct StatInfo {
     pub nlink: u16,
     pub size: u64,
     pub mtime_ns: u64,
+    /// Creation (birth) time, `st_birthtimespec`.
+    pub created_ns: u64,
     pub uid: u32,
 }
 
@@ -122,6 +124,7 @@ impl StatInfo {
             nlink: 2,
             size: 0,
             mtime_ns: GUEST_EPOCH_NS,
+            created_ns: GUEST_EPOCH_NS,
             uid: 0,
         }
     }
@@ -138,6 +141,7 @@ impl StatInfo {
             nlink: 1,
             size,
             mtime_ns: GUEST_EPOCH_NS,
+            created_ns: GUEST_EPOCH_NS,
             uid: 0,
         }
     }
@@ -150,6 +154,7 @@ impl StatInfo {
             nlink: 1,
             size: 0,
             mtime_ns: GUEST_EPOCH_NS,
+            created_ns: GUEST_EPOCH_NS,
             uid: 0,
         }
     }
@@ -165,9 +170,15 @@ impl StatInfo {
         out[8..16].copy_from_slice(&self.ino.to_le_bytes());
         out[16..20].copy_from_slice(&self.uid.to_le_bytes());
         out[20..24].copy_from_slice(&self.uid.to_le_bytes());
-        let seconds = (self.mtime_ns / 1_000_000_000) as i64;
-        let nanoseconds = (self.mtime_ns % 1_000_000_000) as i64;
-        for offset in [32, 48, 64, 80] {
+        // Access, modification, and status change times, then birth time.
+        for (offset, time_ns) in [
+            (32, self.mtime_ns),
+            (48, self.mtime_ns),
+            (64, self.mtime_ns),
+            (80, self.created_ns),
+        ] {
+            let seconds = (time_ns / 1_000_000_000) as i64;
+            let nanoseconds = (time_ns % 1_000_000_000) as i64;
             out[offset..offset + 8].copy_from_slice(&seconds.to_le_bytes());
             out[offset + 8..offset + 16].copy_from_slice(&nanoseconds.to_le_bytes());
         }
@@ -201,6 +212,10 @@ struct Node {
     data: NodeData,
     perm: u16,
     mtime_ns: u64,
+    /// When the guest created the entry. Entries loaded from a mirrored
+    /// container keep the guest clock's start: the container models an app
+    /// installed when that clock starts.
+    created_ns: u64,
     links: u32,
     dirty: bool,
 }
@@ -247,6 +262,7 @@ impl Container {
                 data,
                 perm,
                 mtime_ns,
+                created_ns: mtime_ns,
                 links: 1,
                 dirty: true,
             },
@@ -322,8 +338,15 @@ impl Container {
             nlink: node.links.min(u16::MAX as u32) as u16,
             size,
             mtime_ns: node.mtime_ns,
+            created_ns: node.created_ns,
             uid: GUEST_UID,
         })
+    }
+
+    /// Bytes the container can hold and bytes its files hold now; writes past
+    /// the capacity fail with `ENOSPC`.
+    pub fn space(&self) -> (u64, u64) {
+        (MAX_CONTAINER_BYTES as u64, self.bytes as u64)
     }
 
     pub fn contents(&self, ino: u64) -> &[u8] {

@@ -77,6 +77,24 @@ impl DeviceOrientation {
 /// The iOS version the simulator reports, as `SIMULATOR_RUNTIME_VERSION`.
 pub const IOS_VERSION: &str = "18.5";
 
+/// `IOS_VERSION` as dyld packs versions: `0xMMMMmmpp`.
+const IOS_VERSION_PACKED: u32 = 18 << 16 | 5 << 8;
+
+/// libSystem's `_availability_version_check(count, versions)`, which
+/// compiler-rt's `__isPlatformVersionAtLeast` calls for `@available`: each
+/// entry is a `dyld_build_version_t` (platform, packed version). An entry for
+/// iOS (`PLATFORM_IOS`, 2) or the iOS Simulator (`PLATFORM_IOSSIMULATOR`, 7)
+/// answers whether the simulated iOS is at least that version; entries for
+/// other platforms don't apply to an iOS Simulator app.
+pub(crate) fn availability_version_check(versions: &[(u32, u32)]) -> bool {
+    const PLATFORM_IOS: u32 = 2;
+    const PLATFORM_IOSSIMULATOR: u32 = 7;
+    versions
+        .iter()
+        .find(|(platform, _)| matches!(*platform, PLATFORM_IOS | PLATFORM_IOSSIMULATOR))
+        .is_some_and(|&(_, version)| IOS_VERSION_PACKED >= version)
+}
+
 /// A cutout at the top of the screen in portrait, in points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ScreenCutout {
@@ -673,6 +691,22 @@ impl DeviceProfile {
         }
     }
 
+    /// The simulator environment variables [`Self::environment`] answers, by
+    /// name and value, as `NSProcessInfo.environment` lists them.
+    pub(crate) fn environment_variables(self) -> Vec<(&'static str, String)> {
+        [
+            "SIMULATOR_MODEL_IDENTIFIER",
+            "SIMULATOR_DEVICE_NAME",
+            "SIMULATOR_RUNTIME_VERSION",
+            "SIMULATOR_MAINSCREEN_WIDTH",
+            "SIMULATOR_MAINSCREEN_HEIGHT",
+            "SIMULATOR_MAINSCREEN_SCALE",
+        ]
+        .into_iter()
+        .filter_map(|name| Some((name, self.environment(name.as_bytes())?)))
+        .collect()
+    }
+
     /// Simulator environment variables, as the Xcode simulator sets them.
     pub(crate) fn environment(self, name: &[u8]) -> Option<String> {
         let [width, height] = self.logical_size();
@@ -692,6 +726,27 @@ impl DeviceProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn availability_checks_compare_with_the_simulated_ios() {
+        assert!(availability_version_check(&[(2, 14 << 16)]));
+        assert!(availability_version_check(&[(2, 18 << 16 | 5 << 8)]));
+        assert!(!availability_version_check(&[(2, 18 << 16 | 5 << 8 | 1)]));
+        assert!(!availability_version_check(&[(2, 26 << 16 | 1 << 8)]));
+        assert!(availability_version_check(&[(7, 15 << 16)]));
+        // macOS and visionOS entries don't apply.
+        assert!(!availability_version_check(&[(1, 10 << 16)]));
+        assert!(availability_version_check(&[(1, 99 << 16), (2, 13 << 16)]));
+        assert!(!availability_version_check(&[]));
+    }
+
+    #[test]
+    fn the_environment_lists_every_simulator_variable() {
+        let variables = DeviceProfile::IphoneSe.environment_variables();
+        assert_eq!(variables.len(), 6);
+        assert!(variables.contains(&("SIMULATOR_MODEL_IDENTIFIER", "iPhone14,6".to_owned())));
+        assert!(variables.contains(&("SIMULATOR_MAINSCREEN_SCALE", "2.000000".to_owned())));
+    }
 
     #[test]
     fn profile_options_round_trip() {

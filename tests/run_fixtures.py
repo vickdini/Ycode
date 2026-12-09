@@ -55,6 +55,8 @@ STEPS = [
      [["frames/shared-preferences-async", "--async-preferences"]]),
     ("secure_storage", "secure-storage", "secure_storage", [["frames/secure-storage"]]),
     ("sqflite", "sqflite", "sqflite", [["frames/sqflite"]]),
+    ("device_info", "device-info", "device_info",
+     [["frames/device-info", "--device-profile", p] for p in BOTH_PHONES]),
     ("rotation", "rotation", "rotation", [["frames"]]),
     ("device_profile", "device-profile", "device_profile",
      [["frames/device-profile", "--device-profile", p, "--landscape"] for p in DEVICE_PROFILES]),
