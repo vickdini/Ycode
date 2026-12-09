@@ -178,16 +178,70 @@ impl Server {
                 let query = crate::simulator_accessibility::Query::from_json(arguments);
                 let mut request = query.to_json();
                 request["cmd"] = json!("tap_element");
+                if let Some(scroll) = arguments["scroll"].as_bool() {
+                    request["scroll"] = json!(scroll);
+                }
                 let reply = session.control(request)?;
                 let element = &reply["element"];
+                let scrolled = match reply["scrolled"].as_u64() {
+                    Some(pages) => format!(" (scrolled {pages} times to reach it)"),
+                    None => String::new(),
+                };
                 done(&format!(
-                    "Tapped {} {} {} at ({}, {}).",
+                    "Tapped {} {} {} at ({}, {}){scrolled}.",
                     element["id"].as_str().unwrap_or_default(),
                     element["role"].as_str().unwrap_or_default(),
                     serde_json::to_string(element["label"].as_str().unwrap_or_default()).unwrap_or_default(),
                     reply["x"],
                     reply["y"]
                 ))
+            }
+            "perform_action" | "scroll" => {
+                let mut request = crate::simulator_accessibility::Query::from_json(arguments).to_json();
+                request["cmd"] = json!(name);
+                for key in ["action", "direction", "name", "text"] {
+                    if let Some(value) = arguments[key].as_str() {
+                        request[key] = json!(value);
+                    }
+                }
+                let reply = session.control(request)?;
+                Ok(vec![text(&describe_action(&reply))])
+            }
+            "focus" => {
+                let mut request = crate::simulator_accessibility::Query::from_json(arguments).to_json();
+                request["cmd"] = json!("focus");
+                if let Some(movement) = arguments["move"].as_str() {
+                    request["move"] = json!(movement);
+                }
+                let reply = session.control(request)?;
+                let element = &reply["element"];
+                let mut line = format!(
+                    "Focused {} {}: \"{}\"",
+                    element["id"].as_str().unwrap_or_default(),
+                    element["role"].as_str().unwrap_or_default(),
+                    reply["spoken"].as_str().unwrap_or_default()
+                );
+                if let Some(position) = reply["position"].as_str() {
+                    line.push_str(&format!(" ({position} in reading order)"));
+                }
+                match &element["center"] {
+                    Value::Object(center) => line.push_str(&format!(" at ({}, {}).", center["x"], center["y"])),
+                    _ => line.push_str(", off screen."),
+                }
+                done(&line)
+            }
+            "get_announcements" => {
+                let reply = session.control(json!({
+                    "cmd": "announcements",
+                    "all": arguments["all"].as_bool().unwrap_or(false),
+                    "new_only": arguments["new_only"].as_bool().unwrap_or(true),
+                }))?;
+                let items = reply["notifications"].as_array().cloned().unwrap_or_default();
+                if items.is_empty() {
+                    return done("Nothing announced.");
+                }
+                let lines: Vec<String> = items.iter().map(describe_notification).collect();
+                done(&lines.join("\n"))
             }
             "open_url" => {
                 session.control(json!({ "cmd": "open_url", "url": string("url")? }))?;
@@ -248,6 +302,54 @@ fn text(value: &str) -> Value {
     json!({ "type": "text", "text": value })
 }
 
+/// `#12 announcement: "Saved"` or `#13 screen changed (e4 header "Settings")`.
+fn describe_notification(item: &Value) -> String {
+    let mut line = format!("#{} {}", item["sequence"], item["kind"].as_str().unwrap_or_default());
+    if let Some(text) = item["text"].as_str() {
+        line.push_str(&format!(": {}", serde_json::to_string(text).unwrap_or_default()));
+    }
+    if let Some(element) = item["element"].as_str() {
+        line.push_str(&format!(" ({element})"));
+    }
+    line
+}
+
+/// A perform_action or scroll reply as text: what was done, what changed,
+/// and what the app announced.
+fn describe_action(reply: &Value) -> String {
+    let mut out = String::new();
+    if let Some(element) = reply["element"].as_object() {
+        out.push_str(&format!(
+            "{} on {} {}",
+            reply["action"].as_str().unwrap_or_default(),
+            element.get("id").and_then(Value::as_str).unwrap_or_default(),
+            element.get("role").and_then(Value::as_str).unwrap_or_default(),
+        ));
+        if let Some(label) = element.get("label").and_then(Value::as_str) {
+            out.push_str(&format!(" {}", serde_json::to_string(label).unwrap_or_default()));
+        }
+        out.push_str(": ");
+    }
+    out.push_str(reply["result"].as_str().unwrap_or_default());
+    out.push('.');
+    if let Some(pages) = reply["scrolled"].as_u64() {
+        out.push_str(&format!(" (Scrolled {pages} times to reach the element.)"));
+    }
+    let changes = reply["changes"].as_array().cloned().unwrap_or_default();
+    if changes.is_empty() {
+        out.push_str("\nNo change in the accessibility tree.");
+    } else {
+        out.push_str("\nChanges:");
+        for change in changes {
+            out.push_str(&format!("\n- {}", change.as_str().unwrap_or_default()));
+        }
+    }
+    for item in reply["announcements"].as_array().into_iter().flatten() {
+        out.push_str(&format!("\nAnnounced {}", describe_notification(item)));
+    }
+    out
+}
+
 fn initialize(params: &Value) -> Value {
     let requested = params["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSIONS[0]);
     let version = PROTOCOL_VERSIONS
@@ -258,7 +360,7 @@ fn initialize(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "ycode", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "Ycode runs Flutter apps in an iOS simulator on Windows, macOS, and Linux. Start the app with run_app (it builds the project, which can take minutes), look at it with screenshot, and use tap, swipe, type_text, and press_keys with coordinates in the screenshot's points. get_ui_tree lists the controls with their labels and tap points, and tap_element taps one by label. After editing Dart code, call hot_reload (or hot_restart to reset state) and take another screenshot. get_logs shows print output, errors, and build messages. start_recording and stop_recording save a video of the screen.",
+        "instructions": "Ycode runs Flutter apps in an iOS simulator on Windows, macOS, and Linux. Start the app with run_app (it builds the project, which can take minutes), look at it with screenshot, and use tap, swipe, type_text, and press_keys with coordinates in the screenshot's points. get_ui_tree lists the controls with their labels and tap points, and tap_element taps one by label (scrolling it into view). perform_action adjusts sliders, scrolls, dismisses, and runs custom actions as VoiceOver does; focus moves VoiceOver's focus; get_announcements shows what the app announced. After editing Dart code, call hot_reload (or hot_restart to reset state) and take another screenshot. get_logs shows print output, errors, and build messages. start_recording and stop_recording save a video of the screen.",
     })
 }
 
@@ -369,13 +471,45 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "tap_element",
-            "Tap an element from get_ui_tree at its centre: by label (exact, ignoring case, else part of the label), by id from the latest get_ui_tree, or by identifier. Fails, listing the candidates, when none or several match.",
+            "Tap an element from get_ui_tree at its centre: by label (exact, ignoring case, else part of the label), by id from the latest get_ui_tree, or by identifier. An element off screen, or not built yet in a long list, is scrolled into view first. Fails, listing the candidates, when none or several match.",
+            element_schema(json!({
+                "scroll": { "type": "boolean", "description": "Scroll the element into view first (default true)." }
+            })),
+            &[],
+        ),
+        tool(
+            "perform_action",
+            "Perform an accessibility action on an element, as VoiceOver does, and report what changed in the accessibility tree and what the app announced. activate: the element's default action (a tap where it has none of its own); increment / decrement: adjust a slider or stepper; scroll: scroll the element or what contains it (see direction); escape: dismiss (closes a dialog, menu, or route that supports it; no element needed); custom: one of the element's custom actions (listed as actions=[...] in get_ui_tree) by name; set_text: focus a text field and replace its text. The element is named as for tap_element and is scrolled into the tree first if needed.",
+            element_schema(json!({
+                "action": { "type": "string", "enum": ["activate", "increment", "decrement", "scroll", "escape", "custom", "set_text"] },
+                "direction": { "type": "string", "enum": ["up", "down", "left", "right", "next", "previous"], "description": "For scroll: down shows what is further down (VoiceOver's three-finger swipe up); default down." },
+                "name": { "type": "string", "description": "For custom: the custom action's name." },
+                "text": { "type": "string", "description": "For set_text: the new text." }
+            })),
+            &["action"],
+        ),
+        tool(
+            "scroll",
+            "Scroll by a page, as VoiceOver's three-finger swipes do: the named element's scroll view, or the first scrollable content on the screen. Reports what moved, appeared, and disappeared. To reach an element, tap_element and perform_action scroll by themselves.",
+            element_schema(json!({
+                "direction": { "type": "string", "enum": ["up", "down", "left", "right", "next", "previous"], "description": "down shows what is further down; up goes back toward the top." }
+            })),
+            &["direction"],
+        ),
+        tool(
+            "focus",
+            "Move the screen reader (VoiceOver) focus: to a named element, or with move next / previous (VoiceOver's swipe right / left) through the elements in reading order, or first / last. Returns the focused element and what VoiceOver would speak. The app is told (accessibilityElementDidBecomeFocused), and Flutter scrolls a focused element into view.",
+            element_schema(json!({
+                "move": { "type": "string", "enum": ["next", "previous", "first", "last"], "description": "Where to move when no element is named (default next)." }
+            })),
+            &[],
+        ),
+        tool(
+            "get_announcements",
+            "What the app announced to VoiceOver (UIAccessibilityPostNotification): announcements such as Flutter's SemanticsService.announce and live regions, and screen changes, numbered in order.",
             json!({
-                "label": { "type": "string", "description": "The element's accessibility label, such as the button's text." },
-                "id": { "type": "string", "description": "An id such as e4 from the latest get_ui_tree (ids change when the screen does)." },
-                "identifier": { "type": "string", "description": "The accessibility identifier (Flutter's Semantics identifier)." },
-                "role": { "type": "string", "description": "Only elements with this role, such as button or text field." },
-                "index": { "type": "integer", "description": "Which of several matches to tap, from 0." }
+                "new_only": { "type": "boolean", "description": "Only those since the last get_announcements call (default true)." },
+                "all": { "type": "boolean", "description": "Also the layout-changed and page-scrolled notifications." }
             }),
             &[],
         ),
@@ -383,6 +517,22 @@ fn tools() -> Vec<Value> {
         tool("open_app", "Return to the app from the home screen.", json!({}), &[]),
         tool("stop_app", "Stop the app and flutter run.", json!({}), &[]),
     ]
+}
+
+/// The properties that name an element (as tap_element takes them), plus
+/// `extra`.
+fn element_schema(extra: Value) -> Value {
+    let mut properties = json!({
+        "label": { "type": "string", "description": "The element's accessibility label, such as the button's text." },
+        "id": { "type": "string", "description": "An id such as e4 from the latest get_ui_tree (ids change when the screen does)." },
+        "identifier": { "type": "string", "description": "The accessibility identifier (Flutter's Semantics identifier)." },
+        "role": { "type": "string", "description": "Only elements with this role, such as button or text field." },
+        "index": { "type": "integer", "description": "Which of several matches, from 0." }
+    });
+    if let (Some(properties), Value::Object(extra)) = (properties.as_object_mut(), extra) {
+        properties.extend(extra);
+    }
+    properties
 }
 
 /// The simulator's control connection, once it has connected.
@@ -700,7 +850,8 @@ mod tests {
             .collect();
         for name in [
             "run_app", "screenshot", "tap", "swipe", "type_text", "hot_reload", "get_logs", "stop_app",
-            "start_recording", "stop_recording", "get_ui_tree", "tap_element",
+            "start_recording", "stop_recording", "get_ui_tree", "tap_element", "perform_action", "scroll",
+            "focus", "get_announcements",
         ] {
             assert!(names.contains(&name), "{name}");
         }
@@ -723,6 +874,24 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "stop_app"}}),
         );
         assert_eq!(stop["result"]["isError"], false);
+    }
+
+    #[test]
+    fn describes_actions() {
+        let reply = json!({
+            "action": "increment",
+            "result": "sent accessibilityIncrement",
+            "element": { "id": "e10", "role": "adjustable" },
+            "changes": ["e10 adjustable: value \"50%\" -> \"60%\""],
+            "announcements": [{ "sequence": 3, "kind": "announcement", "text": "Louder" }],
+            "scrolled": 2,
+        });
+        assert_eq!(
+            describe_action(&reply),
+            "increment on e10 adjustable: sent accessibilityIncrement. (Scrolled 2 times to reach the element.)\nChanges:\n- e10 adjustable: value \"50%\" -> \"60%\"\nAnnounced #3 announcement: \"Louder\""
+        );
+        let none = json!({ "action": "scroll", "result": "scrolled down", "changes": [], "announcements": [] });
+        assert_eq!(describe_action(&none), "scrolled down.\nNo change in the accessibility tree.");
     }
 
     #[test]
