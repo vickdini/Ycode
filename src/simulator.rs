@@ -13353,6 +13353,13 @@ fn execute_with_io(
                                         0
                                     }
                                 }
+                                // Where iOS keeps the App Store receipt: StoreKit/receipt in
+                                // the app's data container. Apps from Xcode have none.
+                                (SyntheticObjectKind::Bundle { .. }, b"appStoreReceiptURL") => {
+                                    let mut path = guest_home().to_vec();
+                                    path.extend_from_slice(b"/StoreKit/receipt");
+                                    foundation.alloc(SyntheticObjectKind::Url { path }, false)?
+                                }
                                 (
                                     SyntheticObjectKind::Bundle { dir, .. },
                                     b"privateFrameworksURL",
