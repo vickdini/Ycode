@@ -1,4 +1,10 @@
 //! Portable CoreText font discovery backed by host and open-licensed fonts.
+//!
+//! The catalog starts with Inter (SIL Open Font License 1.1, fetched by
+//! `tools/fetch-inter-font.sh`), Ycode's stand-in for Apple's system font: a
+//! variable font whose `wght` axis covers 100–900 and whose `opsz` axis
+//! covers 14–32 points, as the system font's do. It is embedded, so text
+//! looks the same on every host.
 
 use std::{borrow::Cow, collections::BTreeSet, fs, path::PathBuf};
 
@@ -54,10 +60,105 @@ impl FontDescriptor {
 
 /// The `wght` variation axis tag.
 pub const WEIGHT_AXIS: u32 = u32::from_be_bytes(*b"wght");
+/// The `opsz` (optical size) variation axis tag.
+pub const OPTICAL_SIZE_AXIS: u32 = u32::from_be_bytes(*b"opsz");
+
+/// Inter 4.1, upright and italic: the system font's substitute.
+/// Statics, not consts: LLVM specializes the font parser for constant
+/// data, which made the binary 2.6 MB larger.
+static INTER_VARIABLE: &[u8] = include_bytes!("../assets/fonts/InterVariable.ttf");
+static INTER_VARIABLE_ITALIC: &[u8] = include_bytes!("../assets/fonts/InterVariable-Italic.ttf");
+/// Catalog index of the system font's upright face.
+pub const SYSTEM_FONT: usize = 0;
+
+/// Apple's `UIFontWeight` values for the CSS weights 0, 100, ..., 1000,
+/// which Core Text reports as a font's weight trait.
+const UI_FONT_WEIGHTS: [f64; 11] = [-1.0, -0.8, -0.6, -0.4, 0.0, 0.23, 0.3, 0.4, 0.56, 0.62, 1.0];
+
+/// The `UIFontWeight` (Core Text weight trait, −1…1) for a CSS weight.
+pub fn ui_font_weight(weight: f64) -> f64 {
+    let weight = weight.clamp(0.0, 1000.0) / 100.0;
+    let low = (weight.floor() as usize).min(9);
+    let fraction = weight - low as f64;
+    UI_FONT_WEIGHTS[low] + (UI_FONT_WEIGHTS[low + 1] - UI_FONT_WEIGHTS[low]) * fraction
+}
+
+/// The CSS weight (0–1000) for a `UIFontWeight`.
+pub fn css_weight(ui_weight: f64) -> f64 {
+    if !ui_weight.is_finite() {
+        return 400.0;
+    }
+    let ui_weight = ui_weight.clamp(-1.0, 1.0);
+    let high = UI_FONT_WEIGHTS.iter().position(|&w| w >= ui_weight).unwrap_or(10).max(1);
+    let (a, b) = (UI_FONT_WEIGHTS[high - 1], UI_FONT_WEIGHTS[high]);
+    ((high - 1) as f64 + (ui_weight - a) / (b - a)) * 100.0
+}
 
 impl FontDescriptor {
     pub fn has_axis(&self, tag: u32) -> bool {
         self.axes.iter().any(|axis| axis.tag.0 == tag)
+    }
+
+    /// `variations` with the optical size Core Text picks for `size` points
+    /// when a font with an `opsz` axis doesn't ask for one.
+    pub fn at_size<'a>(
+        &self,
+        variations: &'a std::collections::BTreeMap<u32, f64>,
+        size: f64,
+    ) -> Cow<'a, std::collections::BTreeMap<u32, f64>> {
+        match self.axes.iter().find(|axis| axis.tag.0 == OPTICAL_SIZE_AXIS) {
+            Some(axis) if size.is_finite() && !variations.contains_key(&OPTICAL_SIZE_AXIS) => {
+                let mut sized = variations.clone();
+                sized.insert(
+                    OPTICAL_SIZE_AXIS,
+                    size.clamp(f64::from(axis.min_value), f64::from(axis.max_value)),
+                );
+                Cow::Owned(sized)
+            }
+            _ => Cow::Borrowed(variations),
+        }
+    }
+
+    /// The variations of the weights Core Text lists for this face, as it
+    /// lists a variable font's named instances: 100, 200, ..., 900 within the
+    /// `wght` axis, or the face alone when it has no such axis.
+    pub fn weight_instances(&self) -> Vec<std::collections::BTreeMap<u32, f64>> {
+        let Some(axis) = self.axes.iter().find(|axis| axis.tag.0 == WEIGHT_AXIS) else {
+            return vec![std::collections::BTreeMap::new()];
+        };
+        let (min, max) = (f64::from(axis.min_value), f64::from(axis.max_value));
+        let instances: Vec<_> = (1..=9)
+            .map(|step| f64::from(step) * 100.0)
+            .filter(|weight| (min..=max).contains(weight))
+            .map(|weight| std::collections::BTreeMap::from([(WEIGHT_AXIS, weight)]))
+            .collect();
+        if instances.is_empty() { vec![std::collections::BTreeMap::new()] } else { instances }
+    }
+
+    /// Core Text's bold symbolic trait: a weight of 700 or more for a face
+    /// that varies its weight, otherwise the face's own bold flag.
+    pub fn is_bold(&self, face: &ttf_parser::Face<'_>, variations: &std::collections::BTreeMap<u32, f64>) -> bool {
+        if self.has_axis(WEIGHT_AXIS) {
+            self.effective_weight(variations) >= 700.0
+        } else {
+            face.is_bold()
+        }
+    }
+
+    pub fn is_italic(&self) -> bool {
+        self.postscript_name.to_ascii_lowercase().contains("italic")
+    }
+
+    /// The weight the face draws with under `variations`: its `wght`
+    /// coordinate when it has that axis, otherwise its own weight class.
+    pub fn effective_weight(&self, variations: &std::collections::BTreeMap<u32, f64>) -> f64 {
+        match (self.axes.iter().find(|axis| axis.tag.0 == WEIGHT_AXIS), variations.get(&WEIGHT_AXIS)) {
+            (Some(axis), Some(&weight)) if weight.is_finite() => {
+                weight.clamp(f64::from(axis.min_value), f64::from(axis.max_value))
+            }
+            (Some(axis), _) => f64::from(axis.def_value),
+            _ => f64::from(self.weight),
+        }
     }
 
     /// The weight `variations` ask this face for when it can't vary its own
@@ -85,12 +186,34 @@ pub fn closest_weight(catalog: &[FontDescriptor], index: usize, weight: f64) -> 
         .enumerate()
         .filter(|(_, face)| face.family.eq_ignore_ascii_case(&chosen.family) && !face.has_axis(WEIGHT_AXIS))
         // Keep upright and italic faces apart.
-        .filter(|(_, face)| face.postscript_name.to_ascii_lowercase().contains("italic") == chosen.postscript_name.to_ascii_lowercase().contains("italic"))
+        .filter(|(_, face)| face.is_italic() == chosen.is_italic())
         .min_by(|(_, a), (_, b)| {
             let distance = |face: &FontDescriptor| (f64::from(face.weight) - weight).abs();
             distance(a).total_cmp(&distance(b)).then(b.weight.cmp(&a.weight))
         })
         .map_or(index, |(found, _)| found)
+}
+
+/// The italic (or upright) face of `catalog[index]`'s family, preferring one
+/// that varies its weight as the chosen face does; `index` itself when the
+/// family has none.
+pub fn with_slant(catalog: &[FontDescriptor], index: usize, italic: bool) -> usize {
+    let Some(chosen) = catalog.get(index) else {
+        return index;
+    };
+    if chosen.is_italic() == italic {
+        return index;
+    }
+    let variable = chosen.has_axis(WEIGHT_AXIS);
+    let mut candidates = catalog.iter().enumerate().filter(|(_, face)| {
+        face.family.eq_ignore_ascii_case(&chosen.family) && face.is_italic() == italic
+    });
+    let first = candidates.clone().next().map(|(found, _)| found);
+    candidates
+        .find(|(_, face)| face.has_axis(WEIGHT_AXIS) == variable)
+        .map(|(found, _)| found)
+        .or(first)
+        .map_or(index, |found| closest_weight(catalog, found, f64::from(chosen.weight)))
 }
 
 fn read_font_file(path: &std::path::Path) -> Option<Vec<u8>> {
@@ -145,8 +268,11 @@ pub fn discover() -> Vec<FontDescriptor> {
             }
         }
     };
-    // These fonts are already embedded in Ycode by its eframe dependency.
+    // The system font's substitute first, then the fonts already embedded
+    // in Ycode by its eframe dependency.
     for bytes in [
+        INTER_VARIABLE,
+        INTER_VARIABLE_ITALIC,
         epaint_default_fonts::UBUNTU_LIGHT,
         epaint_default_fonts::HACK_REGULAR,
         epaint_default_fonts::NOTO_EMOJI_REGULAR,
@@ -205,6 +331,7 @@ pub fn discover() -> Vec<FontDescriptor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     fn face(family: &str, name: &str, weight: u16) -> FontDescriptor {
         FontDescriptor {
             family: family.into(),
@@ -237,6 +364,48 @@ mod tests {
         assert_eq!(catalog[0].missing_weight(&variations), Some(700.0));
         let ubuntu = font_names(epaint_default_fonts::UBUNTU_LIGHT, 0, FontSource::Embedded(epaint_default_fonts::UBUNTU_LIGHT)).unwrap();
         assert_eq!(ubuntu.weight, 300);
+    }
+
+    #[test]
+    fn the_system_font_is_inter_with_weight_and_optical_size_axes() {
+        let catalog = discover();
+        let system = &catalog[SYSTEM_FONT];
+        assert_eq!(system.postscript_name, "InterVariable");
+        assert!(system.has_axis(WEIGHT_AXIS) && system.has_axis(OPTICAL_SIZE_AXIS));
+        assert_eq!(system.missing_weight(&BTreeMap::from([(WEIGHT_AXIS, 700.0)])), None);
+        let italic = with_slant(&catalog, SYSTEM_FONT, true);
+        assert_eq!(catalog[italic].postscript_name, "InterVariableItalic");
+        assert_eq!(with_slant(&catalog, italic, false), SYSTEM_FONT);
+        // Ubuntu stays in the catalog as a fallback.
+        assert!(catalog.iter().any(|face| face.family.contains("Ubuntu")));
+        let instances = system.weight_instances();
+        assert_eq!(instances.len(), 9);
+        assert_eq!(instances[6][&WEIGHT_AXIS], 700.0);
+        assert_eq!(system.effective_weight(&BTreeMap::from([(WEIGHT_AXIS, 1.0)])), 100.0);
+        assert_eq!(system.effective_weight(&BTreeMap::new()), 400.0);
+        assert_eq!(system.at_size(&BTreeMap::new(), 24.0)[&OPTICAL_SIZE_AXIS], 24.0);
+        assert_eq!(system.at_size(&BTreeMap::new(), 2048.0)[&OPTICAL_SIZE_AXIS], 32.0);
+        let fixed = BTreeMap::from([(OPTICAL_SIZE_AXIS, 17.0)]);
+        assert_eq!(system.at_size(&fixed, 24.0)[&OPTICAL_SIZE_AXIS], 17.0);
+        // Heavier weights draw wider outlines.
+        let advance = |weight: f64| {
+            system
+                .with_face(&BTreeMap::from([(WEIGHT_AXIS, weight)]), |face| {
+                    face.glyph_hor_advance(face.glyph_index('H').unwrap()).unwrap()
+                })
+                .unwrap()
+        };
+        assert!(advance(900.0) > advance(100.0));
+    }
+
+    #[test]
+    fn converts_between_css_and_ui_font_weights() {
+        for (css, ui) in [(100.0, -0.8), (400.0, 0.0), (500.0, 0.23), (700.0, 0.4), (900.0, 0.62)] {
+            assert!((ui_font_weight(css) - ui).abs() < 1e-9);
+            assert!((css_weight(ui) - css).abs() < 1e-9);
+        }
+        assert!((css_weight(0.35) - 650.0).abs() < 1e-9);
+        assert_eq!(css_weight(f64::NAN), 400.0);
     }
 
     #[test]

@@ -1257,7 +1257,7 @@ impl SoftwareCanvas {
             segments: Vec::new(),
         };
         let outlined = descriptor
-            .with_face(variations, |face| {
+            .with_face(&descriptor.at_size(variations, f64::from(point_size)), |face| {
                 let upem = f32::from(face.units_per_em()).max(1.0);
                 let scale = point_size / upem;
                 let scale_x = if style.scale_x.is_finite() && style.scale_x > 0.0 { style.scale_x } else { 1.0 };
