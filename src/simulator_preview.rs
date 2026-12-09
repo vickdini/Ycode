@@ -61,8 +61,9 @@ pub fn launch_app(app_path: PathBuf) -> Result<ExitCode, String> {
     simulator_pasteboard::set_host_sync(simulator_bezel::env_switch("YCODE_PREVIEW_PASTEBOARD_SYNC"));
     let app = AppSimulatorWindow::spawn(app_path, DeviceProfile::from_env()?, GuestSettings::from_env()?);
     app.serve_control();
+    crate::simulator_record::start_from_env(app.device_profile)?;
     let size = initial_window_size(app.device_profile, app.view);
-    eframe::run_native(
+    let result = eframe::run_native(
         &title,
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
@@ -79,7 +80,9 @@ pub fn launch_app(app_path: PathBuf) -> Result<ExitCode, String> {
         }),
     )
     .map(|()| ExitCode::SUCCESS)
-    .map_err(|error| format!("Could not open simulator window: {error}"))
+    .map_err(|error| format!("Could not open simulator window: {error}"));
+    crate::simulator_record::finish_and_report();
+    result
 }
 
 struct AppSimulatorWindow {
@@ -274,6 +277,7 @@ impl AppSimulatorWindow {
             Show::Keep => None,
         };
         if let Some(frame) = upload {
+            crate::simulator_record::offer(frame);
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [frame.width as usize, frame.height as usize],
                 &frame.pixels,
@@ -492,6 +496,40 @@ impl AppSimulatorWindow {
         self.location.show(ui, &self.commands, CONTROLS_WIDTH - 24.0);
     }
 
+    /// File → Record Screen: asks where to save, then records what the
+    /// screen shows until stopped (simulator_record.rs).
+    fn toggle_recording(&mut self) {
+        if crate::simulator_record::is_recording() {
+            let message = crate::simulator_record::stop().map(|summary| summary.describe());
+            self.show_toast(message);
+            return;
+        }
+        let Some(frame) = self.springboard.current().or(self.latest_frame.as_ref()).cloned() else {
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("ycode-recording.mp4")
+            .add_filter("MP4 video", &["mp4"])
+            .add_filter("Animated GIF", &["gif"])
+            .save_file()
+        else {
+            return;
+        };
+        let options = crate::simulator_record::RecordOptions::new(path, None);
+        let message = crate::simulator_record::start(options, Some(&frame)).map(|path| {
+            let stop = self.ctx_shortcut(MenuAction::Record);
+            format!("Recording to {} ({stop} or ⏹ stops).", path.display())
+        });
+        self.show_toast(message);
+    }
+
+    fn ctx_shortcut(&self, action: MenuAction) -> String {
+        self.control_context
+            .get()
+            .map(|ctx| ctx.format_shortcut(&action.shortcut()))
+            .unwrap_or_default()
+    }
+
     fn save_screenshot(&mut self) {
         let Some(frame) = self.springboard.current().or(self.latest_frame.as_ref()) else {
             return;
@@ -534,6 +572,7 @@ fn screen_point_to_logical(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuAction {
     SaveScreenshot,
+    Record,
     Home,
     Lock,
     RotateLeft,
@@ -543,10 +582,11 @@ enum MenuAction {
 
 impl MenuAction {
     /// Most specific first: `consume_shortcut` ignores extra Shift and Alt.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Home,
         Self::Shake,
         Self::SaveScreenshot,
+        Self::Record,
         Self::Lock,
         Self::RotateLeft,
         Self::RotateRight,
@@ -564,17 +604,18 @@ impl MenuAction {
         match self {
             Self::RotateLeft | Self::RotateRight => true,
             Self::Shake => !mac,
-            Self::SaveScreenshot | Self::Home | Self::Lock => false,
+            Self::SaveScreenshot | Self::Record | Self::Home | Self::Lock => false,
         }
     }
 
-    /// Apple's simulator: ⌘S, ⇧⌘H, ⌘L, ⌘←, ⌘→, and ⌃⌘Z. Without a separate
+    /// Apple's simulator: ⌘S, ⌘R, ⇧⌘H, ⌘L, ⌘←, ⌘→, and ⌃⌘Z. Without a separate
     /// Command key, shake is Ctrl+Shift+Z, because Ctrl+Alt is AltGr on many
     /// keyboard layouts.
     fn shortcut_for(self, mac: bool) -> KeyboardShortcut {
         let command = Modifiers::COMMAND;
         let (modifiers, key) = match self {
             Self::SaveScreenshot => (command, Key::S),
+            Self::Record => (command, Key::R),
             Self::Home => (command | Modifiers::SHIFT, Key::H),
             Self::Lock => (command, Key::L),
             Self::RotateLeft => (command, Key::ArrowLeft),
@@ -764,6 +805,7 @@ impl AppSimulatorWindow {
                     self.show_toast(status);
                 }
             }
+            MenuAction::Record => self.toggle_recording(),
             MenuAction::Home => self.press_home(),
             MenuAction::Lock => self.press_lock(),
             // One landscape direction: rotating left from portrait turns the
@@ -836,6 +878,8 @@ impl AppSimulatorWindow {
         }
         ui.separator();
         self.action_item(ui, "Save Screenshot…", MenuAction::SaveScreenshot, self.latest_frame.is_some());
+        let record_label = if crate::simulator_record::is_recording() { "Stop Recording" } else { "Record Screen…" };
+        self.action_item(ui, record_label, MenuAction::Record, self.latest_frame.is_some());
         if ui
             .add_enabled(self.restart_profile.is_none(), egui::Button::new("Restart App"))
             .clicked()
@@ -1025,6 +1069,21 @@ impl AppSimulatorWindow {
                 .clicked()
             {
                 self.perform(MenuAction::Home);
+            }
+            let recording = crate::simulator_record::is_recording();
+            let record_icon = RichText::new(if recording { "⏹" } else { "⏺" }).size(15.0);
+            if ui
+                .add_enabled(
+                    self.latest_frame.is_some(),
+                    egui::Button::new(if recording { record_icon.color(egui::Color32::from_rgb(235, 64, 52)) } else { record_icon }),
+                )
+                .on_hover_text(hint(ui, if recording { "Stop recording" } else { "Record the screen to a video" }, MenuAction::Record))
+                .clicked()
+            {
+                self.perform(MenuAction::Record);
+            }
+            if recording {
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
             }
             if ui
                 .add_enabled(

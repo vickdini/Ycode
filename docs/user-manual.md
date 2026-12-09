@@ -29,6 +29,7 @@ Ycode runs debug simulator builds from Flutter 3.32.8 and Flutter 3.50.1, whethe
 
 The window shows the app inside a drawing of the device, with its rounded screen corners, side buttons, and Dynamic Island, notch, or Home button. Ycode draws these shapes itself; they approximate the real devices. Only the screen takes touches, so clicks on the bezel do nothing. The window title shows the device, iOS version, and app, such as `iPhone 16 Pro — iOS 18.5 — Runner.app`. The bar below it has these buttons:
 
+- ⏺ records the screen to a video; it turns into a red ⏹ that stops the recording. See [Record the screen](#record-the-screen).
 - 📷 saves the current app screen as a full-resolution PNG.
 - 🏠 is Home. It sends the app to the background and shows the home screen; see [Home screen, lock, and the app lifecycle](#home-screen-lock-and-the-app-lifecycle).
 - ↺ and ↻ rotate the device left to landscape and right back to portrait.
@@ -37,7 +38,7 @@ The window shows the app inside a drawing of the device, with its rounded screen
 
 Above the title bar, the **File**, **Edit**, **Device**, **Features**, and **View** menus hold the same commands, arranged like the menus of Xcode's Simulator:
 
-- **File**: **Open App…** opens another `.app` bundle in the window, **Save Screenshot…**, **Restart App**, and **Close**.
+- **File**: **Open App…** opens another `.app` bundle in the window, **Save Screenshot…**, **Record Screen…** (**Stop Recording** while it records), **Restart App**, and **Close**.
 - **Edit**: **Automatically Sync Pasteboard**, described in [Keyboard and pasteboard](#keyboard-and-pasteboard).
 - **Device**: the device model, **Rotate Left**, **Rotate Right**, **Shake**, **Home**, **Lock**, and **Restart**. **Home** and **Lock** move the app between the foreground and the background, as described below. **Shake** sends the app a shake motion event: UIKit's `motionBegan:withEvent:` and `motionEnded:withEvent:` with `UIEventSubtypeMotionShake`, to the first responder or the root view controller. If neither handles motion, the terminal shows `Shake: the app doesn't handle motion events.` Flutter's own view controller doesn't, so a Flutter app only sees a shake through a plugin that does.
 - **Features**: **Appearance**, **Text Size**, **Bold Text**, **Increase Contrast**, and **Reduce Motion**, which work like the side panel's settings; **Open URL…**; **Permission Prompt**, which answers the prompt the app is waiting on; **Open Latest Notification**, which taps the latest notification banner; and **Location**, which has no simulated locations yet.
@@ -48,6 +49,7 @@ The keyboard shortcuts are those of Xcode's Simulator. On Windows and Linux, pre
 | Command | macOS | Windows and Linux |
 | --- | --- | --- |
 | Save Screenshot | ⌘S | Ctrl+S |
+| Record Screen / Stop Recording | ⌘R | Ctrl+R |
 | Home | ⇧⌘H | Ctrl+Shift+H |
 | Lock | ⌘L | Ctrl+L |
 | Rotate Left | ⌘← | Ctrl+Left |
@@ -59,6 +61,25 @@ Shake uses Ctrl+Shift+Z on Windows and Linux because Ctrl+Alt acts as AltGr on m
 To open another app, drag its `.app` folder, or a folder that holds one `.app`, onto the window, or choose **File** > **Open App…**. The current app stops and the new one starts on the same device with the same settings. Extract a zip archive before you open the app inside it. Dropping an image adds it to the app's photo library instead; see [Photos](#photos).
 
 To make a two-finger gesture, such as a pinch, hold Option on macOS or Alt on Windows and Linux with the pointer over the screen. Two circles show where the fingers touch: one under the pointer and one mirrored around the center of the screen. Drag to move both fingers, closer together or farther apart, and release the mouse button to lift them. Hold Shift as well to move both circles together without changing the distance between them; the new center stays until you release Option or Alt. Some Linux desktops move the window when you drag with Alt held; change the desktop's window-move key, for example to Super, to use the gesture there. In `simulate`, set `YCODE_PINCH` to semicolon-separated `x,y` points in portrait to script the same gesture: the first finger follows the points and the second mirrors it around the center of the screen.
+
+### Record the screen
+
+Ycode records the simulated screen to a video, as Xcode's Simulator does with **File** > **Record Screen** and `xcrun simctl io booted recordVideo`. It needs no other software: Ycode encodes H.264 itself and writes an MP4 that plays in browsers and media players and uploads to video sites such as X and LinkedIn. A path that ends in `.gif` makes an animated GIF instead.
+
+- **In the window**: click ⏺ or choose **File** > **Record Screen…** (⌘R, or Ctrl+R on Windows and Linux) and pick where to save. Use the app; click ⏹ or press the shortcut again to stop. Closing the window also stops and saves the recording.
+- **From the command line**: `ycode simulate Runner.app --record demo.mp4` records from the first frame until the run ends, then holds the last screen for a second. `--record-with-frame demo.mp4` draws the device around the screen, as `--screenshot-with-frame` does, on a light background.
+- **For a Flutter project**: `ycode flutter run --record demo.mp4`, or set `YCODE_RECORD` to the video's path for any run, including `flutter run -d ycode` and the VS Code extension:
+
+  ```powershell
+  $env:YCODE_RECORD = "demo.mp4"; flutter run -d ycode
+  ```
+
+  The recording stops and is saved when the app stops. `YCODE_RECORD_WITH_FRAME` records with the device frame instead.
+- **From an AI agent**: the `start_recording` and `stop_recording` tools of [`ycode mcp`](#let-an-ai-agent-use-the-app).
+
+The video is in real time: it lasts as long as the recording did and shows what was on the screen at each moment, at 30 frames a second (set `YCODE_RECORD_FPS` to a rate from 1 to 60 to change it). A large screen is scaled to fit within 1920 × 1080 either way up, so an iPhone's 1170 × 2532 screen records at 886 × 1920; GIFs fit within 720 × 480. The window records the screen alone, as the 📷 screenshot does, without the status bar the window draws over it. If the device rotates during a recording, the rotated screen shows smaller inside the first orientation's picture. Ycode completes the MP4 every second while it records, so if Ycode is stopped abruptly, the video still plays up to the last second.
+
+Ycode's H.264 encoder is Cisco's [OpenH264](https://www.openh264.org), compiled into Ycode from source. H.264 is covered by patents in some countries; Cisco's royalty-free patent license covers only the OpenH264 binaries Cisco distributes, not copies built from source. Check whether this matters where you distribute videos or Ycode itself.
 
 ### Keyboard and pasteboard
 
@@ -369,6 +390,7 @@ The agent then has these tools:
 | `hot_reload`, `hot_restart` | Sends `r` or `R` to `flutter run` and returns its output. |
 | `get_logs` | `flutter run`'s output: `print` output, exceptions, build errors. |
 | `open_url`, `press_home`, `open_app` | Deep links and the home screen. |
+| `start_recording`, `stop_recording` | Records the screen to an MP4 or GIF (a path relative to the project, optionally with the device frame) and, when stopped, returns the file's path, length, frame count, and size. See [Record the screen](#record-the-screen). |
 | `stop_app` | Quits the app and `flutter run`. |
 
 In VS Code, the Ycode extension does this for you: Copilot's agent mode gets the tools on its own (VS Code 1.101 or later), and **Ycode: Connect Claude Code** adds them to Claude Code. It needs the Ycode device in Flutter (`ycode flutter setup-device`, which the installer runs). The simulator connects back to `ycode mcp` on a local port with a one-time password, so other programs can't drive it.

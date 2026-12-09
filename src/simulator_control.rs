@@ -9,7 +9,9 @@
 //! - `{"cmd": "swipe", "x1", "y1", "x2", "y2", "ms"}`;
 //! - `{"cmd": "type", "text": …}`: typed key by key;
 //! - `{"cmd": "keys", "keys": …}`: a `YCODE_KEYS` script, such as `enter` or `cmd+a`;
-//! - `{"cmd": "open_url", "url": …}`, `{"cmd": "home"}`, `{"cmd": "open_app"}`.
+//! - `{"cmd": "open_url", "url": …}`, `{"cmd": "home"}`, `{"cmd": "open_app"}`;
+//! - `{"cmd": "start_recording", "path": …, "with_frame": …}` and
+//!   `{"cmd": "stop_recording"}`: a video of the screen (simulator_record.rs).
 //!
 //! The window and headless runs both serve it; the screenshot comes from a
 //! closure each provides.
@@ -137,6 +139,19 @@ fn run(
         "open_app" => {
             send(SimulatorCommand::Lifecycle(LifecycleEvent::Open))?;
             Ok(serde_json::json!({ "ok": true }))
+        }
+        "start_recording" => {
+            let path = request["path"].as_str().filter(|path| !path.is_empty()).ok_or("path must be a string")?;
+            let framed = request["with_frame"].as_bool().unwrap_or(false).then_some(device);
+            let options = crate::simulator_record::RecordOptions::new(path.into(), framed);
+            let path = crate::simulator_record::start(options, frames().as_ref())?;
+            Ok(serde_json::json!({ "ok": true, "path": path.to_string_lossy() }))
+        }
+        "stop_recording" => {
+            let summary = crate::simulator_record::stop()?;
+            let mut reply = summary.to_json();
+            reply["ok"] = true.into();
+            Ok(reply)
         }
         other => Err(format!("unknown command {other:?}")),
     }

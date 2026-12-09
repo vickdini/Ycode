@@ -44,6 +44,11 @@ rand = "0.8.8"
 pem = "3.0.6"
 # Screenshots in `ycode mcp` replies; already in the build.
 base64 = "0.22.1"
+# Screen recordings: H.264 from Cisco's OpenH264, compiled from source by the
+# crate (BSD-2-Clause), and animated GIFs.
+openh264 = "0.9.10"
+openh264-sys2 = "0.9.10"
+gif = "0.14"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
