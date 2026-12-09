@@ -1,5 +1,6 @@
 mod assets_car;
 mod desktop;
+mod devices;
 mod flutter_build;
 mod flutter_device;
 mod flutter_install;
@@ -72,7 +73,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode flutter run [<project>] [--device-profile <name>] [--screenshot <png-path>] [--record <mp4-path>]\n    ycode flutter build ipa [<project>]\n    ycode flutter install [--force]\n    ycode ios signing-request [<folder>]\n    ycode mcp  (Model Context Protocol server for AI agents)\n    ycode flutter setup-device [--remove]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o> [--screenshot <png-path>]\n        [--screenshot-with-frame <png-path>] [--record <mp4-or-gif-path>]\n        [--record-with-frame <mp4-or-gif-path>] [--launch-url <url>] [--open-url <url>]...\n        [--push <apns-json>]... [--tap-notification <identifier>]...\n        [--privacy <grant|revoke|reset services>]...\n        [--location <none|lat,lon[,alt[,accuracy]]|apple|city-run|city-bicycle-ride|freeway-drive|file.gpx[@m/s]>]\n        [--lifecycle <[seconds s:]home|open|lock|unlock|terminate;...>] [--home-screenshot <png-path>]\n    ycode preview [app-bundle]\n    ycode tool [--dir <folder>] <macos-arm64-tool> [arguments]...\n    ycode --version\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
+const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode flutter run [<project>] [--device <name>] [--device-profile <name>] [--screenshot <png-path>] [--record <mp4-path>]\n    ycode flutter build ipa [<project>]\n    ycode flutter install [--force]\n    ycode ios signing-request [<folder>]\n    ycode mcp  (Model Context Protocol server for AI agents)\n    ycode flutter setup-device [--remove]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o | bundle-id> [--device <name>] [--screenshot <png-path>]\n        [--screenshot-with-frame <png-path>] [--record <mp4-or-gif-path>]\n        [--record-with-frame <mp4-or-gif-path>] [--launch-url <url>] [--open-url <url>]...\n        [--push <apns-json>]... [--tap-notification <identifier>]...\n        [--privacy <grant|revoke|reset services>]...\n        [--location <none|lat,lon[,alt[,accuracy]]|apple|city-run|city-bicycle-ride|freeway-drive|file.gpx[@m/s]>]\n        [--lifecycle <[seconds s:]home|open|lock|unlock|terminate;...>] [--home-screenshot <png-path>]\n    ycode preview [app-bundle | bundle-id] [--device <name>]\n    ycode device <create|list|profiles|rename|clone|erase|delete|set|install|uninstall|apps|container|launch|terminate|shutdown> ...\n        (named persistent devices; `ycode device` for details. YCODE_DEVICE=<name> also selects one)\n    ycode tool [--dir <folder>] <macos-arm64-tool> [arguments]...\n    ycode --version\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
     .NET MAUI: pass the app's .csproj to check support.\n\n    Set YCODE_XCROSS to the path of an xcross executable to override PATH.";
 
 fn main() -> ExitCode {
@@ -123,13 +124,31 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         println!("ycode {}", env!("CARGO_PKG_VERSION"));
         return Ok(ExitCode::SUCCESS);
     }
+    if action == "device" {
+        return devices::run(args);
+    }
+    // Run on a named device (`--device <name>` or YCODE_DEVICE): its profile,
+    // settings, and app containers.
+    let mut args: Vec<OsString> = args.collect();
+    let runs_apps = match action.to_str() {
+        Some("simulate" | "preview") => true,
+        Some("flutter") => args.first().is_some_and(|command| command == "run" || command == "device"),
+        _ => false,
+    };
+    if runs_apps {
+        match devices::take_device_option(&mut args)? {
+            Some(device) => devices::activate(&device)?,
+            None => devices::activate_from_env()?,
+        }
+    }
+    let mut args = args.into_iter();
     if action == "preview" {
         let app_path = args.next().map(PathBuf::from);
         if args.next().is_some() {
             return Err(USAGE.into());
         }
         return match app_path {
-            Some(path) => simulator_preview::launch_app(path),
+            Some(path) => simulator_preview::launch_app(devices::resolve_app(path)?),
             None => simulator_preview::launch(),
         };
     }
@@ -160,6 +179,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     }
     let path = PathBuf::from(args.next().ok_or(USAGE)?);
     if action == "simulate" {
+        let path = devices::resolve_app(path)?;
         let mut screenshot = None;
         let mut framed_screenshot = None;
         let mut record = None;

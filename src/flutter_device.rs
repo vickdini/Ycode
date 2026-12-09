@@ -22,7 +22,11 @@
 //! registrant registers plugins' Linux Dart implementations, not their iOS ones.
 //!
 //! `ycode flutter setup-device` turns on custom devices and writes the `ycode`
-//! entry with the path of the running Ycode executable.
+//! entry with the path of the running Ycode executable, plus one
+//! `ycode-<name>` entry per named Ycode device (`ycode device create`), whose
+//! commands pass `--device <uuid>` so the app runs with that device's profile,
+//! settings, and data. Creating, renaming, or deleting a device updates those
+//! entries when the `ycode` entry is there.
 
 use std::{
     env,
@@ -48,7 +52,7 @@ use crate::{
     simulator_settings::GuestSettings,
 };
 
-pub const USAGE: &str = "ycode flutter device <ping | install <flutter-assets-dir> <app-name> | uninstall <app-name> | run <app-name> [<engine-switches>] [--headless]>\n       ycode flutter setup-device [--remove]";
+pub const USAGE: &str = "ycode flutter device [--device <name>] <ping | install <flutter-assets-dir> <app-name> | uninstall <app-name> | run <app-name> [<engine-switches>] [--headless]>\n       ycode flutter setup-device [--remove]";
 
 /// The custom device's id, as in `flutter run -d ycode`.
 const DEVICE_ID: &str = "ycode";
@@ -241,20 +245,25 @@ pub fn setup_device(args: impl Iterator<Item = OsString>) -> Result<ExitCode, St
     }
     let devices = config_file("custom_devices.json")?;
     if remove {
-        write_devices(&devices, None)?;
-        println!("Removed the {DEVICE_ID} device from {}.", devices.display());
+        write_devices(&devices, Vec::new())?;
+        println!("Removed the {DEVICE_ID} devices from {}.", devices.display());
         return Ok(ExitCode::SUCCESS);
     }
     let exe = env::current_exe().map_err(|error| format!("Could not find the Ycode executable: {error}"))?;
     let exe = crate::flutter_run::canonical(&exe).unwrap_or(exe);
     let settings = config_file("settings")?;
     enable_custom_devices(&settings)?;
-    write_devices(&devices, Some(device_entry(&exe.to_string_lossy())))?;
+    // Named devices are optional: without a data folder there are none.
+    let named = crate::devices::Store::open().and_then(|store| store.list()).unwrap_or_default();
+    write_devices(&devices, entries(&exe.to_string_lossy(), &named))?;
     println!(
         "Flutter can now run apps in Ycode: `flutter run -d {DEVICE_ID}`, or pick Ycode in your editor's device list. ({} and {})",
         settings.display(),
         devices.display()
     );
+    for device in &named {
+        println!("  {}: flutter run -d {}", device.name, named_device_id(device, &named));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -323,35 +332,98 @@ fn enable_custom_devices(settings: &Path) -> Result<(), String> {
     write_json(settings, map)
 }
 
-/// Replaces the `ycode` entry in the custom devices file with `entry`, or
-/// removes it, keeping the other devices.
-fn write_devices(path: &Path, entry: Option<serde_json::Value>) -> Result<(), String> {
+/// Whether a custom device entry is one of Ycode's: `ycode` or `ycode-<name>`.
+fn is_ycode_entry(device: &serde_json::Value) -> bool {
+    device["id"]
+        .as_str()
+        .is_some_and(|id| id == DEVICE_ID || id.starts_with(&format!("{DEVICE_ID}-")))
+}
+
+/// Replaces Ycode's entries in the custom devices file with `entries`, keeping
+/// the other devices. No entries removes them.
+fn write_devices(path: &Path, entries: Vec<serde_json::Value>) -> Result<(), String> {
     let mut map = read_json(path)?;
     let mut devices = match map.remove("custom-devices") {
         Some(serde_json::Value::Array(devices)) => devices,
         _ => Vec::new(),
     };
-    devices.retain(|device| device["id"] != DEVICE_ID);
-    if entry.is_none() && !path.exists() {
+    devices.retain(|device| !is_ycode_entry(device));
+    if entries.is_empty() && !path.exists() {
         return Ok(());
     }
-    devices.extend(entry);
+    devices.extend(entries);
     map.insert("custom-devices".into(), serde_json::Value::Array(devices));
     write_json(path, map)
 }
 
-/// The `ycode` custom device, running the Ycode executable at `exe`.
-fn device_entry(exe: &str) -> serde_json::Value {
+/// The `ycode` entry and one per named device, running the Ycode executable at `exe`.
+fn entries(exe: &str, named: &[crate::devices::Device]) -> Vec<serde_json::Value> {
+    std::iter::once(device_entry(exe, None, named))
+        .chain(named.iter().map(|device| device_entry(exe, Some(device), named)))
+        .collect()
+}
+
+/// The Flutter device id of a named device: `ycode-` and its name in lower
+/// case letters, digits, and dashes, with the start of its UUID if another
+/// device's name gives the same id.
+fn named_device_id(device: &crate::devices::Device, all: &[crate::devices::Device]) -> String {
+    let slug = |device: &crate::devices::Device| {
+        let mut slug = String::new();
+        for c in device.name.to_lowercase().chars() {
+            if c.is_ascii_alphanumeric() {
+                slug.push(c);
+            } else if !slug.ends_with('-') {
+                slug.push('-');
+            }
+        }
+        slug.trim_matches('-').to_owned()
+    };
+    let own = slug(device);
+    let shared = own.is_empty() || all.iter().any(|other| other.uuid != device.uuid && slug(other) == own);
+    match (own.is_empty(), shared) {
+        (true, _) => format!("{DEVICE_ID}-{}", device.uuid[..8].to_lowercase()),
+        (false, true) => format!("{DEVICE_ID}-{own}-{}", device.uuid[..8].to_lowercase()),
+        (false, false) => format!("{DEVICE_ID}-{own}"),
+    }
+}
+
+/// Rewrites the named devices' entries after devices change, if `ycode
+/// flutter setup-device` added Ycode to Flutter's devices.
+pub fn refresh_named_devices(named: &[crate::devices::Device]) -> Result<(), String> {
+    let path = config_file("custom_devices.json")?;
+    let map = read_json(&path)?;
+    let exe = map
+        .get("custom-devices")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|devices| devices.iter().find(|device| device["id"] == DEVICE_ID))
+        .and_then(|device| device["ping"][0].as_str())
+        .map(str::to_owned);
+    match exe {
+        Some(exe) => write_devices(&path, entries(&exe, named)),
+        None => Ok(()),
+    }
+}
+
+/// A Ycode custom device, running the Ycode executable at `exe` on the named
+/// `device`, or without one.
+fn device_entry(exe: &str, device: Option<&crate::devices::Device>, all: &[crate::devices::Device]) -> serde_json::Value {
     // The debug kernel is the same for both; match the host's architecture.
     let platform = if cfg!(target_arch = "aarch64") { "linux-arm64" } else { "linux-x64" };
     let command = |args: &[&str]| {
         let mut list = vec![exe.to_owned(), "flutter".into(), "device".into()];
+        if let Some(device) = device {
+            list.extend(["--device".to_owned(), device.uuid.clone()]);
+        }
         list.extend(args.iter().map(|arg| (*arg).to_owned()));
         serde_json::Value::from(list)
     };
+    let (id, label) = match device {
+        Some(device) => (named_device_id(device, all), format!("Ycode {} ({})", device.name, device.profile.label())),
+        None => (DEVICE_ID.to_owned(), "Ycode".to_owned()),
+    };
     serde_json::json!({
-        "id": DEVICE_ID,
-        "label": "Ycode",
+        "id": id,
+        "label": label,
         "sdkNameAndVersion": format!("iOS simulator (Ycode {})", env!("CARGO_PKG_VERSION")),
         "platform": platform,
         "enabled": true,
@@ -400,8 +472,8 @@ mod tests {
         let devices = dir.path().join("flutter/custom_devices.json");
         fs::create_dir_all(devices.parent().unwrap()).unwrap();
         fs::write(&devices, r#"{"$schema":"x","custom-devices":[{"id":"pi"},{"id":"ycode","label":"old"}]}"#).unwrap();
-        write_devices(&devices, Some(device_entry("/opt/ycode"))).unwrap();
-        write_devices(&devices, Some(device_entry("/opt/ycode"))).unwrap();
+        write_devices(&devices, entries("/opt/ycode", &[])).unwrap();
+        write_devices(&devices, entries("/opt/ycode", &[])).unwrap();
         let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&devices).unwrap()).unwrap();
         let list = json["custom-devices"].as_array().unwrap();
         assert_eq!(list.len(), 2);
@@ -409,7 +481,7 @@ mod tests {
         assert_eq!(list[0]["id"], "pi");
         assert_eq!(list[1]["runDebug"][0], "/opt/ycode");
         assert_eq!(list[1]["install"][4], "${localPath}");
-        write_devices(&devices, None).unwrap();
+        write_devices(&devices, Vec::new()).unwrap();
         let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&devices).unwrap()).unwrap();
         assert_eq!(json["custom-devices"].as_array().unwrap().len(), 1);
 
@@ -419,5 +491,38 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
         assert_eq!(json["enable-custom-devices"], true);
         assert_eq!(json["enable-web"], true);
+    }
+
+    #[test]
+    fn registers_one_entry_per_named_device() {
+        let device = |uuid: &str, name: &str| crate::devices::Device {
+            uuid: uuid.into(),
+            name: name.into(),
+            profile: crate::simulator_device::DeviceProfile::default(),
+            created: 0,
+            settings: Default::default(),
+            apps: Vec::new(),
+        };
+        let named = [
+            device("AAAAAAAA-0000-4000-8000-000000000000", "My Phone"),
+            device("BBBBBBBB-0000-4000-8000-000000000000", "my phone!"),
+            device("CCCCCCCC-0000-4000-8000-000000000000", "Pad (dark)"),
+        ];
+        let list = entries("/opt/ycode", &named);
+        let ids: Vec<_> = list.iter().map(|entry| entry["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["ycode", "ycode-my-phone-aaaaaaaa", "ycode-my-phone-bbbbbbbb", "ycode-pad-dark"]);
+        assert_eq!(list[3]["runDebug"][3], "--device");
+        assert_eq!(list[3]["runDebug"][4], named[2].uuid);
+        assert_eq!(list[3]["runDebug"][5], "run");
+        assert_eq!(list[0]["runDebug"][3], "run");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom_devices.json");
+        fs::write(&path, r#"{"custom-devices":[{"id":"pi"},{"id":"ycode-old"}]}"#).unwrap();
+        write_devices(&path, list).unwrap();
+        write_devices(&path, entries("/opt/ycode", &named[2..])).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let ids: Vec<_> = json["custom-devices"].as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["pi", "ycode", "ycode-pad-dark"]);
     }
 }

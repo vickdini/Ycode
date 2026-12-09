@@ -9,6 +9,9 @@
 //! `AppIcon60x60@2x.png` files Xcode copies into the bundle), or any
 //! `AppIcon*.png` in the bundle. Ycode doesn't read compiled asset catalogs
 //! (`Assets.car`); without a PNG it draws the app's initials.
+//!
+//! On a named device (`ycode device`), the device's other installed apps
+//! follow the running app's icon in the grid. Only the running app opens.
 
 use std::path::Path;
 
@@ -28,6 +31,7 @@ use crate::{
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HomeApp {
     pub name: String,
+    pub bundle_id: Option<String>,
     /// The icon's RGBA pixels and size.
     pub icon: Option<(u32, u32, Vec<u8>)>,
 }
@@ -38,7 +42,7 @@ impl HomeApp {
         let Some(dir) = dir else {
             return Self {
                 name: "App".into(),
-                icon: None,
+                ..Self::default()
             };
         };
         let info = plist::Value::from_file(dir.join("Info.plist"))
@@ -61,6 +65,7 @@ impl HomeApp {
             .unwrap_or_else(|| "App".into());
         Self {
             name,
+            bundle_id: string("CFBundleIdentifier"),
             icon: icon_candidates(dir, &info)
                 .into_iter()
                 .filter_map(|path| decode_png(&path))
@@ -151,6 +156,37 @@ pub fn icon_rect(profile: DeviceProfile, orientation: DeviceOrientation) -> Rect
     let margin = if pad { 40.0 } else { (width - left * 2.0 - 4.0 * icon) / 8.0 };
     let top = top.max(profile.status_bar_height(orientation) as f32) + if pad { 36.0 } else { 18.0 };
     Rect::from_min_size(pos2(left + margin, top), vec2(icon, icon))
+}
+
+/// Where the home screen puts the icon in grid slot `index` (0 is
+/// [`icon_rect`]), or `None` when the slot is below the first page.
+pub fn slot_rect(profile: DeviceProfile, orientation: DeviceOrientation, index: usize) -> Option<Rect> {
+    let first = icon_rect(profile, orientation);
+    let [width, height] = orientation.logical_size(profile).map(|value| value as f32);
+    let [_, left, bottom, right] = profile.safe_area_insets(orientation).map(|value| value as f32);
+    let pad = profile.idiom() == IDIOM_PAD;
+    let margin = first.min.x - left;
+    let stride = first.width() + 2.0 * margin;
+    let columns = (((width - left - right) / stride).floor() as usize).max(1);
+    let row_height = first.height() + if pad { 50.0 } else { 38.0 };
+    let (row, column) = (index / columns, index % columns);
+    let rect = first.translate(vec2(column as f32 * stride, row as f32 * row_height));
+    // Above the label room and the page dots.
+    (rect.max.y + 24.0 < height - bottom.max(8.0) - 130.0).then_some(rect)
+}
+
+/// The other apps installed on the device this process runs on, read once.
+fn device_apps() -> &'static [HomeApp] {
+    static APPS: std::sync::OnceLock<Vec<HomeApp>> = std::sync::OnceLock::new();
+    APPS.get_or_init(|| {
+        crate::devices::home_screen_apps()
+            .into_iter()
+            .map(|(id, bundle)| HomeApp {
+                bundle_id: Some(id),
+                ..HomeApp::from_bundle(Some(&bundle))
+            })
+            .collect()
+    })
 }
 
 /// The continuous-corner radius of an icon `size` points wide.
@@ -306,20 +342,28 @@ pub fn render(
     let transform = Transform::from_scale(px_per_pt, px_per_pt);
     paint_wallpaper(&mut pixmap, size, transform).ok_or_else(failed)?;
     let icon = icon_rect(profile, orientation);
-    paint_icon(&mut pixmap, app, icon, px_per_pt).ok_or_else(failed)?;
-    // The name below the icon in white, over a faint shadow.
-    let label_center = pos2(icon.center().x, icon.max.y + 13.0);
-    let text = label(&app.name, 12);
-    for (offset, ink) in [(0.6, [0, 0, 0, 90]), (0.0, [255, 255, 255, 255])] {
-        fill_text(
-            &mut pixmap,
-            &text,
-            label_center + vec2(0.0, offset),
-            TextAlign::Center,
-            12.0,
-            ink,
-            transform,
-        );
+    let others = device_apps()
+        .iter()
+        .filter(|other| other.bundle_id.is_none() || other.bundle_id != app.bundle_id);
+    let slots = std::iter::once((app, Some(icon)))
+        .chain(others.enumerate().map(|(index, other)| (other, slot_rect(profile, orientation, index + 1))));
+    for (shown, slot) in slots {
+        let Some(slot) = slot else { break };
+        paint_icon(&mut pixmap, shown, slot, px_per_pt).ok_or_else(failed)?;
+        // The name below the icon in white, over a faint shadow.
+        let label_center = pos2(slot.center().x, slot.max.y + 13.0);
+        let text = label(&shown.name, 12);
+        for (offset, ink) in [(0.6, [0, 0, 0, 90]), (0.0, [255, 255, 255, 255])] {
+            fill_text(
+                &mut pixmap,
+                &text,
+                label_center + vec2(0.0, offset),
+                TextAlign::Center,
+                12.0,
+                ink,
+                transform,
+            );
+        }
     }
     if badge > 0 {
         paint_badge(&mut pixmap, icon, badge, transform).ok_or_else(failed)?;
@@ -451,7 +495,7 @@ mod tests {
 
     #[test]
     fn makes_initials_for_the_placeholder_icon() {
-        let app = |name: &str| HomeApp { name: name.into(), icon: None };
+        let app = |name: &str| HomeApp { name: name.into(), ..HomeApp::default() };
         assert_eq!(app("counter").initials(), "Co");
         assert_eq!(app("Deep Links").initials(), "DL");
         assert_eq!(app("my_app").initials(), "MA");
@@ -467,8 +511,22 @@ mod tests {
                 let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
                 assert!(screen.contains_rect(icon.expand(12.0)), "{profile:?} {orientation:?}");
                 assert!(icon.min.y >= profile.status_bar_height(orientation) as f32);
+                // The other installed apps' slots stay on screen, apart.
+                assert_eq!(slot_rect(profile, orientation, 0), Some(icon));
+                let slots: Vec<_> = (0..40).map_while(|index| slot_rect(profile, orientation, index)).collect();
+                assert!(slots.len() >= 4, "{profile:?} {orientation:?}");
+                for (index, slot) in slots.iter().enumerate() {
+                    assert!(screen.contains_rect(slot.expand(8.0)), "{profile:?} {orientation:?} {index}");
+                    for other in &slots[..index] {
+                        assert!(!other.expand(4.0).intersects(*slot), "{profile:?} {orientation:?} {index}");
+                    }
+                }
             }
         }
+        let phone = DeviceProfile::default();
+        let row: Vec<_> = (0..5).map(|index| slot_rect(phone, DeviceOrientation::Portrait, index).unwrap()).collect();
+        assert!(row[..4].iter().all(|slot| slot.min.y == row[0].min.y), "four icons in a phone row");
+        assert!(row[4].min.y > row[0].max.y);
     }
 
     #[test]
@@ -478,6 +536,7 @@ mod tests {
         let red_icon = HomeApp {
             name: "Red".into(),
             icon: Some((2, 2, [220, 0, 0, 255].repeat(4))),
+            ..HomeApp::default()
         };
         let frame = render(profile, orientation, &red_icon, 3).unwrap();
         let scale = profile.display_scale() as f32;
@@ -491,7 +550,7 @@ mod tests {
         // The badge is a brighter red at the top right corner.
         let badge = pixel(&frame, icon.right_top() + vec2(-14.0, 4.0));
         assert!(badge[0] > 240 && badge[1] < 80, "{badge:?}");
-        let placeholder = render(profile, orientation, &HomeApp { name: "x".into(), icon: None }, 0).unwrap();
+        let placeholder = render(profile, orientation, &HomeApp { name: "x".into(), ..HomeApp::default() }, 0).unwrap();
         assert_ne!(pixel(&placeholder, icon.min + vec2(6.0, 6.0)), pixel(&frame, icon.min + vec2(6.0, 6.0)));
         // Halfway through launching, the app covers the screen's center.
         let app = RenderedFrame { pixels: [0, 0, 255, 255].repeat(frame.pixels.len() / 4), ..frame.clone() };

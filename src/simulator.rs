@@ -6219,6 +6219,11 @@ fn execute_with_io(
         std::env::var_os("YCODE_APP_CONTAINER").filter(|dir| !dir.is_empty())
     {
         vfs.container.persist_to(Path::new(&dir))?;
+    } else if let Some(dir) =
+        crate::devices::launch_container(&bundle_identifier, app_bundle_dir.as_deref())?
+    {
+        // The app's container on the device chosen with --device or YCODE_DEVICE.
+        vfs.container.persist_to(&dir)?;
     }
     let mut user_defaults = UserDefaults::default();
     // Created at the first Security call, from the app's entitlements.
@@ -15522,7 +15527,9 @@ fn execute_with_io(
                                 // the app has the user-assigned device name entitlement; the
                                 // iOS Simulator returns the simulated device's name.
                                 (SyntheticObjectKind::Device, b"name") => intern_nsstring(
-                                    device_profile.device_name().as_bytes(),
+                                    crate::devices::active_name()
+                                        .unwrap_or(device_profile.device_name())
+                                        .as_bytes(),
                                     &mut object_strings,
                                     &mut data,
                                 )?,
