@@ -370,9 +370,40 @@ You can edit a Flutter app on Windows or Linux and run it in Ycode without a Mac
 
 The app is assembled in `build\ycode\Runner.app`. Its name, bundle identifier, and version come from `pubspec.yaml`, the Runner target's bundle identifier in `ios\Runner.xcodeproj` when there is one, and the keys of `ios\Runner\Info.plist` that need no build settings. Ycode picks the app shell by Flutter version: Flutter 3.38 and later get a scene-based shell (an app delegate and a scene delegate, like Flutter's current app template), earlier versions an app-delegate shell. The first run of each Flutter version downloads its engine, about 100 MB, from Google's Flutter artifact storage and keeps it in Ycode's cache (`%LOCALAPPDATA%\Ycode\Cache` on Windows, `~/.cache/ycode` on Linux, `~/Library/Caches/Ycode` on macOS, or `YCODE_CACHE_DIR`). The shells come with Ycode: the Windows installer puts them in `flutter-shells` next to `ycode.exe`, the Debian package in `/usr/share/ycode/flutter-shells`, and the tar.gz next to `ycode`. Set `YCODE_FLUTTER_SHELLS` to a folder with `flutter-shell-classic.zip` and `flutter-shell-scene.zip` to use others.
 
-The native plugin shells support `path_provider_foundation` 2.4.2 and `url_launcher_ios` 6.3.4. These are the iOS implementations of `path_provider` and `url_launcher`. Ycode reads Flutter's resolved plugin versions and uses the matching prebuilt code from its install. Keep `pubspec.lock` with the project so builds resolve the same versions. For a development build of Ycode, build the shell archives using `tools/build-flutter-shells.sh` on a Mac and copy them next to the executable in a `flutter-shells` folder, or set `YCODE_FLUTTER_SHELLS` to their folder.
+Ycode's plugin shells carry prebuilt iOS code for these plugins, so apps that use them run without a Mac:
 
-Ycode reports unsupported native plugin versions and native build hooks such as `objective_c` used by `path_provider_foundation` 2.6. For those apps, build a shell on a Mac and use `tools\flutter-ycode.ps1`:
+| Plugin | iOS implementation and version in the shells | Tested with |
+|---|---|---|
+| `path_provider` | `path_provider_foundation` 2.4.2 | `path_provider` 2.1.5 |
+| `url_launcher` | `url_launcher_ios` 6.3.4 | `url_launcher` 6.3.2 |
+| `shared_preferences` | `shared_preferences_foundation` 2.5.4 | `shared_preferences` 2.5.3 |
+| `flutter_secure_storage` | `flutter_secure_storage_darwin` 0.3.2 | `flutter_secure_storage` 10.3.4 |
+| `sqflite` | `sqflite_darwin` 2.4.2 | `sqflite` 2.4.2 |
+| `device_info_plus` | `device_info_plus` 12.4.0 | the same package |
+| `package_info_plus` | `package_info_plus` 9.0.1 | the same package |
+| `connectivity_plus` | `connectivity_plus` 7.3.2 | the same package |
+| `permission_handler` | `permission_handler_apple` 9.6.5 | `permission_handler` 13.0.2 |
+| `geolocator` | `geolocator_apple` 2.4.3 | `geolocator` 14.0.2 |
+| `image_picker` | `image_picker_ios` 0.8.13 | `image_picker` 1.2.1 |
+
+Ycode reads the versions Flutter resolved (`.flutter-plugins-dependencies`) and uses the iOS implementation only at exactly the version in the table. Pin it in `pubspec.yaml` next to the plugin, for example `flutter pub add sqflite:2.4.2 sqflite_darwin:2.4.2`, and keep `pubspec.lock` with the project so builds resolve the same versions. If the project resolves another version, or a plugin that isn't in the table, `ycode flutter run` stops and names it with the supported versions. Plugins can bring in others: `flutter_secure_storage` uses `path_provider`, whose newest iOS implementation needs native build hooks, so pin `path_provider_foundation` 2.4.2 with it, and `geolocator` uses `package_info_plus`, so pin `package_info_plus` 9.0.1 with it. `geolocator` 14.0.2 and `connectivity_plus` 7.3.2 can't be used in one app: their Linux implementations need different `dbus` versions. Only the plugins the app uses are registered and copied into `build\ycode\Runner.app`. For a development build of Ycode, build the shell archives using `tools/build-flutter-shells.sh` on a Mac and copy them next to the executable in a `flutter-shells` folder, or set `YCODE_FLUTTER_SHELLS` to their folder.
+
+Plugins that ask for permission need the usage descriptions iOS requires, such as `NSLocationWhenInUseUsageDescription` for `geolocator`, and `NSPhotoLibraryUsageDescription` and `NSCameraUsageDescription` for `image_picker`. As on iOS, an app that asks without one is stopped. A project without an `ios` folder can put them in `ios\Runner\Info.plist` by itself, which Ycode merges into the app's Info.plist:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSLocationWhenInUseUsageDescription</key>
+  <string>Shows where you are.</string>
+</dict>
+</plist>
+```
+
+`permission_handler_apple` compiles in only the permissions an app turns on with `PERMISSION_*` macros (in a Mac build, in the Podfile or through the Info.plist keys its Swift package reads). The shells turn on the permissions Ycode simulates: camera, microphone, photos (including add-only), location (when in use and always), contacts, calendars, reminders, and notifications (`PERMISSION_CAMERA`, `PERMISSION_MICROPHONE`, `PERMISSION_PHOTOS`, `PERMISSION_PHOTOS_ADD_ONLY`, `PERMISSION_LOCATION`, `PERMISSION_CONTACTS`, `PERMISSION_EVENTS`, `PERMISSION_EVENTS_FULL_ACCESS`, `PERMISSION_REMINDERS`, and `PERMISSION_NOTIFICATIONS`). The others, such as speech recognition, Bluetooth, sensors, the media library, and app tracking, answer `denied`, or `permanentlyDenied` when requested, as in an app built without them. An app whose own build leaves out one of the turned-on permissions gets a real prompt in Ycode where its iOS build would answer `denied`.
+
+Ycode also reports native build hooks, such as `objective_c` used by `path_provider_foundation` 2.6. For apps with other native plugins, other plugin versions, or build hooks, build a shell on a Mac and use `tools\flutter-ycode.ps1`:
 
 1. On the Mac, build the shell. Current Xcode versions need iOS 15 and an arm64-only build, so use `xcodebuild` instead of `flutter build ios`:
    ```sh

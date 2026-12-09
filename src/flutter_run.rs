@@ -17,7 +17,10 @@
 //! The shells come from `tools/build-flutter-shells.sh`: one with an
 //! application delegate for Flutter before 3.38, and one with a scene delegate
 //! for 3.38 and later. Plugin-enabled variants carry prebuilt native code for
-//! specific plugin versions and register only the plugins the project uses.
+//! specific plugin versions, listed in the shell's `YcodeFlutterShell.json`.
+//! Ycode keeps the frameworks of the plugins the project uses at exactly those
+//! versions, drops the others, and lists the kept ones in Info.plist for the
+//! shell to register.
 
 use std::{
     env,
@@ -104,16 +107,19 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
 /// Builds `app` from the project's Flutter bundle in `assets`, the engine for
 /// `sdk`, and the launcher shell for its Flutter version.
 pub(crate) fn assemble_app(project: &Path, assets: &Path, app: &Path, sdk: &FlutterSdk) -> Result<(), String> {
-    let plugins = simulator_plugins(project)?;
+    let native = read_native_plugins(project)?;
     native_assets_check(project)?;
     let version = sdk.version()?;
     let engine = sdk.engine_revision()?;
     let kind = if version >= SCENE_SHELL_SINCE { "scene" } else { "classic" };
     let cache = cache_dir()?;
-    let framework = engine_framework(&cache, &engine)?;
-    let shell_kind = if plugins.is_empty() { kind.to_owned() } else { format!("{kind}-plugins") };
+    let shell_kind = if native.is_empty() { kind.to_owned() } else { format!("{kind}-plugins") };
     let shell = shell_zip(&cache, &shell_kind)?;
-    assemble(project, assets, &shell, &framework, app, kind, &plugins)?;
+    let bytes = fs::read(&shell).map_err(|error| format!("Could not read {}: {error}", shell.display()))?;
+    let archive = zip_archive::Archive::from_bytes(&bytes)?;
+    let plugins = shell_plugins(project, &native, &shell, &shell_manifest(&archive)?)?;
+    let framework = engine_framework(&cache, &engine)?;
+    assemble(project, assets, &archive, &shell, &framework, app, kind, &plugins)?;
     eprintln!(
         "Assembled {} (Flutter {}.{}, engine {}, {shell_kind} shell).",
         app.display(),
@@ -246,25 +252,69 @@ pub(crate) fn native_plugins_check(project: &Path) -> Result<(), String> {
     ))
 }
 
-fn simulator_plugins(project: &Path) -> Result<Vec<String>, String> {
+/// A native plugin in a plugins shell, as its `YcodeFlutterShell.json` lists it.
+#[derive(Debug, PartialEq, Eq)]
+struct ShellPlugin {
+    /// The package, which names its framework.
+    name: String,
+    /// The plugin's Objective-C runtime class name.
+    class: String,
+    /// The registrar key, the plugin class's source name.
+    registrar: String,
+}
+
+/// The shell's `Runner.app/YcodeFlutterShell.json`.
+fn shell_manifest(archive: &zip_archive::Archive<&[u8]>) -> Result<serde_json::Value, String> {
+    let Some(entry) = archive.entries.iter().find(|entry| entry.name == "Runner.app/YcodeFlutterShell.json") else {
+        return Ok(serde_json::Value::Null);
+    };
+    serde_json::from_slice(&archive.read(entry)?)
+        .map_err(|error| format!("Could not read the shell's YcodeFlutterShell.json: {error}"))
+}
+
+/// The shell's plugins for the project's native iOS plugins. Fails naming
+/// the plugins the shell lacks at the version the project resolves.
+fn shell_plugins(
+    project: &Path,
+    native: &[NativePlugin],
+    shell: &Path,
+    manifest: &serde_json::Value,
+) -> Result<Vec<ShellPlugin>, String> {
+    if native.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(available) = manifest["plugins"].as_object() else {
+        return Err(format!(
+            "{} predates Ycode's list of shell plugins. Rebuild it with tools/build-flutter-shells.sh, or reinstall Ycode.",
+            shell.display()
+        ));
+    };
     let mut supported = Vec::new();
     let mut unsupported = Vec::new();
-    for NativePlugin { name, version } in read_native_plugins(project)? {
-        match (name.as_str(), version.as_deref()) {
-            ("path_provider_foundation", Some("2.4.2")) | ("url_launcher_ios", Some("6.3.4")) => {
-                supported.push(name);
+    for NativePlugin { name, version } in native {
+        let plugin = &available.get(name.as_str()).cloned().unwrap_or_default();
+        let field = |key: &str| plugin[key].as_str().map(str::to_owned);
+        match (version, field("version"), field("class"), field("registrar")) {
+            (Some(version), Some(shell_version), Some(class), Some(registrar)) if *version == shell_version => {
+                supported.push(ShellPlugin { name: name.clone(), class, registrar });
             }
-            (_, Some(version)) => unsupported.push(format!("{name} {version}")),
-            _ => unsupported.push(name),
+            (Some(version), ..) => unsupported.push(format!("{name} {version}")),
+            _ => unsupported.push(name.clone()),
         }
     }
     if unsupported.is_empty() {
         return Ok(supported);
     }
+    let mut versions: Vec<String> = available
+        .iter()
+        .map(|(name, plugin)| format!("{name} {}", plugin["version"].as_str().unwrap_or("?")))
+        .collect();
+    versions.sort();
     Err(format!(
-        "{} uses iOS plugins unsupported by Ycode's Flutter simulator shells ({}). Supported native plugin versions: path_provider_foundation 2.4.2 and url_launcher_ios 6.3.4. A prebuilt iOS simulator app can be opened with `ycode preview`.",
+        "{} uses iOS plugins unsupported by Ycode's Flutter simulator shells ({}). Supported native plugin versions: {}. Pin a supported version in pubspec.yaml, or build the app on a Mac and open it with `ycode preview`.",
         project.display(),
-        unsupported.join(", ")
+        unsupported.join(", "),
+        versions.join(", ")
     ))
 }
 
@@ -462,39 +512,63 @@ pub(crate) fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
 
 /// Builds `app` from the shell, the engine, the project's Flutter bundle, and
 /// its Info.plist.
+#[allow(clippy::too_many_arguments)]
 fn assemble(
     project: &Path,
     assets: &Path,
+    archive: &zip_archive::Archive<&[u8]>,
     shell: &Path,
     framework: &Path,
     app: &Path,
     kind: &str,
-    plugins: &[String],
+    plugins: &[ShellPlugin],
 ) -> Result<(), String> {
     if !assets.join("kernel_blob.bin").is_file() {
         return Err(format!("{} has no kernel_blob.bin.", assets.display()));
     }
     let _ = fs::remove_dir_all(app);
-    let bytes = fs::read(shell).map_err(|error| format!("Could not read {}: {error}", shell.display()))?;
-    zip_archive::Archive::from_bytes(&bytes)?.extract("Runner.app/", app)?;
+    archive.extract("Runner.app/", app)?;
     if !app.join("Runner").is_file() {
         return Err(format!("{} is not a Ycode Flutter shell.", shell.display()));
     }
+    keep_plugins(app, plugins)?;
     copy_dir(framework, &app.join("Frameworks/Flutter.framework"))?;
     copy_dir(assets, &app.join("Frameworks/App.framework/flutter_assets"))?;
     let mut info = info_plist(project, &app.join("Info.plist"), kind)?;
-    for (name, registration_key) in [
-        ("path_provider_foundation", "YcodeRegisterPathProvider"),
-        ("url_launcher_ios", "YcodeRegisterUrlLauncher"),
-    ] {
-        info.insert(
-            registration_key.into(),
-            plist::Value::Boolean(plugins.iter().any(|plugin| plugin == name)),
-        );
-    }
+    let registrations = plugins
+        .iter()
+        .map(|plugin| {
+            let mut entry = plist::Dictionary::new();
+            entry.insert("class".into(), plugin.class.clone().into());
+            entry.insert("registrar".into(), plugin.registrar.clone().into());
+            plist::Value::Dictionary(entry)
+        })
+        .collect();
+    info.insert("YcodeNativePlugins".into(), plist::Value::Array(registrations));
     plist::Value::Dictionary(info)
         .to_file_xml(app.join("Info.plist"))
         .map_err(|error| format!("Could not write Info.plist: {error}"))
+}
+
+/// Removes the frameworks of the shell's plugins the project doesn't use. The shell links them weakly, so the app
+/// starts without them, and Ycode loads only the ones it registers.
+fn keep_plugins(app: &Path, plugins: &[ShellPlugin]) -> Result<(), String> {
+    let frameworks = app.join("Frameworks");
+    let Ok(entries) = fs::read_dir(&frameworks) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str().and_then(|name| name.strip_suffix(".framework")) else {
+            continue;
+        };
+        if matches!(name, "Flutter" | "App") || plugins.iter().any(|plugin| plugin.name == name) {
+            continue;
+        }
+        fs::remove_dir_all(entry.path())
+            .map_err(|error| format!("Could not remove {}: {error}", entry.path().display()))?;
+    }
+    Ok(())
 }
 
 /// The top-level `name:` and `version:` of a pubspec.
@@ -527,6 +601,8 @@ pub(crate) fn info_plist(project: &Path, shell_plist: &Path, kind: &str) -> Resu
         .and_then(plist::Value::into_dictionary)
         .ok_or("The shell has no Info.plist.")?;
     let shell_scene = info.get("UIApplicationSceneManifest").cloned();
+    // The shell's display name is its own ("Runner"), not the app's.
+    info.remove("CFBundleDisplayName");
     if let Some(project_info) = plist::Value::from_file(project.join("ios/Runner/Info.plist"))
         .ok()
         .and_then(plist::Value::into_dictionary)
@@ -656,12 +732,57 @@ mod tests {
                 "native_build": true
             }]}}).to_string(),
         ).unwrap();
+        let manifest = serde_json::json!({"kind": "scene-plugins", "plugins": {
+            "path_provider_foundation": {
+                "version": "2.4.2",
+                "class": "_TtC24path_provider_foundation18PathProviderPlugin",
+                "registrar": "PathProviderPlugin"
+            },
+            "sqflite_darwin": {"version": "2.4.2", "class": "SqflitePlugin", "registrar": "SqflitePlugin"}
+        }});
+        let shell = Path::new("flutter-shell-scene-plugins.zip");
+        let select = |manifest: &serde_json::Value| {
+            shell_plugins(project, &read_native_plugins(project).unwrap(), shell, manifest)
+        };
         let pubspec = plugin.join("pubspec.yaml");
         fs::write(&pubspec, "name: path_provider_foundation\nversion: 2.4.2\n").unwrap();
-        assert_eq!(simulator_plugins(project).unwrap(), ["path_provider_foundation"]);
+        assert_eq!(
+            select(&manifest).unwrap(),
+            [ShellPlugin {
+                name: "path_provider_foundation".into(),
+                class: "_TtC24path_provider_foundation18PathProviderPlugin".into(),
+                registrar: "PathProviderPlugin".into(),
+            }]
+        );
         assert!(native_plugins_check(project).is_err());
         fs::write(&pubspec, "name: path_provider_foundation\nversion: 2.5.0\n").unwrap();
-        assert!(simulator_plugins(project).unwrap_err().contains("path_provider_foundation 2.5.0"));
+        let error = select(&manifest).unwrap_err();
+        assert!(error.contains("(path_provider_foundation 2.5.0)"), "{error}");
+        assert!(error.contains("path_provider_foundation 2.4.2, sqflite_darwin 2.4.2"), "{error}");
+        // A shell from before the plugin list.
+        assert!(select(&serde_json::json!({"kind": "scene-plugins"})).unwrap_err().contains("predates"));
+        assert!(shell_plugins(project, &[], shell, &serde_json::Value::Null).unwrap().is_empty());
+    }
+
+    #[test]
+    fn keeps_only_the_registered_plugin_frameworks() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path();
+        for name in ["Flutter", "App", "sqflite_darwin", "url_launcher_ios"] {
+            fs::create_dir_all(app.join(format!("Frameworks/{name}.framework"))).unwrap();
+        }
+        let sqflite = ShellPlugin {
+            name: "sqflite_darwin".into(),
+            class: "SqflitePlugin".into(),
+            registrar: "SqflitePlugin".into(),
+        };
+        keep_plugins(app, &[sqflite]).unwrap();
+        let mut left: Vec<_> = fs::read_dir(app.join("Frameworks"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["App.framework", "Flutter.framework", "sqflite_darwin.framework"]);
     }
 
     #[test]
@@ -692,6 +813,7 @@ mod tests {
         plist::Value::Dictionary(runner).to_file_xml(project.join("ios/Runner/Info.plist")).unwrap();
         let mut shell = plist::Dictionary::new();
         shell.insert("UIApplicationSceneManifest".into(), plist::Dictionary::new().into());
+        shell.insert("CFBundleDisplayName".into(), "Runner".into());
         let shell_path = project.join("shell.plist");
         plist::Value::Dictionary(shell).to_file_xml(&shell_path).unwrap();
         let info = info_plist(project, &shell_path, "scene").unwrap();
@@ -706,5 +828,9 @@ mod tests {
         assert_eq!(info.get("FLTUseFlutterMetalLayer"), Some(&plist::Value::Boolean(false)));
         let classic = info_plist(project, &shell_path, "classic").unwrap();
         assert!(!classic.contains_key("UIApplicationSceneManifest"));
+        // Without a display name in the project, the pubspec's name, not the shell's.
+        fs::remove_file(project.join("ios/Runner/Info.plist")).unwrap();
+        let plain = info_plist(project, &shell_path, "scene").unwrap();
+        assert_eq!(plain.get("CFBundleDisplayName").and_then(plist::Value::as_string), Some("My App"));
     }
 }

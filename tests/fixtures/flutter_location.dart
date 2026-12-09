@@ -17,7 +17,8 @@
 //      dm/s, or "!" and the error type
 //   l  the stream's latest latitude and longitude with four decimals
 //   k  the stream's latest speed in dm/s and heading in degrees
-// Rows from the native probe (see flutter_location.m): a, o, u, r, m, i.
+// Rows from the native probe (see flutter_location.m): a, o, u, r, m, i. They
+// stay "-" in a build without it.
 
 import 'dart:async';
 
@@ -74,13 +75,20 @@ class _LocationProbeState extends State<LocationProbe> {
   }
 
   Future<void> start() async {
-    final early = await channel.invokeListMethod<String>('events') ?? [];
-    early.forEach(add);
+    // Without the native probe, as in an app that `ycode flutter run` builds,
+    // only geolocator reports.
+    var native = true;
+    try {
+      final early = await channel.invokeListMethod<String>('events') ?? [];
+      early.forEach(add);
+    } on MissingPluginException {
+      native = false;
+    }
     final checked = await Geolocator.checkPermission();
     final requested = await Geolocator.requestPermission();
     final enabled = await Geolocator.isLocationServiceEnabled();
     add('p${checked.index},${requested.index},${enabled ? 1 : 0}');
-    await channel.invokeMethod<void>('start');
+    if (native) await channel.invokeMethod<void>('start');
     try {
       final position = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(

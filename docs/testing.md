@@ -48,6 +48,33 @@ checks that an unregistered URL scheme fails, and opens an HTTPS URL externally
 and in Ycode's simulated in-app browser. Set `YCODE_APP_LOG` in your shell
 before running Ycode on Windows.
 
+`tests/flutter_shell_plugins.py` runs this for every plugin in the shells. For
+each case it creates a project with `flutter create --platforms=android`, adds
+the plugin at the shells' version, copies the fixture's probe
+(`tests/fixtures/flutter_<name>.dart`) to `lib/main.dart`, writes the usage
+descriptions the probe needs to `ios/Runner/Info.plist`, runs
+`ycode flutter run . --screenshot`, and then runs the fixture's own test
+(`tests/flutter_<name>.py`) on the assembled `build/ycode/Runner.app`, as on
+the Xcode-built fixture. Two tests take an option for such apps:
+`flutter_secure_storage.py --no-entitlements`, since the shells embed no
+entitlements and the keychain's default access group is then the bundle
+identifier, and `flutter_location.py --geolocator-only`, since the app has no
+native Core Location probe. The `counter` case checks that an app without
+native plugins gets the plain shell, `native-plugins` is the test above, and
+`combined` adds every plugin but `geolocator` (whose 14.0.2 can't be resolved
+together with `connectivity_plus` 7.3.2) to one project and runs each probe in
+it.
+
+```sh
+python3 tests/flutter_shell_plugins.py target/release/ycode
+python3 tests/flutter_shell_plugins.py target/release/ycode --flutter ~/Developer/flutter-3.50/flutter/bin
+python3 tests/flutter_shell_plugins.py target/release/ycode --only sqflite combined
+```
+
+Projects and frames go to `target/shell-plugins`. The first command uses the
+`flutter` on PATH (3.32.8 here, the classic shells), the second Flutter 3.50.1
+(the scene shells).
+
 ### Flutter counter compatibility test
 
 The test uses the unmodified Flutter 3.32.8 counter template built in debug mode for the iOS simulator with Xcode 16.4. Prepare the bundle on a local Mac with that toolchain:

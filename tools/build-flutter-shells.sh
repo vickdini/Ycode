@@ -46,22 +46,73 @@ plist() {
   } > $file
 }
 
+# The native plugins in the plugins shells: package, version, the folder of its
+# iOS code (ios or darwin), and its plugin class. These are the versions of
+# Ycode's Xcode-built fixtures (tests/fixtures/build-fixtures.sh). Ycode reads
+# them from each shell's YcodeFlutterShell.json and registers only the plugins
+# a project resolves at exactly these versions.
+PLUGINS=(
+  "connectivity_plus 7.3.2 ios ConnectivityPlusPlugin"
+  "device_info_plus 12.4.0 ios FPPDeviceInfoPlusPlugin"
+  "flutter_secure_storage_darwin 0.3.2 darwin FlutterSecureStorageDarwinPlugin"
+  "geolocator_apple 2.4.3 darwin GeolocatorPlugin"
+  "image_picker_ios 0.8.13 ios FLTImagePickerPlugin"
+  "package_info_plus 9.0.1 ios FPPPackageInfoPlusPlugin"
+  "path_provider_foundation 2.4.2 darwin PathProviderPlugin"
+  "permission_handler_apple 9.6.5 ios PermissionHandlerPlugin"
+  "shared_preferences_foundation 2.5.4 darwin SharedPreferencesPlugin"
+  "sqflite_darwin 2.4.2 darwin SqflitePlugin"
+  "url_launcher_ios 6.3.4 ios URLLauncherPlugin"
+)
+# permission_handler_apple compiles in only the permissions an app enables with
+# PERMISSION_* macros. The shells enable the ones Ycode models (see
+# docs/user-manual.md); the others answer denied, as in an app that leaves
+# them out.
+PERMISSION_HANDLER_FLAGS=(-DPERMISSION_CAMERA=1 -DPERMISSION_MICROPHONE=1
+  -DPERMISSION_PHOTOS=1 -DPERMISSION_PHOTOS_ADD_ONLY=1 -DPERMISSION_LOCATION=1
+  -DPERMISSION_CONTACTS=1 -DPERMISSION_EVENTS=1 -DPERMISSION_EVENTS_FULL_ACCESS=1
+  -DPERMISSION_REMINDERS=1 -DPERMISSION_NOTIFICATIONS=1)
+
+# Builds one plugin as Frameworks/<package>.framework from its Swift Package
+# Manager sources, and sets ENTRY to its YcodeFlutterShell.json entry.
 build_plugin() {
-  local app=$1 slice=$2 name=$3 version=$4 platform=$5
+  local app=$1 slice=$2 name=$3 version=$4 platform=$5 class=$6
   local package=${PUB_CACHE:-$HOME/.pub-cache}/hosted/pub.dev/$name-$version
   local sources=$package/$platform/$name/Sources/$name
   local framework=$app/Frameworks/$name.framework
   [[ -d $sources ]] || "$CLASSIC/dart" pub cache add "$name" --version "$version"
   mkdir -p "$framework" "$app/PluginLicenses"
-  SDKROOT=$SDK xcrun swiftc -emit-library -emit-objc-header-path "$WORK/$name-Swift.h" \
-    -module-cache-path "$WORK/module-cache" -target "$TARGET" -sdk "$SDK" -F "$slice" \
-    -module-name "$name" -Xlinker -install_name -Xlinker "@rpath/$name.framework/$name" \
-    -o "$framework/$name" "$sources"/*.swift
+  local runtime_class=$class
+  local -a swift=("$sources"/**/*.swift(N)) objc=("$sources"/**/*.m(N))
+  if (( ${#swift} )); then
+    SDKROOT=$SDK xcrun swiftc -emit-library -emit-objc-header-path "$WORK/$name-Swift.h" \
+      -module-cache-path "$WORK/module-cache" -target "$TARGET" -sdk "$SDK" -F "$slice" \
+      -module-name "$name" -Xlinker -install_name -Xlinker "@rpath/$name.framework/$name" \
+      -o "$framework/$name" "${swift[@]}"
+    # A Swift class's Objective-C runtime name is its mangled name.
+    runtime_class=$(grep -B1 "^@interface $class " "$WORK/$name-Swift.h" | sed -n 's/^SWIFT_CLASS("\(.*\)")$/\1/p')
+    [[ -n $runtime_class ]] || { print -u2 "No Objective-C class $class in $name"; return 1; }
+  else
+    # CocoaPods' prefix header imports UIKit, which some plugin headers need.
+    local -a flags=(-include UIKit/UIKit.h -I "$sources") headers=("$sources"/**/*.h(N:h))
+    for dir in ${(u)headers}; do flags+=(-I "$dir"); done
+    [[ $name == permission_handler_apple ]] && flags+=($PERMISSION_HANDLER_FLAGS)
+    [[ $name == sqflite_darwin ]] && flags+=(-lsqlite3)
+    # -O0 as in a Debug build, which the debug apps these shells make are.
+    # (Optimized builds of geolocator_apple don't run in Ycode yet: a block
+    # property's getter hands back an object Ycode doesn't know.)
+    xcrun clang -target $TARGET -isysroot $SDK -fobjc-arc -fmodules \
+      -fmodules-cache-path="$WORK/module-cache" -O0 -w -dynamiclib -F "$slice" \
+      -framework Flutter -framework Foundation -framework UIKit "${flags[@]}" \
+      -install_name "@rpath/$name.framework/$name" -o "$framework/$name" "${objc[@]}"
+  fi
   plist "$framework/Info.plist" CFBundleExecutable "$name" \
     CFBundleIdentifier "dev.flutter.$name" CFBundlePackageType FMWK \
     CFBundleShortVersionString "$version" CFBundleVersion "$version"
   cp "$package/LICENSE" "$app/PluginLicenses/$name.txt"
+  [[ -f $package/$platform/FMDB_LICENSE.txt ]] && cp "$package/$platform/FMDB_LICENSE.txt" "$app/PluginLicenses/$name-FMDB.txt"
   codesign --force --sign - "$framework" >/dev/null 2>&1
+  ENTRY="\"$name\": {\"version\": \"$version\", \"class\": \"$runtime_class\", \"registrar\": \"$class\"}"
 }
 
 build_shell() {
@@ -73,12 +124,17 @@ build_shell() {
   local version=$("$bin/flutter" --version --machine | python3 -c 'import json,sys; print(json.load(sys.stdin)["frameworkVersion"])')
   local app=$WORK/$variant/Runner.app
   mkdir -p $app/Frameworks/App.framework
-  local -a plugin_flags=()
+  # The Runner links each plugin weakly, so Ycode can leave out the ones an
+  # app doesn't use, and registers the ones Info.plist lists.
+  local -a plugin_flags=() entries=()
   if [[ $variant == *-plugins ]]; then
-    build_plugin "$app" "$slice" path_provider_foundation 2.4.2 darwin
-    build_plugin "$app" "$slice" url_launcher_ios 6.3.4 ios
-    plugin_flags=(-DYCODE_NATIVE_PLUGINS -I "$WORK" -F "$app/Frameworks"
-      -framework path_provider_foundation -framework url_launcher_ios)
+    plugin_flags=(-F "$app/Frameworks")
+    for line in $PLUGINS; do
+      local fields=(${=line})
+      build_plugin "$app" "$slice" $fields
+      entries+=("$ENTRY")
+      plugin_flags+=(-weak_framework $fields[1])
+    done
   fi
   xcrun clang -target $TARGET -isysroot $SDK -fobjc-arc -O2 -F $slice \
     -framework Flutter -framework UIKit -framework Foundation \
@@ -97,7 +153,7 @@ build_shell() {
   if [[ $kind == scene ]]; then
     plutil -insert UIApplicationSceneManifest -json '{"UIApplicationSupportsMultipleScenes":false,"UISceneConfigurations":{"UIWindowSceneSessionRoleApplication":[{"UISceneClassName":"UIWindowScene","UISceneConfigurationName":"flutter","UISceneDelegateClassName":"SceneDelegate"}]}}' $app/Info.plist
   fi
-  print "{\"kind\": \"$variant\", \"builtWithFlutter\": \"$version\"}" > $app/YcodeFlutterShell.json
+  print "{\"kind\": \"$variant\", \"builtWithFlutter\": \"$version\", \"plugins\": {${(j:, :)entries}}}" > $app/YcodeFlutterShell.json
   codesign --force --sign - $app/Frameworks/App.framework >/dev/null 2>&1
   codesign --force --sign - $app >/dev/null 2>&1
   rm -f $OUT/flutter-shell-$variant.zip
