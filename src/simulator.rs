@@ -6708,7 +6708,8 @@ fn execute_with_io(
                 *count -= 1;
             } else if arc.enabled && objects.live.contains_key(&value) && foundation.held_by_container(value) {
                 // A Foundation array, set, or dictionary still holds it: its
-                // reference is the one left.
+                // reference is the one left, released with the container.
+                foundation.adopt(value);
             } else if arc.enabled
                 && objects.live.contains_key(&value)
                 && let Some(plan) = dealloc_plan_for!(value)
@@ -8379,6 +8380,11 @@ fn execute_with_io(
             let (return_pc, saved_x0) = (*return_pc, *saved_x0);
             if let Some(object) = pending.pop() {
                 release_object!(object, RELEASE_QUEUE_RETURN);
+                // Releasing it freed containers whose app objects go next.
+                let released = foundation.take_released_guests();
+                if let Some((pending, ..)) = release_queues.entry(current_tid).or_default().last_mut() {
+                    pending.extend(released.into_iter().rev());
+                }
             } else {
                 frames.pop();
                 registers[0] = saved_x0;
@@ -14082,7 +14088,9 @@ fn execute_with_io(
                                     if added {
                                         if let Some(count) = block_references.get_mut(&obj) {
                                             *count += 1;
-                                        } else if let Some((_, count)) = objects.live.get_mut(&obj) {
+                                        } else if !arc.enabled
+                                            && let Some((_, count)) = objects.live.get_mut(&obj)
+                                        {
                                             *count += 1;
                                         }
                                     }
@@ -14339,9 +14347,14 @@ fn execute_with_io(
                                     // need, and guest objects, such as
                                     // FlutterKeyboardManager's key responders.
                                     // Arrays don't release their items.
+                                    // With deallocation on, an app object stays
+                                    // alive through adoption instead, and goes
+                                    // with the array.
                                     if let Some(count) = block_references.get_mut(&obj) {
                                         *count += 1;
-                                    } else if let Some((_, count)) = objects.live.get_mut(&obj) {
+                                    } else if !arc.enabled
+                                        && let Some((_, count)) = objects.live.get_mut(&obj)
+                                    {
                                         *count += 1;
                                     }
                                     if let Some(SyntheticObjectKind::Array { items }) =
@@ -23800,6 +23813,16 @@ fn execute_with_io(
                     .iter()
                     .find_map(|(&address, import)| (import == "_objc_msgSend").then_some(address))
                     .ok_or("objc_alloc_init needs an objc_msgSend import.")?;
+                continue;
+            }
+            // App objects a freed Foundation container held last go now,
+            // running their -dealloc before the call returns.
+            let released = foundation.take_released_guests();
+            if !released.is_empty() {
+                let mut pending = released;
+                pending.reverse();
+                release_queues.entry(current_tid).or_default().push((pending, registers[30], registers[0]));
+                pc = RELEASE_QUEUE_RETURN;
                 continue;
             }
             pc = registers[30];

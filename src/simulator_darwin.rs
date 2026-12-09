@@ -926,6 +926,9 @@ pub struct FoundationState {
     /// Objects kept alive only by the containers holding them: their last
     /// outside reference went while an array, set, or dictionary held them.
     adopted: BTreeSet<u64>,
+    /// The app's own objects whose last reference a freed container held:
+    /// the simulator releases them, which may run their -dealloc.
+    released_guests: Vec<u64>,
 }
 
 /// The Foundation objects a container holds.
@@ -947,6 +950,7 @@ impl FoundationState {
             objects: BTreeMap::new(),
             display_links: BTreeSet::new(),
             adopted: BTreeSet::new(),
+            released_guests: Vec::new(),
             virtual_files: BTreeSet::new(),
             observers: Vec::new(),
             file_manager: None,
@@ -1036,12 +1040,27 @@ impl FoundationState {
         })
     }
 
+    /// An app object whose last outside reference went while a container
+    /// holds it: the container's reference is the one left.
+    pub fn adopt(&mut self, address: u64) {
+        self.adopted.insert(address);
+    }
+
+    /// The app's objects that freed containers held last, to release.
+    pub fn take_released_guests(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.released_guests)
+    }
+
     /// A container dropped `address`: if only containers kept it alive and
     /// none holds it now, it goes.
     pub fn disown(&mut self, address: u64) {
         if self.adopted.contains(&address) && !self.held_by_container(address) {
             self.adopted.remove(&address);
-            self.release(address);
+            if self.objects.contains_key(&address) {
+                self.release(address);
+            } else {
+                self.released_guests.push(address);
+            }
         }
     }
 
@@ -1076,8 +1095,13 @@ impl FoundationState {
                 children.sort_unstable();
                 children.dedup();
                 for child in children.into_iter().filter(|&child| child != 0) {
-                    if self.adopted.remove(&child) || self.objects.contains_key(&child) {
+                    if self.objects.contains_key(&child) {
+                        self.adopted.remove(&child);
                         self.release(child);
+                    } else if self.adopted.contains(&child) && !self.held_by_container(child) {
+                        // An app object: the simulator releases it.
+                        self.adopted.remove(&child);
+                        self.released_guests.push(child);
                     }
                 }
             } else {
@@ -2810,6 +2834,36 @@ impl GuestHeap {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn containers_hand_back_the_app_objects_they_held_last() {
+        use super::*;
+        let mut foundation = FoundationState::new(0x1000);
+        // An app object (not a Foundation object) in an array and a set.
+        let guest = 0xdead_0000;
+        let array = foundation.alloc(SyntheticObjectKind::Array { items: vec![guest] }, false).unwrap();
+        let set = foundation.alloc(SyntheticObjectKind::MutableSet { items: vec![guest] }, false).unwrap();
+        assert!(foundation.held_by_container(guest));
+        foundation.adopt(guest);
+        // Freeing one container leaves the other's reference.
+        foundation.release(array);
+        assert!(foundation.take_released_guests().is_empty());
+        foundation.release(set);
+        assert_eq!(foundation.take_released_guests(), [guest]);
+        // Removing it from its last container hands it back too.
+        let other = 0xbeef_0000;
+        let set = foundation.alloc(SyntheticObjectKind::MutableSet { items: vec![other] }, false).unwrap();
+        foundation.adopt(other);
+        if let Some(SyntheticObjectKind::MutableSet { items }) = foundation.objects.get_mut(&set).map(|o| &mut o.kind) {
+            items.clear();
+        }
+        foundation.disown(other);
+        assert_eq!(foundation.take_released_guests(), [other]);
+        // An object nobody adopted stays the app's own business.
+        let plain = foundation.alloc(SyntheticObjectKind::Array { items: vec![0xf00d_0000] }, false).unwrap();
+        foundation.release(plain);
+        assert!(foundation.take_released_guests().is_empty());
+    }
+
     #[test]
     fn edits_paths_like_nsstring() {
         use super::*;
