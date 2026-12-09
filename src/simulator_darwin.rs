@@ -148,6 +148,7 @@ pub enum SyntheticClass {
     MpsImageBilinearScale = 119,
     MtlObject = 120,
     NsLock = 121,
+    NsUuid = 122,
 }
 
 impl SyntheticClass {
@@ -186,6 +187,7 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_CALayer" => Some(Self::CaLayer),
             "_OBJC_CLASS_$_CAMetalLayer" => Some(Self::CaMetalLayer),
             "_OBJC_CLASS_$_NSLock" => Some(Self::NsLock),
+            "_OBJC_CLASS_$_NSUUID" => Some(Self::NsUuid),
             "_OBJC_CLASS_$_MTLCaptureManager" => Some(Self::MtlCaptureManager),
             "_OBJC_CLASS_$_MTLCommandBufferDescriptor" => Some(Self::MtlCommandBufferDescriptor),
             "_OBJC_CLASS_$_MTLComputePipelineDescriptor" => Some(Self::MtlComputePipelineDescriptor),
@@ -450,6 +452,7 @@ impl SyntheticClass {
             119 => Some(Self::MpsImageBilinearScale),
             120 => Some(Self::MtlObject),
             121 => Some(Self::NsLock),
+            122 => Some(Self::NsUuid),
             _ => None,
         }
     }
@@ -2243,7 +2246,18 @@ impl GuestVfs {
         bundle_root: Option<&Path>,
         out: &mut [u8],
     ) -> Result<(), i32> {
-        let info = match self.locate(dir_fd, requested, bundle_root)? {
+        self.stat_info_at(dir_fd, requested, bundle_root)?.write_darwin(out);
+        Ok(())
+    }
+
+    /// What `stat` reports for a guest path.
+    pub fn stat_info_at(
+        &self,
+        dir_fd: i32,
+        requested: &str,
+        bundle_root: Option<&Path>,
+    ) -> Result<StatInfo, i32> {
+        Ok(match self.locate(dir_fd, requested, bundle_root)? {
             GuestTarget::Device(_) => StatInfo::device(),
             GuestTarget::Container { path, trailing } => {
                 let ino = self.container.lookup(&path)?;
@@ -2260,9 +2274,7 @@ impl GuestVfs {
                 StatInfo::read_only(metadata.is_dir(), size, host_inode(&canon))
             }
             GuestTarget::Missing => return Err(ENOENT),
-        };
-        info.write_darwin(out);
-        Ok(())
+        })
     }
 
     pub fn fstat_fd(&self, fd: i32, out: &mut [u8]) -> Result<(), i32> {

@@ -27,6 +27,7 @@ use crate::{
     simulator_presentation::{PresentError, Presentations},
     simulator_rebase,
     simulator_photos,
+    simulator_file_attributes, simulator_mach_host,
     simulator_services::{
         self, Call as ServiceCall, Reply as ServiceReply, ServiceCommand, ServiceObject,
         ServiceScript, Services, ServicesGuest,
@@ -1783,6 +1784,8 @@ fn is_callable_pointer(name: &str) -> bool {
                 | "_readlink"
                 | "_getpagesize"
                 | "_ioctl"
+                // compiler-rt's `@available` check finds it as a weak import.
+                | "__availability_version_check"
         )
 }
 
@@ -3523,6 +3526,7 @@ fn synthetic_class_name(class: SyntheticClass) -> &'static str {
         SyntheticClass::MpsImageBilinearScale => "MPSImageBilinearScale",
         SyntheticClass::MtlObject => "MTLObject",
         SyntheticClass::NsLock => "NSLock",
+        SyntheticClass::NsUuid => "NSUUID",
         SyntheticClass::PhPickerConfiguration => "PHPickerConfiguration",
         SyntheticClass::PhPickerFilter => "PHPickerFilter",
         SyntheticClass::PhPickerViewController => "PHPickerViewController",
@@ -4848,6 +4852,19 @@ fn dict_key_bytes<'a>(
     }
 }
 
+/// The `NSNumber` a mutable dictionary key that [`dict_key_bytes`] made from a
+/// number stands for.
+fn number_key(key: &[u8]) -> Option<SyntheticObjectKind> {
+    let text = std::str::from_utf8(key.strip_prefix(b"\0")?).ok()?;
+    let (kind, value) = text.split_once(':')?;
+    Some(match kind {
+        "int" => SyntheticObjectKind::NumberInt(value.parse().ok()?),
+        "bool" => SyntheticObjectKind::NumberBool(value.parse().ok()?),
+        "flt" => SyntheticObjectKind::NumberFloat(value.parse().ok()?),
+        _ => return None,
+    })
+}
+
 /// A host call waiting for a block it invoked to return.
 struct SyncBlockFrame {
     return_pc: u64,
@@ -5711,6 +5728,31 @@ fn cf_equal(
     }
 }
 
+/// The value an `NSNumber` initializer such as `initWithInt:` gives the number,
+/// from its integer argument register and first vector register.
+fn number_initializer(selector: &[u8], x: u64, v: [u8; 16]) -> Option<SyntheticObjectKind> {
+    let double = f64::from_le_bytes(v[..8].try_into().unwrap());
+    let float = f32::from_le_bytes(v[..4].try_into().unwrap());
+    Some(match selector {
+        b"initWithBool:" => SyntheticObjectKind::NumberBool(x as u8 != 0),
+        b"initWithChar:" => SyntheticObjectKind::NumberInt(i64::from(x as i8)),
+        b"initWithShort:" => SyntheticObjectKind::NumberInt(i64::from(x as i16)),
+        b"initWithInt:" => SyntheticObjectKind::NumberInt(i64::from(x as i32)),
+        b"initWithInteger:" | b"initWithLong:" | b"initWithLongLong:" => {
+            SyntheticObjectKind::NumberInt(x as i64)
+        }
+        b"initWithUnsignedChar:" => SyntheticObjectKind::NumberInt(i64::from(x as u8)),
+        b"initWithUnsignedShort:" => SyntheticObjectKind::NumberInt(i64::from(x as u16)),
+        b"initWithUnsignedInt:" => SyntheticObjectKind::NumberInt(i64::from(x as u32)),
+        b"initWithUnsignedInteger:" | b"initWithUnsignedLong:" | b"initWithUnsignedLongLong:" => {
+            SyntheticObjectKind::NumberInt(x as i64)
+        }
+        b"initWithFloat:" => SyntheticObjectKind::NumberFloat(f64::from(float)),
+        b"initWithDouble:" => SyntheticObjectKind::NumberFloat(double),
+        _ => return None,
+    })
+}
+
 /// The guest's per-app home: the simulator models one app container rooted at
 /// `$HOME`, with the standard iOS subdirectories inside it.
 fn guest_home() -> &'static [u8] {
@@ -5946,6 +5988,7 @@ fn execute_with_io(
         .chain(simulator_services::SERVICE_STRING_GLOBALS)
         .chain(simulator_pasteboard::PASTEBOARD_STRING_GLOBALS)
         .chain(simulator_photos::PHOTO_STRING_GLOBALS)
+        .chain(simulator_file_attributes::STRING_GLOBALS)
     {
         let string_address = intern_nsstring(text_bytes, &mut object_strings, &mut data)?;
         let cell_address = GUEST_SYNTHETIC_GLOBAL_BASE + global_bytes.len() as u64;
@@ -10356,6 +10399,27 @@ fn execute_with_io(
                     let subminor = registers[3] as i32;
                     u64::from((18, 5, 0) >= (major, minor, subminor))
                 }
+                "__availability_version_check" => {
+                    let count = (registers[0] as u32).min(64) as usize;
+                    let bytes = guest_bytes_at(
+                        registers[1],
+                        readable_regions(&text, &threads, &heap, &data),
+                    )
+                    .filter(|bytes| bytes.len() >= count * 8)
+                    .ok_or("Unmapped _availability_version_check versions.")?;
+                    let versions: Vec<(u32, u32)> = bytes[..count * 8]
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|entry| {
+                            (
+                                u32::from_le_bytes(entry[..4].try_into().unwrap()),
+                                u32::from_le_bytes(entry[4..].try_into().unwrap()),
+                            )
+                        })
+                        .collect();
+                    u64::from(crate::simulator_device::availability_version_check(&versions))
+                }
                 "_syslog" => {
                     if let Ok(fmt) = guest_string(registers[1]) {
                         let msg = format_c_printf(fmt, sp, |addr| {
@@ -10426,6 +10490,7 @@ fn execute_with_io(
                     0
                 }
                 // The app container's tmp folder, with a trailing slash as on iOS.
+                "_NSHomeDirectory" => intern_nsstring(guest_home(), &mut object_strings, &mut data)?,
                 "_NSTemporaryDirectory" => intern_nsstring(
                     &GUEST_TMPDIR_PATH[..GUEST_TMPDIR_PATH.len() - 1],
                     &mut object_strings,
@@ -11472,6 +11537,11 @@ fn execute_with_io(
                             }
                             SyntheticClass::NsLock => {
                                 foundation.alloc(SyntheticObjectKind::Lock, false)?
+                            }
+                            // `[[NSNumber alloc] initWith…:]`: the initializer
+                            // sets the value.
+                            SyntheticClass::NsNumber => {
+                                foundation.alloc(SyntheticObjectKind::NumberInt(0), false)?
                             }
                             // Ycode has one window, which a scene delegate's
                             // `[UIWindow alloc]` gets.
@@ -12927,6 +12997,18 @@ fn execute_with_io(
                                 (kind, b"class") => {
                                     kind.class().address(GUEST_SYNTHETIC_CLASS_BASE)
                                 }
+                                (
+                                    SyntheticObjectKind::NumberInt(_)
+                                    | SyntheticObjectKind::NumberBool(_)
+                                    | SyntheticObjectKind::NumberFloat(_),
+                                    initializer,
+                                ) if number_initializer(initializer, registers[2], vectors[0]).is_some() => {
+                                    let value = number_initializer(initializer, registers[2], vectors[0]).unwrap();
+                                    if let Some(object) = foundation.objects.get_mut(&receiver) {
+                                        object.kind = value;
+                                    }
+                                    receiver
+                                }
                                 (kind, b"isKindOfClass:") => {
                                     let target = SyntheticClass::from_address(
                                         registers[2],
@@ -13124,6 +13206,75 @@ fn execute_with_io(
                                             false
                                         };
                                         u64::from(in_virtual || in_bundle)
+                                    }
+                                }
+                                (
+                                    SyntheticObjectKind::FileManager,
+                                    b"attributesOfItemAtPath:error:"
+                                    | b"attributesOfFileSystemForPath:error:",
+                                ) => {
+                                    let path = read_nsstring(
+                                        registers[2],
+                                        &object_strings,
+                                        &pointer_imports,
+                                        |addr| {
+                                            guest_bytes_at(
+                                                addr,
+                                                readable_regions(&text, &threads, &heap, &data),
+                                            )
+                                        },
+                                    )?;
+                                    let path = String::from_utf8_lossy(&path).into_owned();
+                                    match vfs.stat_info_at(-2, &path, app_bundle_dir.as_deref()) {
+                                        Ok(info) => {
+                                            let attributes = if selector == b"attributesOfItemAtPath:error:" {
+                                                simulator_file_attributes::item_attributes(&info)
+                                            } else {
+                                                let (capacity, used) = vfs.container.space();
+                                                simulator_file_attributes::file_system_attributes(capacity, used)
+                                            };
+                                            let mut entries = BTreeMap::new();
+                                            for (key, value) in attributes {
+                                                let object = match value {
+                                                    simulator_file_attributes::AttributeValue::Int(value) => foundation
+                                                        .alloc(SyntheticObjectKind::NumberInt(value), false)?,
+                                                    simulator_file_attributes::AttributeValue::Date(unix) => foundation.alloc(
+                                                        SyntheticObjectKind::Service(ServiceObject::Date { unix }),
+                                                        false,
+                                                    )?,
+                                                    simulator_file_attributes::AttributeValue::Text(text) => {
+                                                        intern_nsstring(text, &mut object_strings, &mut data)?
+                                                    }
+                                                };
+                                                entries.insert(key.to_vec(), object);
+                                            }
+                                            foundation.alloc(SyntheticObjectKind::MutableDictionary { entries }, false)?
+                                        }
+                                        Err(errno) => {
+                                            if registers[3] != 0 {
+                                                // NSFileReadNoSuchFileError, or
+                                                // NSFileReadUnknownError.
+                                                let (code, description) = if errno == crate::simulator_container::ENOENT {
+                                                    (260, "The file couldn\u{2019}t be opened because there is no such file.")
+                                                } else {
+                                                    (256, "The file couldn\u{2019}t be opened.")
+                                                };
+                                                let error = foundation.alloc(
+                                                    SyntheticObjectKind::Service(ServiceObject::Error {
+                                                        domain: b"NSCocoaErrorDomain".to_vec(),
+                                                        code,
+                                                        description: description.as_bytes().to_vec(),
+                                                    }),
+                                                    false,
+                                                )?;
+                                                if let Some(slot) =
+                                                    writable_slice(registers[3], 8, &mut threads, &mut heap, &mut data)
+                                                {
+                                                    slot.copy_from_slice(&error.to_le_bytes());
+                                                }
+                                            }
+                                            0
+                                        }
                                     }
                                 }
                                 (
@@ -13551,6 +13702,13 @@ fn execute_with_io(
                                         0
                                     }
                                 }
+                                // Where iOS keeps the App Store receipt: StoreKit/receipt in
+                                // the app's data container. Apps from Xcode have none.
+                                (SyntheticObjectKind::Bundle { .. }, b"appStoreReceiptURL") => {
+                                    let mut path = guest_home().to_vec();
+                                    path.extend_from_slice(b"/StoreKit/receipt");
+                                    foundation.alloc(SyntheticObjectKind::Url { path }, false)?
+                                }
                                 (
                                     SyntheticObjectKind::Bundle { dir, .. },
                                     b"privateFrameworksURL",
@@ -13761,9 +13919,44 @@ fn execute_with_io(
                                     }
                                     foundation.alloc(SyntheticObjectKind::Array { items }, false)?
                                 }
-                                (SyntheticObjectKind::ProcessInfo, b"physicalMemory") => {
-                                    4 * 1024 * 1024 * 1024
+                                (SyntheticObjectKind::ProcessInfo, b"environment") => {
+                                    // What `getenv` answers: the home and
+                                    // temporary folders, the simulator's
+                                    // variables, and SIMCTL_CHILD_ host ones.
+                                    let mut variables: Vec<(Vec<u8>, Vec<u8>)> = vec![
+                                        (b"HOME".to_vec(), guest_home().to_vec()),
+                                        (
+                                            b"TMPDIR".to_vec(),
+                                            GUEST_TMPDIR_PATH[..GUEST_TMPDIR_PATH.len() - 1].to_vec(),
+                                        ),
+                                    ];
+                                    for (name, value) in device_profile.environment_variables() {
+                                        variables.push((name.as_bytes().to_vec(), value.into_bytes()));
+                                    }
+                                    for (name, value) in std::env::vars() {
+                                        if let Some(name) = name.strip_prefix("SIMCTL_CHILD_")
+                                            && !name.is_empty()
+                                        {
+                                            variables.push((name.as_bytes().to_vec(), value.into_bytes()));
+                                        }
+                                    }
+                                    let mut entries = BTreeMap::new();
+                                    for (name, value) in variables {
+                                        let value = intern_nsstring(&value, &mut object_strings, &mut data)?;
+                                        entries.entry(name).or_insert(value);
+                                    }
+                                    foundation.alloc(SyntheticObjectKind::MutableDictionary { entries }, false)?
                                 }
+                                (SyntheticObjectKind::ProcessInfo, b"physicalMemory") => {
+                                    simulator_mach_host::PHYSICAL_MEMORY
+                                }
+                                // An iOS Simulator app is neither a Mac Catalyst
+                                // app nor an iPhone app running on a Mac or a
+                                // Vision Pro.
+                                (
+                                    SyntheticObjectKind::ProcessInfo,
+                                    b"isiOSAppOnMac" | b"isMacCatalystApp" | b"isiOSAppOnVision",
+                                ) => 0,
                                 (
                                     SyntheticObjectKind::ProcessInfo,
                                     b"isOperatingSystemAtLeastVersion:",
@@ -14861,6 +15054,22 @@ fn execute_with_io(
                                     );
                                     entries.get(&key).copied().unwrap_or(0)
                                 }
+                                (SyntheticObjectKind::MutableDictionary { entries }, accessor)
+                                    if simulator_file_attributes::accessor_key(accessor).is_some() =>
+                                {
+                                    let (key, scalar) =
+                                        simulator_file_attributes::accessor_key(accessor).unwrap();
+                                    let value = entries.get(key).copied().unwrap_or(0);
+                                    if !scalar {
+                                        value
+                                    } else {
+                                        match foundation.objects.get(&value).map(|object| &object.kind) {
+                                            Some(SyntheticObjectKind::NumberInt(number)) => *number as u64,
+                                            Some(SyntheticObjectKind::NumberBool(flag)) => u64::from(*flag),
+                                            _ => 0,
+                                        }
+                                    }
+                                }
                                 (SyntheticObjectKind::MutableDictionary { entries }, b"count") => {
                                     entries.len() as u64
                                 }
@@ -14870,11 +15079,10 @@ fn execute_with_io(
                                 ) => {
                                     let mut keys = Vec::with_capacity(entries.len());
                                     for k in entries.keys() {
-                                        keys.push(intern_nsstring(
-                                            k,
-                                            &mut object_strings,
-                                            &mut data,
-                                        )?);
+                                        keys.push(match number_key(k) {
+                                            Some(number) => foundation.alloc(number, false)?,
+                                            None => intern_nsstring(k, &mut object_strings, &mut data)?,
+                                        });
                                     }
                                     foundation.alloc(
                                         SyntheticObjectKind::Array { items: keys },
@@ -15301,14 +15509,26 @@ fn execute_with_io(
                                     vectors[0][..8].copy_from_slice(&size.to_le_bytes());
                                     0
                                 }
+                                (SyntheticObjectKind::Device, b"identifierForVendor") => foundation.alloc(
+                                    SyntheticObjectKind::Service(ServiceObject::Uuid(
+                                        crate::simulator_uuid::vendor_identifier(&mut vfs.container),
+                                    )),
+                                    false,
+                                )?,
                                 (SyntheticObjectKind::Device, b"systemName") => {
                                     intern_nsstring(b"iOS", &mut object_strings, &mut data)?
                                 }
-                                // Since iOS 16, `name` returns the model unless the app
-                                // has the user-assigned device name entitlement.
+                                // Since iOS 16, `name` returns the model on a device unless
+                                // the app has the user-assigned device name entitlement; the
+                                // iOS Simulator returns the simulated device's name.
+                                (SyntheticObjectKind::Device, b"name") => intern_nsstring(
+                                    device_profile.device_name().as_bytes(),
+                                    &mut object_strings,
+                                    &mut data,
+                                )?,
                                 (
                                     SyntheticObjectKind::Device,
-                                    b"model" | b"localizedModel" | b"name",
+                                    b"model" | b"localizedModel",
                                 ) => intern_nsstring(
                                     device_profile.model().as_bytes(),
                                     &mut object_strings,
@@ -19105,13 +19325,16 @@ fn execute_with_io(
                                     .collect();
                                 let mut pairs = Vec::with_capacity(entries.len());
                                 for (key, value) in entries {
-                                    if key.first() == Some(&0) {
-                                        return Err(
-                                            "CFDictionaryApplyFunction supports string keys only."
-                                                .into(),
-                                        );
-                                    }
-                                    let key = intern_nsstring(&key, &mut object_strings, &mut data)?;
+                                    let key = match number_key(&key) {
+                                        Some(number) => foundation.alloc(number, false)?,
+                                        None if key.first() == Some(&0) => {
+                                            return Err(
+                                                "CFDictionaryApplyFunction supports string and number keys only."
+                                                    .into(),
+                                            );
+                                        }
+                                        None => intern_nsstring(&key, &mut object_strings, &mut data)?,
+                                    };
                                     pairs.push([key, value]);
                                 }
                                 pairs
@@ -20789,6 +21012,46 @@ fn execute_with_io(
                         }
                     } else {
                         4
+                    }
+                }
+                "_mach_host_self" => simulator_mach_host::HOST_PORT,
+                "_host_page_size" => {
+                    if registers[0] != simulator_mach_host::HOST_PORT {
+                        simulator_mach_host::KERN_INVALID_ARGUMENT
+                    } else {
+                        writable_slice(registers[1], 8, &mut threads, &mut heap, &mut data)
+                            .ok_or("host_page_size writes outside writable memory.")?
+                            .copy_from_slice(&simulator_mach_host::PAGE_SIZE.to_le_bytes());
+                        simulator_mach_host::KERN_SUCCESS
+                    }
+                }
+                "_host_statistics" => {
+                    let count_out = registers[3];
+                    let capacity = u32_at(
+                        guest_bytes_at(count_out, readable_regions(&text, &threads, &heap, &data))
+                            .ok_or("Unmapped guest host_statistics count.")?,
+                        0,
+                    )?;
+                    let resident: u64 = readable_regions(&text, &threads, &heap, &data)
+                        .map(|(_, bytes)| bytes.len() as u64)
+                        .sum();
+                    match simulator_mach_host::host_statistics(
+                        registers[0],
+                        registers[1] as i32,
+                        capacity,
+                        resident,
+                    ) {
+                        Some(words) => {
+                            let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                            writable_slice(registers[2], bytes.len(), &mut threads, &mut heap, &mut data)
+                                .ok_or("host_statistics writes outside writable memory.")?
+                                .copy_from_slice(&bytes);
+                            writable_slice(count_out, 4, &mut threads, &mut heap, &mut data)
+                                .ok_or("host_statistics writes outside writable memory.")?
+                                .copy_from_slice(&(words.len() as u32).to_le_bytes());
+                            simulator_mach_host::KERN_SUCCESS
+                        }
+                        None => simulator_mach_host::KERN_INVALID_ARGUMENT,
                     }
                 }
                 "_task_info" => {
@@ -25944,6 +26207,34 @@ fn usize_at(bytes: &[u8], offset: usize) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn number_keys_round_trip() {
+        let key = |kind: SyntheticObjectKind| {
+            let mut foundation = FoundationState::new(0x1000_0000);
+            let address = foundation.alloc(kind, false).unwrap();
+            let bytes = dict_key_bytes(address, &BTreeMap::new(), &BTreeMap::new(), &foundation, |_| None);
+            number_key(&bytes).map(|kind| format!("{kind:?}"))
+        };
+        assert_eq!(key(SyntheticObjectKind::NumberInt(-12)), Some("NumberInt(-12)".into()));
+        assert_eq!(key(SyntheticObjectKind::NumberBool(true)), Some("NumberBool(true)".into()));
+        assert_eq!(key(SyntheticObjectKind::NumberFloat(0.25)), Some("NumberFloat(0.25)".into()));
+        assert!(number_key(b"int:3").is_none());
+    }
+
+    #[test]
+    fn number_initializers_read_their_argument_width() {
+        let none = [0_u8; 16];
+        let kind = |selector: &[u8], x: u64, v| number_initializer(selector, x, v).map(|kind| format!("{kind:?}"));
+        assert_eq!(kind(b"initWithBool:", 0x100, none), Some("NumberBool(false)".into()));
+        assert_eq!(kind(b"initWithInt:", 0xdead_0000_ffff_ffff, none), Some("NumberInt(-1)".into()));
+        assert_eq!(kind(b"initWithUnsignedInt:", 0xdead_0000_ffff_ffff, none), Some("NumberInt(4294967295)".into()));
+        assert_eq!(kind(b"initWithInteger:", 7, none), Some("NumberInt(7)".into()));
+        let mut v = [0_u8; 16];
+        v[..8].copy_from_slice(&2.5_f64.to_le_bytes());
+        assert_eq!(kind(b"initWithDouble:", 0, v), Some("NumberFloat(2.5)".into()));
+        assert_eq!(kind(b"initWithString:", 0, none), None);
+    }
 
     /// `mprotect` on single pages changes them in place: the bytes stay put,
     /// writes and fetches follow each page, and the pages collapse back to

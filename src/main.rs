@@ -24,6 +24,7 @@ mod simulator_device;
 mod simulator_dispatch;
 mod simulator_darwin;
 mod simulator_exports;
+mod simulator_file_attributes;
 mod simulator_fixture;
 mod simulator_fonts;
 mod simulator_format;
@@ -35,6 +36,7 @@ mod simulator_home;
 mod simulator_imageio;
 mod simulator_lifecycle;
 mod simulator_location;
+mod simulator_mach_host;
 mod simulator_metal;
 mod simulator_net;
 mod simulator_neon;
@@ -59,6 +61,7 @@ mod simulator_swift;
 mod simulator_threads;
 mod simulator_urls;
 mod simulator_urlsession;
+mod simulator_uuid;
 mod zip_archive;
 
 use std::{

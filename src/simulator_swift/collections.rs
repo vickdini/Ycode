@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use super::{Outcome, SwiftCall, SwiftData, SwiftHost, SwiftState, abi};
 
 mod builtin;
+mod generic;
 mod growth;
 mod ranges;
 pub(super) use ranges::POD_WITNESSES;
@@ -32,6 +33,7 @@ const ALLOCATE_UNINITIALIZED: &str = "_$ss27_allocateUninitializedArrayySayxG_Bp
 const ARRAY_ACCESSOR: &str = "_$sSaMa";
 const ARRAY_SUBSCRIPT: &str = "_$sSayxSicig";
 const COLLECTION_FIRST: &str = "_$sSlsE5first7ElementQzSgvg";
+const COLLECTION_IS_EMPTY: &str = "_$sSlsE7isEmptySbvg";
 const MAKE_INDEXING_ITERATOR: &str = "_$sSlss16IndexingIteratorVyxG0B0RtzrlE04makeB0ACyF";
 const INDEXING_ITERATOR_NEXT: &str = "_$ss16IndexingIteratorV4next7ElementQzSgyF";
 const INDEXING_ITERATOR_ACCESSOR: &str = "_$ss16IndexingIteratorVMa";
@@ -134,6 +136,8 @@ pub(super) const SEQUENCE_WITNESS_SLOTS: u64 = 16;
 pub struct State {
     /// `Array<Element>` metadata per element metadata.
     metadata: HashMap<u64, u64>,
+    /// `ContiguousArray<Element>` metadata per element metadata.
+    contiguous_metadata: HashMap<u64, u64>,
     indexing_iterators: HashMap<u64, u64>,
     /// `Range<Bound>` metadata per Bound metadata.
     ranges: HashMap<u64, u64>,
@@ -168,6 +172,8 @@ struct Layout {
     collection_conformance: u64,
     collection_table: u64,
     sequence_conformance: u64,
+    contiguous_descriptor: u64,
+    contiguous_conformance: u64,
     range_descriptor: u64,
     range_vwt: u64,
     range_iterator_vwt: u64,
@@ -324,6 +330,9 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         array_descriptor,
         sequence_table,
     );
+    // Collection's first requirement is its base conformance to Sequence, which
+    // generic code loads from the table to reach `Element`.
+    data.set_u64(collection_table + 8, sequence_table);
 
     let bidirectional = protocol(
         data,
@@ -346,6 +355,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         array_descriptor,
         bidirectional_table,
     );
+    let (contiguous_descriptor, contiguous_conformance) = generic::install(data, module, sequence);
     let (range_descriptor, range_vwt, range_iterator_vwt, range_conformance) =
         ranges::install(data, module, collection);
     let uint32_metadata = builtin::install(data, module, equatable);
@@ -372,6 +382,8 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         collection_conformance,
         collection_table,
         sequence_conformance,
+        contiguous_descriptor,
+        contiguous_conformance,
         range_descriptor,
         range_vwt,
         range_iterator_vwt,
@@ -400,6 +412,9 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         }
         ARRAY_SUBSCRIPT => subscript(state, call),
         COLLECTION_FIRST => first(state, call),
+        COLLECTION_IS_EMPTY => is_empty(state, call),
+        name if generic::NAMES.contains(&name) => generic::call(state, call),
+        generic::ARRAY_ALLOCATE_UNINITIALIZED => allocate_uninitialized(state, call),
         MAKE_INDEXING_ITERATOR => make_indexing_iterator(state, call),
         INDEXING_ITERATOR_NEXT => indexing_iterator_next(state, call),
         INDEXING_ITERATOR_ACCESSOR => indexing_iterator_accessor(state, call),
@@ -446,6 +461,8 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         _ => return None,
     })
 }
+
+pub(super) use generic::array_from_contiguous;
 
 pub(super) fn native_storage_metadata(state: &SwiftState) -> u64 {
     state.collections.layout.storage_metadata
@@ -985,6 +1002,23 @@ fn first(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, St
     optional_array_element(state, call, buffer, element, 0, dest)
 }
 
+/// `Collection.isEmpty` for an Array: x0 Self, x1 Self: Collection, x20 self by
+/// address.
+fn is_empty(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let (metadata, table, self_address) = (call.x[0], call.x[1], call.x[20]);
+    let layout = state.collections.layout;
+    if table != layout.collection_table
+        && call.host.read_u64(table)? != layout.collection_conformance
+    {
+        return Err("Collection.isEmpty is only supported for Array.".into());
+    }
+    array_element(&layout, call.host, metadata)?;
+    let buffer = native_buffer(call.host.read_u64(self_address)?)?;
+    let count = call.host.read_u64(buffer + abi::ARRAY_COUNT_OFFSET)?;
+    call.x[0] = u64::from(count == 0);
+    Ok(Outcome::Return)
+}
+
 fn optional_array_element(
     state: &mut SwiftState,
     call: &mut SwiftCall<'_>,
@@ -1026,8 +1060,9 @@ fn optional_array_element(
 
 /// The element metadata of the native Array supported by these collection operations.
 fn array_element(layout: &Layout, host: &dyn SwiftHost, metadata: u64) -> Result<u64, String> {
+    let descriptor = host.read_u64(metadata + 8)?;
     if host.read_u64(metadata)? != STRUCT_METADATA_KIND
-        || host.read_u64(metadata + 8)? != layout.array_descriptor
+        || (descriptor != layout.array_descriptor && descriptor != layout.contiguous_descriptor)
     {
         return Err("This Swift collection operation only supports Array.".into());
     }
@@ -2052,6 +2087,75 @@ mod tests {
     }
 
     #[test]
+    fn generic_collection_code_walks_an_array() {
+        let (mut state, mut host) = setup();
+        let mut x = first_registers(&mut state, &mut host, INT_METADATA, 8, &words(&[7, 9]));
+        let [metadata, table, array] = [x[0], x[1], x[20]];
+        invoke(&mut state, &mut host, generic::COUNT, &mut x).unwrap();
+        assert_eq!(x[0], 2);
+
+        // Element and Index through the base Sequence table, as `map` asks.
+        let sequence = host.read_u64(table + 8).unwrap();
+        let base = state.data_symbol("_$sSTTL").unwrap();
+        let element = state.data_symbol("_$s7ElementSTTl").unwrap();
+        let mut x = registers(&[(0, 0), (1, sequence), (2, metadata), (3, base), (4, element)]);
+        invoke(&mut state, &mut host, generic::GET_ASSOCIATED_TYPE, &mut x).unwrap();
+        assert_eq!(x[0], INT_METADATA);
+
+        // Read element 1 through the coroutine, then step past the end.
+        host.write_u64(SCRATCH + 0x40, 1).unwrap();
+        let mut x = registers(&[(0, SCRATCH + 0x100), (1, SCRATCH + 0x40), (2, metadata), (3, table), (20, array)]);
+        invoke(&mut state, &mut host, generic::SUBSCRIPT_READ, &mut x).unwrap();
+        assert_eq!(x[0], state.stub_address(generic::SUBSCRIPT_READ_END).unwrap());
+        assert_eq!(host.read_u64(x[1]).unwrap(), 9);
+        let mut x = registers(&[(0, SCRATCH + 0x40), (1, metadata), (2, table), (20, array)]);
+        invoke(&mut state, &mut host, generic::FORM_INDEX_AFTER, &mut x).unwrap();
+        assert_eq!(host.read_u64(SCRATCH + 0x40).unwrap(), 2);
+        let mut x = registers(&[(0, array), (1, SCRATCH + 0x40), (2, metadata), (3, table)]);
+        invoke(&mut state, &mut host, generic::EXPECT_END, &mut x).unwrap();
+        host.write_u64(SCRATCH + 0x40, 2).unwrap();
+        let mut x = registers(&[(0, SCRATCH + 0x100), (1, SCRATCH + 0x40), (2, metadata), (3, table), (20, array)]);
+        assert!(invoke(&mut state, &mut host, generic::SUBSCRIPT_READ, &mut x).is_err());
+    }
+
+    #[test]
+    fn contiguous_arrays_grow_and_become_arrays() {
+        let (mut state, mut host) = setup();
+        let mut x = registers(&[(0, 0), (1, INT_METADATA)]);
+        invoke(&mut state, &mut host, generic::CONTIGUOUS_ACCESSOR, &mut x).unwrap();
+        let metadata = x[0];
+        let mut x = registers(&[(0, INT_METADATA)]);
+        invoke(&mut state, &mut host, generic::CONTIGUOUS_INIT, &mut x).unwrap();
+        host.write_u64(SCRATCH + 0x80, x[0]).unwrap();
+        let mut x = registers(&[(0, 3), (1, metadata), (20, SCRATCH + 0x80)]);
+        invoke(&mut state, &mut host, generic::CONTIGUOUS_RESERVE, &mut x).unwrap();
+        let buffer = host.read_u64(SCRATCH + 0x80).unwrap();
+        assert_eq!(host.read_u64(buffer + abi::ARRAY_CAPACITY_OFFSET).unwrap() >> 1, 3);
+        for value in [5_u64, 6] {
+            host.write_u64(SCRATCH + 0x40, value).unwrap();
+            let mut x = registers(&[(0, SCRATCH + 0x40), (1, metadata), (20, SCRATCH + 0x80)]);
+            invoke(&mut state, &mut host, generic::CONTIGUOUS_APPEND, &mut x).unwrap();
+        }
+        // Appending within the reserved capacity kept the buffer.
+        assert_eq!(host.read_u64(SCRATCH + 0x80).unwrap(), buffer);
+        assert_eq!(host.read_u64(buffer + abi::ARRAY_COUNT_OFFSET).unwrap(), 2);
+        let mut x = registers(&[(0, SCRATCH + 0x80), (1, INT_METADATA), (2, metadata)]);
+        invoke(&mut state, &mut host, "_$sSaySayxGqd__c7ElementQyd__RszSTRd__lufC", &mut x).unwrap();
+        assert_eq!(x[0], buffer);
+    }
+
+    #[test]
+    fn is_empty_counts_the_array() {
+        let (mut state, mut host) = setup();
+        let mut x = first_registers(&mut state, &mut host, INT_METADATA, 8, &words(&[42]));
+        assert_eq!(invoke(&mut state, &mut host, COLLECTION_IS_EMPTY, &mut x).unwrap(), RETURN);
+        assert_eq!(x[0], 0);
+        let mut x = first_registers(&mut state, &mut host, INT_METADATA, 8, &[]);
+        assert_eq!(invoke(&mut state, &mut host, COLLECTION_IS_EMPTY, &mut x).unwrap(), RETURN);
+        assert_eq!(x[0], 1);
+    }
+
+    #[test]
     fn first_encodes_optional_with_an_extra_tag_byte() {
         let (mut state, mut host) = setup();
         let mut x = first_registers(&mut state, &mut host, INT_METADATA, 8, &words(&[42, 43]));
@@ -2207,9 +2311,10 @@ mod tests {
         );
 
         // Conformance descriptors: protocol, type descriptor, complete witness table.
-        for (conformance, protocol, witness) in [
-            (COLLECTION_CONFORMANCE, "_$sSlMp", ARRAY_COLLECTION_WITNESS),
-            (DESCRIPTION_CONFORMANCE, CSC_PROTOCOL, ARRAY_DESCRIPTION),
+        // Collection's first slot is its base Sequence conformance.
+        for (conformance, protocol, witness, slot) in [
+            (COLLECTION_CONFORMANCE, "_$sSlMp", ARRAY_COLLECTION_WITNESS, 2),
+            (DESCRIPTION_CONFORMANCE, CSC_PROTOCOL, ARRAY_DESCRIPTION, 1),
         ] {
             let address = symbol(conformance);
             assert_eq!(relative(&host, address), symbol(protocol));
@@ -2217,9 +2322,12 @@ mod tests {
             assert_eq!(u32_at(&host, address + 12), 0);
             let table = relative(&host, address + 8);
             assert_eq!(host.read_u64(table).unwrap(), address);
-            let entry = host.read_u64(table + 8).unwrap();
+            let entry = host.read_u64(table + 8 * slot).unwrap();
             assert!(state.stubs().any(|(a, n)| a == entry && n == witness));
         }
+        let collection_table = relative(&host, symbol(COLLECTION_CONFORMANCE) + 8);
+        let sequence_table = host.read_u64(collection_table + 8).unwrap();
+        assert_eq!(host.read_u64(sequence_table).unwrap(), symbol(SEQUENCE_CONFORMANCE));
     }
 
     const SELF_HASHABLE: u64 = 0xd000_0000;
