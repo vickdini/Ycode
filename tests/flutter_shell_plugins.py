@@ -8,7 +8,9 @@ lib/main.dart, and writes the usage descriptions the probe needs to
 ios/Runner/Info.plist. `ycode flutter run . --screenshot` builds the bundle,
 assembles build/ycode/Runner.app from a plugins shell, and runs it; then the
 fixture's own test checks that app as it checks the Xcode-built fixture. The
-`combined` case adds every plugin to one project and runs each probe in it.
+`combined` case adds every plugin but geolocator, which can't be resolved
+together with connectivity_plus at these versions, to one project and runs
+each probe in it.
 
 Needs Flutter (3.32.8 for the classic shells, 3.50.1 for the scene shells) and
 the shells from tools/build-flutter-shells.sh next to Ycode, in
@@ -89,7 +91,9 @@ CASES = {
         info=PERMISSION_KEYS,
     ),
     "location": dict(
-        packages=["geolocator:14.0.2", "geolocator_apple:2.4.3"],
+        # geolocator_linux depends on package_info_plus, which resolves to a
+        # newer version than the shells' with Flutter 3.50.
+        packages=["geolocator:14.0.2", "geolocator_apple:2.4.3", "package_info_plus:9.0.1"],
         probe="flutter_location.dart",
         test=["flutter_location.py", "--geolocator-only"],
         info={"NSLocationWhenInUseUsageDescription": "Shows where you are."},
@@ -115,7 +119,10 @@ CASES = {
         output="YCODE_NATIVE_PLUGINS_OK",
     ),
 }
-PROBES = list(CASES)
+# geolocator 14.0.2 and connectivity_plus 7.3.2 can't be resolved together
+# (their Linux implementations need different dbus versions), so the combined
+# project leaves out geolocator.
+PROBES = [case for case in CASES if case != "location"]
 # A project without native plugins, which runs in the plain shell.
 CASES["counter"] = dict(packages=[], probe=None)
 CASES["combined"] = dict(

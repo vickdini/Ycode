@@ -61,7 +61,9 @@ entitlements and the keychain's default access group is then the bundle
 identifier, and `flutter_location.py --geolocator-only`, since the app has no
 native Core Location probe. The `counter` case checks that an app without
 native plugins gets the plain shell, `native-plugins` is the test above, and
-`combined` adds every plugin to one project and runs each probe in it.
+`combined` adds every plugin but `geolocator` (whose 14.0.2 can't be resolved
+together with `connectivity_plus` 7.3.2) to one project and runs each probe in
+it.
 
 ```sh
 python3 tests/flutter_shell_plugins.py target/release/ycode
