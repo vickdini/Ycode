@@ -44,7 +44,7 @@ def verify_secure_storage(path, profile="iphone"):
     return bands
 
 
-def verify_keychain(container, bundle, launches):
+def verify_keychain(container, bundle, launches, signed=True):
     """Check the keychain file in the container's private area."""
     with open(bundle / "Info.plist", "rb") as handle:
         identifier = plistlib.load(handle)["CFBundleIdentifier"]
@@ -61,8 +61,10 @@ def verify_keychain(container, bundle, launches):
     if found != expected or len(stored["items"]) != len(expected):
         raise ValueError(f"{path}: expected {expected}, found {stored['items']}")
     for item in items.values():
-        # The default access group is the simulator build's application identifier.
-        if not item["agrp"].endswith("." + identifier) or item["pdmn"] != "ak":
+        # The default access group is the simulator build's application
+        # identifier, or the bundle identifier in an app without entitlements.
+        group = item["agrp"].endswith("." + identifier) if signed else item["agrp"] == identifier
+        if not group or item["pdmn"] != "ak":
             raise ValueError(f"{path}: unexpected access attributes in {item}")
         if item["sync"] is not False:
             raise ValueError(f"{path}: {item['acct']} should not synchronize")
@@ -81,6 +83,11 @@ def main():
         help="frame to capture; raise it if the result arrives later",
     )
     parser.add_argument("--device-profile", choices=DEVICE_PROFILES, default="iphone")
+    parser.add_argument(
+        "--no-entitlements",
+        action="store_true",
+        help="the app embeds no entitlements, as one `ycode flutter run` assembles",
+    )
     args = parser.parse_args()
     args.frames.mkdir(parents=True, exist_ok=True)
     frames = args.frames.resolve()
@@ -132,7 +139,7 @@ def main():
                     verify_loading(first, args.device_profile)
                 except ValueError:
                     verify_secure_storage(first, args.device_profile)
-        keychain = verify_keychain(container, args.bundle.resolve(), launch)
+        keychain = verify_keychain(container, args.bundle.resolve(), launch, not args.no_entitlements)
     print(
         "flutter_secure_storage wrote, read, updated, and deleted keychain items, "
         f"showed 4 result lines, and kept them across a restart in {keychain.name}."

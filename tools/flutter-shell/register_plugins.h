@@ -1,17 +1,19 @@
-// The simulator shell registers the exact native plugins selected by Ycode.
-#ifdef YCODE_NATIVE_PLUGINS
-#import "path_provider_foundation-Swift.h"
-#import "url_launcher_ios-Swift.h"
-#endif
+// Registers the native plugins Ycode selected for the project. Info.plist's
+// YcodeNativePlugins lists each one's Objective-C runtime class name and
+// registrar key, as Flutter's GeneratedPluginRegistrant registers them. The
+// plugins shells link every plugin framework weakly, and Ycode keeps only the
+// frameworks of the listed plugins, so the classes are looked up by name.
+#import <objc/runtime.h>
 
 static void RegisterPlugins(NSObject<FlutterPluginRegistry>* registry) {
-#ifdef YCODE_NATIVE_PLUGINS
-  NSBundle* bundle = NSBundle.mainBundle;
-  if ([[bundle objectForInfoDictionaryKey:@"YcodeRegisterPathProvider"] boolValue]) {
-    [PathProviderPlugin registerWithRegistrar:[registry registrarForPlugin:@"PathProviderPlugin"]];
+  NSArray* plugins = [NSBundle.mainBundle objectForInfoDictionaryKey:@"YcodeNativePlugins"];
+  for (NSDictionary* plugin in plugins) {
+    NSString* name = [plugin objectForKey:@"class"];
+    Class<FlutterPlugin> pluginClass = (Class<FlutterPlugin>)objc_getClass(name.UTF8String);
+    if (pluginClass == nil) {
+      NSLog(@"Ycode shell: no plugin class %@", name);
+      continue;
+    }
+    [pluginClass registerWithRegistrar:[registry registrarForPlugin:[plugin objectForKey:@"registrar"]]];
   }
-  if ([[bundle objectForInfoDictionaryKey:@"YcodeRegisterUrlLauncher"] boolValue]) {
-    [URLLauncherPlugin registerWithRegistrar:[registry registrarForPlugin:@"URLLauncherPlugin"]];
-  }
-#endif
 }

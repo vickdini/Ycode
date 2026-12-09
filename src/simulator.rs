@@ -13870,6 +13870,25 @@ fn execute_with_io(
                                             SyntheticObjectKind::NumberBool(*val),
                                             false,
                                         )?,
+                                        // Numbers, data, arrays, and dictionaries,
+                                        // such as CFBundleURLTypes.
+                                        Some(
+                                            value @ (plist::Value::Integer(_)
+                                            | plist::Value::Real(_)
+                                            | plist::Value::Data(_)
+                                            | plist::Value::Array(_)
+                                            | plist::Value::Dictionary(_)),
+                                        ) => SwiftGuest {
+                                            text: &text,
+                                            threads: &mut threads,
+                                            heap: &mut heap,
+                                            data: &mut data,
+                                            object_strings: &mut object_strings,
+                                            pointer_imports: &pointer_imports,
+                                            classes: &classes,
+                                            foundation: &mut foundation,
+                                        }
+                                        .plist_object(value)?,
                                         _ => 0,
                                     }
                                 }

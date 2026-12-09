@@ -11,6 +11,10 @@ what each reports as rows of grey cells. This test runs it:
   - on a GPX track with recorded times and elevations;
   - with no location (`none`), where requests fail with kCLErrorLocationUnknown;
   - with location permission denied, where they fail with kCLErrorDenied.
+
+With --geolocator-only it checks an app built from flutter_location.dart
+without the native probe, as `ycode flutter run` assembles one (see
+tests/flutter_shell_plugins.py): the probe's rows stay empty.
 """
 
 import argparse
@@ -25,6 +29,8 @@ import tempfile
 from flutter_traits import decode_rows
 
 KEYS = "p g h z s l k a o u r m i".split()
+# The rows from the native probe in flutter_location.m.
+NATIVE_KEYS = "a o u r m i".split()
 
 # Apple Park to the Ferry Building, as the probe's CLLocations measure it.
 APPLE_PARK = (37.3349, -122.009)
@@ -193,7 +199,15 @@ def main():
         default=100,
         help="frames per run; the fixture draws about ten frames per second of guest time",
     )
+    parser.add_argument(
+        "--geolocator-only",
+        action="store_true",
+        help="the app has no native probe, as one `ycode flutter run` builds: its rows stay empty",
+    )
     args = parser.parse_args()
+    if args.geolocator_only:
+        for expected in (FIXED, ROUTE, GPX, NONE, DENIED):
+            expected.update({key: f"{key}-" for key in NATIVE_KEYS})
     args.frames.mkdir(parents=True, exist_ok=True)
     out = args.frames.resolve()
     profile = args.device_profile
