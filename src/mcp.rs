@@ -1,6 +1,7 @@
 //! `ycode mcp`: a Model Context Protocol server (JSON-RPC over stdio) that
 //! lets an AI agent run a Flutter app in Ycode and use it: take screenshots,
-//! tap, swipe, type, hot reload, and read the app's log.
+//! read the accessibility tree, tap (by point or by element label), swipe,
+//! type, hot reload, and read the app's log.
 //!
 //! `run_app` starts `flutter run -d ycode` in the project, which builds the
 //! app and opens it through Ycode's custom Flutter device. The simulator it
@@ -160,6 +161,34 @@ impl Server {
                 session.control(json!({ "cmd": "keys", "keys": string("keys")? }))?;
                 done("Pressed the keys.")
             }
+            "get_ui_tree" => {
+                let reply = session.control(json!({ "cmd": "ui_tree", "text": true }))?;
+                if arguments["format"].as_str() == Some("json") {
+                    let mut tree = reply.clone();
+                    if let Some(object) = tree.as_object_mut() {
+                        object.remove("ok");
+                        object.remove("text");
+                    }
+                    Ok(vec![text(&serde_json::to_string_pretty(&tree).unwrap_or_default())])
+                } else {
+                    Ok(vec![text(reply["text"].as_str().unwrap_or_default())])
+                }
+            }
+            "tap_element" => {
+                let query = crate::simulator_accessibility::Query::from_json(arguments);
+                let mut request = query.to_json();
+                request["cmd"] = json!("tap_element");
+                let reply = session.control(request)?;
+                let element = &reply["element"];
+                done(&format!(
+                    "Tapped {} {} {} at ({}, {}).",
+                    element["id"].as_str().unwrap_or_default(),
+                    element["role"].as_str().unwrap_or_default(),
+                    serde_json::to_string(element["label"].as_str().unwrap_or_default()).unwrap_or_default(),
+                    reply["x"],
+                    reply["y"]
+                ))
+            }
             "open_url" => {
                 session.control(json!({ "cmd": "open_url", "url": string("url")? }))?;
                 done("Opened the URL.")
@@ -229,7 +258,7 @@ fn initialize(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "ycode", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "Ycode runs Flutter apps in an iOS simulator on Windows, macOS, and Linux. Start the app with run_app (it builds the project, which can take minutes), look at it with screenshot, and use tap, swipe, type_text, and press_keys with coordinates in the screenshot's points. After editing Dart code, call hot_reload (or hot_restart to reset state) and take another screenshot. get_logs shows print output, errors, and build messages. start_recording and stop_recording save a video of the screen.",
+        "instructions": "Ycode runs Flutter apps in an iOS simulator on Windows, macOS, and Linux. Start the app with run_app (it builds the project, which can take minutes), look at it with screenshot, and use tap, swipe, type_text, and press_keys with coordinates in the screenshot's points. get_ui_tree lists the controls with their labels and tap points, and tap_element taps one by label. After editing Dart code, call hot_reload (or hot_restart to reset state) and take another screenshot. get_logs shows print output, errors, and build messages. start_recording and stop_recording save a video of the screen.",
     })
 }
 
@@ -330,6 +359,24 @@ fn tools() -> Vec<Value> {
             "stop_recording",
             "Stop the recording and save the video. Returns its path, length in seconds, frame count, and size.",
             json!({}),
+            &[],
+        ),
+        tool(
+            "get_ui_tree",
+            "The app's accessibility tree, as VoiceOver and UI tests see it: one line per element with an id, a role (button, text field, toggle, header, text, image, ...), its label, value or on/off state, the point to tap in screenshot coordinates, and its frame. Use it to find controls by name instead of guessing coordinates.",
+            json!({ "format": { "type": "string", "enum": ["text", "json"], "description": "text (default) or json with every field." } }),
+            &[],
+        ),
+        tool(
+            "tap_element",
+            "Tap an element from get_ui_tree at its centre: by label (exact, ignoring case, else part of the label), by id from the latest get_ui_tree, or by identifier. Fails, listing the candidates, when none or several match.",
+            json!({
+                "label": { "type": "string", "description": "The element's accessibility label, such as the button's text." },
+                "id": { "type": "string", "description": "An id such as e4 from the latest get_ui_tree (ids change when the screen does)." },
+                "identifier": { "type": "string", "description": "The accessibility identifier (Flutter's Semantics identifier)." },
+                "role": { "type": "string", "description": "Only elements with this role, such as button or text field." },
+                "index": { "type": "integer", "description": "Which of several matches to tap, from 0." }
+            }),
             &[],
         ),
         tool("press_home", "Press the Home button: the app goes to the background.", json!({}), &[]),
@@ -653,7 +700,7 @@ mod tests {
             .collect();
         for name in [
             "run_app", "screenshot", "tap", "swipe", "type_text", "hot_reload", "get_logs", "stop_app",
-            "start_recording", "stop_recording",
+            "start_recording", "stop_recording", "get_ui_tree", "tap_element",
         ] {
             assert!(names.contains(&name), "{name}");
         }
