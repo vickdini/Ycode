@@ -347,7 +347,7 @@ From then on, `ycode flutter build ipa` signs the app and writes `build\ycode-re
 
 ### Let an AI agent use the app
 
-`ycode mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server: an AI coding agent such as Claude Code or GitHub Copilot can run your Flutter app in Ycode, look at it, use it, and hot reload its own changes. Add it once, from your project folder:
+`ycode mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server: an AI coding agent such as Claude Code or GitHub Copilot can run your Flutter app in Ycode, look at it, read its accessibility tree, use it, and hot reload its own changes. Add it once, from your project folder:
 
 ```powershell
 claude mcp add ycode -- ycode mcp
@@ -366,10 +366,25 @@ The agent then has these tools:
 | `run_app` | Builds and starts the project with `flutter run -d ycode` (optionally another device profile, headless, or extra `flutter run` arguments) and waits for its first frame. The simulator window opens on your screen unless the agent asks for a headless run. |
 | `screenshot` | The screen as an image sized in points, so its coordinates are the ones the input tools use. |
 | `tap`, `swipe`, `type_text`, `press_keys` | Touches and keyboard input. |
+| `get_ui_tree` | The app's accessibility tree, as VoiceOver and UI tests see it: one line per element with a short id, a role (button, text field, toggle, header, text, image, ...), its label, its value or on/off state, the point to tap, and its frame in points. `format: "json"` returns every field. |
+| `tap_element` | Taps an element from the tree at its centre, by `label` (exact, ignoring case, else part of the label), by `id` from the latest `get_ui_tree`, or by `identifier`, optionally narrowed by `role` and `index`. If no element or more than one matches, it lists the candidates instead of tapping. |
 | `hot_reload`, `hot_restart` | Sends `r` or `R` to `flutter run` and returns its output. |
 | `get_logs` | `flutter run`'s output: `print` output, exceptions, build errors. |
 | `open_url`, `press_home`, `open_app` | Deep links and the home screen. |
 | `stop_app` | Quits the app and `flutter run`. |
+
+For example, `get_ui_tree` on a small Flutter form returns:
+
+```text
+Screen 390 x 844 points. Each line: id, role, label, state, the point to tap (@), and the frame [x,y widthxheight].
+e1 header "Semantics fixture" @ (195, 75) [109.9,61 170.2x28]
+e2 text "Taps: 0" #tap-count @ (195, 136) [16,119 358x34]
+e3 button "Add one" @ (195, 189) [16,165 358x48]
+e5 text field "Name" @ (195, 313) [16,285 358x56]
+e6 toggle "Accept terms" off @ (195, 369) [16,341 358x56]
+```
+
+and `tap_element` with `label: "Add one"` taps (195, 189). The tree comes from the accessibility elements Flutter's engine creates for its semantics tree (`Semantics` widgets and the labels Material widgets add), which iOS simulator builds of the engine always create, so reading it costs the app nothing until an agent asks. `#tap-count` is a `Semantics(identifier: ...)`. Ids number the elements in reading order and change when the screen does; labels are the stable way to name an element. Apps that draw with UIKit's own views instead of Flutter don't have a tree in Ycode yet.
 
 In VS Code, the Ycode extension does this for you: Copilot's agent mode gets the tools on its own (VS Code 1.101 or later), and **Ycode: Connect Claude Code** adds them to Claude Code. It needs the Ycode device in Flutter (`ycode flutter setup-device`, which the installer runs). The simulator connects back to `ycode mcp` on a local port with a one-time password, so other programs can't drive it.
 

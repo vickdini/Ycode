@@ -1,5 +1,6 @@
 pub use crate::simulator_device::{DeviceOrientation, DeviceProfile};
 use crate::{
+    simulator_accessibility,
     simulator_arm64::{Opcode, OpcodeCache},
     simulator_bitmap::{Bitmap, MAX_BITMAP_BYTES},
     simulator_format,
@@ -412,7 +413,14 @@ pub enum SimulatorCommand {
     /// Press Home, open the app from the home screen, lock or unlock the
     /// device, or quit the app.
     Lifecycle(LifecycleEvent),
+    /// Read the app's accessibility tree (simulator_accessibility.rs) and
+    /// send it back.
+    AccessibilityTree(AccessibilityReply),
 }
+
+/// Where the accessibility tree goes: the raw tree and whether it was cut short.
+pub type AccessibilityReply =
+    mpsc::Sender<Result<(Vec<simulator_accessibility::RawNode>, bool), String>>;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct FlutterHooks {
@@ -508,6 +516,8 @@ struct InteractiveIo<'a> {
     lifecycle: LifecycleIo,
     /// Hardware keyboard input.
     keyboard: KeyboardIo,
+    /// Requests for the accessibility tree, answered together by the next walk.
+    accessibility_requests: Vec<AccessibilityReply>,
 }
 
 impl InteractiveIo<'_> {
@@ -530,6 +540,7 @@ impl InteractiveIo<'_> {
                 }
                 Ok(SimulatorCommand::Shake) => self.pending_motion.extend([true, false]),
                 Ok(SimulatorCommand::Lifecycle(event)) => self.lifecycle.commands.push_back(event),
+                Ok(SimulatorCommand::AccessibilityTree(reply)) => self.accessibility_requests.push(reply),
                 Err(mpsc::TryRecvError::Disconnected) => return false,
                 Err(mpsc::TryRecvError::Empty) => return true,
             }
@@ -811,6 +822,7 @@ pub fn run(
             services: service_script,
             service_commands: VecDeque::new(),
             pending_motion: VecDeque::new(),
+            accessibility_requests: Vec::new(),
             lifecycle: LifecycleIo {
                 script: lifecycle_script,
                 commands: VecDeque::new(),
@@ -925,6 +937,7 @@ pub fn run_app_with_channels(
         services: ServiceScript::new(Vec::new(), Vec::new(), &[])?.with_location(None)?,
         service_commands: VecDeque::new(),
         pending_motion: VecDeque::new(),
+        accessibility_requests: Vec::new(),
         lifecycle: LifecycleIo::default(),
         keyboard: KeyboardIo::default(),
     };
@@ -978,6 +991,7 @@ pub fn run_app_capture_frames(
             services: ServiceScript::default(),
             service_commands: VecDeque::new(),
             pending_motion: VecDeque::new(),
+            accessibility_requests: Vec::new(),
             lifecycle: LifecycleIo::default(),
             keyboard: KeyboardIo::default(),
         };
@@ -3929,6 +3943,116 @@ fn guest_class_conforms<'a>(
     Ok(false)
 }
 
+/// Moves the instance variables of Objective-C classes whose superclass grew
+/// after they were compiled, as the runtime does when it realizes a class
+/// (non-fragile instance variables). A subclass is compiled against the
+/// instance variables its superclass's header shows; ones the superclass
+/// declares in its `@implementation`, such as Flutter's `SemanticsObject`'s,
+/// make the superclass bigger than the subclass's `instanceStart`. The
+/// runtime then slides the subclass's instance variable offsets, rounded to
+/// their largest alignment, and its start and size. Without that a subclass's
+/// variables would share memory with its superclass's. Swift classes keep
+/// their compiled layout, and so do subclasses of classes Ycode models
+/// itself, whose state is not in the object. Running it again changes
+/// nothing, so it runs after every library load.
+fn slide_objc_ivars(
+    classes: &BTreeMap<u64, GuestClass>,
+    text: &[(u64, Cow<'_, [u8]>)],
+    data: &mut [MappedData],
+    pointer_imports: &BTreeMap<u64, String>,
+    bindings: &BTreeMap<u64, PathBuf>,
+    libraries: &[Library],
+) -> Result<(), String> {
+    let empty_heap = GuestHeap::new(GUEST_HEAP_BASE, 0);
+    // The superclass of each guest class whose superclass is a guest class,
+    // neither of them Swift.
+    let mut parents = BTreeMap::new();
+    {
+        let memory = |address| guest_bytes_at(address, readable_regions(text, &[], &empty_heap, data));
+        let is_swift = |class: u64| memory(class).is_none_or(|bytes| objc_class_is_swift(bytes).unwrap_or(true));
+        for &class in classes.keys() {
+            if let Some(parent) = guest_superclass(class, memory, pointer_imports, bindings, libraries)?
+                && classes.contains_key(&parent)
+                && !is_swift(class)
+                && !is_swift(parent)
+            {
+                parents.insert(class, parent);
+            }
+        }
+    }
+    let read_u32 = |data: &[MappedData], address: u64| {
+        guest_bytes_at(address, readable_regions(text, &[], &empty_heap, data))
+            .and_then(|bytes| u32_at(bytes, 0).ok())
+    };
+    let read_u64 = |data: &[MappedData], address: u64| {
+        guest_bytes_at(address, readable_regions(text, &[], &empty_heap, data))
+            .and_then(|bytes| u64_at(bytes, 0).ok())
+    };
+    // The runtime writes these fields of loaded images, read-only or not.
+    let write_u32 = |data: &mut [MappedData], address: u64, value: u32| {
+        data.iter_mut()
+            .find_map(|segment| {
+                let offset = guest_offset(address, segment.address, segment.bytes.len(), 4)?;
+                segment.bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+                Some(())
+            })
+            .ok_or_else(|| format!("Cannot move the instance variables at {address:#x}."))
+    };
+    let mut done = BTreeSet::new();
+    for &class in parents.keys() {
+        // Superclasses first.
+        let mut chain = vec![class];
+        while let Some(&parent) = parents.get(chain.last().unwrap()) {
+            if done.contains(&parent) || chain.contains(&parent) || chain.len() > 256 {
+                break;
+            }
+            chain.push(parent);
+        }
+        for &class in chain.iter().rev() {
+            if !done.insert(class) {
+                continue;
+            }
+            let Some(parent) = parents.get(&class) else { continue };
+            let (ro, parent_ro) = (classes[&class].read_only, classes[parent].read_only);
+            let (Some(parent_size), Some(start), Some(size)) =
+                (read_u32(data, parent_ro + 8), read_u32(data, ro + 4), read_u32(data, ro + 8))
+            else {
+                continue;
+            };
+            if parent_size <= start {
+                continue;
+            }
+            let ivars = read_u64(data, ro + 48).unwrap_or(0);
+            let mut slots = Vec::new();
+            let mut alignment = 1_u32;
+            if ivars != 0 {
+                let entry_size = read_u32(data, ivars).unwrap_or(0) & !3;
+                let count = read_u32(data, ivars + 4).unwrap_or(0);
+                if entry_size < 32 || count > 4096 {
+                    return Err(format!("Invalid Objective-C instance variable list at {ivars:#x}."));
+                }
+                for index in 0..u64::from(count) {
+                    let entry = ivars + 8 + index * u64::from(entry_size);
+                    let Some(slot) = read_u64(data, entry).filter(|&slot| slot != 0) else {
+                        continue; // an anonymous bit field
+                    };
+                    let raw = read_u32(data, entry + 24).unwrap_or(3);
+                    alignment = alignment.max(if raw == u32::MAX { 8 } else { 1 << raw.min(12) });
+                    slots.push(slot);
+                }
+            }
+            let slide = (parent_size - start).next_multiple_of(alignment);
+            for slot in slots {
+                let offset = read_u32(data, slot).ok_or("Unmapped Objective-C instance variable offset.")?;
+                write_u32(data, slot, offset + slide)?;
+            }
+            write_u32(data, ro + 4, start + slide)?;
+            write_u32(data, ro + 8, size + slide)?;
+        }
+    }
+    Ok(())
+}
+
 fn guest_superclass<'a>(
     class: u64,
     memory: impl Fn(u64) -> Option<&'a [u8]>,
@@ -4745,6 +4869,9 @@ struct GuestViewProperties {
     autoresizing_mask: u64,
     multiple_touch: bool,
     accessibility_container: u64,
+    /// The array `setAccessibilityElements:` gave, retained: the roots of
+    /// the accessibility tree (simulator_accessibility.rs).
+    accessibility_elements: u64,
 }
 
 impl GuestViewProperties {
@@ -6080,6 +6207,17 @@ fn execute_with_io(
     // what the other thread stored in between.
     let mut exclusive: Option<(usize, u64)> = None;
     let mut forward_delete: Option<simulator_keyboard::ForwardDelete> = None;
+    // UIKit views that were told `on` (UISwitch), with `on` and `enabled`.
+    // Flutter's switch and check box semantics answer with a UISwitch's
+    // accessibility value and traits.
+    let mut switch_states = BTreeMap::<u64, (bool, bool)>::new();
+    // A walk of the accessibility tree for the control channel, with the
+    // kind of answer its last message returns.
+    let mut accessibility_walk: Option<(
+        simulator_accessibility::Walk,
+        Option<simulator_accessibility::Want>,
+        Vec<AccessibilityReply>,
+    )> = None;
     let mut pasteboards = simulator_pasteboard::Pasteboards::from_env();
     let mut pasteboard_objects = BTreeMap::<usize, u64>::new();
     let mut root_view_lifecycle = ROOT_VIEW_LIFECYCLE.iter();
@@ -6129,6 +6267,7 @@ fn execute_with_io(
         &text,
         &data,
     )?;
+    slide_objc_ivars(&classes, &text, &mut data, &pointer_imports, &binding_libraries, &libraries)?;
     startup_inits.extend(collect_mod_init_funcs(
         image,
         image.text_base,
@@ -6268,7 +6407,8 @@ fn execute_with_io(
                         || io.pending_orientation.is_some()
                         || !io.pending_links.is_empty()
                         || io.pending_settings.is_some()
-                        || !settings_calls.is_empty())
+                        || !settings_calls.is_empty()
+                        || (app_launched && !io.accessibility_requests.is_empty()))
                     && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
                 {
                     threads[0].state = ThreadState::Runnable;
@@ -6330,6 +6470,7 @@ fn execute_with_io(
                         || io.pending_settings.is_some()
                         || (app_launched && !io.service_commands.is_empty())
                         || (app_launched && !io.lifecycle.commands.is_empty())
+                        || (app_launched && !io.accessibility_requests.is_empty())
                         || !io.pending_taps.is_empty()
                         || !io.pending_motion.is_empty()
                         || io.keyboard.has_input(rendered_frame_count)
@@ -6450,7 +6591,8 @@ fn execute_with_io(
                                         || !io.pending_links.is_empty()
                                         || io.pending_settings.is_some()
                                         || (app_launched && (!io.service_commands.is_empty()
-                                            || !io.lifecycle.commands.is_empty())));
+                                            || !io.lifecycle.commands.is_empty()
+                                            || !io.accessibility_requests.is_empty())));
                             }
                             preview_closed || input_ready
                                 || kqueue_waiter_ready(&threads, vfs) || services.network_results()
@@ -8989,6 +9131,102 @@ fn execute_with_io(
                     None => forward_delete = None,
                 }
             } else if current_tid == 0
+                && (accessibility_walk.is_some()
+                    || (app_launched
+                        && rendered_frame_count >= 1
+                        && active_touch.is_none()
+                        && interactive.as_deref().is_some_and(|io| !io.accessibility_requests.is_empty())))
+            {
+                // Read the accessibility tree one message at a time, between
+                // events, as assistive technologies do.
+                use simulator_accessibility::{Answer, Step, Walk, Want};
+                let (walk, want, _) = accessibility_walk.get_or_insert_with(|| {
+                    let replies = interactive
+                        .as_deref_mut()
+                        .map(|io| std::mem::take(&mut io.accessibility_requests))
+                        .unwrap_or_default();
+                    // The root view controller's view first, then any other
+                    // view with accessibility elements.
+                    let root_view = root_controller_view;
+                    let mut views: Vec<(&u64, &GuestViewProperties)> = guest_views
+                        .iter()
+                        .filter(|(_, view)| view.accessibility_elements != 0)
+                        .collect();
+                    views.sort_by_key(|(view, _)| **view != root_view);
+                    let roots: Vec<u64> = views
+                        .iter()
+                        .flat_map(|(_, view)| {
+                            match foundation.objects.get(&view.accessibility_elements).map(|o| &o.kind) {
+                                Some(SyntheticObjectKind::Array { items }) => items.clone(),
+                                _ => Vec::new(),
+                            }
+                        })
+                        .collect();
+                    (Walk::new(roots), None, replies)
+                });
+                let memory = |address| {
+                    guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                };
+                let parent_lookup = |class| {
+                    guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+                };
+                let mut answer = want.take().map(|want| match want {
+                    Want::Word | Want::Implements => Answer::Word(registers[0]),
+                    Want::Rect => Answer::Rect(read_rect(&vectors).map(f64::from_bits)),
+                    Want::Text => Answer::Text(
+                        (registers[0] != 0)
+                            .then(|| read_nsstring(registers[0], &object_strings, &pointer_imports, memory).ok())
+                            .flatten()
+                            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+                    ),
+                });
+                loop {
+                    match walk.next(answer.take()) {
+                        Step::Done(tree) => {
+                            let truncated = walk.truncated;
+                            if let Some((_, _, replies)) = accessibility_walk.take() {
+                                for reply in replies {
+                                    let _ = reply.send(Ok((tree.clone(), truncated)));
+                                }
+                            }
+                            break;
+                        }
+                        Step::Send(message) => {
+                            if std::env::var_os("YCODE_TRACE_ACCESSIBILITY").is_some() {
+                                eprintln!(
+                                    "accessibility: {:#x} {} (class {:?})",
+                                    message.receiver,
+                                    String::from_utf8_lossy(message.selector),
+                                    objects.live.get(&message.receiver).map(|&(class, _)| class)
+                                );
+                            }
+                            let method = match objects.live.get(&message.receiver) {
+                                Some(&(class, _)) => inherited_guest_method(
+                                    class,
+                                    message.selector,
+                                    &classes,
+                                    memory,
+                                    parent_lookup,
+                                )?,
+                                None => None,
+                            };
+                            match (method, message.want) {
+                                (Some((selector, method)), wanted) if wanted != Want::Implements => {
+                                    registers[0] = message.receiver;
+                                    registers[1] = selector;
+                                    registers[2] = message.argument.unwrap_or(0);
+                                    registers[30] = MAIN_EVENT_LOOP_RETURN;
+                                    pc = method;
+                                    *want = Some(wanted);
+                                    break;
+                                }
+                                (found, Want::Implements) => answer = Some(Answer::Word(u64::from(found.is_some()))),
+                                (None, _) | (Some(_), _) => answer = Some(Answer::Missing),
+                            }
+                        }
+                    }
+                }
+            } else if current_tid == 0
                 && let Some((receiver, selector, method)) = settings_calls.pop_front()
             {
                 // Deliver one change callback for new device settings.
@@ -10424,6 +10662,14 @@ fn execute_with_io(
                             &pointer_imports,
                             &text,
                             &data,
+                        )?;
+                        slide_objc_ivars(
+                            &classes,
+                            &text,
+                            &mut data,
+                            &pointer_imports,
+                            &binding_libraries,
+                            &libraries,
                         )?;
                         bind_swift_data_imports(&swift, &pointer_imports, &mut data);
                         bind_addend_imports(
@@ -13944,6 +14190,35 @@ fn execute_with_io(
                                     }
                                     0
                                 }
+                                (SyntheticObjectKind::View { .. }, b"setOn:" | b"setOn:animated:") => {
+                                    switch_states.entry(receiver).or_insert((false, true)).0 = registers[2] & 0xff != 0;
+                                    0
+                                }
+                                (SyntheticObjectKind::View { .. }, b"isOn") => {
+                                    u64::from(switch_states.get(&receiver).is_some_and(|state| state.0))
+                                }
+                                (SyntheticObjectKind::View { .. }, b"setEnabled:") => {
+                                    switch_states.entry(receiver).or_insert((false, true)).1 = registers[2] & 0xff != 0;
+                                    0
+                                }
+                                (SyntheticObjectKind::View { .. }, b"isEnabled") => {
+                                    u64::from(switch_states.get(&receiver).is_none_or(|state| state.1))
+                                }
+                                // A UISwitch's value is "1" or "0", and it is a
+                                // button (UIKit also gives it a toggle trait).
+                                (SyntheticObjectKind::View { .. }, b"accessibilityValue")
+                                    if switch_states.contains_key(&receiver) =>
+                                {
+                                    let on = switch_states[&receiver].0;
+                                    intern_nsstring(if on { b"1" } else { b"0" }, &mut object_strings, &mut data)?
+                                }
+                                (SyntheticObjectKind::View { .. }, b"accessibilityTraits")
+                                    if switch_states.contains_key(&receiver) =>
+                                {
+                                    const BUTTON: u64 = 1 << 0;
+                                    const NOT_ENABLED: u64 = 1 << 8;
+                                    BUTTON | if switch_states[&receiver].1 { 0 } else { NOT_ENABLED }
+                                }
                                 (SyntheticObjectKind::View { background_color, .. }, b"backgroundColor") => background_color,
                                 (SyntheticObjectKind::View { background_color, .. }, b"setBackgroundColor:") => {
                                     let color = registers[2];
@@ -14338,7 +14613,14 @@ fn execute_with_io(
                                     items.last().copied().unwrap_or(0)
                                 }
                                 (SyntheticObjectKind::Array { items }, b"containsObject:") => {
-                                    u64::from(items.contains(&registers[2]))
+                                    let memory = |addr| {
+                                        guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                                    };
+                                    let key = |object| {
+                                        dict_key_bytes(object, &object_strings, &pointer_imports, &foundation, memory)
+                                    };
+                                    let target = key(registers[2]);
+                                    u64::from(items.iter().any(|&item| item == registers[2] || key(item) == target))
                                 }
                                 (SyntheticObjectKind::Array { .. }, b"addObject:") => {
                                     let obj = registers[2];
@@ -15229,10 +15511,19 @@ fn execute_with_io(
                                     | b"mutableCopy"
                                     | b"mutableCopyWithZone:",
                                 ) => foundation.alloc(SyntheticObjectKind::Array { items }, false)?,
-                                (SyntheticObjectKind::Array { items }, b"indexOfObject:") => items
-                                    .iter()
-                                    .position(|&x| x == registers[2])
-                                    .map_or(i64::MAX as u64, |i| i as u64),
+                                (SyntheticObjectKind::Array { items }, b"indexOfObject:") => {
+                                    let memory = |addr| {
+                                        guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                                    };
+                                    let key = |object| {
+                                        dict_key_bytes(object, &object_strings, &pointer_imports, &foundation, memory)
+                                    };
+                                    let target = key(registers[2]);
+                                    items
+                                        .iter()
+                                        .position(|&item| item == registers[2] || key(item) == target)
+                                        .map_or(i64::MAX as u64, |i| i as u64)
+                                }
                                 (
                                     SyntheticObjectKind::Array { .. },
                                     b"insertObject:atIndex:",
@@ -15302,12 +15593,24 @@ fn execute_with_io(
                                     }
                                     0
                                 }
-                                (SyntheticObjectKind::Array { .. }, b"removeObject:") => {
-                                    let target = registers[2];
+                                (SyntheticObjectKind::Array { items }, b"removeObject:") => {
+                                    // `isEqual:`: equal strings and numbers match,
+                                    // as Flutter's accessibility bridge needs for
+                                    // the node ids it removes.
+                                    let kept: Vec<u64> = {
+                                        let memory = |addr| {
+                                            guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                                        };
+                                        let key = |object| {
+                                            dict_key_bytes(object, &object_strings, &pointer_imports, &foundation, memory)
+                                        };
+                                        let target = key(registers[2]);
+                                        items.iter().copied().filter(|&item| item != registers[2] && key(item) != target).collect()
+                                    };
                                     if let Some(SyntheticObjectKind::Array { items }) =
                                         foundation.objects.get_mut(&receiver).map(|o| &mut o.kind)
                                     {
-                                        items.retain(|&x| x != target);
+                                        *items = kept;
                                     }
                                     0
                                 }
@@ -16724,7 +17027,6 @@ fn execute_with_io(
                                 b"setOpaque:"
                                 | b"setBackgroundColor:"
                                 | b"setContentScaleFactor:"
-                                | b"setAccessibilityElements:"
                                 | b"setAccessibilityLabel:"
                                 | b"setAccessibilityValue:"
                                 | b"setAccessibilityHint:"
@@ -16740,7 +17042,6 @@ fn execute_with_io(
                                 | b"setAccessibilityAttributedLabel:"
                                 | b"setAccessibilityAttributedValue:"
                                 | b"setAccessibilityAttributedHint:"
-                                | b"accessibilityElements"
                                 | b"accessibilityLabel"
                                 | b"accessibilityValue"
                                 | b"accessibilityHint"
@@ -16769,6 +17070,41 @@ fn execute_with_io(
                                     return_rect(&mut vectors, [0; 4]);
                                     0
                                 }
+                                b"setAccessibilityElements:" => {
+                                    // Kept for the accessibility tree; Flutter's
+                                    // engine sets its view's to the root container.
+                                    let elements = registers[2];
+                                    if std::env::var_os("YCODE_TRACE_ACCESSIBILITY").is_some() {
+                                        eprintln!(
+                                            "accessibility: {receiver:#x} setAccessibilityElements: {elements:#x} {:?}",
+                                            foundation.objects.get(&elements).map(|object| &object.kind)
+                                        );
+                                    }
+                                    if elements != 0
+                                        && !foundation.retain(elements)
+                                        && let Some((_, count)) = objects.live.get_mut(&elements)
+                                    {
+                                        *count = count.saturating_add(1);
+                                    }
+                                    let old = std::mem::replace(
+                                        &mut guest_views.entry(receiver).or_default().accessibility_elements,
+                                        elements,
+                                    );
+                                    if old != 0 {
+                                        release_managed_reference(
+                                            old,
+                                            &mut view_hierarchy,
+                                            &mut guest_views,
+                                            &mut objects,
+                                            &mut foundation,
+                                            &mut heap,
+                                        )?;
+                                    }
+                                    0
+                                }
+                                b"accessibilityElements" => guest_views
+                                    .get(&receiver)
+                                    .map_or(0, |view| view.accessibility_elements),
                                 b"initWithAccessibilityContainer:" => {
                                     guest_views
                                         .entry(receiver)
@@ -17082,6 +17418,7 @@ fn execute_with_io(
                     }
                     let mut method = None;
                     let mut synthetic_root = false;
+                    let mut accessibility_default = false;
                     for _ in 0..256 {
                         let slot = class
                             .checked_add(8)
@@ -17094,6 +17431,26 @@ fn execute_with_io(
                                     && (selector == b"init" || selector.starts_with(b"initWith"))
                                 {
                                     synthetic_root = true;
+                                    break;
+                                }
+                                // UIKit's defaults for the UIAccessibility
+                                // properties a guest class doesn't override,
+                                // such as Flutter's `[super accessibilityTraits]`:
+                                // no traits, label, or frame.
+                                if SyntheticClass::from_symbol(symbol).is_some()
+                                    && (selector.starts_with(b"accessibility")
+                                        || selector == b"isAccessibilityElement")
+                                    && !selector.contains(&b':')
+                                {
+                                    if matches!(
+                                        selector,
+                                        b"accessibilityFrame" | b"accessibilityActivationPoint"
+                                    ) {
+                                        return_rect(&mut vectors, [0; 4]);
+                                    }
+                                    registers[0] = 0;
+                                    pc = registers[30];
+                                    accessibility_default = true;
                                     break;
                                 }
                                 return Err(format!(
@@ -17115,6 +17472,9 @@ fn execute_with_io(
                             method = Some(entry);
                             break;
                         }
+                    }
+                    if accessibility_default {
+                        continue;
                     }
                     if synthetic_root && method.is_none() {
                         registers[0] = receiver;
@@ -25531,6 +25891,7 @@ mod tests {
             services: ServiceScript::default(),
             service_commands: VecDeque::new(),
             pending_motion: VecDeque::new(),
+            accessibility_requests: Vec::new(),
             lifecycle: LifecycleIo::default(),
             keyboard: KeyboardIo::default(),
         };
@@ -25580,6 +25941,7 @@ mod tests {
             services: ServiceScript::default(),
             service_commands: VecDeque::new(),
             pending_motion: VecDeque::new(),
+            accessibility_requests: Vec::new(),
             lifecycle: LifecycleIo::default(),
             keyboard: KeyboardIo::default(),
         };

@@ -248,6 +248,28 @@ build_keyboard() {
   echo "built keyboard"
 }
 
+# The semantics fixture has no plugins; agents read its accessibility tree
+# (tests/flutter_semantics.py). It builds like the keyboard fixture.
+build_semantics() {
+  local work=$(mktemp -d ${TMPDIR:-/private/tmp}/ycode-semantics.XXXXXX)
+  cd $work && flutter create --platforms=ios --project-name ycode_semantics_fixture app >/dev/null
+  cd $work/app
+  cp $REPO/tests/fixtures/flutter_semantics.dart lib/main.dart
+  flutter build ios --simulator --debug --config-only >/dev/null
+  xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
+    -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+    -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+    CODE_SIGN_IDENTITY=- >$work/xcodebuild.log 2>&1 \
+    || { tail -20 $work/xcodebuild.log >&2; return 1; }
+  cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
+  rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
+  cd $work && ditto -c -k --keepParent Runner.app flutter-semantics.zip
+  rm -rf $OUT/semantics && mkdir -p $OUT/semantics
+  cp -R Runner.app flutter-semantics.zip $OUT/semantics/
+  cd / && rm -rf $work
+  echo "built semantics"
+}
+
 # The photos fixture picks images with image_picker, which presents
 # PHPickerViewController for the gallery and UIImagePickerController for the
 # camera. It builds normally with Xcode 27.2 outside ~/Desktop.
@@ -276,13 +298,14 @@ build_photos() {
 }
 
 # Flutter 3.50.1 fixtures: the counter, shared_preferences (a Swift Package
-# Manager plugin), and bitmaps, each built by Xcode as above into <name>-350
+# Manager plugin), bitmaps, and semantics, each built by Xcode as above into <name>-350
 # and by xcross into <name>-350-xcross. Set YCODE_FLUTTER_350 to the Flutter
 # 3.50.1 bin directory and YCODE_XCROSS to xcross, which needs LLVM and lld from
 # Homebrew. The default `flutter` stays the 3.32.8 the other fixtures use.
 FLUTTER_350=${YCODE_FLUTTER_350:-$HOME/Developer/flutter-3.50/flutter/bin}
 XCROSS=${YCODE_XCROSS:-$HOME/Developer/xcross/bin/xcross}
 bitmaps() { cp $REPO/tests/fixtures/flutter_bitmaps.dart lib/main.dart; }
+semantics() { cp $REPO/tests/fixtures/flutter_semantics.dart lib/main.dart; }
 build_350() {
   local name=$1-350 setup=$2
   export PATH=$FLUTTER_350:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH
@@ -300,6 +323,7 @@ build_fixture() {
   case $1 in
     network) build_network ;;
     keyboard) build_keyboard ;;
+    semantics) build_semantics ;;
     counter) build counter counter ;;
     path-provider) build path-provider path_provider ;;
     swift-lifetimes) build swift-lifetimes lifetimes ;;
@@ -316,11 +340,12 @@ build_fixture() {
     counter-350) build_350 counter counter ;;
     shared-preferences-350) build_350 shared-preferences prefs ;;
     bitmaps-350) build_350 bitmaps bitmaps ;;
+    semantics-350) build_350 semantics semantics ;;
     *) echo "Unknown fixture: $1" >&2; return 2 ;;
   esac
 }
 
-all=(counter path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite traits deep-links permissions location lifecycle network keyboard photos counter-350 shared-preferences-350 bitmaps-350)
+all=(counter path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite traits deep-links permissions location lifecycle network keyboard semantics photos counter-350 shared-preferences-350 bitmaps-350 semantics-350)
 for fixture in ${@:-$all}; do
   (build_fixture $fixture)
 done

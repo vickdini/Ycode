@@ -68,6 +68,7 @@ STEPS = [
     # to also fetch https://example.com.
     ("network", "network", "network", [["frames/network", "--device-profile", p] for p in BOTH_PHONES]),
     ("photos", "photos", "photos", [["frames/photos", "--device-profile", p] for p in BOTH_PHONES]),
+    ("semantics", "semantics", "semantics", [["frames/semantics", "--device-profile", p] for p in BOTH_PHONES]),
     # Flutter 3.50.1, built by Xcode and by xcross (see build-fixtures.sh).
     ("counter_350", "counter-350", "counter", [["frames/counter-350"]]),
     ("counter_350_xcross", "counter-350-xcross", "counter", [["frames/counter-350-xcross"]]),
@@ -76,11 +77,14 @@ STEPS = [
      [["frames/prefs-350-xcross"]]),
     ("bitmaps_350", "bitmaps-350", "bitmaps", [["frames/bitmaps-350.ppm"]]),
     ("bitmaps_350_xcross", "bitmaps-350-xcross", "bitmaps", [["frames/bitmaps-350-xcross.ppm"]]),
+    ("semantics_350", "semantics-350", "semantics", [["frames/semantics-350"]]),
+    ("semantics_350_xcross", "semantics-350-xcross", "semantics", [["frames/semantics-350-xcross"]]),
 ]
 
 # Rough relative run times, so the slowest runs start first.
 SLOW = {"permissions": 6, "keyboard": 4, "location": 6, "lifecycle": 4, "network": 4, "photos": 4, "deep_links": 3,
-        "shared_preferences": 2, "shared_preferences_async": 2, "secure_storage": 2, "traits": 2}
+        "shared_preferences": 2, "shared_preferences_async": 2, "secure_storage": 2, "traits": 2,
+        "semantics": 3}
 
 
 def default_jobs() -> int:
