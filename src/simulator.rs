@@ -4709,6 +4709,19 @@ fn dict_key_bytes<'a>(
     }
 }
 
+/// The `NSNumber` a mutable dictionary key that [`dict_key_bytes`] made from a
+/// number stands for.
+fn number_key(key: &[u8]) -> Option<SyntheticObjectKind> {
+    let text = std::str::from_utf8(key.strip_prefix(b"\0")?).ok()?;
+    let (kind, value) = text.split_once(':')?;
+    Some(match kind {
+        "int" => SyntheticObjectKind::NumberInt(value.parse().ok()?),
+        "bool" => SyntheticObjectKind::NumberBool(value.parse().ok()?),
+        "flt" => SyntheticObjectKind::NumberFloat(value.parse().ok()?),
+        _ => return None,
+    })
+}
+
 /// A host call waiting for a block it invoked to return.
 struct SyncBlockFrame {
     return_pc: u64,
@@ -5567,6 +5580,31 @@ fn cf_equal(
         }
         _ => false,
     }
+}
+
+/// The value an `NSNumber` initializer such as `initWithInt:` gives the number,
+/// from its integer argument register and first vector register.
+fn number_initializer(selector: &[u8], x: u64, v: [u8; 16]) -> Option<SyntheticObjectKind> {
+    let double = f64::from_le_bytes(v[..8].try_into().unwrap());
+    let float = f32::from_le_bytes(v[..4].try_into().unwrap());
+    Some(match selector {
+        b"initWithBool:" => SyntheticObjectKind::NumberBool(x as u8 != 0),
+        b"initWithChar:" => SyntheticObjectKind::NumberInt(i64::from(x as i8)),
+        b"initWithShort:" => SyntheticObjectKind::NumberInt(i64::from(x as i16)),
+        b"initWithInt:" => SyntheticObjectKind::NumberInt(i64::from(x as i32)),
+        b"initWithInteger:" | b"initWithLong:" | b"initWithLongLong:" => {
+            SyntheticObjectKind::NumberInt(x as i64)
+        }
+        b"initWithUnsignedChar:" => SyntheticObjectKind::NumberInt(i64::from(x as u8)),
+        b"initWithUnsignedShort:" => SyntheticObjectKind::NumberInt(i64::from(x as u16)),
+        b"initWithUnsignedInt:" => SyntheticObjectKind::NumberInt(i64::from(x as u32)),
+        b"initWithUnsignedInteger:" | b"initWithUnsignedLong:" | b"initWithUnsignedLongLong:" => {
+            SyntheticObjectKind::NumberInt(x as i64)
+        }
+        b"initWithFloat:" => SyntheticObjectKind::NumberFloat(f64::from(float)),
+        b"initWithDouble:" => SyntheticObjectKind::NumberFloat(double),
+        _ => return None,
+    })
 }
 
 /// The guest's per-app home: the simulator models one app container rooted at
@@ -11230,6 +11268,11 @@ fn execute_with_io(
                             SyntheticClass::NsLock => {
                                 foundation.alloc(SyntheticObjectKind::Lock, false)?
                             }
+                            // `[[NSNumber alloc] initWith…:]`: the initializer
+                            // sets the value.
+                            SyntheticClass::NsNumber => {
+                                foundation.alloc(SyntheticObjectKind::NumberInt(0), false)?
+                            }
                             // Ycode has one window, which a scene delegate's
                             // `[UIWindow alloc]` gets.
                             SyntheticClass::UiWindow => {
@@ -12659,6 +12702,18 @@ fn execute_with_io(
                             match (kind, selector.as_slice()) {
                                 (kind, b"class") => {
                                     kind.class().address(GUEST_SYNTHETIC_CLASS_BASE)
+                                }
+                                (
+                                    SyntheticObjectKind::NumberInt(_)
+                                    | SyntheticObjectKind::NumberBool(_)
+                                    | SyntheticObjectKind::NumberFloat(_),
+                                    initializer,
+                                ) if number_initializer(initializer, registers[2], vectors[0]).is_some() => {
+                                    let value = number_initializer(initializer, registers[2], vectors[0]).unwrap();
+                                    if let Some(object) = foundation.objects.get_mut(&receiver) {
+                                        object.kind = value;
+                                    }
+                                    receiver
                                 }
                                 (kind, b"isKindOfClass:") => {
                                     let target = SyntheticClass::from_address(
@@ -14694,11 +14749,10 @@ fn execute_with_io(
                                 ) => {
                                     let mut keys = Vec::with_capacity(entries.len());
                                     for k in entries.keys() {
-                                        keys.push(intern_nsstring(
-                                            k,
-                                            &mut object_strings,
-                                            &mut data,
-                                        )?);
+                                        keys.push(match number_key(k) {
+                                            Some(number) => foundation.alloc(number, false)?,
+                                            None => intern_nsstring(k, &mut object_strings, &mut data)?,
+                                        });
                                     }
                                     foundation.alloc(
                                         SyntheticObjectKind::Array { items: keys },
@@ -18856,13 +18910,16 @@ fn execute_with_io(
                                     .collect();
                                 let mut pairs = Vec::with_capacity(entries.len());
                                 for (key, value) in entries {
-                                    if key.first() == Some(&0) {
-                                        return Err(
-                                            "CFDictionaryApplyFunction supports string keys only."
-                                                .into(),
-                                        );
-                                    }
-                                    let key = intern_nsstring(&key, &mut object_strings, &mut data)?;
+                                    let key = match number_key(&key) {
+                                        Some(number) => foundation.alloc(number, false)?,
+                                        None if key.first() == Some(&0) => {
+                                            return Err(
+                                                "CFDictionaryApplyFunction supports string and number keys only."
+                                                    .into(),
+                                            );
+                                        }
+                                        None => intern_nsstring(&key, &mut object_strings, &mut data)?,
+                                    };
                                     pairs.push([key, value]);
                                 }
                                 pairs
@@ -25644,6 +25701,34 @@ fn usize_at(bytes: &[u8], offset: usize) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn number_keys_round_trip() {
+        let key = |kind: SyntheticObjectKind| {
+            let mut foundation = FoundationState::new(0x1000_0000);
+            let address = foundation.alloc(kind, false).unwrap();
+            let bytes = dict_key_bytes(address, &BTreeMap::new(), &BTreeMap::new(), &foundation, |_| None);
+            number_key(&bytes).map(|kind| format!("{kind:?}"))
+        };
+        assert_eq!(key(SyntheticObjectKind::NumberInt(-12)), Some("NumberInt(-12)".into()));
+        assert_eq!(key(SyntheticObjectKind::NumberBool(true)), Some("NumberBool(true)".into()));
+        assert_eq!(key(SyntheticObjectKind::NumberFloat(0.25)), Some("NumberFloat(0.25)".into()));
+        assert_eq!(number_key(b"int:3"), None);
+    }
+
+    #[test]
+    fn number_initializers_read_their_argument_width() {
+        let none = [0_u8; 16];
+        let kind = |selector: &[u8], x: u64, v| number_initializer(selector, x, v).map(|kind| format!("{kind:?}"));
+        assert_eq!(kind(b"initWithBool:", 0x100, none), Some("NumberBool(false)".into()));
+        assert_eq!(kind(b"initWithInt:", 0xdead_0000_ffff_ffff, none), Some("NumberInt(-1)".into()));
+        assert_eq!(kind(b"initWithUnsignedInt:", 0xdead_0000_ffff_ffff, none), Some("NumberInt(4294967295)".into()));
+        assert_eq!(kind(b"initWithInteger:", 7, none), Some("NumberInt(7)".into()));
+        let mut v = [0_u8; 16];
+        v[..8].copy_from_slice(&2.5_f64.to_le_bytes());
+        assert_eq!(kind(b"initWithDouble:", 0, v), Some("NumberFloat(2.5)".into()));
+        assert_eq!(kind(b"initWithString:", 0, none), None);
+    }
 
     /// `mprotect` on single pages changes them in place: the bytes stay put,
     /// writes and fetches follow each page, and the pages collapse back to

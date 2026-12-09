@@ -47,6 +47,7 @@ Flutter apps written in Dart run, along with these plugins, each checked by an a
 | `device_info_plus` | The simulated device's name, model, and identifier |
 | `package_info_plus` | Name, identifier, version, and build number |
 | `connectivity_plus` | Wi-Fi with host networking, none with `YCODE_NETWORK=off` |
+| `permission_handler` | Camera, microphone, photos, location, contacts, calendar, and notifications |
 | `url_launcher` | Including in-app Safari views |
 | `geolocator` | Simulated positions, routes, and GPX files |
 | `image_picker` | Simulated photo library |

@@ -59,6 +59,8 @@ STEPS = [
      [["frames/device-info", "--device-profile", p] for p in BOTH_PHONES]),
     ("package_info", "package-info", "package_info", [["frames/package-info"]]),
     ("connectivity", "connectivity", "connectivity", [["frames/connectivity"]]),
+    ("permission_handler", "permission-handler", "permission_handler",
+     [["frames/permission-handler", "--device-profile", p] for p in BOTH_PHONES]),
     ("rotation", "rotation", "rotation", [["frames"]]),
     ("device_profile", "device-profile", "device_profile",
      [["frames/device-profile", "--device-profile", p, "--landscape"] for p in DEVICE_PROFILES]),
@@ -83,7 +85,7 @@ STEPS = [
 ]
 
 # Rough relative run times, so the slowest runs start first.
-SLOW = {"permissions": 6, "keyboard": 4, "location": 6, "lifecycle": 4, "network": 4, "photos": 4, "deep_links": 3,
+SLOW = {"permissions": 6, "permission_handler": 2, "keyboard": 4, "location": 6, "lifecycle": 4, "network": 4, "photos": 4, "deep_links": 3,
         "shared_preferences": 2, "shared_preferences_async": 2, "secure_storage": 2, "traits": 2}
 
 

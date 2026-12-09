@@ -38,6 +38,22 @@ sqflite() { cp $REPO/tests/fixtures/flutter_sqflite.dart lib/main.dart; flutter 
 device_info() { cp $REPO/tests/fixtures/flutter_device_info.dart lib/main.dart; flutter pub add device_info_plus:12.4.0 >/dev/null; }
 package_info() { cp $REPO/tests/fixtures/flutter_package_info.dart lib/main.dart; sed -i '' 's/^version: .*/version: 1.2.3+45/' pubspec.yaml; flutter pub add package_info_plus:9.0.1 >/dev/null; }
 connectivity() { cp $REPO/tests/fixtures/flutter_connectivity.dart lib/main.dart; flutter pub add connectivity_plus:7.3.2 >/dev/null; }
+# permission_handler_apple compiles in only the permissions the Podfile enables.
+permission_handler() {
+  cp $REPO/tests/fixtures/flutter_permission_handler.dart lib/main.dart
+  flutter pub add permission_handler:13.0.2 permission_handler_apple:9.6.5 >/dev/null
+  /usr/libexec/PlistBuddy \
+    -c "Add :NSCameraUsageDescription string 'Ycode checks camera access.'" \
+    -c "Add :NSMicrophoneUsageDescription string 'Ycode checks microphone access.'" \
+    -c "Add :NSPhotoLibraryUsageDescription string 'Ycode checks photo library access.'" \
+    -c "Add :NSLocationWhenInUseUsageDescription string 'Ycode checks location access.'" \
+    -c "Add :NSContactsUsageDescription string 'Ycode checks contacts access.'" \
+    -c "Add :NSCalendarsUsageDescription string 'Ycode checks calendar access.'" \
+    -c "Add :NSCalendarsFullAccessUsageDescription string 'Ycode checks calendar access.'" \
+    ios/Runner/Info.plist
+  flutter build ios --simulator --debug --config-only >/dev/null
+  perl -0pi -e "s/flutter_additional_ios_build_settings\(target\)/flutter_additional_ios_build_settings(target)\n    target.build_configurations.each do |config|\n      config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'] ||= ['\\\$(inherited)', 'PERMISSION_CAMERA=1', 'PERMISSION_MICROPHONE=1', 'PERMISSION_PHOTOS=1', 'PERMISSION_LOCATION=1', 'PERMISSION_CONTACTS=1', 'PERMISSION_EVENTS_FULL_ACCESS=1', 'PERMISSION_NOTIFICATIONS=1']\n    end/" ios/Podfile
+}
 secure_storage() { cp $REPO/tests/fixtures/flutter_secure_storage.dart lib/main.dart; flutter pub add flutter_secure_storage:10.3.4 flutter_secure_storage_darwin:0.3.2 >/dev/null; }
 
 # The settings fixture keeps a custom plugin registrant, so it builds with
@@ -313,6 +329,7 @@ build_fixture() {
     device-info) build device-info device_info ;;
     package-info) build package-info package_info ;;
     connectivity) build connectivity connectivity ;;
+    permission-handler) build permission-handler permission_handler ;;
     traits) build_traits ;;
     deep-links) build_deep_links ;;
     permissions) build_permissions ;;
@@ -326,7 +343,7 @@ build_fixture() {
   esac
 }
 
-all=(counter path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity traits deep-links permissions location lifecycle network keyboard photos counter-350 shared-preferences-350 bitmaps-350)
+all=(counter path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity permission-handler traits deep-links permissions location lifecycle network keyboard photos counter-350 shared-preferences-350 bitmaps-350)
 for fixture in ${@:-$all}; do
   (build_fixture $fixture)
 done
