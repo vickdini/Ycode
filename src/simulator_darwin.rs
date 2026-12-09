@@ -556,6 +556,8 @@ pub enum SyntheticObjectKind {
     FontCollection,
     FontDescriptor {
         index: usize,
+        /// The font's variation coordinates (`kCTFontVariationAttribute`).
+        variations: BTreeMap<u32, f64>,
     },
     FontAttributes {
         family: Option<Vec<u8>>,

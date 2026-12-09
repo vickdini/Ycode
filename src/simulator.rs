@@ -8056,12 +8056,15 @@ fn execute_with_io(
                                         if let Some(SyntheticObjectKind::Font {
                                             index,
                                             variations: vars,
-                                            ..
+                                            size,
                                         }) = foundation.objects.get(&ct_font).map(|o| &o.kind)
                                             && *index < catalog.len()
                                         {
                                             font_idx = *index;
-                                            variations = vars.clone();
+                                            // Skia lays text out with the optical
+                                            // size of the typeface's own font.
+                                            variations =
+                                                catalog[*index].at_size(vars, *size).into_owned();
                                         }
                                     }
                                 }
@@ -12688,15 +12691,39 @@ fn execute_with_io(
                                                 .into(),
                                         );
                                     }
+                                    use crate::simulator_fonts::{
+                                        SYSTEM_FONT, WEIGHT_AXIS, css_weight, with_slant,
+                                    };
+                                    // The weight is a UIFontWeight (-1...1) in d1.
+                                    let weight = match selector.as_slice() {
+                                        b"boldSystemFontOfSize:" => Some(700.0),
+                                        b"systemFontOfSize:weight:" => Some(css_weight(
+                                            f64::from_le_bytes(vectors[1][..8].try_into().unwrap()),
+                                        )),
+                                        _ => None,
+                                    };
+                                    let mut variations = BTreeMap::new();
+                                    let mut index = SYSTEM_FONT;
+                                    if selector == b"monospacedSystemFontOfSize:weight:" {
+                                        index = catalog
+                                            .iter()
+                                            .position(|face| face.postscript_name.starts_with("Hack"))
+                                            .unwrap_or(SYSTEM_FONT);
+                                    } else if selector == b"italicSystemFontOfSize:" {
+                                        index = with_slant(catalog, SYSTEM_FONT, true);
+                                    }
+                                    if let Some(weight) = weight {
+                                        variations.insert(WEIGHT_AXIS, weight);
+                                    }
                                     foundation.alloc(
                                         SyntheticObjectKind::Font {
-                                            index: 0,
+                                            index,
                                             size: if size.is_finite() && size > 0.0 {
                                                 size
                                             } else {
                                                 14.0
                                             },
-                                            variations: BTreeMap::new(),
+                                            variations,
                                         },
                                         false,
                                     )?
@@ -18985,6 +19012,13 @@ fn execute_with_io(
                 "_CFBooleanGetTypeID" => 21,
                 "_CFGetTypeID" => match foundation.objects.get(&registers[0]).map(|o| &o.kind) {
                     Some(SyntheticObjectKind::NumberBool(_)) => 21,
+                    // As _CFNumberGetTypeID and _CFDictionaryGetTypeID: Skia
+                    // checks them before it reads a font's traits.
+                    Some(SyntheticObjectKind::NumberInt(_) | SyntheticObjectKind::NumberFloat(_)) => 22,
+                    Some(
+                        SyntheticObjectKind::MutableDictionary { .. }
+                        | SyntheticObjectKind::CfDictionary { .. },
+                    ) => 18,
                     _ => 1,
                 },
                 "_CFBooleanGetValue" => {
@@ -19482,7 +19516,10 @@ fn execute_with_io(
                     if let Some(descriptor) = crate::simulator_fonts::FontDescriptor::from_bytes(bytes) {
                         let index = catalog.len();
                         catalog.push(descriptor);
-                        foundation.alloc(SyntheticObjectKind::FontDescriptor { index }, false)?
+                        foundation.alloc(
+                            SyntheticObjectKind::FontDescriptor { index, variations: BTreeMap::new() },
+                            false,
+                        )?
                     } else {
                         0
                     }
@@ -19521,6 +19558,18 @@ fn execute_with_io(
                         match string(key)?.as_slice() {
                             b"NSFontFamilyAttribute" => family = Some(string(value)?),
                             b"NSFontNameAttribute" => postscript_name = Some(string(value)?),
+                            // A fixed optical size, which Skia passes to keep
+                            // glyphs the same at every size: the `opsz` axis.
+                            b"NSCTFontOpticalSizeAttribute" => {
+                                let size = match foundation.objects.get(&value).map(|o| &o.kind) {
+                                    Some(SyntheticObjectKind::NumberFloat(size)) => *size,
+                                    Some(SyntheticObjectKind::NumberInt(size)) => *size as f64,
+                                    _ => f64::NAN,
+                                };
+                                if size.is_finite() && size > 0.0 {
+                                    variations.insert(crate::simulator_fonts::OPTICAL_SIZE_AXIS, size);
+                                }
+                            }
                             b"NSFontVariationAttribute" => {
                                 let Some(SyntheticObjectKind::CfDictionary { entries, .. }) =
                                     foundation.objects.get(&value).map(|object| &object.kind)
@@ -19616,8 +19665,13 @@ fn execute_with_io(
                             .get(&descriptor)
                             .map(|object| &object.kind)
                         {
-                            Some(SyntheticObjectKind::FontDescriptor { index: selected }) => {
-                                index = *selected
+                            Some(SyntheticObjectKind::FontDescriptor {
+                                index: selected,
+                                variations: settings,
+                            }) => {
+                                index = *selected;
+                                variations
+                                    .extend(settings.iter().map(|(&tag, &value)| (tag, value)));
                             }
                             Some(SyntheticObjectKind::FontAttributes {
                                 family,
@@ -19880,7 +19934,7 @@ fn execute_with_io(
                     let catalog = fonts
                         .as_ref()
                         .ok_or("CoreText catalog is not initialized.")?;
-                    let (advances, total) = catalog[index].with_face(&variations, |face| {
+                    let (advances, total) = catalog[index].with_face(&catalog[index].at_size(&variations, size), |face| {
                         let scale = size / f64::from(face.units_per_em()).max(1.0);
                         let mut advs = Vec::with_capacity(gids.len());
                         let mut sum = 0.0_f64;
@@ -19948,7 +20002,7 @@ fn execute_with_io(
                     let catalog = fonts
                         .as_ref()
                         .ok_or("CoreText catalog is not initialized.")?;
-                    let (rects, union) = catalog[index].with_face(&variations, |face| {
+                    let (rects, union) = catalog[index].with_face(&catalog[index].at_size(&variations, size), |face| {
                         let scale = size / f64::from(face.units_per_em()).max(1.0);
                         let mut out = Vec::with_capacity(gids.len());
                         let mut min_x = f64::INFINITY;
@@ -20012,6 +20066,15 @@ fn execute_with_io(
                         .cloned()
                     else {
                         return Err("Invalid CoreText font.".into());
+                    };
+                    // kCTFontItalicTrait: switch to the family's italic or
+                    // upright face.
+                    let (value, mask) = (registers[2], registers[3]);
+                    let index = match fonts.as_ref() {
+                        Some(catalog) if mask & 1 != 0 => {
+                            crate::simulator_fonts::with_slant(catalog, index, value & 1 != 0)
+                        }
+                        _ => index,
                     };
                     foundation.alloc(
                         SyntheticObjectKind::Font {
@@ -20080,7 +20143,9 @@ fn execute_with_io(
                 "_CTFontDescriptorCreateMatchingFontDescriptor" => {
                     let desc = registers[0];
                     let resolved = match foundation.objects.get(&desc).map(|o| &o.kind).cloned() {
-                        Some(SyntheticObjectKind::FontDescriptor { index }) => Some(index),
+                        Some(SyntheticObjectKind::FontDescriptor { index, variations }) => {
+                            Some((index, variations))
+                        }
                         Some(SyntheticObjectKind::FontAttributes {
                             family,
                             postscript_name,
@@ -20088,19 +20153,22 @@ fn execute_with_io(
                         }) => {
                             let catalog =
                                 fonts.get_or_insert_with(crate::simulator_fonts::discover);
-                            catalog.iter().position(|face| {
-                                family.as_ref().is_none_or(|n| {
-                                    face.family.as_bytes().eq_ignore_ascii_case(n)
-                                }) && postscript_name.as_ref().is_none_or(|n| {
-                                    face.postscript_name.as_bytes().eq_ignore_ascii_case(n)
+                            catalog
+                                .iter()
+                                .position(|face| {
+                                    family.as_ref().is_none_or(|n| {
+                                        face.family.as_bytes().eq_ignore_ascii_case(n)
+                                    }) && postscript_name.as_ref().is_none_or(|n| {
+                                        face.postscript_name.as_bytes().eq_ignore_ascii_case(n)
+                                    })
                                 })
-                            })
+                                .map(|index| (index, BTreeMap::new()))
                         }
                         _ => None,
                     };
-                    if let Some(index) = resolved {
+                    if let Some((index, variations)) = resolved {
                         foundation
-                            .alloc(SyntheticObjectKind::FontDescriptor { index }, false)?
+                            .alloc(SyntheticObjectKind::FontDescriptor { index, variations }, false)?
                     } else {
                         0
                     }
@@ -20114,11 +20182,11 @@ fn execute_with_io(
                         .map(|o| &o.kind)
                         .cloned()
                     {
-                        Some(SyntheticObjectKind::FontDescriptor { index }) => {
-                            items.push(
-                                foundation
-                                    .alloc(SyntheticObjectKind::FontDescriptor { index }, false)?,
-                            );
+                        Some(SyntheticObjectKind::FontDescriptor { index, variations }) => {
+                            items.push(foundation.alloc(
+                                SyntheticObjectKind::FontDescriptor { index, variations },
+                                false,
+                            )?);
                         }
                         Some(SyntheticObjectKind::FontAttributes {
                             family,
@@ -20131,10 +20199,15 @@ fn execute_with_io(
                                 }) && postscript_name.as_ref().is_none_or(|n| {
                                     face.postscript_name.as_bytes().eq_ignore_ascii_case(n)
                                 }) {
-                                    items.push(foundation.alloc(
-                                        SyntheticObjectKind::FontDescriptor { index },
-                                        false,
-                                    )?);
+                                    // A variable face is listed once per
+                                    // weight, as Core Text lists named
+                                    // instances; Skia picks the closest.
+                                    for variations in face.weight_instances() {
+                                        items.push(foundation.alloc(
+                                            SyntheticObjectKind::FontDescriptor { index, variations },
+                                            false,
+                                        )?);
+                                    }
                                 }
                             }
                         }
@@ -20147,7 +20220,11 @@ fn execute_with_io(
                 | "_CTFontCopyPostScriptName"
                 | "_CTFontCopyFontDescriptor"
                 | "_CTFontGetSize" => {
-                    let Some(SyntheticObjectKind::Font { index, size, .. }) = foundation
+                    let Some(SyntheticObjectKind::Font {
+                        index,
+                        size,
+                        variations,
+                    }) = foundation
                         .objects
                         .get(&registers[0])
                         .map(|object| &object.kind)
@@ -20159,8 +20236,11 @@ fn execute_with_io(
                         vectors[0][..8].copy_from_slice(&size.to_le_bytes());
                         0
                     } else if name == "_CTFontCopyFontDescriptor" {
-                        foundation
-                            .alloc(SyntheticObjectKind::FontDescriptor { index: *index }, false)?
+                        let kind = SyntheticObjectKind::FontDescriptor {
+                            index: *index,
+                            variations: variations.clone(),
+                        };
+                        foundation.alloc(kind, false)?
                     } else {
                         let descriptor = &fonts
                             .as_ref()
@@ -20199,7 +20279,7 @@ fn execute_with_io(
                     let catalog = fonts
                         .as_ref()
                         .ok_or("CoreText catalog is not initialized.")?;
-                    catalog[*index].with_face(variations, |face| {
+                    catalog[*index].with_face(&catalog[*index].at_size(variations, *size), |face| {
                         let scale = *size / f64::from(face.units_per_em());
                         let metric = match name.as_str() {
                             "_CTFontGetUnitsPerEm" => return u64::from(face.units_per_em()),
@@ -20212,7 +20292,7 @@ fn execute_with_io(
                                         .is_some()
                                 });
                                 return u64::from(face.is_italic() || face.is_oblique())
-                                    | (u64::from(face.is_bold()) << 1)
+                                    | (u64::from(catalog[*index].is_bold(face, variations)) << 1)
                                     | (u64::from(width > 5) << 5)
                                     | (u64::from(width < 5) << 6)
                                     | (u64::from(face.is_monospaced()) << 10)
@@ -20267,16 +20347,24 @@ fn execute_with_io(
                     for index in 0..count {
                         items.push(
                             foundation
-                                .alloc(SyntheticObjectKind::FontDescriptor { index }, true)?,
+                                .alloc(
+                                    SyntheticObjectKind::FontDescriptor {
+                                        index,
+                                        variations: BTreeMap::new(),
+                                    },
+                                    true,
+                                )?,
                         );
                     }
                     foundation.alloc(SyntheticObjectKind::Array { items }, false)?
                 }
                 "_CTFontDescriptorCopyAttribute" => {
-                    let Some(SyntheticObjectKind::FontDescriptor { index }) = foundation
-                        .objects
-                        .get(&registers[0])
-                        .map(|object| &object.kind)
+                    let Some(SyntheticObjectKind::FontDescriptor { index, variations }) =
+                        foundation
+                            .objects
+                            .get(&registers[0])
+                            .map(|object| &object.kind)
+                            .cloned()
                     else {
                         return Err("Invalid CoreText font descriptor.".into());
                     };
@@ -20290,14 +20378,51 @@ fn execute_with_io(
                     )?;
                     let descriptor = &fonts
                         .as_ref()
-                        .ok_or("CoreText catalog is not initialized.")?[*index];
-                    let value = match attribute.as_slice() {
+                        .ok_or("CoreText catalog is not initialized.")?[index];
+                    if std::env::var_os("YCODE_TRACE_FONTS").is_some() {
+                        eprintln!(
+                            "[ycode-font] descriptor attribute {} of {} {variations:?}",
+                            String::from_utf8_lossy(&attribute),
+                            descriptor.postscript_name
+                        );
+                    }
+                    // kCTFontTraitsAttribute
+                    if attribute == b"NSFontTraitsAttribute" || attribute == b"NSCTFontTraitsAttribute" {
+                        // Skia reads a typeface's style from these traits, and
+                        // fakes bold or italic that they don't report.
+                        let weight = crate::simulator_fonts::ui_font_weight(
+                            descriptor.effective_weight(&variations),
+                        );
+                        let (angle, traits) = descriptor.with_face(&variations, |face| {
+                            let width = face.width().to_number();
+                            let italic = face.is_italic() || face.is_oblique();
+                            (
+                                f64::from(face.italic_angle()),
+                                u64::from(italic)
+                                    | (u64::from(descriptor.is_bold(face, &variations)) << 1)
+                                    | (u64::from(width > 5) << 5)
+                                    | (u64::from(width < 5) << 6)
+                                    | (u64::from(face.is_monospaced()) << 10),
+                            )
+                        })?;
+                        // Core Text's slant trait is 1 for 30 degrees to the right.
+                        let slant = (-angle / 30.0).clamp(-1.0, 1.0);
+                        let mut entries = BTreeMap::new();
+                        for (key, value) in [
+                            (&b"NSCTFontWeightTrait"[..], SyntheticObjectKind::NumberFloat(weight)),
+                            (b"NSCTFontWidthTrait", SyntheticObjectKind::NumberFloat(0.0)),
+                            (b"NSCTFontSlantTrait", SyntheticObjectKind::NumberFloat(slant)),
+                            (b"NSCTFontSymbolicTrait", SyntheticObjectKind::NumberInt(traits as i64)),
+                        ] {
+                            entries.insert(key.to_vec(), foundation.alloc(value, false)?);
+                        }
+                        foundation.alloc(SyntheticObjectKind::MutableDictionary { entries }, false)?
+                    } else if let Some(name) = match attribute.as_slice() {
                         b"NSFontFamilyAttribute" => Some(&descriptor.family),
                         b"NSFontDisplayNameAttribute" => Some(&descriptor.full_name),
                         b"NSFontNameAttribute" => Some(&descriptor.postscript_name),
                         _ => None,
-                    };
-                    if let Some(name) = value {
+                    } {
                         intern_nsstring(name.as_bytes(), &mut object_strings, &mut data)?
                     } else {
                         0
