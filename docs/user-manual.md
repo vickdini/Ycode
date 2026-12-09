@@ -273,6 +273,72 @@ To start with other settings, set these variables before running `preview` or `s
 
 To change settings while a headless `simulate` run is going, set `YCODE_SETTINGS_AFTER_FIRST_FRAME` to `key=value` pairs separated by semicolons, using the variable names above in lowercase without the `YCODE_` prefix and with hyphens, such as `appearance=dark;content-size=xxl;locale=ja_JP;time-zone=Asia/Tokyo`. Ycode applies them after the first frame.
 
+## Manage devices
+
+Like Xcode's Simulator, Ycode can keep named devices, each with its own device model, settings, and installed apps. An app's data (its files, user defaults, keychain, privacy answers, and `identifierForVendor`) stays with the app on that device between runs, as on an iPhone, and other devices don't see it. Without a device, Ycode behaves as before: every run starts with an empty container unless you set `YCODE_APP_CONTAINER`.
+
+```sh
+ycode device create "Work Phone" --profile iphone-16-pro
+ycode device create Tablet --profile ipad-air-13
+ycode device profiles                       # the device models to choose from
+ycode device set "Work Phone" appearance=dark locale=fr_FR time-zone=Europe/Paris
+ycode device install "Work Phone" build/ycode/Runner.app
+ycode device launch "Work Phone" com.example.myApp            # in the preview window
+ycode device launch "Work Phone" com.example.myApp --headless --screenshot shot.png
+ycode device list
+```
+
+The commands are:
+
+| Command | What it does |
+| --- | --- |
+| `ycode device create <name> [--profile <profile>]` | Creates a device and prints its UUID. The profile is a `YCODE_DEVICE_PROFILE` value, `iphone` by default. Names have up to 64 letters, digits, spaces, and `-_.'()+`, and are unique regardless of case. |
+| `ycode device list [--json]` | Lists each device with its profile, state (`Booted` while an app runs on it, else `Shutdown`), UUID, settings, and installed apps. |
+| `ycode device profiles` | Lists the device profiles. |
+| `ycode device rename <device> <new-name>` | Renames a device. Its data stays where it is. |
+| `ycode device clone <device> <new-name>` | Copies a device with its settings, apps, and data. |
+| `ycode device erase <device> [--keep-apps]` | Erases all content and settings: apps, their data and keychains, and settings. With `--keep-apps` the apps stay installed with empty data. |
+| `ycode device delete <device>` | Deletes the device and everything on it. |
+| `ycode device set <device> <key>=<value>...` | Changes settings that apply when an app starts on the device. An empty value (`locale=`) restores the default. |
+| `ycode device install <device> <app-bundle>` | Copies a simulator `.app` onto the device. Installing a new build of the same bundle identifier updates the app and keeps its data. |
+| `ycode device uninstall <device> <bundle-id>` | Removes the app and its data. As on iOS, its keychain items stay on the device and come back if you install it again, until you erase the device. |
+| `ycode device apps <device>` | Lists the installed apps: bundle identifier, name, version, bundle path, and whether it's running. |
+| `ycode device container <device> <bundle-id>` | Prints the folder that holds the app's data, like `xcrun simctl get_app_container ... data`. |
+| `ycode device launch <device> <bundle-id> [--headless] [--screenshot <png>] [-- <arguments>...]` | Starts the app in the preview window, or without a window with `--headless` (as `ycode simulate` does, so the `YCODE_*` variables of `simulate` work too). Arguments after `--` go to the app as launch arguments. |
+| `ycode device terminate <device> <bundle-id>` | Stops the app if it's running on the device. |
+| `ycode device shutdown <device>` | Stops every app running on the device. |
+
+`<device>` is a device's name (in any case) or UUID. `erase`, `delete`, and `uninstall` refuse while the app, or any app on the device, is running.
+
+The settings are those of [Appearance, text size, language, and time zone](#appearance-text-size-language-and-time-zone), with the same names and values, plus a few others:
+
+| Key | Variable it sets | Example |
+| --- | --- | --- |
+| `appearance`, `content-size`, `bold-text`, `increase-contrast`, `reduce-motion`, `languages`, `locale`, `region`, `time-zone` | `YCODE_APPEARANCE` and the others in that table | `appearance=dark content-size=xxl locale=ja_JP` |
+| `location` | `YCODE_LOCATION` (see [Location](#location)) | `location=48.8584,2.2945` or `location=city-run` |
+| `permissions` | `YCODE_PERMISSIONS` (see [Permissions and notifications](#permissions-and-notifications)) | `"permissions=camera=deny;default=allow"` |
+| `photos` | `YCODE_PHOTOS` (see [Photos](#photos)) | `photos=C:\Pictures\Samples` or `photos=none` |
+| `network` | `YCODE_NETWORK` (see [Network](#network)) | `network=offline` |
+
+A variable set in the environment wins over the device's setting for that run. Changes made in the preview window's side panel last for that window only; use `ycode device set` to keep them.
+
+### Run apps on a device
+
+Add `--device <name>` to the other commands, or set `YCODE_DEVICE=<name>`, to run with the device's profile, settings, and data:
+
+```sh
+ycode simulate build/ycode/Runner.app --device "Work Phone"
+ycode simulate com.example.myApp --device "Work Phone" --screenshot shot.png   # an installed app by bundle identifier
+ycode preview com.example.myApp --device "Work Phone"
+ycode flutter run --device "Work Phone"
+```
+
+An app run this way that isn't installed on the device yet is added to the device's apps, pointing at the bundle it was run from, as `flutter run` installs an app on a phone. A later run of a new build replaces it and keeps its data. `--device-profile` and `YCODE_DEVICE_PROFILE` still override the device's profile for one run. In the preview window, the home screen shows the device's other installed apps after the running app's icon; only the running app opens from there.
+
+`ycode flutter setup-device` adds one Flutter device per Ycode device next to the plain **Ycode** device, with the id `ycode-` and the device name in lowercase with dashes, so `flutter devices` lists them and `flutter run -d ycode-work-phone` runs the app on **Work Phone** with hot reload. Creating, renaming, or deleting a device updates that list once `setup-device` has run.
+
+Devices live in Ycode's data folder: `%LOCALAPPDATA%\Ycode\Devices` on Windows, `~/Library/Application Support/Ycode/Devices` on macOS, and `~/.local/share/ycode/Devices` on Linux, or in `YCODE_DEVICES_DIR`. Each device is a folder named after its UUID with `device.json` (name, profile, settings, and apps), `Bundles` (installed app copies), `Containers/<bundle-id>` (each app's data, with the keychain and privacy answers in its `.ycode` folder), and `Keychains` (keychains of uninstalled apps). Several Ycode commands can change devices at the same time; they take turns through a lock file.
+
 ## Open a Flutter Project
 
 Choose the project folder containing `pubspec.yaml`. The desktop window shows the iOS bundle identifier, deployment target, and display name when the project has an `ios` directory. Use **Save display name** to update the project, then **Check toolchain** to diagnose the local device build setup. Follow the [Flutter device build instructions](build-backends.md#toolchain-and-cli) before choosing **Build release IPA**. To distribute an IPA, configure signing and provisioning for the target device or distribution channel.
