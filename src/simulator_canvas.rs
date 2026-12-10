@@ -1058,9 +1058,10 @@ impl SoftwareCanvas {
             let solid = self.paint.gradient.is_none()
                 && (self.paint.blend_mode == 1
                     || (self.paint.blend_mode == 3 && color.a >= 0.999));
-            let solid_start = ((mapped.left + 0.5).ceil() as i32)
+            // Pixels wholly inside the rectangle.
+            let solid_start = (mapped.left.ceil() as i32)
                 .clamp(x0 as i32, x1.max(x0) as i32) as u32;
-            let solid_end = ((mapped.right - 1.5).floor() as i32).saturating_add(1)
+            let solid_end = (mapped.right.floor() as i32)
                 .clamp(solid_start as i32, x1.max(solid_start) as i32) as u32;
             let pixel = [
                 (color.r * 255.0).round() as u8,
@@ -1069,8 +1070,7 @@ impl SoftwareCanvas {
                 if self.paint.blend_mode == 1 { (color.a * 255.0).round() as u8 } else { 255 },
             ];
             for y in y0..y1 {
-                let cy = y as f32 + 0.5;
-                let cov_y = (cy - mapped.top).min(mapped.bottom - cy).clamp(0.0, 1.0);
+                let cov_y = span_coverage(y, mapped.top, mapped.bottom);
                 if cov_y <= 0.0 {
                     continue;
                 }
@@ -1083,9 +1083,7 @@ impl SoftwareCanvas {
                     (x1, x1)
                 };
                 for x in (x0..left_end).chain(right_start..x1) {
-                    let cx = x as f32 + 0.5;
-                    let cov_x = (cx - mapped.left).min(mapped.right - cx).clamp(0.0, 1.0);
-                    let cov = (cov_x * cov_y).min(1.0);
+                    let cov = (span_coverage(x, mapped.left, mapped.right) * cov_y).min(1.0);
                     if cov > 0.0 {
                         self.blend_paint_pixel(x, y, cov);
                     }
@@ -1714,6 +1712,13 @@ fn gaussian_blur(mask: &mut [f32], width: usize, height: usize, sigma: f32) {
     }
 }
 
+/// The share of pixel `[i, i + 1)` that `[start, end)` covers.
+#[inline]
+fn span_coverage(i: u32, start: f32, end: f32) -> f32 {
+    let lo = i as f32;
+    (end.min(lo + 1.0) - start.max(lo)).clamp(0.0, 1.0)
+}
+
 fn accumulate_span(coverage: &mut [f32], x0: u32, start_x: f32, end_x: f32, weight: f32) {
     if end_x <= start_x {
         return;
@@ -2112,12 +2117,9 @@ mod tests {
             reference.paint.color = canvas.paint.color;
             reference.paint.blend_mode = mode;
             for y in 0..reference.height {
-                let cy = y as f32 + 0.5;
-                let cov_y = (cy - rect.top).min(rect.bottom - cy).clamp(0.0, 1.0);
+                let cov_y = span_coverage(y, rect.top, rect.bottom);
                 for x in 0..reference.width {
-                    let cx = x as f32 + 0.5;
-                    let cov_x = (cx - rect.left).min(rect.right - cx).clamp(0.0, 1.0);
-                    let coverage = cov_x * cov_y;
+                    let coverage = span_coverage(x, rect.left, rect.right) * cov_y;
                     if coverage > 0.0 {
                         reference.blend_paint_pixel(x, y, coverage);
                     }
@@ -2126,6 +2128,23 @@ mod tests {
             canvas.draw_rect(rect);
             assert_eq!(canvas.pixels, reference.pixels, "mode {mode}, alpha {alpha}");
         }
+    }
+
+    #[test]
+    fn whole_pixel_rects_cover_their_edge_pixels_fully() {
+        let mut canvas = SoftwareCanvas::new(6, 4);
+        canvas.pixels.fill(0);
+        canvas.paint.color = RgbaColor { r: 0.2, g: 0.4, b: 0.6, a: 1.0 };
+        canvas.draw_rect(Rect { left: 0.0, top: 0.0, right: 6.0, bottom: 4.0 });
+        assert!(canvas.pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
+        // A half-pixel edge covers half of its pixel.
+        let mut canvas = SoftwareCanvas::new(6, 4);
+        canvas.pixels.fill(0);
+        canvas.paint.color = RgbaColor::BLACK;
+        canvas.draw_rect(Rect { left: 1.0, top: 1.0, right: 3.5, bottom: 3.0 });
+        let alpha = |x: usize, y: usize| canvas.pixels[(y * 6 + x) * 4 + 3];
+        assert_eq!((alpha(0, 1), alpha(1, 1), alpha(2, 2), alpha(3, 2), alpha(4, 2)), (0, 255, 255, 128, 0));
+        assert_eq!((alpha(1, 0), alpha(1, 3)), (0, 0));
     }
 
     #[test]
