@@ -8,7 +8,7 @@ repository = "https://github.com/vickdini/Ycode"
 
 [dependencies]
 eframe = "0.32.3"
-image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 plist = "1"
 # Inflates the Flutter engine and shell archives `ycode flutter run` downloads;
 # already in the build through the png decoder.

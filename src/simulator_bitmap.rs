@@ -18,11 +18,28 @@ impl Bitmap {
         let mut reader = image::ImageReader::new(Cursor::new(encoded))
             .with_guessed_format()
             .ok()?;
+        // The formats Flutter's built-in codecs read on iOS, except WBMP and
+        // HEIF. An animated GIF or WebP reaches this static decode only for
+        // its first frame: Flutter's multi-frame codec decodes animations.
         if !matches!(
             reader.format(),
-            Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)
+            Some(
+                image::ImageFormat::Png
+                    | image::ImageFormat::Jpeg
+                    | image::ImageFormat::Gif
+                    | image::ImageFormat::WebP
+                    | image::ImageFormat::Bmp
+                    | image::ImageFormat::Ico
+            )
         ) {
             return None;
+        }
+        if reader.format() == Some(image::ImageFormat::Ico)
+            && let Some(png) = ico_png_entry(encoded)
+        {
+            // The image crate takes only RGBA PNGs inside an ICO, as the
+            // format asks; Skia's codec reads any PNG there.
+            return Self::decode(png);
         }
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(MAX_BITMAP_EDGE);
@@ -142,6 +159,25 @@ impl Bitmap {
     }
 }
 
+/// The PNG data of an ICO's largest image, when that image is a PNG.
+fn ico_png_entry(ico: &[u8]) -> Option<&[u8]> {
+    let count = usize::from(u16::from_le_bytes(ico.get(4..6)?.try_into().ok()?));
+    let (mut best, mut best_area) = (None, 0);
+    for index in 0..count {
+        let entry = ico.get(6 + index * 16..6 + (index + 1) * 16)?;
+        // A stored width or height of 0 means 256.
+        let side = |byte: u8| if byte == 0 { 256 } else { u32::from(byte) };
+        let area = side(entry[0]) * side(entry[1]);
+        let size = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
+        let offset = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
+        if area > best_area {
+            best_area = area;
+            best = ico.get(offset..offset.checked_add(size)?);
+        }
+    }
+    best.filter(|data| data.starts_with(b"\x89PNG\r\n\x1a\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +217,54 @@ mod tests {
         {
             assert!((actual * 255.0 - expected).abs() < 4.0);
         }
+    }
+
+    #[test]
+    fn decodes_bmp_gif_webp_and_ico() {
+        let source = image::RgbaImage::from_fn(4, 3, |x, y| {
+            if (x + y) % 2 == 0 { image::Rgba([200, 40, 20, 255]) } else { image::Rgba([10, 30, 220, 255]) }
+        });
+        for format in [
+            image::ImageFormat::Bmp,
+            image::ImageFormat::Gif,
+            image::ImageFormat::WebP,
+            image::ImageFormat::Ico,
+        ] {
+            let mut encoded = Vec::new();
+            image::DynamicImage::ImageRgba8(source.clone())
+                .write_to(&mut Cursor::new(&mut encoded), format)
+                .unwrap();
+            let bitmap = Bitmap::decode(&encoded).unwrap_or_else(|| panic!("{format:?}"));
+            assert_eq!((bitmap.width, bitmap.height, bitmap.opaque), (4, 3, true), "{format:?}");
+            for (x, y, expected) in [(0.5, 0.5, [200.0, 40.0, 20.0]), (1.5, 0.5, [10.0, 30.0, 220.0])] {
+                let color = bitmap.sample(x, y, false, bitmap.bounds());
+                for (actual, expected) in [color.r, color.g, color.b].into_iter().zip(expected) {
+                    assert!((actual * 255.0 - expected).abs() < 12.0, "{format:?}: {color:?}");
+                }
+            }
+        }
+        // An ICO may hold a PNG without alpha, which Skia accepts.
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2, 2, image::Rgb([9, 99, 199])))
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mut ico = vec![0, 0, 1, 0, 1, 0, 2, 2, 0, 0, 1, 0, 32, 0];
+        ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(&png);
+        let bitmap = Bitmap::decode(&ico).unwrap();
+        assert_eq!((bitmap.width, bitmap.height), (2, 2));
+        // Animated GIFs decode their first frame.
+        let mut gif = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+            for color in [[0, 200, 0, 255], [200, 0, 0, 255]] {
+                let frame = image::Frame::new(image::RgbaImage::from_pixel(2, 2, image::Rgba(color)));
+                encoder.encode_frame(frame).unwrap();
+            }
+        }
+        let first = Bitmap::decode(&gif).unwrap().sample(0.5, 0.5, false, Rect { left: 0.0, top: 0.0, right: 2.0, bottom: 2.0 });
+        assert!(first.g > 0.7 && first.r < 0.1, "{first:?}");
     }
 
     #[test]

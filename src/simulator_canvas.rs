@@ -7,7 +7,7 @@
 
 use crate::simulator_bitmap::Bitmap;
 use image::ImageEncoder;
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use crate::simulator_fonts::FontDescriptor;
 
@@ -289,7 +289,7 @@ impl Gradient {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Rect {
     pub left: f32,
     pub top: f32,
@@ -597,7 +597,31 @@ impl Default for PaintState {
 struct SavedState {
     transform: Affine2D,
     clip: Rect,
+    mask: Option<Arc<ClipMask>>,
     layer: Option<OffscreenLayer>,
+}
+
+/// The anti-aliased coverage of the clips that aren't device-space
+/// rectangles (rounded rectangles, ovals, paths, rotated rectangles, and
+/// difference clips), over a block of pixels. Nothing draws outside it.
+struct ClipMask {
+    x0: u32,
+    y0: u32,
+    width: u32,
+    height: u32,
+    alpha: Vec<u8>,
+}
+
+impl ClipMask {
+    #[inline]
+    fn coverage(&self, x: u32, y: u32) -> f32 {
+        let (dx, dy) = (x.wrapping_sub(self.x0), y.wrapping_sub(self.y0));
+        if dx < self.width && dy < self.height {
+            f32::from(self.alpha[(dy * self.width + dx) as usize]) * (1.0 / 255.0)
+        } else {
+            0.0
+        }
+    }
 }
 
 struct OffscreenLayer {
@@ -619,6 +643,8 @@ pub struct SoftwareCanvas {
     transform: Affine2D,
     base_transform: Affine2D,
     clip: Rect,
+    /// Coverage of the non-rectangular clips, within `clip`.
+    mask: Option<Arc<ClipMask>>,
     offscreen_bytes: usize,
     stack: Vec<SavedState>,
     nested_stack: Vec<(PaintState, Affine2D, usize)>,
@@ -660,6 +686,7 @@ impl SoftwareCanvas {
                 right: w as f32,
                 bottom: h as f32,
             },
+            mask: None,
             offscreen_bytes: 0,
             stack: Vec::new(),
             nested_stack: Vec::new(),
@@ -723,6 +750,7 @@ impl SoftwareCanvas {
         self.stack.push(SavedState {
             transform: self.transform,
             clip: self.clip,
+            mask: self.mask.clone(),
             layer: None,
         });
     }
@@ -775,8 +803,11 @@ impl SoftwareCanvas {
             self.transform = saved.transform;
             self.update_gradient_mapping();
             self.clip = saved.clip;
+            self.mask = saved.mask;
             if let Some(layer) = saved.layer {
                 let pixels = std::mem::replace(&mut self.pixels, layer.parent_pixels);
+                // The layer's pixels already went through the clip mask.
+                let mask = self.mask.take();
                 self.offscreen_bytes -= pixels.len();
                 let (x0, y0, x1, y1) = layer.bounds;
                 for y in y0..y1 {
@@ -795,6 +826,7 @@ impl SoftwareCanvas {
                         self.blend_pixel(x, y, color, 1.0, layer.blend_mode);
                     }
                 }
+                self.mask = mask;
             }
         }
     }
@@ -883,11 +915,91 @@ impl SoftwareCanvas {
     }
 
     pub fn clip_rect(&mut self, rect: Rect, is_difference: bool) {
-        if is_difference {
+        if !is_difference && self.transform.is_axis_aligned() {
+            let mapped = self.map_rect_bounds(rect);
+            self.clip = self.clip.intersect(mapped);
             return;
         }
-        let mapped = self.map_rect_bounds(rect);
-        self.clip = self.clip.intersect(mapped);
+        let rect = rect.normalized();
+        let mut path = Path2D::default();
+        path.move_to(rect.left, rect.top);
+        path.line_to(rect.right, rect.top);
+        path.line_to(rect.right, rect.bottom);
+        path.line_to(rect.left, rect.bottom);
+        path.close();
+        self.clip_path(&path, is_difference);
+    }
+
+    pub fn clip_round_rect(&mut self, rrect: RoundRect, is_difference: bool) {
+        let corners = [rrect.tl, rrect.tr, rrect.bl, rrect.br];
+        if corners.iter().all(|&(rx, ry)| rx == 0.0 || ry == 0.0) {
+            self.clip_rect(rrect.rect, is_difference);
+        } else {
+            self.clip_path(&round_rect_to_path(rrect), is_difference);
+        }
+    }
+
+    pub fn clip_oval(&mut self, rect: Rect, is_difference: bool) {
+        let rect = rect.normalized();
+        let radii = (rect.width() * 0.5, rect.height() * 0.5);
+        self.clip_round_rect(
+            RoundRect { rect, tl: radii, tr: radii, bl: radii, br: radii },
+            is_difference,
+        );
+    }
+
+    /// Intersects the clip with `path`, or with everything outside it for a
+    /// difference clip, keeping anti-aliased edges in the clip mask.
+    pub fn clip_path(&mut self, path: &Path2D, is_difference: bool) {
+        let fill_rule = path.fill_rule.unwrap_or(FillRule::NonZero);
+        let (edges, bounds) = path_edges(path, self.transform);
+        if !is_difference {
+            self.clip = match bounds {
+                Some(bounds) => self.clip.intersect(bounds),
+                None => Rect::default(),
+            };
+        }
+        let (x0, y0, x1, y1) = self.clip_pixel_bounds();
+        if x0 >= x1 || y0 >= y1 {
+            self.clip = Rect::default();
+            self.mask = None;
+            return;
+        }
+        let Some(bounds) = bounds else {
+            // A difference with nothing leaves the clip as it was.
+            return;
+        };
+        let (width, height) = (x1 - x0, y1 - y0);
+        let mut alpha = vec![0u8; width as usize * height as usize];
+        let mut row = vec![0.0_f32; width as usize];
+        let mut crossings = Vec::new();
+        let (mut any_partial, mut any_covered) = (false, false);
+        for y in y0..y1 {
+            row.fill(0.0);
+            if (y as f32) + 1.0 > bounds.top && (y as f32) < bounds.bottom {
+                accumulate_row_coverage(&edges, fill_rule, y, x0, &mut row, &mut crossings);
+            }
+            let line = &mut alpha[((y - y0) * width) as usize..((y - y0 + 1) * width) as usize];
+            for (x, (out, &cov)) in line.iter_mut().zip(&row).enumerate() {
+                let mut cov = cov.clamp(0.0, 1.0);
+                if is_difference {
+                    cov = 1.0 - cov;
+                }
+                if let Some(mask) = &self.mask {
+                    cov *= mask.coverage(x0 + x as u32, y);
+                }
+                let value = (cov * 255.0).round() as u8;
+                any_partial |= value != 255;
+                any_covered |= value != 0;
+                *out = value;
+            }
+        }
+        if !any_covered {
+            self.clip = Rect::default();
+            self.mask = None;
+        } else if any_partial || self.mask.is_some() {
+            self.mask = Some(Arc::new(ClipMask { x0, y0, width, height, alpha }));
+        }
     }
 
     pub fn draw_color(&mut self, color: RgbaColor, blend_mode: u8) {
@@ -1056,11 +1168,13 @@ impl SoftwareCanvas {
             // A solid rectangle can fill whole spans without blending each
             // pixel. Leave the antialiased boundary to the coverage loop.
             let solid = self.paint.gradient.is_none()
+                && self.mask.is_none()
                 && (self.paint.blend_mode == 1
                     || (self.paint.blend_mode == 3 && color.a >= 0.999));
-            let solid_start = ((mapped.left + 0.5).ceil() as i32)
+            // Pixels wholly inside the rectangle.
+            let solid_start = (mapped.left.ceil() as i32)
                 .clamp(x0 as i32, x1.max(x0) as i32) as u32;
-            let solid_end = ((mapped.right - 1.5).floor() as i32).saturating_add(1)
+            let solid_end = (mapped.right.floor() as i32)
                 .clamp(solid_start as i32, x1.max(solid_start) as i32) as u32;
             let pixel = [
                 (color.r * 255.0).round() as u8,
@@ -1069,8 +1183,7 @@ impl SoftwareCanvas {
                 if self.paint.blend_mode == 1 { (color.a * 255.0).round() as u8 } else { 255 },
             ];
             for y in y0..y1 {
-                let cy = y as f32 + 0.5;
-                let cov_y = (cy - mapped.top).min(mapped.bottom - cy).clamp(0.0, 1.0);
+                let cov_y = span_coverage(y, mapped.top, mapped.bottom);
                 if cov_y <= 0.0 {
                     continue;
                 }
@@ -1083,9 +1196,7 @@ impl SoftwareCanvas {
                     (x1, x1)
                 };
                 for x in (x0..left_end).chain(right_start..x1) {
-                    let cx = x as f32 + 0.5;
-                    let cov_x = (cx - mapped.left).min(mapped.right - cx).clamp(0.0, 1.0);
-                    let cov = (cov_x * cov_y).min(1.0);
+                    let cov = (span_coverage(x, mapped.left, mapped.right) * cov_y).min(1.0);
                     if cov > 0.0 {
                         self.blend_paint_pixel(x, y, cov);
                     }
@@ -1220,20 +1331,43 @@ impl SoftwareCanvas {
         self.draw_path_internal(path);
     }
 
+    /// `drawShadow` as Flutter's Impeller backend, which Apple's Simulator
+    /// runs, draws it: one "spot" shadow and no ambient one, the shape moved
+    /// down by the occluder's height `elevation × dpr` and blurred in
+    /// proportion to it, in a tonal colour derived from `color` (Skia's
+    /// `SkShadowUtils::ComputeTonalColors` at a quarter of its alpha).
+    /// Impeller's light sits straight above and in front (0, -1, 1) with a
+    /// radius of 1 per unit of height, and it ignores `transparentOccluder`.
+    /// Apple's frames show the offset in device pixels (18 px for a 6 dp card
+    /// at 3×), so it isn't scaled by the canvas transform.
     pub fn draw_shadow(&mut self, path: &Path2D, color: RgbaColor, elevation: f32, dpr: f32) {
         self.draw_ops += 1;
-        let offset_y = (elevation * 0.5 * dpr.max(1.0)).clamp(1.0, 24.0);
-        let shadow_color = RgbaColor {
-            a: (color.a * 0.22).clamp(0.0, 0.35),
-            ..color
-        };
-        if shadow_color.a <= 0.002 {
+        let occluder_z = dpr * elevation;
+        if !occluder_z.is_finite() {
             return;
         }
-        let saved = self.transform;
-        self.transform.ty += offset_y;
-        self.fill_path(path, Some(shadow_color));
-        self.transform = saved;
+        let spot = shadow_spot_color(color);
+        if spot.a <= 1.0 / 512.0 {
+            return;
+        }
+        let scale_y = self.transform.c.hypot(self.transform.d);
+        if scale_y <= 0.0 || !scale_y.is_finite() {
+            return;
+        }
+        // The blur radius is occluder_z in device units, so occluder_z /
+        // scale_y locally; Impeller turns a radius r into sigma r/√3 + 0.5.
+        let radius = occluder_z.max(0.0) / scale_y;
+        let sigma = if radius > 0.0 { radius / 3f32.sqrt() + 0.5 } else { 0.0 };
+        let saved_transform = self.transform;
+        let saved_blur = self.paint.mask_blur;
+        let saved_mode = self.paint.blend_mode;
+        self.transform = self.transform.concat(Affine2D { ty: occluder_z / scale_y, ..Affine2D::IDENTITY });
+        self.paint.mask_blur = (sigma > 0.0).then_some((sigma, true));
+        self.paint.blend_mode = 3;
+        self.fill_path(path, Some(spot));
+        self.transform = saved_transform;
+        self.paint.mask_blur = saved_blur;
+        self.paint.blend_mode = saved_mode;
     }
 
     /// Rasterizes a single glyph outline from `descriptor` at `(origin_x, origin_y)`
@@ -1546,15 +1680,66 @@ impl SoftwareCanvas {
         let y0 = out.top.floor() as u32;
         let x1 = (out.right.ceil() as u32).min(self.width);
         let y1 = (out.bottom.ceil() as u32).min(self.height);
+        if x0 >= x1 {
+            return;
+        }
+        let mut line = vec![0.0_f32; (x1 - x0) as usize];
+        // A plain colour drawn source-over without a clip mask is blended
+        // inline.
+        let solid = match color {
+            Some(color) if self.paint.blend_mode == 3 && self.mask.is_none() => Some(color),
+            None if self.paint.blend_mode == 3
+                && self.mask.is_none()
+                && self.paint.gradient.is_none() =>
+            {
+                Some(self.paint.color)
+            }
+            _ => None,
+        };
         for y in y0..y1 {
-            let row = (y as i32 - ay) as usize;
-            for x in x0..x1 {
-                let coverage = mask[row * width + (x as i32 - ax) as usize].min(1.0);
-                if coverage > 1.0 / 512.0 {
-                    if let Some(color) = color {
-                        self.blend_pixel(x, y, color, coverage, self.paint.blend_mode);
-                    } else {
-                        self.blend_paint_pixel(x, y, coverage);
+            let start = (y as i32 - ay) as usize * width + (x0 as i32 - ax) as usize;
+            let count = line.len();
+            line.copy_from_slice(&mask[start..start + count]);
+            let row_start = (y as usize * self.width as usize + x0 as usize) * 4;
+            for (i, &coverage) in line.iter().enumerate() {
+                let coverage = coverage.min(1.0);
+                if coverage <= 1.0 / 512.0 {
+                    continue;
+                }
+                match solid {
+                    Some(src) => {
+                        let sa = (src.a * coverage).clamp(0.0, 1.0);
+                        let pixel = &mut self.pixels[row_start + i * 4..row_start + i * 4 + 4];
+                        // As blend_pixel does for SrcOver.
+                        if sa >= 0.999 {
+                            pixel.copy_from_slice(&[
+                                (src.r * 255.0).round() as u8,
+                                (src.g * 255.0).round() as u8,
+                                (src.b * 255.0).round() as u8,
+                                255,
+                            ]);
+                            continue;
+                        }
+                        let da = f32::from(pixel[3]) / 255.0;
+                        let inv = 1.0 - sa;
+                        let out_a = sa + da * inv;
+                        if out_a <= 1e-6 {
+                            continue;
+                        }
+                        let dst_weight = da * inv / 255.0;
+                        for (channel, value) in pixel[..3].iter_mut().zip([src.r, src.g, src.b]) {
+                            let mixed = (value * sa + f32::from(*channel) * dst_weight) / out_a;
+                            *channel = (mixed.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        }
+                        pixel[3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    }
+                    None => {
+                        let x = x0 + i as u32;
+                        if let Some(color) = color {
+                            self.blend_pixel(x, y, color, coverage, self.paint.blend_mode);
+                        } else {
+                            self.blend_paint_pixel(x, y, coverage);
+                        }
                     }
                 }
             }
@@ -1595,6 +1780,16 @@ impl SoftwareCanvas {
 
     #[inline]
     fn blend_pixel(&mut self, x: u32, y: u32, src: RgbaColor, coverage: f32, blend_mode: u8) {
+        let coverage = match &self.mask {
+            Some(mask) => {
+                let clip = mask.coverage(x, y);
+                if clip <= 0.0 {
+                    return;
+                }
+                coverage * clip
+            }
+            None => coverage,
+        };
         let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
         let sa = (src.a * coverage).clamp(0.0, 1.0);
         match blend_mode {
@@ -1665,12 +1860,34 @@ impl SoftwareCanvas {
     }
 }
 
+/// The spot shadow colour for a `drawShadow` colour: Skia's tonal colour
+/// model (`SkShadowUtils::ComputeTonalColors`) applied to a quarter of its
+/// alpha, as Impeller does.
+fn shadow_spot_color(color: RgbaColor) -> RgbaColor {
+    let alpha = color.a * 0.25;
+    let max = color.r.max(color.g).max(color.b);
+    let min = color.r.min(color.g).min(color.b);
+    let luminance = (min + max) * 0.5;
+    let alpha_adjust = (2.6 + (-2.66667 + 1.06667 * alpha) * alpha) * alpha;
+    let color_alpha = (3.544762 + (-4.891428 + 2.3466 * luminance) * luminance) * luminance;
+    let color_alpha = (alpha_adjust * color_alpha).clamp(0.0, 1.0);
+    let greyscale_alpha = (alpha * (1.0 - 0.4 * luminance)).clamp(0.0, 1.0);
+    let color_scale = color_alpha * (1.0 - greyscale_alpha);
+    let tonal_alpha = color_scale + greyscale_alpha;
+    let unpremul = if tonal_alpha != 0.0 { color_scale / tonal_alpha } else { 0.0 };
+    RgbaColor {
+        r: unpremul * color.r,
+        g: unpremul * color.g,
+        b: unpremul * color.b,
+        a: tonal_alpha,
+    }
+}
+
 /// Approximates a Gaussian blur of `sigma` with three box blurs in each
 /// direction, whose widths come from W3C's filter effects recommendation.
 fn gaussian_blur(mask: &mut [f32], width: usize, height: usize, sigma: f32) {
     let d = (sigma * 3.0 * (2.0 * std::f32::consts::PI).sqrt() / 4.0 + 0.5).floor().max(1.0) as usize;
-    let mut scratch = vec![0.0_f32; width.max(height)];
-    let mut line = vec![0.0_f32; width.max(height)];
+    let mut scratch = vec![0.0_f32; width];
     // Three passes of a box of width d. For an even d, as the recommendation
     // says, two boxes of width d sit half a pixel left and right of the
     // output pixel and the third, of width d + 1, is centred on it.
@@ -1701,17 +1918,111 @@ fn gaussian_blur(mask: &mut [f32], width: usize, height: usize, sigma: f32) {
             pass(row, &mut scratch[..width], offset);
         }
     }
-    for x in 0..width {
-        for y in 0..height {
-            line[y] = mask[y * width + x];
+    // Columns run as whole rows of running sums, which keeps memory access
+    // sequential.
+    let mut sums = vec![0.0_f32; width];
+    let mut out = vec![0.0_f32; mask.len()];
+    for &(left, right) in &offsets {
+        let scale = 1.0 / (left + right + 1) as f32;
+        sums.fill(0.0);
+        for row in mask.chunks(width).take(right + 1) {
+            sums.iter_mut().zip(row).for_each(|(sum, &value)| *sum += value);
         }
-        for &offset in &offsets {
-            pass(&mut line[..height], &mut scratch[..height], offset);
-        }
         for y in 0..height {
-            mask[y * width + x] = line[y];
+            out[y * width..(y + 1) * width]
+                .iter_mut()
+                .zip(&sums)
+                .for_each(|(out, &sum)| *out = sum * scale);
+            if y + right + 1 < height {
+                let next = &mask[(y + right + 1) * width..(y + right + 2) * width];
+                sums.iter_mut().zip(next).for_each(|(sum, &value)| *sum += value);
+            }
+            if y >= left {
+                let old = &mask[(y - left) * width..(y - left + 1) * width];
+                sums.iter_mut().zip(old).for_each(|(sum, &value)| *sum -= value);
+            }
+        }
+        mask.copy_from_slice(&out);
+    }
+}
+
+/// A path's edges in device space, as (x0, y0, x1, y1, direction) with
+/// y0 < y1, and the bounds of its points.
+/// A directed edge: (x0, y0, x1, y1, direction), with y0 < y1.
+type Edge = (f32, f32, f32, f32, i32);
+
+fn path_edges(path: &Path2D, transform: Affine2D) -> (Vec<Edge>, Option<Rect>) {
+    let mut edges = Vec::new();
+    let mut bounds: Option<Rect> = None;
+    for contour in path.flatten(transform) {
+        if contour.len() < 2 {
+            continue;
+        }
+        for (i, &a) in contour.iter().enumerate() {
+            let b = contour[(i + 1) % contour.len()];
+            let r = bounds.get_or_insert(Rect { left: a.0, top: a.1, right: a.0, bottom: a.1 });
+            r.left = r.left.min(a.0);
+            r.top = r.top.min(a.1);
+            r.right = r.right.max(a.0);
+            r.bottom = r.bottom.max(a.1);
+            if (a.1 - b.1).abs() < 1e-5 {
+                continue;
+            }
+            if a.1 < b.1 {
+                edges.push((a.0, a.1, b.0, b.1, 1));
+            } else {
+                edges.push((b.0, b.1, a.0, a.1, -1));
+            }
         }
     }
+    (edges, bounds)
+}
+
+/// Adds the coverage of pixel row `y` (four samples high) to `row`, whose
+/// first entry is pixel `x0`.
+fn accumulate_row_coverage(
+    edges: &[Edge],
+    fill_rule: FillRule,
+    y: u32,
+    x0: u32,
+    row: &mut [f32],
+    crossings: &mut Vec<(f32, i32)>,
+) {
+    const SUB_Y: usize = 4;
+    for sub in 0..SUB_Y {
+        let sy = y as f32 + (sub as f32 + 0.5) / SUB_Y as f32;
+        crossings.clear();
+        for &(ex0, ey0, ex1, ey1, dir) in edges {
+            if sy >= ey0 && sy < ey1 {
+                let t = (sy - ey0) / (ey1 - ey0);
+                crossings.push((ex0 + t * (ex1 - ex0), dir));
+            }
+        }
+        crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut winding = 0i32;
+        let mut inside = false;
+        let mut span_start = 0.0_f32;
+        for &(cx, dir) in crossings.iter() {
+            let was_inside = inside;
+            winding += dir;
+            inside = match fill_rule {
+                FillRule::NonZero => winding != 0,
+                FillRule::EvenOdd => (winding & 1) != 0,
+            };
+            if !was_inside && inside {
+                span_start = cx;
+            } else if was_inside && !inside {
+                accumulate_span(row, x0, span_start, cx, 1.0 / SUB_Y as f32);
+            }
+        }
+    }
+}
+
+/// The share of pixel `[i, i + 1)` that `[start, end)` covers.
+#[inline]
+fn span_coverage(i: u32, start: f32, end: f32) -> f32 {
+    let lo = i as f32;
+    (end.min(lo + 1.0) - start.max(lo)).clamp(0.0, 1.0)
 }
 
 fn accumulate_span(coverage: &mut [f32], x0: u32, start_x: f32, end_x: f32, weight: f32) {
@@ -2112,12 +2423,9 @@ mod tests {
             reference.paint.color = canvas.paint.color;
             reference.paint.blend_mode = mode;
             for y in 0..reference.height {
-                let cy = y as f32 + 0.5;
-                let cov_y = (cy - rect.top).min(rect.bottom - cy).clamp(0.0, 1.0);
+                let cov_y = span_coverage(y, rect.top, rect.bottom);
                 for x in 0..reference.width {
-                    let cx = x as f32 + 0.5;
-                    let cov_x = (cx - rect.left).min(rect.right - cx).clamp(0.0, 1.0);
-                    let coverage = cov_x * cov_y;
+                    let coverage = span_coverage(x, rect.left, rect.right) * cov_y;
                     if coverage > 0.0 {
                         reference.blend_paint_pixel(x, y, coverage);
                     }
@@ -2126,6 +2434,95 @@ mod tests {
             canvas.draw_rect(rect);
             assert_eq!(canvas.pixels, reference.pixels, "mode {mode}, alpha {alpha}");
         }
+    }
+
+    #[test]
+    fn whole_pixel_rects_cover_their_edge_pixels_fully() {
+        let mut canvas = SoftwareCanvas::new(6, 4);
+        canvas.pixels.fill(0);
+        canvas.paint.color = RgbaColor { r: 0.2, g: 0.4, b: 0.6, a: 1.0 };
+        canvas.draw_rect(Rect { left: 0.0, top: 0.0, right: 6.0, bottom: 4.0 });
+        assert!(canvas.pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
+        // A half-pixel edge covers half of its pixel.
+        let mut canvas = SoftwareCanvas::new(6, 4);
+        canvas.pixels.fill(0);
+        canvas.paint.color = RgbaColor::BLACK;
+        canvas.draw_rect(Rect { left: 1.0, top: 1.0, right: 3.5, bottom: 3.0 });
+        let alpha = |x: usize, y: usize| canvas.pixels[(y * 6 + x) * 4 + 3];
+        assert_eq!((alpha(0, 1), alpha(1, 1), alpha(2, 2), alpha(3, 2), alpha(4, 2)), (0, 255, 255, 128, 0));
+        assert_eq!((alpha(1, 0), alpha(1, 3)), (0, 0));
+    }
+
+    fn rect_path(left: f32, top: f32, right: f32, bottom: f32) -> Path2D {
+        let mut path = Path2D::default();
+        path.move_to(left, top);
+        path.line_to(right, top);
+        path.line_to(right, bottom);
+        path.line_to(left, bottom);
+        path.close();
+        path
+    }
+
+    #[test]
+    fn oval_and_difference_clips_mask_every_fill_until_restored() {
+        let red = RgbaColor { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let full = Rect { left: 0.0, top: 0.0, right: 40.0, bottom: 40.0 };
+        let mut canvas = SoftwareCanvas::new(40, 40);
+        canvas.save();
+        canvas.clip_oval(Rect { left: 0.0, top: 0.0, right: 40.0, bottom: 40.0 }, false);
+        canvas.clip_rect(Rect { left: 15.0, top: 15.0, right: 25.0, bottom: 25.0 }, true);
+        canvas.set_color(red);
+        canvas.draw_rect(full);
+        let px = |canvas: &SoftwareCanvas, x: usize, y: usize| canvas.pixels[(y * 40 + x) * 4 + 1];
+        // Inside the oval but outside the hole: red; in the hole and the
+        // corners: still white; on the oval's edge: blended.
+        assert_eq!(px(&canvas, 8, 20), 0);
+        assert_eq!(px(&canvas, 20, 20), 255);
+        assert_eq!(px(&canvas, 1, 1), 255);
+        let edge = px(&canvas, 5, 5);
+        assert!(edge > 0 && edge < 255, "{edge}");
+        // Paths, glyph-like fills and colors are masked too.
+        canvas.draw_color(red, 3);
+        assert_eq!((px(&canvas, 20, 20), px(&canvas, 1, 1)), (255, 255));
+        canvas.restore();
+        canvas.draw_path(&rect_path(0.0, 0.0, 40.0, 40.0));
+        assert_eq!((px(&canvas, 20, 20), px(&canvas, 1, 1)), (0, 0));
+    }
+
+    #[test]
+    fn rotated_rect_clips_are_not_bounding_boxes() {
+        let mut canvas = SoftwareCanvas::new(40, 40);
+        canvas.translate(20.0, 20.0);
+        canvas.rotate(45.0);
+        canvas.clip_rect(Rect { left: -10.0, top: -10.0, right: 10.0, bottom: 10.0 }, false);
+        canvas.transform_reset();
+        canvas.set_color(RgbaColor::BLACK);
+        canvas.draw_rect(Rect { left: 0.0, top: 0.0, right: 40.0, bottom: 40.0 });
+        let px = |x: usize, y: usize| canvas.pixels[(y * 40 + x) * 4];
+        assert_eq!(px(20, 20), 0);
+        assert_eq!(px(20, 7), 0);
+        // The bounding box's corner lies outside the diamond.
+        assert_eq!(px(7, 7), 255);
+    }
+
+    #[test]
+    fn shadows_blur_below_the_shape_in_the_tonal_spot_color() {
+        let mut canvas = SoftwareCanvas::new(60, 80);
+        canvas.scale(2.0, 2.0);
+        canvas.draw_shadow(&rect_path(10.0, 10.0, 20.0, 20.0), RgbaColor::BLACK, 4.0, 2.0);
+        let darkening = |x: usize, y: usize| 255 - canvas.pixels[(y * 60 + x) * 4];
+        // Moved down by elevation × dpr device pixels (8) and blurred: the
+        // centre of the moved shape is darkest, at most the spot alpha 0.25.
+        let peak = darkening(30, 38);
+        assert!((50..=64).contains(&peak), "{peak}");
+        assert!(darkening(30, 38) > darkening(30, 22));
+        assert!(darkening(30, 52) > darkening(30, 22));
+        assert_eq!(darkening(30, 78), 0);
+        assert_eq!(darkening(2, 38), 0);
+        // Black at a quarter alpha stays grey and translucent.
+        let spot = shadow_spot_color(RgbaColor::BLACK);
+        assert_eq!((spot.r, spot.g, spot.b), (0.0, 0.0, 0.0));
+        assert!((spot.a - 0.25).abs() < 1e-6);
     }
 
     #[test]

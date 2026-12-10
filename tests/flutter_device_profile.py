@@ -25,7 +25,7 @@ NO_INSETS = (0, 0, 0, 0)
 ISLAND_INSETS = ((62, 0, 34, 0), (0, 62, 21, 62))
 NOTCH_INSETS = ((47, 0, 34, 0), (0, 47, 21, 47))
 IPHONE_16_INSETS = ((59, 0, 34, 0), (0, 59, 21, 59))
-PAD_INSETS = ((24, 0, 20, 0), (24, 0, 20, 0))
+PAD_INSETS = ((24, 0, 25, 0), (24, 0, 25, 0))
 
 # Insets are UIEdgeInsets order (top, left, bottom, right), in points; the
 # second entry of each pair is landscape. Sources are in src/simulator_device.rs.
@@ -144,8 +144,7 @@ def verify_frame(path, profile, landscape):
     # Sample each edge low in the safe area, clear of the cells and the text.
     probe_x = (inner[0] + inner[2]) * 3 // 4
     probe_y = inner[3] - (inner[3] - inner[1]) // 8
-    # Ycode's rasterizer blends the pixel on each edge of a filled rectangle,
-    # so check one pixel further in and the pixel just outside the edge.
+    # Check a pixel just inside each edge and the pixel just outside it.
     for x, y, outside in (
         (probe_x, inner[1] + 1, (probe_x, inner[1] - 1)),
         (probe_x, inner[3] - 2, (probe_x, inner[3])),

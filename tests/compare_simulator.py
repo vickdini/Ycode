@@ -71,10 +71,10 @@ DEVICES = {
     "iphone-16e": ("iPhone 16e", 3, 47, 34),
     "iphone-16-pro": ("iPhone 16 Pro", 3, 54, 34),
     "iphone-16-pro-max": ("iPhone 16 Pro Max", 3, 54, 34),
-    "ipad-pro-11": ("iPad Pro 11-inch (M4)", 2, 24, 20),
-    "ipad-air-11": ("iPad Air 11-inch (M3)", 2, 24, 20),
-    "ipad-air-13": ("iPad Air 13-inch (M3)", 2, 24, 20),
-    "ipad-mini": ("iPad mini (A17 Pro)", 2, 24, 20),
+    "ipad-pro-11": ("iPad Pro 11-inch (M4)", 2, 24, 25),
+    "ipad-air-11": ("iPad Air 11-inch (M3)", 2, 24, 25),
+    "ipad-air-13": ("iPad Air 13-inch (M3)", 2, 24, 25),
+    "ipad-mini": ("iPad mini (A17 Pro)", 2, 24, 25),
     "ipad-9th-gen": ("iPad (9th generation)", 2, 20, 0),
 }
 
