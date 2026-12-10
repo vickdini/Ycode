@@ -31,6 +31,7 @@ build() {
   echo "built $out"
 }
 counter() { :; }
+webview() { cp $REPO/tests/fixtures/flutter_webview.dart lib/main.dart; flutter pub add webview_flutter:4.13.1 webview_flutter_wkwebview:3.23.0 webview_flutter_platform_interface:2.14.0 >/dev/null; }
 path_provider() { cp $REPO/tests/fixtures/flutter_path_provider.dart lib/main.dart; flutter pub add path_provider:2.1.5 path_provider_foundation:2.4.1 >/dev/null; }
 lifetimes() { cp $REPO/tests/fixtures/flutter_swift_lifetimes.dart lib/main.dart; cp $REPO/tests/fixtures/flutter_swift_lifetimes.swift ios/Runner/AppDelegate.swift; }
 url_launcher() { cp $REPO/tests/fixtures/flutter_url_launcher.dart lib/main.dart; flutter pub add url_launcher:6.3.2 url_launcher_ios:6.3.4 >/dev/null; /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" -c "Add :LSApplicationQueriesSchemes:0 string https" -c "Add :LSApplicationQueriesSchemes:1 string tel" ios/Runner/Info.plist; }
@@ -391,6 +392,7 @@ build_fixture() {
     counter) build counter counter ;;
     gallery-compare) build gallery-compare gallery_compare ;;
     platform-views) build_platform_views ;;
+    webview) build webview webview ;;
     path-provider) build path-provider path_provider ;;
     swift-lifetimes) build swift-lifetimes lifetimes ;;
     url-launcher) build url-launcher url_launcher ;;
@@ -415,7 +417,7 @@ build_fixture() {
   esac
 }
 
-all=(counter gallery-compare path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity permission-handler traits deep-links permissions location lifecycle network keyboard semantics photos platform-views counter-350 shared-preferences-350 bitmaps-350 semantics-350)
+all=(counter gallery-compare path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity permission-handler traits deep-links permissions location lifecycle network keyboard semantics photos platform-views webview counter-350 shared-preferences-350 bitmaps-350 semantics-350)
 for fixture in ${@:-$all}; do
   (build_fixture $fixture)
 done

@@ -64,6 +64,8 @@ mod simulator_urls;
 mod simulator_urlsession;
 mod simulator_uuid;
 mod simulator_views;
+mod simulator_webview;
+mod webview_host;
 mod zip_archive;
 
 use std::{

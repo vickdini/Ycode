@@ -139,9 +139,7 @@ pub(super) fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<O
                 || conformance == layout.sequence_conformance
                 || conformance == layout.contiguous_conformance;
             if !known {
-                return Err(format!(
-                    "Associated types are only supported for Array's Collection and Sequence conformances, not witness table {table:#x}."
-                ));
+                return super::super::casts::associated_type(state, call);
             }
             let metadata = if Some(associated) == state.data_symbol(ELEMENT) {
                 array_element(&layout, call.host, conforming)?

@@ -77,6 +77,9 @@ STEPS = [
     ("semantics", "semantics", "semantics", [["frames/semantics", "--device-profile", p] for p in BOTH_PHONES]),
     ("platform_views", "platform-views", "platform_views",
      [["frames/platform-views", "--device-profile", p] for p in BOTH_PHONES]),
+    # Needs the host's web engine: WebKit on macOS, WebView2 on Windows,
+    # WebKitGTK on Linux.
+    ("webview", "webview", "webview", [["frames/webview", "--device-profile", p] for p in BOTH_PHONES]),
     # Flutter 3.50.1, built by Xcode and by xcross (see build-fixtures.sh).
     ("counter_350", "counter-350", "counter", [["frames/counter-350"]]),
     ("counter_350_xcross", "counter-350-xcross", "counter", [["frames/counter-350-xcross"]]),

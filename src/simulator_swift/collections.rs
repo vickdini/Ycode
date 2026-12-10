@@ -253,6 +253,8 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         ],
     );
     data.alias("_$s8RawValueSYTl", requirement(raw_representable, 0, 0));
+    // The requirements base descriptor, one requirement before the first.
+    data.alias("_$sSYTL", requirement(raw_representable, 0, 0) - 8);
     data.alias(
         "_$sSY8rawValuexSg03RawB0Qz_tcfCTq",
         requirement(raw_representable, 0, 1),
@@ -261,6 +263,130 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         "_$sSY8rawValue03RawB0QzvgTq",
         requirement(raw_representable, 0, 2),
     );
+
+    // The protocols of the conformances the Clang importer synthesizes for
+    // imported option sets and newtypes, whose requirements their resilient
+    // witnesses name. Ycode answers their dispatch thunks and defaults
+    // itself (option_sets.rs); these give the witness tables their shape.
+    let array_literal = protocol(
+        data,
+        "_$ss25ExpressibleByArrayLiteralMp",
+        module,
+        b"ExpressibleByArrayLiteral",
+        Some(b"ArrayLiteralElement"),
+        &[],
+        &[(REQ_ASSOCIATED_TYPE, 0), (REQ_INIT, 0)],
+    );
+    data.alias("_$s19ArrayLiteralElements013ExpressibleByaB0PTl", requirement(array_literal, 0, 0));
+    data.alias("_$ss25ExpressibleByArrayLiteralTL", requirement(array_literal, 0, 0) - 8);
+    data.alias("_$ss25ExpressibleByArrayLiteralP05arrayD0x05ArrayD7ElementQzd_tcfCTq", requirement(array_literal, 0, 1));
+    const SET_ALGEBRA_MEMBERS: [&str; 18] = [
+        "_$ss10SetAlgebraPxycfCTq",
+        "_$ss10SetAlgebraP8containsySb7ElementQzFTq",
+        "_$ss10SetAlgebraP5unionyxxnFTq",
+        "_$ss10SetAlgebraP12intersectionyxxFTq",
+        "_$ss10SetAlgebraP19symmetricDifferenceyxxnFTq",
+        "_$ss10SetAlgebraP6insertySb8inserted_7ElementQz17memberAfterInserttAFnFTq",
+        "_$ss10SetAlgebraP6removey7ElementQzSgAEFTq",
+        "_$ss10SetAlgebraP6update4with7ElementQzSgAFn_tFTq",
+        "_$ss10SetAlgebraP9formUnionyyxnFTq",
+        "_$ss10SetAlgebraP16formIntersectionyyxFTq",
+        "_$ss10SetAlgebraP23formSymmetricDifferenceyyxnFTq",
+        "_$ss10SetAlgebraP11subtractingyxxFTq",
+        "_$ss10SetAlgebraP8isSubset2ofSbx_tFTq",
+        "_$ss10SetAlgebraP10isDisjoint4withSbx_tFTq",
+        "_$ss10SetAlgebraP10isSuperset2ofSbx_tFTq",
+        "_$ss10SetAlgebraP7isEmptySbvgTq",
+        "_$ss10SetAlgebraPyxqd__ncSTRd__7ElementQyd__ACRtzlufCTq",
+        "_$ss10SetAlgebraP8subtractyyxFTq",
+    ];
+    let mut set_algebra_requirements = vec![
+        (REQ_BASE_PROTOCOL, 0),
+        (REQ_BASE_PROTOCOL, 0),
+        (REQ_ASSOCIATED_TYPE, 0),
+    ];
+    set_algebra_requirements.extend(SET_ALGEBRA_MEMBERS.iter().map(|_| (REQ_METHOD, 0)));
+    let set_algebra = protocol(
+        data,
+        "_$ss10SetAlgebraMp",
+        module,
+        b"SetAlgebra",
+        Some(b"Element"),
+        &[equatable, array_literal],
+        &set_algebra_requirements,
+    );
+    data.alias("_$ss10SetAlgebraPSQTb", requirement(set_algebra, 2, 0));
+    data.alias("_$ss10SetAlgebraPs25ExpressibleByArrayLiteralTb", requirement(set_algebra, 2, 1));
+    data.alias("_$s7Elements10SetAlgebraPTl", requirement(set_algebra, 2, 2));
+    data.alias("_$ss10SetAlgebraTL", requirement(set_algebra, 2, 0) - 8);
+    for (index, name) in SET_ALGEBRA_MEMBERS.into_iter().enumerate() {
+        data.alias(name, requirement(set_algebra, 2, 3 + index));
+    }
+    let option_set = protocol(
+        data,
+        "_$ss9OptionSetMp",
+        module,
+        b"OptionSet",
+        Some(b"Element"),
+        // Base protocols in the requirement signature's order, by name.
+        &[raw_representable, set_algebra],
+        &[
+            (REQ_BASE_PROTOCOL, 0),
+            (REQ_BASE_PROTOCOL, 0),
+            (REQ_ASSOCIATED_TYPE, 0),
+            (REQ_INIT, 0),
+        ],
+    );
+    data.alias("_$ss9OptionSetPSYTb", requirement(option_set, 2, 0));
+    data.alias("_$ss9OptionSetPs0B7AlgebraTb", requirement(option_set, 2, 1));
+    data.alias("_$s7Elements9OptionSetPTl", requirement(option_set, 2, 2));
+    data.alias("_$ss9OptionSetP8rawValuex03RawD0Qz_tcfCTq", requirement(option_set, 2, 3));
+    data.alias("_$ss9OptionSetTL", requirement(option_set, 2, 0) - 8);
+    let custom_hashable = protocol(
+        data,
+        "_$ss35_HasCustomAnyHashableRepresentationMp",
+        module,
+        b"_HasCustomAnyHashableRepresentation",
+        None,
+        &[],
+        &[(REQ_INSTANCE_METHOD, 0)],
+    );
+    data.alias(
+        "_$ss35_HasCustomAnyHashableRepresentationP08_toCustomAB0s0aB0VSgyFTq",
+        requirement(custom_hashable, 0, 0),
+    );
+    let newtype = protocol(
+        data,
+        "_$ss20_SwiftNewtypeWrapperMp",
+        module,
+        b"_SwiftNewtypeWrapper",
+        None,
+        &[raw_representable, custom_hashable],
+        &[(REQ_BASE_PROTOCOL, 0), (REQ_BASE_PROTOCOL, 0)],
+    );
+    data.alias("_$ss20_SwiftNewtypeWrapperPSYTb", requirement(newtype, 2, 0));
+    data.alias(
+        "_$ss20_SwiftNewtypeWrapperPs35_HasCustomAnyHashableRepresentationTb",
+        requirement(newtype, 2, 1),
+    );
+    data.alias("_$ss20_SwiftNewtypeWrapperTL", requirement(newtype, 2, 0) - 8);
+    let bridgeable = protocol(
+        data,
+        "_$ss21_ObjectiveCBridgeableMp",
+        module,
+        b"_ObjectiveCBridgeable",
+        Some(b"_ObjectiveCType"),
+        &[],
+        &[
+            (REQ_ASSOCIATED_TYPE, 0),
+            (REQ_INSTANCE_METHOD, 0),
+            (REQ_METHOD, 0),
+            (REQ_METHOD, 0),
+            (REQ_METHOD, 0),
+        ],
+    );
+    data.alias("_$s15_ObjectiveCTypes01_A11CBridgeablePTl", requirement(bridgeable, 0, 0));
+    data.alias("_$ss21_ObjectiveCBridgeableTL", requirement(bridgeable, 0, 0) - 8);
 
     let collection = protocol(data, "_$sSlMp", module, b"Collection", None, &[], &[]);
     let sequence = protocol(data, SEQUENCE_PROTOCOL, module, b"Sequence", None, &[], &[]);

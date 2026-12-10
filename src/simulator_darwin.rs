@@ -149,6 +149,27 @@ pub enum SyntheticClass {
     MtlObject = 120,
     NsLock = 121,
     NsUuid = 122,
+    NsMapTable = 123,
+    WkWebView = 124,
+    WkWebViewConfiguration = 125,
+    WkUserContentController = 126,
+    WkPreferences = 127,
+    WkWebpagePreferences = 128,
+    WkWebsiteDataStore = 129,
+    WkUserScript = 130,
+    WkScriptMessage = 131,
+    WkNavigationAction = 132,
+    WkFrameInfo = 133,
+    WkNavigation = 134,
+    WkSecurityOrigin = 135,
+    WkHttpCookieStore = 136,
+    WkNavigationResponse = 137,
+    NsEnumerator = 138,
+    NsHttpCookie = 139,
+    NsUrlAuthenticationChallenge = 140,
+    NsUrlCredential = 141,
+    NsUrlProtectionSpace = 142,
+    WkWebsiteDataRecord = 143,
 }
 
 impl SyntheticClass {
@@ -188,6 +209,27 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_CAMetalLayer" => Some(Self::CaMetalLayer),
             "_OBJC_CLASS_$_NSLock" => Some(Self::NsLock),
             "_OBJC_CLASS_$_NSUUID" => Some(Self::NsUuid),
+            "_OBJC_CLASS_$_NSMapTable" => Some(Self::NsMapTable),
+            "_OBJC_CLASS_$_WKWebView" => Some(Self::WkWebView),
+            "_OBJC_CLASS_$_WKWebViewConfiguration" => Some(Self::WkWebViewConfiguration),
+            "_OBJC_CLASS_$_WKUserContentController" => Some(Self::WkUserContentController),
+            "_OBJC_CLASS_$_WKPreferences" => Some(Self::WkPreferences),
+            "_OBJC_CLASS_$_WKWebpagePreferences" => Some(Self::WkWebpagePreferences),
+            "_OBJC_CLASS_$_WKWebsiteDataStore" => Some(Self::WkWebsiteDataStore),
+            "_OBJC_CLASS_$_WKUserScript" => Some(Self::WkUserScript),
+            "_OBJC_CLASS_$_WKScriptMessage" => Some(Self::WkScriptMessage),
+            "_OBJC_CLASS_$_WKNavigationAction" => Some(Self::WkNavigationAction),
+            "_OBJC_CLASS_$_WKFrameInfo" => Some(Self::WkFrameInfo),
+            "_OBJC_CLASS_$_WKNavigation" => Some(Self::WkNavigation),
+            "_OBJC_CLASS_$_WKSecurityOrigin" => Some(Self::WkSecurityOrigin),
+            "_OBJC_CLASS_$_WKHTTPCookieStore" => Some(Self::WkHttpCookieStore),
+            "_OBJC_CLASS_$_WKNavigationResponse" => Some(Self::WkNavigationResponse),
+            "_OBJC_CLASS_$_NSEnumerator" => Some(Self::NsEnumerator),
+            "_OBJC_CLASS_$_NSHTTPCookie" => Some(Self::NsHttpCookie),
+            "_OBJC_CLASS_$_NSURLAuthenticationChallenge" => Some(Self::NsUrlAuthenticationChallenge),
+            "_OBJC_CLASS_$_NSURLCredential" => Some(Self::NsUrlCredential),
+            "_OBJC_CLASS_$_NSURLProtectionSpace" => Some(Self::NsUrlProtectionSpace),
+            "_OBJC_CLASS_$_WKWebsiteDataRecord" => Some(Self::WkWebsiteDataRecord),
             "_OBJC_CLASS_$_MTLCaptureManager" => Some(Self::MtlCaptureManager),
             "_OBJC_CLASS_$_MTLCommandBufferDescriptor" => Some(Self::MtlCommandBufferDescriptor),
             "_OBJC_CLASS_$_MTLComputePipelineDescriptor" => Some(Self::MtlComputePipelineDescriptor),
@@ -288,8 +330,7 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_UILabel"
             | "_OBJC_CLASS_$_UITextField"
             | "_OBJC_CLASS_$_UISwitch"
-            | "_OBJC_CLASS_$_UIVisualEffectView"
-            | "_OBJC_CLASS_$_WKWebView" => Some(Self::UiView),
+            | "_OBJC_CLASS_$_UIVisualEffectView" => Some(Self::UiView),
             "_OBJC_CLASS_$_UIActivityViewController"
             | "_OBJC_CLASS_$_UIInputViewController"
             | "_OBJC_CLASS_$_UIReferenceLibraryViewController" => Some(Self::UiViewController),
@@ -453,6 +494,27 @@ impl SyntheticClass {
             120 => Some(Self::MtlObject),
             121 => Some(Self::NsLock),
             122 => Some(Self::NsUuid),
+            123 => Some(Self::NsMapTable),
+            124 => Some(Self::WkWebView),
+            125 => Some(Self::WkWebViewConfiguration),
+            126 => Some(Self::WkUserContentController),
+            127 => Some(Self::WkPreferences),
+            128 => Some(Self::WkWebpagePreferences),
+            129 => Some(Self::WkWebsiteDataStore),
+            130 => Some(Self::WkUserScript),
+            131 => Some(Self::WkScriptMessage),
+            132 => Some(Self::WkNavigationAction),
+            133 => Some(Self::WkFrameInfo),
+            134 => Some(Self::WkNavigation),
+            135 => Some(Self::WkSecurityOrigin),
+            136 => Some(Self::WkHttpCookieStore),
+            137 => Some(Self::WkNavigationResponse),
+            138 => Some(Self::NsEnumerator),
+            139 => Some(Self::NsHttpCookie),
+            140 => Some(Self::NsUrlAuthenticationChallenge),
+            141 => Some(Self::NsUrlCredential),
+            142 => Some(Self::NsUrlProtectionSpace),
+            143 => Some(Self::WkWebsiteDataRecord),
             _ => None,
         }
     }
@@ -463,7 +525,7 @@ impl SyntheticClass {
             Self::NsMutableString => Some(Self::NsString),
             Self::NsMutableDictionary => Some(Self::NsDictionary),
             Self::NsMutableArray => Some(Self::NsArray),
-            Self::UiScrollView | Self::UiWindow => Some(Self::UiView),
+            Self::UiScrollView | Self::UiWindow | Self::WkWebView => Some(Self::UiView),
             Self::CaMetalLayer => Some(Self::CaLayer),
             Self::SfSafariViewController
             | Self::UiNavigationController
@@ -634,6 +696,19 @@ pub enum SyntheticObjectKind {
         shake: bool,
     },
     PlainObject,
+    /// An `NSMapTable`: its entries in insertion order and its key and
+    /// value `NSPointerFunctionsOptions`. Weak entries whose object is gone
+    /// read as absent.
+    MapTable {
+        entries: Vec<(u64, u64)>,
+        key_options: u64,
+        value_options: u64,
+    },
+    /// An `NSEnumerator` over a snapshot of objects.
+    Enumerator {
+        items: Vec<u64>,
+        next: usize,
+    },
     /// An `NSPredicate` made with `predicateWithBlock:`; the block isn't
     /// copied, so it's evaluated before the caller's frame returns.
     Predicate {
@@ -712,6 +787,8 @@ impl SyntheticObjectKind {
             Self::Press { .. } => SyntheticClass::UiPress,
             Self::PressesEvent { .. } => SyntheticClass::UiPressesEvent,
             Self::PlainObject | Self::Predicate { .. } => SyntheticClass::NsObject,
+            Self::MapTable { .. } => SyntheticClass::NsMapTable,
+            Self::Enumerator { .. } => SyntheticClass::NsEnumerator,
             Self::SwiftValue { .. } => SyntheticClass::SwiftValue,
             Self::UserDefaults { .. } => SyntheticClass::NsUserDefaults,
             Self::TimeZone { .. } => SyntheticClass::NsTimeZone,

@@ -117,6 +117,8 @@ const URL_STORE_ENUM_TAG: &str = "$ycode_foundation_URL_storeEnumTagSinglePayloa
 pub struct State {
     /// `Foundation.URL` type metadata.
     url_metadata: u64,
+    /// `Foundation.URLRequest` type metadata.
+    request_metadata: u64,
     /// `Foundation.Date` type metadata.
     date_metadata: u64,
     /// `String.Encoding` type metadata.
@@ -144,6 +146,41 @@ const PREFERS_NON_BLINKING_CURSOR: &str =
     "_$sSo21AccessibilitySettingsV0A0E40prefersNonBlinkingTextInsertionIndicatorSbvgZ";
 const ANIMATED_IMAGES_NOTIFICATION: &str =
     "_$sSo21AccessibilitySettingsV0A0E42animatedImagesEnabledDidChangeNotificationSo18NSNotificationNameavgZ";
+
+const REQUEST_METADATA_ACCESSOR: &str = "_$s10Foundation10URLRequestVMa";
+const REQUEST_INIT: &str =
+    "_$s10Foundation10URLRequestV3url11cachePolicy15timeoutIntervalAcA3URLV_So017NSURLRequestCacheE0VSdtcfC";
+const REQUEST_URL: &str = "_$s10Foundation10URLRequestV3urlAA3URLVSgvg";
+const REQUEST_SET_URL: &str = "_$s10Foundation10URLRequestV3urlAA3URLVSgvs";
+const REQUEST_METHOD: &str = "_$s10Foundation10URLRequestV10httpMethodSSSgvg";
+const REQUEST_SET_METHOD: &str = "_$s10Foundation10URLRequestV10httpMethodSSSgvs";
+const REQUEST_HEADERS: &str = "_$s10Foundation10URLRequestV19allHTTPHeaderFieldsSDyS2SGSgvg";
+const REQUEST_SET_HEADERS: &str = "_$s10Foundation10URLRequestV19allHTTPHeaderFieldsSDyS2SGSgvs";
+const REQUEST_BODY: &str = "_$s10Foundation10URLRequestV8httpBodyAA4DataVSgvg";
+const REQUEST_SET_BODY: &str = "_$s10Foundation10URLRequestV8httpBodyAA4DataVSgvs";
+const REQUEST_TO_OBJC: &str = "_$s10Foundation10URLRequestV19_bridgeToObjectiveCSo12NSURLRequestCyF";
+const REQUEST_FROM_OBJC: &str =
+    "_$s10Foundation10URLRequestV36_unconditionallyBridgeFromObjectiveCyACSo12NSURLRequestCSgFZ";
+const URL_ABSOLUTE_STRING: &str = "_$s10Foundation3URLV14absoluteStringSSvg";
+const URL_FILE_PATH: &str = "_$s10Foundation3URLV15fileURLWithPath11isDirectoryACSSh_SbtcfC";
+const URL_DELETING_LAST: &str = "_$s10Foundation3URLV25deletingLastPathComponentACyF";
+const REQUEST_FUNCTIONS: [&str; 15] = [
+    REQUEST_INIT,
+    REQUEST_URL,
+    REQUEST_SET_URL,
+    REQUEST_METHOD,
+    REQUEST_SET_METHOD,
+    REQUEST_HEADERS,
+    REQUEST_SET_HEADERS,
+    REQUEST_BODY,
+    REQUEST_SET_BODY,
+    REQUEST_TO_OBJC,
+    REQUEST_FROM_OBJC,
+    URL_ABSOLUTE_STRING,
+    URL_FILE_PATH,
+    URL_DELETING_LAST,
+    REQUEST_METADATA_ACCESSOR,
+];
 
 /// `static NSObject.== (NSObject, NSObject) -> Bool` from the ObjectiveC overlay.
 const NSOBJECT_EQUALS: &str = "_$sSo8NSObjectC10ObjectiveCE2eeoiySbAB_ABtFZ";
@@ -190,6 +227,22 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     data.set_u64(full + 8, KIND_STRUCT);
     data.set_u64(full + 16, descriptor);
     state.foundation.url_metadata = full + 8;
+
+    // `URLRequest`, which Ycode keeps as a single `NSURLRequest` pointer as it
+    // keeps `URL` as an `NSURL`, so the two share value witnesses. A setter
+    // replaces the request object, so copies keep value semantics.
+    let request_descriptor = data.symbol("_$s10Foundation10URLRequestVMn", 28);
+    data.set_u32(request_descriptor, 0x51);
+    data.set_relative(request_descriptor + 4, module);
+    let request_name = data.c_string(b"URLRequest");
+    data.set_relative(request_descriptor + 8, request_name);
+    let request_accessor = data.stub(REQUEST_METADATA_ACCESSOR);
+    data.set_relative(request_descriptor + 12, request_accessor);
+    let request_full = data.symbol("_$s10Foundation10URLRequestVMf", 24);
+    data.set_u64(request_full, vwt);
+    data.set_u64(request_full + 8, KIND_STRUCT);
+    data.set_u64(request_full + 16, request_descriptor);
+    state.foundation.request_metadata = request_full + 8;
 
     let date_descriptor = data.symbol("_$s10Foundation4DateVMn", 28);
     data.set_u32(date_descriptor, 0x51);
@@ -335,7 +388,8 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         "_$sSa10FoundationE36_unconditionallyBridgeFromObjectiveCySayxGSo7NSArrayCSgFZ" => {
             nsarray_to_array(state, call)
         }
-        "_$sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF" => int_to_nsnumber(call),
+        "_$sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF"
+        | "_$ss5Int64V10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF" => int_to_nsnumber(call),
         // Not imported by plugins directly; casts reach it when unwrapping NSNumber.
         "_$sSi10FoundationE36_unconditionallyBridgeFromObjectiveCySiSo8NSNumberCSgFZ" => {
             nsnumber_to_int(call)
@@ -350,6 +404,18 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             [call.x[0], call.x[1]] = [state.foundation.url_metadata, 0];
             Ok(())
         }
+        // `_convertErrorToNSError(_:)`: an NSError that reached Swift as an
+        // `Error` (Objective-C errors are their own existential) comes back
+        // as itself, at +1.
+        "_$s10Foundation22_convertErrorToNSErrorySo0E0Cs0C0_pF" => {
+            let error = call.x[0];
+            call.host.foundation_retain(error)
+        }
+        REQUEST_METADATA_ACCESSOR => {
+            [call.x[0], call.x[1]] = [state.foundation.request_metadata, 0];
+            Ok(())
+        }
+        name if REQUEST_FUNCTIONS.contains(&name) => request_function(state, call),
         DATE_METADATA_ACCESSOR => {
             [call.x[0], call.x[1]] = [state.foundation.date_metadata, 0];
             Ok(())
@@ -464,6 +530,11 @@ fn nsarray_to_array(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<
             bytes.extend_from_slice(&storage.to_le_bytes());
         }
         (8, bytes)
+    } else if let Some(bytes) = boxed_values(call.host, &items, element)? {
+        // Swift values the array holds boxed, such as the enum cases a
+        // Pigeon codec reads into a list.
+        let table = call.host.read_u64(element - 8)?;
+        (call.host.read_u64(table + VWT_STRIDE)?, bytes)
     } else {
         return Err(format!(
             "Bridging NSArray to a Swift array of element type {element:#x} is not supported."
@@ -754,6 +825,210 @@ fn url_to_nsurl(call: &mut SwiftCall<'_>) -> Result<(), String> {
     call.host.foundation_retain(url)?;
     call.x[0] = url;
     Ok(())
+}
+
+/// The elements of an `NSArray` of boxed Swift values of the trivially
+/// copyable type `element`, laid out at its stride; `None` when the items
+/// aren't such boxes.
+fn boxed_values(host: &dyn SwiftHost, items: &[u64], element: u64) -> Result<Option<Vec<u8>>, String> {
+    // ValueWitnessFlags::IsNonPOD.
+    const NON_POD: u32 = 0x0001_0000;
+    let Ok(table) = host.read_u64(element.wrapping_sub(8)) else {
+        return Ok(None);
+    };
+    let size = host.read_u64(table + VWT_SIZE)?;
+    let stride = host.read_u64(table + VWT_STRIDE)?;
+    let flags = host
+        .read(table + VWT_SIZE + 16, 4)
+        .and_then(|bytes| bytes.first_chunk::<4>().copied())
+        .map(u32::from_le_bytes)
+        .ok_or("Unmapped value witness flags.")?;
+    if flags & NON_POD != 0 || stride > 64 || items.is_empty() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(items.len() * stride as usize);
+    for &item in items {
+        let Some((metadata, storage)) = host.swift_value(item) else {
+            return Ok(None);
+        };
+        if metadata != element {
+            return Ok(None);
+        }
+        let start = bytes.len();
+        bytes.extend_from_slice(&host.read(storage, size as usize).ok_or("Unmapped boxed Swift value.")?);
+        bytes.resize(start + stride as usize, 0);
+    }
+    Ok(Some(bytes))
+}
+
+/// `URLRequest` and the `URL` members web views use. Self, when a member has
+/// one, is passed indirectly in x20; resilient results go through x8.
+fn request_function(state: &SwiftState, call: &mut SwiftCall<'_>) -> Result<(), String> {
+    let host = &mut *call.host;
+    let string_metadata = state
+        .data_symbol(super::strings::STRING_METADATA)
+        .ok_or("String metadata is missing.")?;
+    // Replaces the request in `*x20` with a copy that `change` updated.
+    let replace = |host: &mut dyn SwiftHost, change: &dyn Fn(&mut RequestFields)| -> Result<(), String> {
+        let old = host.read_u64(call.x[20])?;
+        let mut fields = host.url_request(old)?;
+        change(&mut fields);
+        let new = host.make_url_request(&fields)?;
+        host.write_u64(call.x[20], new)?;
+        host.foundation_release(old)
+    };
+    match call.name {
+        REQUEST_INIT => {
+            // (url: owned URL indirect in x0, cachePolicy x1, timeout d0).
+            let url = host.read_u64(call.x[0])?;
+            let timeout = f64::from_le_bytes(call.v[0][..8].try_into().unwrap());
+            let fields = RequestFields {
+                url: host.nsurl_string(url)?,
+                method: b"GET".to_vec(),
+                headers: Vec::new(),
+                body: None,
+                timeout,
+            };
+            let request = host.make_url_request(&fields)?;
+            host.foundation_release(url)?;
+            host.write_u64(call.x[8], request)
+        }
+        REQUEST_URL => {
+            let fields = host.url_request(host.read_u64(call.x[20])?)?;
+            let url = if fields.url.is_empty() { 0 } else { host.make_nsurl(&fields.url)? };
+            host.write_u64(call.x[8], url)
+        }
+        REQUEST_SET_URL => {
+            // An owned `URL?` indirect in x0.
+            let url = host.read_u64(call.x[0])?;
+            let text = if url == 0 { Vec::new() } else { host.nsurl_string(url)? };
+            replace(host, &|fields| fields.url = text.clone())?;
+            if url != 0 {
+                host.foundation_release(url)?;
+            }
+            Ok(())
+        }
+        REQUEST_METHOD => {
+            let fields = host.url_request(host.read_u64(call.x[20])?)?;
+            [call.x[0], call.x[1]] = abi::make_string(host, &fields.method)?;
+            Ok(())
+        }
+        REQUEST_SET_METHOD => {
+            let method = if [call.x[0], call.x[1]] == [0, 0] {
+                b"GET".to_vec()
+            } else {
+                abi::read_string(host, [call.x[0], call.x[1]])?
+            };
+            replace(host, &|fields| fields.method = method.clone())
+        }
+        REQUEST_HEADERS => {
+            let fields = host.url_request(host.read_u64(call.x[20])?)?;
+            if fields.headers.is_empty() {
+                call.x[0] = 0;
+                return Ok(());
+            }
+            let mut entries = Vec::new();
+            for (name, value) in &fields.headers {
+                let words = |words: [u64; 2]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+                let name = abi::make_string(host, name)?;
+                let value = abi::make_string(host, value)?;
+                entries.push((words(name), words(value)));
+            }
+            call.x[0] = super::hashed::build(state, host, string_metadata, string_metadata, &entries)?;
+            Ok(())
+        }
+        REQUEST_SET_HEADERS => {
+            let storage = call.x[0];
+            let mut headers = Vec::new();
+            if storage != 0 {
+                for (key, value) in super::hashed::entries(host, storage, string_metadata, string_metadata)? {
+                    let read = |host: &dyn SwiftHost, address: u64| -> Result<Vec<u8>, String> {
+                        abi::read_string(host, [host.read_u64(address)?, host.read_u64(address + 8)?])
+                    };
+                    headers.push((read(host, key)?, read(host, value)?));
+                }
+            }
+            replace(host, &|fields| fields.headers = headers.clone())
+        }
+        REQUEST_BODY => {
+            let fields = host.url_request(host.read_u64(call.x[20])?)?;
+            [call.x[0], call.x[1]] = match fields.body {
+                Some(body) => make_data(host, state.foundation.heap_metadata, &body)?,
+                None => [0, 0xf << 60],
+            };
+            Ok(())
+        }
+        REQUEST_SET_BODY => {
+            let body = if call.x[1] >> 60 == 0xf {
+                None
+            } else {
+                Some(data_bytes(host, [call.x[0], call.x[1]])?)
+            };
+            replace(host, &|fields| fields.body = body.clone())
+        }
+        REQUEST_TO_OBJC => {
+            let request = host.read_u64(call.x[20])?;
+            host.foundation_retain(request)?;
+            call.x[0] = request;
+            Ok(())
+        }
+        REQUEST_FROM_OBJC => {
+            let request = call.x[0];
+            if request == 0 {
+                return Err("Bridging a nil NSURLRequest to URLRequest.".into());
+            }
+            // A copy, so that the app's later changes to a mutable request
+            // don't show through.
+            let fields = host.url_request(request)?;
+            let copy = host.make_url_request(&fields)?;
+            host.write_u64(call.x[8], copy)
+        }
+        URL_ABSOLUTE_STRING => {
+            let url = host.read_u64(call.x[20])?;
+            let text = host.nsurl_string(url)?;
+            [call.x[0], call.x[1]] = abi::make_string(host, &text)?;
+            Ok(())
+        }
+        URL_FILE_PATH => {
+            let mut path = abi::read_string(host, [call.x[0], call.x[1]])?;
+            if call.x[2] & 1 != 0 && !path.ends_with(b"/") {
+                path.push(b'/');
+            }
+            let mut text = b"file://".to_vec();
+            for &byte in &path {
+                if byte.is_ascii_alphanumeric() || b"-._~/!$&'()*+,;=:@".contains(&byte) {
+                    text.push(byte);
+                } else {
+                    text.extend_from_slice(format!("%{byte:02X}").as_bytes());
+                }
+            }
+            let url = host.make_nsurl(&text)?;
+            host.write_u64(call.x[8], url)
+        }
+        URL_DELETING_LAST => {
+            let url = host.read_u64(call.x[20])?;
+            let mut text = host.nsurl_string(url)?;
+            while text.len() > 1 && text.ends_with(b"/") {
+                text.pop();
+            }
+            if let Some(slash) = text.iter().rposition(|&byte| byte == b'/') {
+                text.truncate(slash + 1);
+            }
+            let url = host.make_nsurl(&text)?;
+            host.write_u64(call.x[8], url)
+        }
+        _ => Err(format!("Unhandled URLRequest function {}.", call.name)),
+    }
+}
+
+/// The parts of an `NSURLRequest` Swift's `URLRequest` exposes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RequestFields {
+    pub url: Vec<u8>,
+    pub method: Vec<u8>,
+    pub headers: Vec<(Vec<u8>, Vec<u8>)>,
+    pub body: Option<Vec<u8>>,
+    pub timeout: f64,
 }
 
 /// The decoded path of a URL string, as `URL.path` returns it. Text without a
