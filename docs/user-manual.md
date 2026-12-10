@@ -129,10 +129,10 @@ Use **Device** in the side panel to choose the simulated device. Changing the de
 | iPhone 16e | `iphone-16e` | 390 × 844 | 3× | 47, 34 | 47 left and right, 21 bottom | 47 pt; hidden in landscape | phone; compact width, regular height; compact in landscape |
 | iPhone 16 Pro | `iphone-16-pro` | 402 × 874 | 3× | 62, 34 | 62 left and right, 21 bottom | 54 pt; hidden in landscape | phone; compact width, regular height; compact in landscape |
 | iPhone 16 Pro Max | `iphone-16-pro-max` | 440 × 956 | 3× | 62, 34 | 62 left and right, 21 bottom | 54 pt; hidden in landscape | phone; compact width, regular height; regular width, compact height in landscape |
-| iPad Pro 11-inch (M4) | `ipad-pro-11` | 834 × 1210 | 2× | 24, 20 | 24 top, 20 bottom | 24 pt | pad; regular width and height |
-| iPad Air 11-inch (M3) | `ipad-air-11` | 820 × 1180 | 2× | 24, 20 | 24 top, 20 bottom | 24 pt | pad; regular width and height |
-| iPad Air 13-inch (M3) | `ipad-air-13` | 1024 × 1366 | 2× | 24, 20 | 24 top, 20 bottom | 24 pt | pad; regular width and height |
-| iPad mini (A17 Pro) | `ipad-mini` | 744 × 1133 | 2× | 24, 20 | 24 top, 20 bottom | 24 pt | pad; regular width and height |
+| iPad Pro 11-inch (M4) | `ipad-pro-11` | 834 × 1210 | 2× | 24, 25 | 24 top, 25 bottom | 24 pt | pad; regular width and height |
+| iPad Air 11-inch (M3) | `ipad-air-11` | 820 × 1180 | 2× | 24, 25 | 24 top, 25 bottom | 24 pt | pad; regular width and height |
+| iPad Air 13-inch (M3) | `ipad-air-13` | 1024 × 1366 | 2× | 24, 25 | 24 top, 25 bottom | 24 pt | pad; regular width and height |
+| iPad mini (A17 Pro) | `ipad-mini` | 744 × 1133 | 2× | 24, 25 | 24 top, 25 bottom | 24 pt | pad; regular width and height |
 | iPad (9th generation) | `ipad-9th-gen` | 810 × 1080 | 2× | 20, 0 | 20 top | 20 pt | pad; regular width and height |
 
 `UIApplication` and `UIWindowScene.statusBarManager` report each device's status bar frame and whether it is hidden. The status bar style is always the default. `UIDevice.model` reports `iPhone` or `iPad`, and `UIDevice.name` the simulated device's name, such as `iPhone 14`, as Xcode's simulator does (on a device, iOS 16 and later report the model to apps without the device name entitlement). As in Xcode's simulator, `uname` and `hw.machine` report `arm64`. `SIMULATOR_MODEL_IDENTIFIER` holds the device's model identifier, such as `iPhone17,1`, and `SIMULATOR_DEVICE_NAME` holds the device name. The screen sizes come from [Apple's Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines/layout) and [iPad Pro specifications](https://www.apple.com/ipad-pro/specs/). The safe areas come from measurements of Xcode's simulator by [Use Your Loaf](https://useyourloaf.com/blog/iphone-16-screen-sizes/), including the [iPhone 14](https://useyourloaf.com/blog/iphone-14-screen-sizes/). The iPhone 16e has the iPhone 14's screen, and no published measurement covers it separately, so it uses the iPhone 14's safe areas.

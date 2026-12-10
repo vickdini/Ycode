@@ -25,8 +25,13 @@
 //!   <https://useyourloaf.com/blog/ipad-2021-screen-sizes/>
 //!   iPad Air and iPad mini point sizes: "iPad 2024 Screen Sizes", Use Your
 //!   Loaf. Like the iPad Pro and iPad mini, the iPad Air has no home button,
-//!   so it shares their 24 pt status bar and 20 pt home indicator.
+//!   so it shares their 24 pt status bar.
 //!   <https://useyourloaf.com/blog/ipad-2024-screen-sizes/>
+//!   The home-indicator inset of those iPads is 25 pt on iOS 18.5: measured
+//!   on Xcode 27.2's Simulator (iPad Pro 11-inch (M4), iPad Air 11-inch and
+//!   13-inch (M3), iPad mini (A17 Pro)) from the safe area that the device
+//!   profile fixture paints. The articles above list 20 pt for earlier iOS
+//!   versions. Landscape wasn't measured and keeps the same insets.
 
 use crate::simulator_canvas::RenderedFrame;
 
@@ -230,9 +235,9 @@ impl DeviceProfile {
         const DYNAMIC_ISLAND_LANDSCAPE: [f64; 4] = [0.0, 62.0, 21.0, 62.0];
         const IPHONE_16_PORTRAIT: [f64; 4] = [59.0, 0.0, 34.0, 0.0];
         const IPHONE_16_LANDSCAPE: [f64; 4] = [0.0, 59.0, 21.0, 59.0];
-        // iPads without a home button: a 24 pt status bar and a 20 pt home
+        // iPads without a home button: a 24 pt status bar and a 25 pt home
         // indicator in both orientations; no side insets without a notch.
-        const PAD_INSETS: [f64; 4] = [24.0, 0.0, 20.0, 0.0];
+        const PAD_INSETS: [f64; 4] = [24.0, 0.0, 25.0, 0.0];
         // Notched 390×844 iPhones (iPhone 12 through 14): a 47 pt status bar
         // and home indicator; landscape keeps 47 pt on both sides.
         const NOTCH_PORTRAIT: [f64; 4] = [47.0, 0.0, 34.0, 0.0];
@@ -793,6 +798,7 @@ mod tests {
             [REGULAR, REGULAR]
         );
         assert_eq!(pad.logical_size(), [834.0, 1210.0]);
+        assert_eq!(pad.safe_area_insets(DeviceOrientation::Portrait), [24.0, 0.0, 25.0, 0.0]);
         let phone = DeviceProfile::Iphone16ProMax;
         assert_eq!(phone.idiom(), IDIOM_PHONE);
         assert_eq!(

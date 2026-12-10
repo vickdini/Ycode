@@ -25,7 +25,7 @@ NO_INSETS = (0, 0, 0, 0)
 ISLAND_INSETS = ((62, 0, 34, 0), (0, 62, 21, 62))
 NOTCH_INSETS = ((47, 0, 34, 0), (0, 47, 21, 47))
 IPHONE_16_INSETS = ((59, 0, 34, 0), (0, 59, 21, 59))
-PAD_INSETS = ((24, 0, 20, 0), (24, 0, 20, 0))
+PAD_INSETS = ((24, 0, 25, 0), (24, 0, 25, 0))
 
 # Insets are UIEdgeInsets order (top, left, bottom, right), in points; the
 # second entry of each pair is landscape. Sources are in src/simulator_device.rs.
