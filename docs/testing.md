@@ -91,6 +91,15 @@ target/compare-venv/bin/python tests/compare_simulator.py --app target/fixtures/
 
 The `gallery-compare` fixture ([flutter_gallery_compare.dart](../tests/fixtures/flutter_gallery_compare.dart)) is a static Material screen: an app bar, text styles and a wrapped paragraph, buttons, a text field, selection controls, a slider, a card with a shadow, list tiles, chips, decoded images at several scales, a clipped image, gradients, icons, a floating action button and a navigation bar. `--env GALLERY_SCENE=dialog` opens an alert dialog at launch, `keyboard` focuses the text field, `bmp` decodes its images from BMP instead of PNG data, and `formats` from an animated GIF, an ICO and a lossless WebP; its app delegate ([flutter_gallery_compare.swift](../tests/fixtures/flutter_gallery_compare.swift)) passes the variable to Dart, whose `Platform.environment` is empty on iOS. Plain Ycode screenshots have no status bar or home indicator, so those strips are reported apart from the content; `--system-ui` adds Ycode's own, with its rounded screen corners and sensor housing, and masks Apple's corners black. Keep the screenshots out of the repository: they contain Apple's rendering.
 
+The `text-compare` fixture ([flutter_text_compare.dart](../tests/fixtures/flutter_text_compare.dart), with the gallery's app delegate) draws black "Handgloves" rows on white, each in a box 1.5 times its size high, so that both sides put them at the same place. `GALLERY_SCENE` picks the rows: empty for 12–48 points at weights 400 and 700 in the theme's `CupertinoSystemText`, `display` for the same in `CupertinoSystemDisplay` (Material's display, headline, and `titleLarge` styles on iOS), `weights` for 100–900 at 17 and 34 points, `theme` for Material's text styles, and `opsz` for fixed optical sizes (which neither side honours: Flutter's system fonts keep their own); a `:alt` suffix draws "Wavy fox 27" instead. [text_compare_metrics.py](../tests/text_compare_metrics.py) reads the two screenshots and prints each row's ink width, height, and ink (the sum of darkness) with Ycode's as a ratio of Apple's:
+
+```sh
+tests/fixtures/build-fixtures.sh text-compare
+target/compare-venv/bin/python tests/compare_simulator.py --app target/fixtures/text-compare/Runner.app \
+  --device iphone-16 --out target/compare/text-display --env GALLERY_SCENE=display
+target/compare-venv/bin/python tests/text_compare_metrics.py target/compare/text-display --scene display
+```
+
 ### Flutter counter compatibility test
 
 The test uses the unmodified Flutter 3.32.8 counter template built in debug mode for the iOS simulator with Xcode 16.4. Prepare the bundle on a local Mac with that toolchain:
