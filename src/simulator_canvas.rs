@@ -1218,20 +1218,43 @@ impl SoftwareCanvas {
         self.draw_path_internal(path);
     }
 
+    /// `drawShadow` as Flutter's Impeller backend, which Apple's Simulator
+    /// runs, draws it: one "spot" shadow and no ambient one, the shape moved
+    /// down by the occluder's height `elevation × dpr` and blurred in
+    /// proportion to it, in a tonal colour derived from `color` (Skia's
+    /// `SkShadowUtils::ComputeTonalColors` at a quarter of its alpha).
+    /// Impeller's light sits straight above and in front (0, -1, 1) with a
+    /// radius of 1 per unit of height, and it ignores `transparentOccluder`.
+    /// Apple's frames show the offset in device pixels (18 px for a 6 dp card
+    /// at 3×), so it isn't scaled by the canvas transform.
     pub fn draw_shadow(&mut self, path: &Path2D, color: RgbaColor, elevation: f32, dpr: f32) {
         self.draw_ops += 1;
-        let offset_y = (elevation * 0.5 * dpr.max(1.0)).clamp(1.0, 24.0);
-        let shadow_color = RgbaColor {
-            a: (color.a * 0.22).clamp(0.0, 0.35),
-            ..color
-        };
-        if shadow_color.a <= 0.002 {
+        let occluder_z = dpr * elevation;
+        if !occluder_z.is_finite() {
             return;
         }
-        let saved = self.transform;
-        self.transform.ty += offset_y;
-        self.fill_path(path, Some(shadow_color));
-        self.transform = saved;
+        let spot = shadow_spot_color(color);
+        if spot.a <= 1.0 / 512.0 {
+            return;
+        }
+        let scale_y = self.transform.c.hypot(self.transform.d);
+        if scale_y <= 0.0 || !scale_y.is_finite() {
+            return;
+        }
+        // The blur radius is occluder_z in device units, so occluder_z /
+        // scale_y locally; Impeller turns a radius r into sigma r/√3 + 0.5.
+        let radius = occluder_z.max(0.0) / scale_y;
+        let sigma = if radius > 0.0 { radius / 3f32.sqrt() + 0.5 } else { 0.0 };
+        let saved_transform = self.transform;
+        let saved_blur = self.paint.mask_blur;
+        let saved_mode = self.paint.blend_mode;
+        self.transform = self.transform.concat(Affine2D { ty: occluder_z / scale_y, ..Affine2D::IDENTITY });
+        self.paint.mask_blur = (sigma > 0.0).then_some((sigma, true));
+        self.paint.blend_mode = 3;
+        self.fill_path(path, Some(spot));
+        self.transform = saved_transform;
+        self.paint.mask_blur = saved_blur;
+        self.paint.blend_mode = saved_mode;
     }
 
     /// Rasterizes a single glyph outline from `descriptor` at `(origin_x, origin_y)`
@@ -1660,6 +1683,29 @@ impl SoftwareCanvas {
                 self.pixels[idx + 3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
             }
         }
+    }
+}
+
+/// The spot shadow colour for a `drawShadow` colour: Skia's tonal colour
+/// model (`SkShadowUtils::ComputeTonalColors`) applied to a quarter of its
+/// alpha, as Impeller does.
+fn shadow_spot_color(color: RgbaColor) -> RgbaColor {
+    let alpha = color.a * 0.25;
+    let max = color.r.max(color.g).max(color.b);
+    let min = color.r.min(color.g).min(color.b);
+    let luminance = (min + max) * 0.5;
+    let alpha_adjust = (2.6 + (-2.66667 + 1.06667 * alpha) * alpha) * alpha;
+    let color_alpha = (3.544762 + (-4.891428 + 2.3466 * luminance) * luminance) * luminance;
+    let color_alpha = (alpha_adjust * color_alpha).clamp(0.0, 1.0);
+    let greyscale_alpha = (alpha * (1.0 - 0.4 * luminance)).clamp(0.0, 1.0);
+    let color_scale = color_alpha * (1.0 - greyscale_alpha);
+    let tonal_alpha = color_scale + greyscale_alpha;
+    let unpremul = if tonal_alpha != 0.0 { color_scale / tonal_alpha } else { 0.0 };
+    RgbaColor {
+        r: unpremul * color.r,
+        g: unpremul * color.g,
+        b: unpremul * color.b,
+        a: tonal_alpha,
     }
 }
 
@@ -2145,6 +2191,36 @@ mod tests {
         let alpha = |x: usize, y: usize| canvas.pixels[(y * 6 + x) * 4 + 3];
         assert_eq!((alpha(0, 1), alpha(1, 1), alpha(2, 2), alpha(3, 2), alpha(4, 2)), (0, 255, 255, 128, 0));
         assert_eq!((alpha(1, 0), alpha(1, 3)), (0, 0));
+    }
+
+    fn rect_path(left: f32, top: f32, right: f32, bottom: f32) -> Path2D {
+        let mut path = Path2D::default();
+        path.move_to(left, top);
+        path.line_to(right, top);
+        path.line_to(right, bottom);
+        path.line_to(left, bottom);
+        path.close();
+        path
+    }
+
+    #[test]
+    fn shadows_blur_below_the_shape_in_the_tonal_spot_color() {
+        let mut canvas = SoftwareCanvas::new(60, 80);
+        canvas.scale(2.0, 2.0);
+        canvas.draw_shadow(&rect_path(10.0, 10.0, 20.0, 20.0), RgbaColor::BLACK, 4.0, 2.0);
+        let darkening = |x: usize, y: usize| 255 - canvas.pixels[(y * 60 + x) * 4];
+        // Moved down by elevation × dpr device pixels (8) and blurred: the
+        // centre of the moved shape is darkest, at most the spot alpha 0.25.
+        let peak = darkening(30, 38);
+        assert!((50..=64).contains(&peak), "{peak}");
+        assert!(darkening(30, 38) > darkening(30, 22));
+        assert!(darkening(30, 52) > darkening(30, 22));
+        assert_eq!(darkening(30, 78), 0);
+        assert_eq!(darkening(2, 38), 0);
+        // Black at a quarter alpha stays grey and translucent.
+        let spot = shadow_spot_color(RgbaColor::BLACK);
+        assert_eq!((spot.r, spot.g, spot.b), (0.0, 0.0, 0.0));
+        assert!((spot.a - 0.25).abs() < 1e-6);
     }
 
     #[test]
