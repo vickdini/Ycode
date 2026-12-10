@@ -1,6 +1,6 @@
 # Testing Ycode
 
-Unit tests run with `cargo test --release --locked`. The fixture tests below run real Flutter apps, built for the iOS simulator, in Ycode and check what they render. [run_fixtures.py](../tests/run_fixtures.py) runs them all; see [Development](development.md) for getting the fixture bundles.
+Unit tests run with `cargo test --release --locked`. The fixture tests below run real Flutter apps, built for the iOS simulator, in Ycode and check what they render. [run_fixtures.py](../tests/run_fixtures.py) runs them all; see [Development](development.md) for getting the fixture bundles. It also runs optimized builds of the fixtures with Objective-C plugins, as Release builds compile them: `tests/fixtures/build-fixtures.sh location-os location-os17` builds `location-os` (clang `-Os` and `swiftc -O` for iOS 15) and `location-os17` (the same for iOS 17, whose code calls the runtime's newer ARC entry points), and likewise for `sqflite`, `permission-handler`, `photos`, `device-info`, and `package-info`.
 
 ## The compatibility runtime
 

@@ -1069,6 +1069,17 @@ impl FoundationState {
         }
     }
 
+    /// A container let go of `removed` (removeObject:, removeAllObjects,
+    /// replacing a value, ...): each object that only containers kept alive
+    /// goes if no container holds it now.
+    pub fn disown_all(&mut self, mut removed: Vec<u64>) {
+        removed.sort_unstable();
+        removed.dedup();
+        for item in removed {
+            self.disown(item);
+        }
+    }
+
     pub fn release(&mut self, address: u64) -> bool {
         let Some(object) = self.objects.get_mut(&address) else {
             return false;
@@ -2860,6 +2871,55 @@ mod tests {
         let plain = foundation.alloc(SyntheticObjectKind::Array { items: vec![0xf00d_0000] }, false).unwrap();
         foundation.release(plain);
         assert!(foundation.take_released_guests().is_empty());
+    }
+
+    #[test]
+    fn removing_from_containers_releases_what_only_they_held() {
+        use super::*;
+        let mut foundation = FoundationState::new(0x1000);
+        let guest = 0xdead_0000;
+        let kept = 0xbeef_0000;
+        // A Foundation object whose last outside reference went while an
+        // array held it twice, and an app object a dictionary holds.
+        let number = foundation.alloc(SyntheticObjectKind::NumberInt(7), false).unwrap();
+        let array = foundation
+            .alloc(SyntheticObjectKind::Array { items: vec![number, number, kept] }, false)
+            .unwrap();
+        foundation.release(number);
+        assert!(foundation.objects.contains_key(&number));
+        let dictionary = foundation
+            .alloc(
+                SyntheticObjectKind::MutableDictionary { entries: [(b"k".to_vec(), guest)].into_iter().collect() },
+                false,
+            )
+            .unwrap();
+        foundation.adopt(guest);
+        let items = |foundation: &mut FoundationState| match foundation.objects.get_mut(&array).map(|o| &mut o.kind) {
+            Some(SyntheticObjectKind::Array { items }) => std::mem::take(items),
+            _ => unreachable!(),
+        };
+        // Removing one of two entries keeps it; removing the other frees it.
+        let mut all = items(&mut foundation);
+        let first = all.remove(0);
+        if let Some(SyntheticObjectKind::Array { items }) = foundation.objects.get_mut(&array).map(|o| &mut o.kind) {
+            *items = all;
+        }
+        foundation.disown_all(vec![first]);
+        assert!(foundation.objects.contains_key(&number));
+        let removed = items(&mut foundation);
+        foundation.disown_all(removed);
+        assert!(!foundation.objects.contains_key(&number));
+        // `kept` still has its own references: it isn't adopted, so nothing
+        // hands it back.
+        assert!(foundation.take_released_guests().is_empty());
+        // Replacing the dictionary's value hands the app object back.
+        if let Some(SyntheticObjectKind::MutableDictionary { entries }) =
+            foundation.objects.get_mut(&dictionary).map(|o| &mut o.kind)
+        {
+            entries.insert(b"k".to_vec(), kept);
+        }
+        foundation.disown_all(vec![guest]);
+        assert_eq!(foundation.take_released_guests(), [guest]);
     }
 
     #[test]

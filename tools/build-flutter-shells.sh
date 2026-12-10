@@ -99,8 +99,8 @@ build_plugin() {
     [[ $name == permission_handler_apple ]] && flags+=($PERMISSION_HANDLER_FLAGS)
     [[ $name == sqflite_darwin ]] && flags+=(-lsqlite3)
     # -O0 as in a Debug build, which the debug apps these shells make are.
-    # (Optimized builds of geolocator_apple don't run in Ycode yet: a block
-    # property's getter hands back an object Ycode doesn't know.)
+    # Optimized builds run too: tests/run_fixtures.py runs the <fixture>-os
+    # builds from tests/fixtures/build-fixtures.sh.
     xcrun clang -target $TARGET -isysroot $SDK -fobjc-arc -fmodules \
       -fmodules-cache-path="$WORK/module-cache" -O0 -w -dynamiclib -F "$slice" \
       -framework Flutter -framework Foundation -framework UIKit "${flags[@]}" \

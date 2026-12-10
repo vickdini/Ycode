@@ -20,14 +20,15 @@ build() {
   flutter build ios --simulator --debug --config-only >/dev/null
   xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
     -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-    -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+    -derivedDataPath build/DerivedData ARCHS=arm64 "${XCODE_SETTINGS[@]}" IPHONEOS_DEPLOYMENT_TARGET=$DEPLOYMENT_TARGET \
     CODE_SIGN_IDENTITY=- >$WORK/$name.xcodebuild.log 2>&1 \
     || { tail -20 $WORK/$name.xcodebuild.log >&2; return 1; }
-  rm -rf $OUT/$name && mkdir -p $OUT/$name
-  cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $OUT/$name/
-  rm -f $OUT/$name/Runner.app/Frameworks/libswift*.dylib(N)
-  (cd $OUT/$name && ditto -c -k --keepParent Runner.app flutter-$name.zip)
-  echo "built $name"
+  local out=$name$SUFFIX
+  rm -rf $OUT/$out && mkdir -p $OUT/$out
+  cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $OUT/$out/
+  rm -f $OUT/$out/Runner.app/Frameworks/libswift*.dylib(N)
+  (cd $OUT/$out && ditto -c -k --keepParent Runner.app flutter-$out.zip)
+  echo "built $out"
 }
 counter() { :; }
 path_provider() { cp $REPO/tests/fixtures/flutter_path_provider.dart lib/main.dart; flutter pub add path_provider:2.1.5 path_provider_foundation:2.4.1 >/dev/null; }
@@ -70,14 +71,14 @@ build_traits() {
   echo 'OTHER_LDFLAGS = $(inherited) -Wl,-no_fixup_chains' >> ios/Flutter/Debug.xcconfig
   xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
     -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-    -derivedDataPath build/DerivedData ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
-    IPHONEOS_DEPLOYMENT_TARGET=15.0 ENABLE_DEBUG_DYLIB=NO >/dev/null 2>&1
+    -derivedDataPath build/DerivedData ARCHS=arm64 "${XCODE_SETTINGS[@]}" CODE_SIGNING_ALLOWED=NO \
+    IPHONEOS_DEPLOYMENT_TARGET=$DEPLOYMENT_TARGET ENABLE_DEBUG_DYLIB=NO >/dev/null 2>&1
   cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
   rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
-  cd $work && ditto -c -k --keepParent Runner.app flutter-traits.zip
-  rm -rf $OUT/traits && mkdir -p $OUT/traits
-  cp -R Runner.app flutter-traits.zip $OUT/traits/
-  echo "built traits"
+  cd $work && ditto -c -k --keepParent Runner.app flutter-traits$SUFFIX.zip
+  rm -rf $OUT/traits$SUFFIX && mkdir -p $OUT/traits$SUFFIX
+  cp -R Runner.app flutter-traits$SUFFIX.zip $OUT/traits$SUFFIX/
+  echo "built traits$SUFFIX"
 }
 
 # The deep links fixture registers a URL scheme and an associated domain, and
@@ -112,15 +113,15 @@ XML
   cp $REPO/tests/fixtures/flutter_deep_links.m ios/Runner/GeneratedPluginRegistrant.m
   xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
     -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-    -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+    -derivedDataPath build/DerivedData ARCHS=arm64 "${XCODE_SETTINGS[@]}" IPHONEOS_DEPLOYMENT_TARGET=$DEPLOYMENT_TARGET \
     'OTHER_LDFLAGS=$(inherited) -Wl,-no_fixup_chains' \
     CODE_SIGN_ENTITLEMENTS=Runner/Runner.entitlements CODE_SIGN_IDENTITY=- >/dev/null 2>&1
   cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
   rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
-  cd $work && ditto -c -k --keepParent Runner.app flutter-deep-links.zip
-  rm -rf $OUT/deep-links && mkdir -p $OUT/deep-links
-  cp -R Runner.app flutter-deep-links.zip $OUT/deep-links/
-  echo "built deep-links"
+  cd $work && ditto -c -k --keepParent Runner.app flutter-deep-links$SUFFIX.zip
+  rm -rf $OUT/deep-links$SUFFIX && mkdir -p $OUT/deep-links$SUFFIX
+  cp -R Runner.app flutter-deep-links$SUFFIX.zip $OUT/deep-links$SUFFIX/
+  echo "built deep-links$SUFFIX"
 }
 
 # The permissions fixture describes every permission it asks for except
@@ -155,15 +156,15 @@ XML
   cp $REPO/tests/fixtures/flutter_permissions.m ios/Runner/GeneratedPluginRegistrant.m
   xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
     -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-    -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+    -derivedDataPath build/DerivedData ARCHS=arm64 "${XCODE_SETTINGS[@]}" IPHONEOS_DEPLOYMENT_TARGET=$DEPLOYMENT_TARGET \
     'OTHER_LDFLAGS=$(inherited) -Wl,-no_fixup_chains' \
     CODE_SIGN_ENTITLEMENTS=Runner/Runner.entitlements CODE_SIGN_IDENTITY=- >/dev/null 2>&1
   cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
   rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
-  cd $work && ditto -c -k --keepParent Runner.app flutter-permissions.zip
-  rm -rf $OUT/permissions && mkdir -p $OUT/permissions
-  cp -R Runner.app flutter-permissions.zip $OUT/permissions/
-  echo "built permissions"
+  cd $work && ditto -c -k --keepParent Runner.app flutter-permissions$SUFFIX.zip
+  rm -rf $OUT/permissions$SUFFIX && mkdir -p $OUT/permissions$SUFFIX
+  cp -R Runner.app flutter-permissions$SUFFIX.zip $OUT/permissions$SUFFIX/
+  echo "built permissions$SUFFIX"
 }
 
 # The location fixture uses geolocator with a native Core Location probe as
@@ -180,14 +181,14 @@ build_location() {
   cp $REPO/tests/fixtures/flutter_location.m ios/Runner/GeneratedPluginRegistrant.m
   xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
     -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-    -derivedDataPath build/DerivedData ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
-    IPHONEOS_DEPLOYMENT_TARGET=15.0 >/dev/null 2>&1
+    -derivedDataPath build/DerivedData ARCHS=arm64 "${XCODE_SETTINGS[@]}" CODE_SIGNING_ALLOWED=NO \
+    IPHONEOS_DEPLOYMENT_TARGET=$DEPLOYMENT_TARGET >/dev/null 2>&1
   cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
   rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
-  cd $work && ditto -c -k --keepParent Runner.app flutter-location.zip
-  rm -rf $OUT/location && mkdir -p $OUT/location
-  cp -R Runner.app flutter-location.zip $OUT/location/
-  echo "built location"
+  cd $work && ditto -c -k --keepParent Runner.app flutter-location$SUFFIX.zip
+  rm -rf $OUT/location$SUFFIX && mkdir -p $OUT/location$SUFFIX
+  cp -R Runner.app flutter-location$SUFFIX.zip $OUT/location$SUFFIX/
+  echo "built location$SUFFIX"
 }
 
 # The lifecycle fixture records the app delegate callbacks and lifecycle
@@ -206,15 +207,15 @@ build_lifecycle() {
   cp $REPO/tests/fixtures/flutter_lifecycle.m ios/Runner/GeneratedPluginRegistrant.m
   xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
     -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-    -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+    -derivedDataPath build/DerivedData ARCHS=arm64 "${XCODE_SETTINGS[@]}" IPHONEOS_DEPLOYMENT_TARGET=$DEPLOYMENT_TARGET \
     CODE_SIGNING_ALLOWED=NO >/dev/null 2>&1
   cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
   rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
-  cd $work && ditto -c -k --keepParent Runner.app flutter-lifecycle.zip
-  rm -rf $OUT/lifecycle && mkdir -p $OUT/lifecycle
-  cp -R Runner.app flutter-lifecycle.zip $OUT/lifecycle/
+  cd $work && ditto -c -k --keepParent Runner.app flutter-lifecycle$SUFFIX.zip
+  rm -rf $OUT/lifecycle$SUFFIX && mkdir -p $OUT/lifecycle$SUFFIX
+  cp -R Runner.app flutter-lifecycle$SUFFIX.zip $OUT/lifecycle$SUFFIX/
   rm -rf $work
-  echo "built lifecycle"
+  echo "built lifecycle$SUFFIX"
 }
 
 # The network fixture uses package:http and a native NSURLSession probe as its
@@ -233,16 +234,16 @@ build_network() {
   cp $REPO/tests/fixtures/flutter_network.m ios/Runner/GeneratedPluginRegistrant.m
   xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
     -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-    -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+    -derivedDataPath build/DerivedData ARCHS=arm64 "${XCODE_SETTINGS[@]}" IPHONEOS_DEPLOYMENT_TARGET=$DEPLOYMENT_TARGET \
     CODE_SIGN_IDENTITY=- >$work/xcodebuild.log 2>&1 \
     || { tail -20 $work/xcodebuild.log >&2; return 1; }
   cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
   rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
-  cd $work && ditto -c -k --keepParent Runner.app flutter-network.zip
-  rm -rf $OUT/network && mkdir -p $OUT/network
-  cp -R Runner.app flutter-network.zip $OUT/network/
+  cd $work && ditto -c -k --keepParent Runner.app flutter-network$SUFFIX.zip
+  rm -rf $OUT/network$SUFFIX && mkdir -p $OUT/network$SUFFIX
+  cp -R Runner.app flutter-network$SUFFIX.zip $OUT/network$SUFFIX/
   cd / && rm -rf $work
-  echo "built network"
+  echo "built network$SUFFIX"
 }
 
 # The keyboard fixture has no plugins; it builds for iOS 15 outside synced
@@ -255,16 +256,16 @@ build_keyboard() {
   flutter build ios --simulator --debug --config-only >/dev/null
   xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
     -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-    -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+    -derivedDataPath build/DerivedData ARCHS=arm64 "${XCODE_SETTINGS[@]}" IPHONEOS_DEPLOYMENT_TARGET=$DEPLOYMENT_TARGET \
     CODE_SIGN_IDENTITY=- >$work/xcodebuild.log 2>&1 \
     || { tail -20 $work/xcodebuild.log >&2; return 1; }
   cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
   rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
-  cd $work && ditto -c -k --keepParent Runner.app flutter-keyboard.zip
-  rm -rf $OUT/keyboard && mkdir -p $OUT/keyboard
-  cp -R Runner.app flutter-keyboard.zip $OUT/keyboard/
+  cd $work && ditto -c -k --keepParent Runner.app flutter-keyboard$SUFFIX.zip
+  rm -rf $OUT/keyboard$SUFFIX && mkdir -p $OUT/keyboard$SUFFIX
+  cp -R Runner.app flutter-keyboard$SUFFIX.zip $OUT/keyboard$SUFFIX/
   cd / && rm -rf $work
-  echo "built keyboard"
+  echo "built keyboard$SUFFIX"
 }
 
 # The semantics fixture has no plugins; agents read its accessibility tree
@@ -277,16 +278,16 @@ build_semantics() {
   flutter build ios --simulator --debug --config-only >/dev/null
   xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
     -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-    -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+    -derivedDataPath build/DerivedData ARCHS=arm64 "${XCODE_SETTINGS[@]}" IPHONEOS_DEPLOYMENT_TARGET=$DEPLOYMENT_TARGET \
     CODE_SIGN_IDENTITY=- >$work/xcodebuild.log 2>&1 \
     || { tail -20 $work/xcodebuild.log >&2; return 1; }
   cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
   rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
-  cd $work && ditto -c -k --keepParent Runner.app flutter-semantics.zip
-  rm -rf $OUT/semantics && mkdir -p $OUT/semantics
-  cp -R Runner.app flutter-semantics.zip $OUT/semantics/
+  cd $work && ditto -c -k --keepParent Runner.app flutter-semantics$SUFFIX.zip
+  rm -rf $OUT/semantics$SUFFIX && mkdir -p $OUT/semantics$SUFFIX
+  cp -R Runner.app flutter-semantics$SUFFIX.zip $OUT/semantics$SUFFIX/
   cd / && rm -rf $work
-  echo "built semantics"
+  echo "built semantics$SUFFIX"
 }
 
 # The photos fixture picks images with image_picker, which presents
@@ -304,16 +305,16 @@ build_photos() {
   flutter build ios --simulator --debug --config-only >/dev/null
   xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
     -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-    -derivedDataPath build/DerivedData ARCHS=arm64 IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+    -derivedDataPath build/DerivedData ARCHS=arm64 "${XCODE_SETTINGS[@]}" IPHONEOS_DEPLOYMENT_TARGET=$DEPLOYMENT_TARGET \
     CODE_SIGN_IDENTITY=- >$work/xcodebuild.log 2>&1 \
     || { tail -20 $work/xcodebuild.log >&2; return 1; }
   cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
   rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
-  cd $work && ditto -c -k --keepParent Runner.app flutter-photos.zip
-  rm -rf $OUT/photos && mkdir -p $OUT/photos
-  cp -R Runner.app flutter-photos.zip $OUT/photos/
+  cd $work && ditto -c -k --keepParent Runner.app flutter-photos$SUFFIX.zip
+  rm -rf $OUT/photos$SUFFIX && mkdir -p $OUT/photos$SUFFIX
+  cp -R Runner.app flutter-photos$SUFFIX.zip $OUT/photos$SUFFIX/
   cd / && rm -rf $work
-  echo "built photos"
+  echo "built photos$SUFFIX"
 }
 
 # Flutter 3.50.1 fixtures: the counter, shared_preferences (a Swift Package
@@ -341,7 +342,24 @@ build_350() {
   echo "built $name-xcross"
 }
 
+# <fixture>-os builds a fixture with its Objective-C, C, and Swift code
+# optimized as in a Release build (clang -Os, swiftc -O), the app's and the
+# plugins' alike, into <fixture>-os. Flutter builds simulator apps only in
+# debug mode, so this keeps the Debug configuration and its debug engine and
+# overrides only the optimization levels. <fixture>-os17 does the same for an
+# iOS 17 deployment target, for which clang calls the runtime's newer entry
+# points (objc_retain_x19, objc_release_x8, objc_claimAutoreleasedReturnValue).
+XCODE_SETTINGS=()
+SUFFIX=
+DEPLOYMENT_TARGET=15.0
 build_fixture() {
+  if [[ $1 == *-os || $1 == *-os17 ]]; then
+    XCODE_SETTINGS=(GCC_OPTIMIZATION_LEVEL=s SWIFT_OPTIMIZATION_LEVEL=-O)
+    SUFFIX=-${1##*-}
+    [[ $1 == *-os17 ]] && DEPLOYMENT_TARGET=17.0
+    build_fixture ${1%-os*}
+    return
+  fi
   case $1 in
     network) build_network ;;
     keyboard) build_keyboard ;;
