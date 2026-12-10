@@ -22,7 +22,7 @@ use crate::{
     simulator_pasteboard,
     simulator_keychain::{self, Keychain, SecurityGuest},
     simulator_lifecycle::{Argument as LifecycleArgument, Lifecycle, LifecycleEvent, LifecycleIo, Receiver as LifecycleReceiver, Screen, Subject},
-    simulator_location, simulator_metal, simulator_net,
+    simulator_location, simulator_metal, simulator_net, simulator_views, simulator_webview,
     simulator_nib, simulator_objc,
     simulator_presentation::{PresentError, Presentations},
     simulator_rebase,
@@ -2807,6 +2807,34 @@ impl ServicesGuest for ServicesHost<'_, '_> {
             .alloc(SyntheticObjectKind::Service(object), false)
     }
 
+    fn guest_responds(&self, object: u64, selector: &[u8]) -> bool {
+        let guest = &self.guest;
+        let memory = |address| {
+            guest_bytes_at(address, readable_regions(guest.text, guest.threads, guest.heap, guest.data))
+        };
+        let Some(mut class) = memory(object).and_then(|bytes| u64_at(bytes, 0).ok()) else {
+            return false;
+        };
+        // App classes up to the first class the app imports.
+        for _ in 0..64 {
+            let Some(record) = guest.classes.get(&class) else {
+                return false;
+            };
+            if guest_class_method(record, selector, memory).ok().flatten().is_some() {
+                return true;
+            }
+            let slot = class + 8;
+            if guest.pointer_imports.contains_key(&slot) {
+                return false;
+            }
+            match memory(slot).and_then(|bytes| u64_at(bytes, 0).ok()) {
+                Some(parent) if parent != 0 => class = parent,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn heap_alloc(&mut self, size: usize) -> Result<u64, String> {
         self.guest.alloc(size)
     }
@@ -3111,6 +3139,48 @@ impl SwiftHost for SwiftGuest<'_, '_> {
                 None => self.read_u64(class + 8),
             },
         }
+    }
+
+    fn url_request(
+        &self,
+        object: u64,
+    ) -> Result<crate::simulator_swift::foundation::RequestFields, String> {
+        match self.foundation_kind(object)? {
+            SyntheticObjectKind::Service(ServiceObject::Url(
+                crate::simulator_urlsession::UrlObject::Request { url, method, headers, body, timeout },
+            )) => Ok(crate::simulator_swift::foundation::RequestFields {
+                url: url.clone(),
+                method: method.clone(),
+                headers: headers.clone(),
+                body: (!body.is_empty()).then(|| body.clone()),
+                timeout: *timeout,
+            }),
+            _ => Err(format!("Foundation object {object:#x} is not an NSURLRequest.")),
+        }
+    }
+
+    fn make_url_request(
+        &mut self,
+        fields: &crate::simulator_swift::foundation::RequestFields,
+    ) -> Result<u64, String> {
+        self.foundation.alloc(
+            SyntheticObjectKind::Service(ServiceObject::Url(
+                crate::simulator_urlsession::UrlObject::Request {
+                    url: fields.url.clone(),
+                    method: fields.method.clone(),
+                    headers: fields.headers.clone(),
+                    body: fields.body.clone().unwrap_or_default(),
+                    timeout: fields.timeout,
+                },
+            )),
+            false,
+        )
+    }
+
+    fn objc_instance_size(&self, class: u64) -> Option<u64> {
+        let record = self.classes.get(&class)?;
+        let bytes = self.read(record.read_only + 8, 4)?;
+        Some(u64::from(u32::from_le_bytes(bytes.first_chunk::<4>().copied()?)))
     }
 
     fn class_is_swift(&self, class: u64) -> Result<bool, String> {
@@ -3578,6 +3648,27 @@ fn synthetic_class_name(class: SyntheticClass) -> &'static str {
         SyntheticClass::MtlObject => "MTLObject",
         SyntheticClass::NsLock => "NSLock",
         SyntheticClass::NsUuid => "NSUUID",
+        SyntheticClass::NsMapTable => "NSMapTable",
+        SyntheticClass::WkWebView => "WKWebView",
+        SyntheticClass::WkWebViewConfiguration => "WKWebViewConfiguration",
+        SyntheticClass::WkUserContentController => "WKUserContentController",
+        SyntheticClass::WkPreferences => "WKPreferences",
+        SyntheticClass::WkWebpagePreferences => "WKWebpagePreferences",
+        SyntheticClass::WkWebsiteDataStore => "WKWebsiteDataStore",
+        SyntheticClass::WkUserScript => "WKUserScript",
+        SyntheticClass::WkScriptMessage => "WKScriptMessage",
+        SyntheticClass::WkNavigationAction => "WKNavigationAction",
+        SyntheticClass::WkFrameInfo => "WKFrameInfo",
+        SyntheticClass::WkNavigation => "WKNavigation",
+        SyntheticClass::WkSecurityOrigin => "WKSecurityOrigin",
+        SyntheticClass::WkHttpCookieStore => "WKHTTPCookieStore",
+        SyntheticClass::WkNavigationResponse => "WKNavigationResponse",
+        SyntheticClass::NsEnumerator => "NSEnumerator",
+        SyntheticClass::NsHttpCookie => "NSHTTPCookie",
+        SyntheticClass::NsUrlAuthenticationChallenge => "NSURLAuthenticationChallenge",
+        SyntheticClass::NsUrlCredential => "NSURLCredential",
+        SyntheticClass::NsUrlProtectionSpace => "NSURLProtectionSpace",
+        SyntheticClass::WkWebsiteDataRecord => "WKWebsiteDataRecord",
         SyntheticClass::PhPickerConfiguration => "PHPickerConfiguration",
         SyntheticClass::PhPickerFilter => "PHPickerFilter",
         SyntheticClass::PhPickerViewController => "PHPickerViewController",
@@ -4025,10 +4116,13 @@ fn guest_class_conforms<'a>(
 /// make the superclass bigger than the subclass's `instanceStart`. The
 /// runtime then slides the subclass's instance variable offsets, rounded to
 /// their largest alignment, and its start and size. Without that a subclass's
-/// variables would share memory with its superclass's. Swift classes keep
-/// their compiled layout, and so do subclasses of classes Ycode models
-/// itself, whose state is not in the object. Running it again changes
-/// nothing, so it runs after every library load.
+/// variables would share memory with its superclass's. Swift classes slide
+/// too, as when a Swift class subclasses Flutter's `FlutterStandardReader`:
+/// their compiled code reads the field offsets their instance variable
+/// entries point to, and their metadata's instance size follows. Subclasses
+/// of classes Ycode models itself keep their layout, since those keep their
+/// state outside the object. Running it again changes nothing, so it runs
+/// after every library load.
 fn slide_objc_ivars(
     classes: &BTreeMap<u64, GuestClass>,
     text: &[(u64, Cow<'_, [u8]>)],
@@ -4039,18 +4133,20 @@ fn slide_objc_ivars(
 ) -> Result<(), String> {
     let empty_heap = GuestHeap::new(GUEST_HEAP_BASE, 0);
     // The superclass of each guest class whose superclass is a guest class,
-    // neither of them Swift.
+    // and which classes are Swift classes.
     let mut parents = BTreeMap::new();
+    let mut swift_classes = BTreeSet::new();
     {
         let memory = |address| guest_bytes_at(address, readable_regions(text, &[], &empty_heap, data));
         let is_swift = |class: u64| memory(class).is_none_or(|bytes| objc_class_is_swift(bytes).unwrap_or(true));
         for &class in classes.keys() {
             if let Some(parent) = guest_superclass(class, memory, pointer_imports, bindings, libraries)?
                 && classes.contains_key(&parent)
-                && !is_swift(class)
-                && !is_swift(parent)
             {
                 parents.insert(class, parent);
+                if is_swift(class) {
+                    swift_classes.insert(class);
+                }
             }
         }
     }
@@ -4122,6 +4218,14 @@ fn slide_objc_ivars(
             }
             write_u32(data, ro + 4, start + slide)?;
             write_u32(data, ro + 8, size + slide)?;
+            if swift_classes.contains(&class) {
+                // Swift class metadata keeps its instance size after the
+                // Objective-C fields.
+                const SWIFT_INSTANCE_SIZE: u64 = 48;
+                if let Some(swift_size) = read_u32(data, class + SWIFT_INSTANCE_SIZE) {
+                    write_u32(data, class + SWIFT_INSTANCE_SIZE, swift_size + slide)?;
+                }
+            }
         }
     }
     Ok(())
@@ -4951,6 +5055,14 @@ enum SyncBlockKind {
         next: usize,
         stop: u64,
     },
+    /// `filteredArrayUsingPredicate:` with a block predicate: the items, the
+    /// next index, and the items the block kept.
+    Filter {
+        block: u64,
+        items: Vec<u64>,
+        next: usize,
+        kept: Vec<u64>,
+    },
 }
 
 /// A pending `CFArrayApplyFunction` or `CFDictionaryApplyFunction`: the callback gets
@@ -4984,6 +5096,62 @@ struct GuestViewProperties {
     /// The array `setAccessibilityElements:` gave, retained: the roots of
     /// the accessibility tree (simulator_accessibility.rs).
     accessibility_elements: u64,
+}
+
+/// The app's views as simulator_views.rs draws them.
+struct HostViewTree<'a> {
+    hierarchy: &'a ViewHierarchy,
+    guest_views: &'a BTreeMap<u64, GuestViewProperties>,
+    foundation: &'a FoundationState,
+    objects: &'a GuestObjects,
+    classes: &'a BTreeMap<u64, GuestClass>,
+    web: &'a simulator_webview::WebViews,
+}
+
+impl simulator_views::ViewTree for HostViewTree<'_> {
+    fn children(&self, view: u64) -> Vec<u64> {
+        self.hierarchy.children.get(&view).cloned().unwrap_or_default()
+    }
+
+    fn geometry(&self, view: u64) -> ([f64; 4], [f64; 4]) {
+        let (frame, bounds) = if let Some(properties) = self.guest_views.get(&view) {
+            (properties.frame, properties.bounds)
+        } else if let Some(SyntheticObjectKind::View { frame, bounds, .. }) =
+            self.foundation.objects.get(&view).map(|object| &object.kind)
+        {
+            (*frame, *bounds)
+        } else {
+            ([0; 4], [0; 4])
+        };
+        (frame.map(f64::from_bits), bounds.map(f64::from_bits))
+    }
+
+    fn background(&self, view: u64) -> Option<[f32; 4]> {
+        let Some(SyntheticObjectKind::View { background_color, .. }) =
+            self.foundation.objects.get(&view).map(|object| &object.kind)
+        else {
+            return None;
+        };
+        match self.foundation.objects.get(background_color).map(|object| &object.kind) {
+            Some(SyntheticObjectKind::Color { rgba }) => Some(*rgba),
+            _ => None,
+        }
+    }
+
+    fn content(&self, view: u64) -> Option<(&[u8], u32, u32)> {
+        self.web.content(view)
+    }
+
+    fn class_name(&self, view: u64) -> Option<String> {
+        let Some((class, _)) = self.objects.live.get(&view) else {
+            return self
+                .foundation
+                .objects
+                .get(&view)
+                .map(|object| format!("{:?}", object.kind.class()));
+        };
+        Some(String::from_utf8_lossy(&self.classes.get(class)?.name).into_owned())
+    }
 }
 
 impl GuestViewProperties {
@@ -5031,6 +5199,70 @@ impl ViewHierarchy {
             self.parents.remove(child);
         }
         children
+    }
+}
+
+/// Lays out `parent`'s subviews by their autoresizing masks after its
+/// bounds changed size from `old` (`[width, height]` in points), as UIKit
+/// does when `autoresizesSubviews` is on.
+fn autoresize_subviews(
+    parent: u64,
+    old: [f64; 2],
+    hierarchy: &ViewHierarchy,
+    guest_views: &mut BTreeMap<u64, GuestViewProperties>,
+    foundation: &mut FoundationState,
+) {
+    let size_of = |view: u64, guest_views: &BTreeMap<u64, GuestViewProperties>, foundation: &FoundationState| {
+        let bounds = guest_views.get(&view).map(|view| view.bounds).or_else(|| {
+            match foundation.objects.get(&view).map(|object| &object.kind) {
+                Some(SyntheticObjectKind::View { bounds, .. }) => Some(*bounds),
+                _ => None,
+            }
+        })?;
+        Some([f64::from_bits(bounds[2]), f64::from_bits(bounds[3])])
+    };
+    let mut pending = vec![(parent, old)];
+    let mut visited = 0;
+    while let Some((parent, old)) = pending.pop() {
+        visited += 1;
+        if visited > 4096 {
+            break;
+        }
+        let Some(new) = size_of(parent, guest_views, foundation) else {
+            continue;
+        };
+        if new == old {
+            continue;
+        }
+        for &child in hierarchy.children.get(&parent).map(Vec::as_slice).unwrap_or_default() {
+            let (frame, mask) = if let Some(view) = guest_views.get(&child) {
+                (view.frame, view.autoresizing_mask)
+            } else if let Some(SyntheticObjectKind::View { frame, autoresizing_mask, .. }) =
+                foundation.objects.get(&child).map(|object| &object.kind)
+            {
+                (*frame, *autoresizing_mask)
+            } else {
+                continue;
+            };
+            if mask == 0 {
+                continue;
+            }
+            let resized = simulator_views::autoresized_frame(frame.map(f64::from_bits), mask, old, new)
+                .map(f64::to_bits);
+            if resized == frame {
+                continue;
+            }
+            let child_old = size_of(child, guest_views, foundation).unwrap_or([0.0; 2]);
+            if let Some(view) = guest_views.get_mut(&child) {
+                view.set_frame(resized);
+            } else if let Some(SyntheticObjectKind::View { frame, bounds, .. }) =
+                foundation.objects.get_mut(&child).map(|object| &mut object.kind)
+            {
+                *frame = resized;
+                bounds[2..].copy_from_slice(&resized[2..]);
+            }
+            pending.push((child, child_old));
+        }
     }
 }
 
@@ -6457,6 +6689,7 @@ fn execute_with_io(
     let mut input_trace = InputTrace::from_env();
     let touch_each_frame = std::env::var_os("YCODE_TOUCH_EACH_FRAME").is_some_and(|v| v != "0");
     let headless_app = interactive.as_ref().is_some_and(|io| io.commands.is_none());
+    let end_when_idle = std::env::var_os("YCODE_END_WHEN_IDLE").is_some_and(|value| value != "0");
     let mut last_frame_ns = guest_time_ns;
     if trace_flutter {
         eprintln!("[ycode-trace] flutter_hooks={flutter_hooks:?}");
@@ -6553,13 +6786,16 @@ fn execute_with_io(
                 // them per display refresh.
                 // `YCODE_TOUCH_EACH_FRAME=1` keeps the scripted pacing in the
                 // preview too, to compare.
+                // A scripted touch also waits for web pages to load and draw,
+                // as a person would.
                 let has_touch = io.pending_taps.front().is_some_and(|touch| {
-                    rendered_frame_count > last_touch_frame
+                    (rendered_frame_count > last_touch_frame
+                        && (io.commands.is_some() || !services.web.busy()))
                         || (io.commands.is_some() && !touch.is_move() && !touch_each_frame)
                 });
                 let has_text = io.pending_taps.is_empty()
                     && !io.pending_text.is_empty()
-                    && first_responder.is_some();
+                    && (first_responder.is_some() || services.web.focused().is_some());
                 // A key waits while the main thread runs a nested run loop for
                 // the previous one.
                 let has_keys = io.pending_taps.is_empty()
@@ -6624,6 +6860,17 @@ fn execute_with_io(
                 && !io.keyboard.has_input(rendered_frame_count)
                 && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
             {
+                // Web pages keep running while the app idles: a headless
+                // device's WebKit works on this thread, and the preview
+                // shows pages that change on their own.
+                if services.web.active() {
+                    services.web.pump(std::time::Duration::ZERO);
+                    services.web.refresh(std::time::Duration::from_millis(200));
+                    if crate::webview_host::has_events() {
+                        threads[0].state = ThreadState::Runnable;
+                        next_tid = Some(0);
+                    }
+                }
                 std::thread::sleep(std::time::Duration::from_millis(4));
                 if let Some(trace) = input_trace.as_mut() {
                     trace.slept += std::time::Duration::from_millis(4);
@@ -6709,6 +6956,17 @@ fn execute_with_io(
                     threads[0].state = ThreadState::Runnable;
                     next_tid = Some(0);
                 } else {
+                    // `YCODE_END_WHEN_IDLE=1`: a headless run whose input is
+                    // done ends at its last frame once nothing more will
+                    // happen, rather than waiting for a frame count.
+                    if headless_app
+                        && end_when_idle
+                        && rendered_frame_count >= 1
+                        && deadline.saturating_sub(last_frame_ns) > MAX_IDLE_GUEST_NS
+                        && interactive.as_deref().is_some_and(|io| io.pending_taps.is_empty() && io.pending_text.is_empty())
+                    {
+                        return Ok(0);
+                    }
                     if headless_app && deadline.saturating_sub(last_frame_ns) > MAX_IDLE_GUEST_NS {
                         let threads_summary: Vec<_> = threads
                             .iter()
@@ -6761,6 +7019,8 @@ fn execute_with_io(
                                             || !io.lifecycle.commands.is_empty()
                                             || !io.accessibility_requests.is_empty())));
                             }
+                            // A headless run's WebKit works on this thread.
+                            services.web.pump(std::time::Duration::from_millis(1));
                             preview_closed || input_ready
                                 || kqueue_waiter_ready(&threads, vfs) || services.network_results()
                         })
@@ -6835,6 +7095,157 @@ fn execute_with_io(
         }};
     }
     let trace_dealloc = std::env::var_os("YCODE_TRACE_DEALLOC").is_some();
+    // Flutter platform views: drawing properties of views and the surfaces of
+    // the frame being composed (simulator_views.rs).
+    let mut platform_views = simulator_views::PlatformViews::default();
+    // The platform view that the current touch sequence began on.
+    let mut platform_touch: Option<simulator_views::Hit> = None;
+    let mut platform_touch_offset = (0.0, 0.0);
+    let mut deferred_writes: Vec<(u64, Vec<u8>)> = Vec::new();
+    // A message to `super` that Ycode answers as its modelled superclass:
+    // the receiver and selector of the objc_msgSend it continues as.
+    let mut super_dispatch: Option<(u64, u64)> = None;
+    // References that host containers (NSMapTable, associated objects) take
+    // and drop during a message, counted once it returns.
+    let mut deferred_retains: Vec<u64> = Vec::new();
+    let mut deferred_releases: Vec<u64> = Vec::new();
+    // `objc_setAssociatedObject`: (object, key) → (value, policy).
+    let mut associated_objects = BTreeMap::<(u64, u64), (u64, u64)>::new();
+    let mut last_web_pump = std::time::Instant::now();
+    // Sizes the host web views as the app lays its web views out.
+    macro_rules! sync_web_sizes {
+        () => {{
+            for view in services.web.views() {
+                let bounds = guest_views.get(&view).map(|properties| properties.bounds).or_else(|| {
+                    match foundation.objects.get(&view).map(|object| &object.kind) {
+                        Some(SyntheticObjectKind::View { bounds, .. }) => Some(*bounds),
+                        _ => None,
+                    }
+                });
+                if let Some(bounds) = bounds {
+                    services.web.layout(
+                        view,
+                        f64::from_bits(bounds[2]),
+                        f64::from_bits(bounds[3]),
+                        display_scale,
+                    );
+                }
+            }
+        }};
+    }
+    // `YCODE_TRACE_MESSAGES=<text>`: log the Objective-C messages whose
+    // selector contains the text.
+    let trace_messages = std::env::var("YCODE_TRACE_MESSAGES").ok().map(String::into_bytes);
+    // Shows a finished frame: counts it, and hands it to the preview, the
+    // recorder, or the headless run, which may end the run.
+    macro_rules! show_frame {
+        ($frame:expr, $step:expr) => {{
+            let frame: RenderedFrame = $frame;
+            // The raster thread may still submit a frame already queued before rotation.
+            if !waiting_for_orientation_frame
+                || DeviceOrientation::from_frame(&frame) == orientation
+            {
+                waiting_for_orientation_frame = false;
+                rendered_frame_count += 1;
+                last_frame_ns = guest_time_ns;
+                if let Some(trace) = input_trace.as_mut() {
+                    trace.frame(rendered_frame_count, $step, guest_time_ns, current_tid, &threads);
+                }
+                if report_steps {
+                    let per_thread: Vec<_> = threads
+                        .iter()
+                        .map(|thread| format!("{}={}", thread.name, thread.executed_steps))
+                        .collect();
+                    println!(
+                        "Ycode timing frame={rendered_frame_count} steps={} threads={}",
+                        $step,
+                        per_thread.join(",")
+                    );
+                }
+                let mut frame = frame;
+                frame.frame_number = rendered_frame_count;
+                if let Some(io) = interactive.as_deref_mut()
+                    && (io.on_frame)(
+                        frame,
+                        io.pending_taps.is_empty()
+                            && io.pending_text.is_empty()
+                            && io.keyboard.idle(rendered_frame_count)
+                            && io.pending_motion.is_empty()
+                            && io.pending_orientation.is_none()
+                            && io.pending_links.is_empty()
+                            && io.pending_settings.is_none()
+                            && settings_calls.is_empty()
+                            && lifecycle.idle(),
+                    )
+                {
+                    return Ok(0);
+                }
+            }
+        }};
+    }
+    // Answers a view or layer drawing property message (simulator_views.rs):
+    // `None` when Ycode's own handling of the message should run.
+    macro_rules! style_message {
+        ($receiver:expr, $layer:expr, $synthetic:expr, $selector:expr) => {{
+            let mut d = [0.0; 8];
+            for (value, vector) in d.iter_mut().zip(&vectors) {
+                *value = f64::from_bits(u64_at(vector, 0)?);
+            }
+            let mut x = [0_u64; 8];
+            x.copy_from_slice(&registers[..8]);
+            let color = |object: u64| match foundation.objects.get(&object).map(|o| &o.kind) {
+                Some(SyntheticObjectKind::Color { rgba }) => Some(*rgba),
+                _ => None,
+            };
+            let read = |address: u64, len: usize| {
+                guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                    .and_then(|bytes| bytes.get(..len))
+                    .map(<[u8]>::to_vec)
+            };
+            let args = simulator_views::StyleArgs {
+                x,
+                d,
+                s0: f32::from_bits(u32_at(&vectors[0], 0)?),
+                color: &color,
+                read: &read,
+            };
+            let reply = platform_views.style_message($receiver, $layer, $synthetic, $selector, &args);
+            match reply {
+                None | Some(simulator_views::StyleReply::Observed) => None,
+                Some(simulator_views::StyleReply::Value(value)) => Some(value),
+                Some(simulator_views::StyleReply::Float(value)) => {
+                    vectors[0] = [0; 16];
+                    vectors[0][..8].copy_from_slice(&value.to_le_bytes());
+                    Some(0)
+                }
+                Some(simulator_views::StyleReply::Float32(value)) => {
+                    vectors[0] = [0; 16];
+                    vectors[0][..4].copy_from_slice(&value.to_le_bytes());
+                    Some(0)
+                }
+                Some(simulator_views::StyleReply::Pair(first, second)) => {
+                    for (vector, value) in vectors.iter_mut().zip([first, second]) {
+                        *vector = [0; 16];
+                        vector[..8].copy_from_slice(&value.to_le_bytes());
+                    }
+                    Some(0)
+                }
+                Some(simulator_views::StyleReply::Color(rgba)) => {
+                    Some(foundation.alloc(SyntheticObjectKind::Color { rgba }, false)?)
+                }
+                Some(simulator_views::StyleReply::Affine(values)) => {
+                    let bytes = values.iter().flat_map(|value| value.to_le_bytes()).collect();
+                    deferred_writes.push((registers[8], bytes));
+                    Some(0)
+                }
+                Some(simulator_views::StyleReply::Transform3D(values)) => {
+                    let bytes = values.iter().flat_map(|value| value.to_le_bytes()).collect();
+                    deferred_writes.push((registers[8], bytes));
+                    Some(0)
+                }
+            }
+        }};
+    }
     // One release of a heap block. At zero the block goes as in libclosure's
     // _Block_release: its dispose helper, if it has one, runs first (and
     // releases what the block captured), returning through
@@ -7357,8 +7768,13 @@ fn execute_with_io(
                 })
                 .unwrap_or(0);
             if dl_ptr != 0 {
+                let transparent = platform_views.collecting_on(current_tid);
                 if let Some(cap) = flutter_captures.get_mut(&current_tid) {
-                    cap.canvas = Some(SoftwareCanvas::new(cap.width, cap.height));
+                    cap.canvas = Some(if transparent {
+                        SoftwareCanvas::new_transparent(cap.width, cap.height)
+                    } else {
+                        SoftwareCanvas::new(cap.width, cap.height)
+                    });
                 }
                 registers[0] = dl_ptr;
                 registers[1] = dl_op_receiver_addr;
@@ -7417,42 +7833,13 @@ fn execute_with_io(
             }
             if let Some(canvas) = cap.canvas {
                 let frame = canvas.into_frame(rendered_frame_count + 1);
-                // The raster thread may still submit a frame already queued before rotation.
-                if !waiting_for_orientation_frame
-                    || DeviceOrientation::from_frame(&frame) == orientation
-                {
-                    waiting_for_orientation_frame = false;
-                    rendered_frame_count += 1;
-                    last_frame_ns = guest_time_ns;
-                    if let Some(trace) = input_trace.as_mut() {
-                        trace.frame(rendered_frame_count, step, guest_time_ns, current_tid, &threads);
-                    }
-                    if report_steps {
-                        let per_thread: Vec<_> = threads
-                            .iter()
-                            .map(|thread| format!("{}={}", thread.name, thread.executed_steps))
-                            .collect();
-                        println!(
-                            "Ycode timing frame={rendered_frame_count} steps={step} threads={}",
-                            per_thread.join(",")
-                        );
-                    }
-                    if let Some(io) = interactive.as_deref_mut()
-                        && (io.on_frame)(
-                            frame,
-                            io.pending_taps.is_empty()
-                                && io.pending_text.is_empty()
-                                && io.keyboard.idle(rendered_frame_count)
-                                && io.pending_motion.is_empty()
-                                && io.pending_orientation.is_none()
-                                && io.pending_links.is_empty()
-                                && io.pending_settings.is_none()
-                                && settings_calls.is_empty()
-                                && lifecycle.idle(),
-                        )
-                    {
-                        return Ok(0);
-                    }
+                if platform_views.collecting_on(current_tid) {
+                    // An overlay or the background of a frame with platform
+                    // views: shown once the transaction commits.
+                    platform_views.collect(frame);
+                } else {
+                    platform_views.clear_composition();
+                    show_frame!(frame, step);
                 }
             }
             sp = cap.saved_sp;
@@ -8545,6 +8932,39 @@ fn execute_with_io(
                         pc = frame.return_pc;
                     }
                 }
+                SyncBlockKind::Filter {
+                    block,
+                    items,
+                    next,
+                    mut kept,
+                } => {
+                    if registers[0] & 0xff != 0 {
+                        kept.push(items[next - 1]);
+                    }
+                    if next < items.len() {
+                        let invoke = guest_bytes_at(block, readable_regions(&text, &threads, &heap, &data))
+                            .ok_or_else(|| "Unmapped predicate block.".to_owned())
+                            .and_then(|bytes| u64_at(bytes, 16))?;
+                        registers[0] = block;
+                        registers[1] = items[next];
+                        registers[2] = 0;
+                        registers[30] = SYNC_BLOCK_RETURN;
+                        sync_blocks.entry(current_tid).or_default().push(SyncBlockFrame {
+                            return_pc: frame.return_pc,
+                            kind: SyncBlockKind::Filter {
+                                block,
+                                items,
+                                next: next + 1,
+                                kept,
+                            },
+                        });
+                        pc = invoke;
+                    } else {
+                        registers[0] =
+                            foundation.alloc(SyntheticObjectKind::Array { items: kept }, false)?;
+                        pc = frame.return_pc;
+                    }
+                }
             }
             continue;
         }
@@ -8770,6 +9190,8 @@ fn execute_with_io(
                 .pop()
                 .ok_or("Unexpected layer init return.")?;
             guest_views.entry(view).or_default().layer = Some(registers[0]);
+            platform_views.forget(registers[0]);
+            platform_views.set_layer(view, registers[0]);
             pc = return_pc;
             continue;
         }
@@ -9234,6 +9656,62 @@ fn execute_with_io(
             }
         }
         if pc == MAIN_EVENT_LOOP_RETURN {
+            // Web views: let the host engine work, take its events, and show
+            // pages that drew again.
+            if current_tid == 0 && services.web.active() {
+                if last_web_pump.elapsed() >= std::time::Duration::from_millis(4) {
+                    services.web.pump(std::time::Duration::ZERO);
+                    last_web_pump = std::time::Instant::now();
+                }
+                if crate::webview_host::has_events() {
+                    let mut host = ServicesHost {
+                        guest: SwiftGuest {
+                            text: &text,
+                            threads: &mut threads,
+                            heap: &mut heap,
+                            data: &mut data,
+                            object_strings: &mut object_strings,
+                            pointer_imports: &pointer_imports,
+                            classes: &classes,
+                            foundation: &mut foundation,
+                        },
+                        global_block_isa: synthetic_globals["__NSConcreteGlobalBlock"],
+                        stub: services_stub,
+                    };
+                    services.web.poll(&mut host)?;
+                }
+                if interactive.as_deref().is_some_and(|io| io.commands.is_some()) {
+                    // The preview shows animated pages as they change.
+                    services.web.refresh(std::time::Duration::from_millis(200));
+                }
+            }
+            if services.web.take_drawn() {
+                platform_views.mark_dirty();
+            }
+            // A platform view changed on its own since Flutter's last frame:
+            // show it again over the same Flutter surfaces.
+            if current_tid == 0
+                && !platform_views.collecting()
+                && platform_views.needs_recompose()
+            {
+                sync_web_sizes!();
+                let tree = HostViewTree {
+                    hierarchy: &view_hierarchy,
+                    guest_views: &guest_views,
+                    foundation: &foundation,
+                    objects: &objects,
+                    classes: &classes,
+                    web: &services.web,
+                };
+                if let Some(frame) = platform_views.compose(
+                    &tree,
+                    root_controller_view,
+                    display_scale,
+                    rendered_frame_count + 1,
+                ) {
+                    show_frame!(frame, step);
+                }
+            }
             if let Some(trace) = input_trace.as_mut()
                 && std::mem::take(&mut trace.touch_in_flight)
             {
@@ -9751,6 +10229,9 @@ fn execute_with_io(
                         )
                         .map(|bytes| u64_at(bytes, 16))
                         .ok_or("Unmapped service completion handler.")??;
+                        if crate::webview_host::tracing() {
+                            eprintln!("[ycode-webview] invoking block {block:#x} at {invoke:#x} with {args:x?}");
+                        }
                         registers[0] = block;
                         registers[1..4].copy_from_slice(&args);
                         registers[30] = SERVICE_CALL_RETURN;
@@ -9997,8 +10478,16 @@ fn execute_with_io(
                 pc = method;
             } else if let Some(touch_event) = (rendered_frame_count >= 1 && !waiting_for_orientation_frame)
                 .then(|| {
+                    let web_busy = services.web.busy();
                     interactive
                         .as_deref_mut()
+                        // A scripted touch starts once web pages have loaded
+                        // and drawn.
+                        .filter(|io| {
+                            io.commands.is_some()
+                                || !web_busy
+                                || !matches!(io.pending_taps.front(), Some(TouchEvent::Began { .. }))
+                        })
                         .and_then(|io| io.pending_taps.pop_front())
                 })
                 .flatten()
@@ -10109,6 +10598,53 @@ fn execute_with_io(
                         )?
                     };
                 }
+                // A touch on a platform view reaches its view as well: on iOS
+                // the view gets the touches, and Flutter sees them through
+                // its forwarding gesture recognizer.
+                if phase == 0 {
+                    let tree = HostViewTree {
+                        hierarchy: &view_hierarchy,
+                        guest_views: &guest_views,
+                        foundation: &foundation,
+                        objects: &objects,
+                        classes: &classes,
+                        web: &services.web,
+                    };
+                    platform_touch = platform_views.hit_test(&tree, root_controller_view, x, y);
+                }
+                if phase == 0 && platform_touch.is_none_or(|hit| !services.web.is_web_view(hit.view)) {
+                    services.web.unfocus();
+                }
+                if let Some(hit) = platform_touch {
+                    if services.web.is_web_view(hit.view) {
+                        // The page under the touch gets it: the hit's offset
+                        // from the screen point carries over as it moves.
+                        if phase == 0 {
+                            platform_touch_offset = (x - hit.x, y - hit.y);
+                        }
+                        let web_phase = match phase {
+                            0 => crate::webview_host::TouchPhase::Began,
+                            1 | 2 => crate::webview_host::TouchPhase::Moved,
+                            3 => crate::webview_host::TouchPhase::Ended,
+                            _ => crate::webview_host::TouchPhase::Cancelled,
+                        };
+                        services.web.touch(
+                            hit.view,
+                            web_phase,
+                            x - platform_touch_offset.0,
+                            y - platform_touch_offset.1,
+                        );
+                    } else {
+                        services.push_call(ServiceCall::Message {
+                            receiver: hit.view,
+                            candidates: vec![(selector_name, vec![touches_set, event_obj])],
+                            on_missing: None,
+                        });
+                    }
+                    if phase >= 3 {
+                        platform_touch = None;
+                    }
+                }
                 if let Some((selector, method)) = found_method {
                     if trace_flutter && trace_budget > 0 {
                         trace_budget -= 1;
@@ -10175,6 +10711,20 @@ fn execute_with_io(
                     pc = method;
                 } else if began {
                     eprintln!("Shake: the app doesn't handle motion events.");
+                }
+            } else if first_responder.is_none()
+                && services.web.focused().is_some()
+                && rendered_frame_count >= 1
+                && let Some(text_event) = interactive
+                    .as_deref_mut()
+                    .filter(|io| io.pending_taps.is_empty())
+                    .and_then(|io| io.pending_text.pop_front())
+            {
+                // Typing into the web page that was tapped last.
+                match text_event {
+                    TextInputEvent::Insert(typed) => services.web.type_text(&typed),
+                    TextInputEvent::DeleteBackward => services.web.type_text("\u{8}"),
+                    _ => {}
                 }
             } else if let Some(responder) = (rendered_frame_count >= 1 && !waiting_for_orientation_frame).then_some(first_responder).flatten()
                 && let Some(&(resp_class, _)) = objects.live.get(&responder)
@@ -11367,6 +11917,25 @@ fn execute_with_io(
                         }
                         pc = next;
                         continue;
+                    } else if !is_retain
+                        && !is_release
+                        && destination.is_none()
+                        && crate::simulator_swift::is_native_object(
+                            &SwiftGuest {
+                                text: &text,
+                                threads: &mut threads,
+                                heap: &mut heap,
+                                data: &mut data,
+                                object_strings: &mut object_strings,
+                                pointer_imports: &pointer_imports,
+                                classes: &classes,
+                                foundation: &mut foundation,
+                            },
+                            value,
+                        )
+                    {
+                        // An autorelease hand-off of a native Swift object
+                        // returned as `id`: its reference passes through.
                     } else if value != 0
                         // The main queue is a static object, as in libdispatch, and
                         // created queues, groups, and semaphores are immortal handles.
@@ -11386,8 +11955,15 @@ fn execute_with_io(
                                     || isa == synthetic_globals["__NSConcreteGlobalBlock"]
                             })
                     {
+                        let isa = guest_bytes_at(value, readable_regions(&text, &threads, &heap, &data))
+                            .and_then(|bytes| u64_at(bytes, 0).ok())
+                            .unwrap_or(0);
+                        let class_name = classes
+                            .get(&(isa & 0x0000_7fff_ffff_fff8))
+                            .map(|class| String::from_utf8_lossy(&class.name).into_owned())
+                            .unwrap_or_default();
                         return Err(format!(
-                            "Unsupported Objective-C reference counting for object {value:#x} ({name}, lr {:#x}){}.",
+                            "Unsupported Objective-C reference counting for object {value:#x} (isa {isa:#x} {class_name}, {name}, lr {:#x}){}.",
                             registers[30],
                             guest_backtrace(registers[29], |a| guest_bytes_at(a, readable_regions(&text, &threads, &heap, &data)).and_then(|b| u64_at(b, 0).ok()))
                         ));
@@ -11719,8 +12295,22 @@ fn execute_with_io(
                             SyntheticClass::CaLayer => {
                                 foundation.alloc(SyntheticObjectKind::Layer, false)?
                             }
+                            SyntheticClass::NsMapTable => foundation.alloc(
+                                SyntheticObjectKind::MapTable { entries: Vec::new(), key_options: 0, value_options: 0 },
+                                false,
+                            )?,
+                            // `initWith…` sets the components.
+                            SyntheticClass::UiColor => foundation
+                                .alloc(SyntheticObjectKind::Color { rgba: [0.0; 4] }, false)?,
                             SyntheticClass::UiView | SyntheticClass::UiScrollView => foundation
                                 .alloc_view([0; 4], synth == SyntheticClass::UiScrollView)?,
+                            // A WKWebView is a UIView whose WebKit side lives
+                            // in simulator_webview.rs.
+                            SyntheticClass::WkWebView => {
+                                let view = foundation.alloc_view([0; 4], false)?;
+                                services.web.register(view);
+                                view
+                            }
                             SyntheticClass::NsDictionary => foundation.alloc(
                                 SyntheticObjectKind::Dictionary {
                                     entries: plist::Dictionary::new(),
@@ -11843,6 +12433,8 @@ fn execute_with_io(
                         }
                         address
                     };
+                    // A new object at an address an earlier view or layer used.
+                    platform_views.forget(address);
                     if then_init {
                         // `[[class alloc] init]` / `[class new]`: send init in place,
                         // returning to the caller.
@@ -11863,6 +12455,133 @@ fn execute_with_io(
                         0
                     } else {
                         let selector = guest_string(registers[1])?.to_vec();
+                        if simulator_views::is_perform_submit(&selector) {
+                            platform_views.begin_submit(current_tid);
+                        }
+                        if services.web.is_web_view(receiver) {
+                            // WKWebView's own messages, unless the app's
+                            // subclass overrides them.
+                            let skip_guest = super_dispatch == Some((receiver, registers[1]));
+                            let overridden = !skip_guest
+                                && match objects.live.get(&receiver) {
+                                    Some(&(class, _)) => {
+                                        let memory = |address| {
+                                            guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                                        };
+                                        let parent_lookup = |class| {
+                                            guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+                                        };
+                                        inherited_guest_method(class, &selector, &classes, memory, parent_lookup)?
+                                            .is_some()
+                                    }
+                                    None => false,
+                                };
+                            if !overridden {
+                                if selector == b"scrollView" && services.web.scroll_view(receiver).is_none() {
+                                    let scroll = foundation.alloc_view([0; 4], true)?;
+                                    services.web.set_scroll_view(receiver, scroll);
+                                }
+                                let mut x = [0_u64; 8];
+                                x.copy_from_slice(&registers[..8]);
+                                let mut d = [0.0; 8];
+                                for (value, vector) in d.iter_mut().zip(&vectors) {
+                                    *value = f64::from_bits(u64_at(vector, 0)?);
+                                }
+                                // WebKit keeps a completion handler: copy it, as
+                                // the services do.
+                                let mut helper = None;
+                                if let Some(index) = simulator_webview::block_argument(&selector)
+                                    && x[index] != 0
+                                    && pointer_imports.get(&x[index]).is_none_or(|s| s != "__NSConcreteGlobalBlock")
+                                {
+                                    let block = x[index];
+                                    let memory = |address| {
+                                        guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                                    };
+                                    let bytes = memory(block)
+                                        .map(|bytes| bytes[..bytes.len().min(4096)].to_vec())
+                                        .ok_or("Unmapped completion handler.")?;
+                                    let descriptor = memory(u64_at(&bytes, 24)?)
+                                        .and_then(|bytes| bytes.get(..32))
+                                        .map(<[u8]>::to_vec);
+                                    let copied = copy_guest_block(
+                                        block,
+                                        &bytes,
+                                        descriptor.as_deref(),
+                                        &synthetic_globals,
+                                        &mut heap,
+                                        &mut block_references,
+                                    )?;
+                                    x[index] = copied.address;
+                                    helper = copied.helper.map(|helper| (helper, block, copied.address));
+                                }
+                                let args = simulator_services::Args { x, d0: d[0], d, now: guest_time_ns };
+                                let mut host = ServicesHost {
+                                    guest: SwiftGuest {
+                                        text: &text,
+                                        threads: &mut threads,
+                                        heap: &mut heap,
+                                        data: &mut data,
+                                        object_strings: &mut object_strings,
+                                        pointer_imports: &pointer_imports,
+                                        classes: &classes,
+                                        foundation: &mut foundation,
+                                    },
+                                    global_block_isa: synthetic_globals["__NSConcreteGlobalBlock"],
+                                    stub: services_stub,
+                                };
+                                let reply = if selector == b"scrollView" {
+                                    services.web.scroll_view(receiver).map(ServiceReply::Value)
+                                } else {
+                                    services.web.view_message(receiver, &selector, &args, &mut host)?
+                                };
+                                if let Some(reply) = reply {
+                                    if skip_guest {
+                                        super_dispatch = None;
+                                    }
+                                    let value = match reply {
+                                        ServiceReply::Float(value) => {
+                                            vectors[0] = [0; 16];
+                                            vectors[0][..8].copy_from_slice(&value.to_le_bytes());
+                                            0
+                                        }
+                                        ServiceReply::Value(value) => value,
+                                        _ => 0,
+                                    };
+                                    if let Some((helper, original, copy)) = helper {
+                                        block_helpers
+                                            .entry(current_tid)
+                                            .or_default()
+                                            .push((registers[30], BlockHelperResult::Value(value)));
+                                        registers[0] = copy;
+                                        registers[1] = original;
+                                        registers[30] = BLOCK_HELPER_RETURN;
+                                        pc = helper;
+                                        continue;
+                                    }
+                                    registers[0] = value;
+                                    pc = registers[30];
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Some(filter) = &trace_messages
+                            && selector.windows(filter.len()).any(|window| window == filter.as_slice())
+                        {
+                            let describe = |object: u64| match foundation.objects.get(&object) {
+                                Some(object) => format!("{:?}", object.kind).chars().take(80).collect(),
+                                None => String::new(),
+                            };
+                            eprintln!(
+                                "[ycode-msg] {} -[{receiver:#x} {}] x2={:#x} {} x3={:#x} lr={:#x}",
+                                threads[current_tid].name,
+                                String::from_utf8_lossy(&selector),
+                                registers[2],
+                                describe(registers[2]),
+                                registers[3],
+                                registers[30]
+                            );
+                        }
                         // Notifications and privacy-protected services.
                         let service_class =
                             SyntheticClass::from_address(receiver, GUEST_SYNTHETIC_CLASS_BASE);
@@ -12495,8 +13214,21 @@ fn execute_with_io(
                                     b"whiteColor" | b"systemBackgroundColor",
                                 ) => foundation.singleton(
                                     |s| &mut s.white_color,
-                                    SyntheticObjectKind::Color,
+                                    SyntheticObjectKind::Color { rgba: [1.0; 4] },
                                 )?,
+                                (SyntheticClass::UiColor, _)
+                                    if simulator_views::color_class_selector(&selector) =>
+                                {
+                                    let mut d = [0.0; 8];
+                                    for (value, vector) in d.iter_mut().zip(&vectors) {
+                                        *value = f64::from_bits(u64_at(vector, 0)?);
+                                    }
+                                    let rgba = simulator_views::class_color(&selector, &d)
+                                        .ok_or("Unknown UIColor constructor.")?;
+                                    foundation.alloc(SyntheticObjectKind::Color { rgba }, false)?
+                                }
+                                (SyntheticClass::NsObject, b"predicateWithBlock:") => foundation
+                                    .alloc(SyntheticObjectKind::Predicate { block: registers[2] }, false)?,
                                 (SyntheticClass::NsNull, b"null") => foundation
                                     .singleton(|s| &mut s.null, SyntheticObjectKind::Null)?,
                                 (
@@ -12758,6 +13490,28 @@ fn execute_with_io(
                                         false,
                                     )?
                                 }
+                                (
+                                    SyntheticClass::NsMapTable,
+                                    b"strongToStrongObjectsMapTable"
+                                    | b"weakToStrongObjectsMapTable"
+                                    | b"strongToWeakObjectsMapTable"
+                                    | b"weakToWeakObjectsMapTable"
+                                    | b"mapTableWithKeyOptions:valueOptions:",
+                                ) => {
+                                    // NSPointerFunctionsWeakMemory.
+                                    const WEAK: u64 = 5;
+                                    let (key_options, value_options) = match selector.as_slice() {
+                                        b"strongToStrongObjectsMapTable" => (0, 0),
+                                        b"weakToStrongObjectsMapTable" => (WEAK, 0),
+                                        b"strongToWeakObjectsMapTable" => (0, WEAK),
+                                        b"weakToWeakObjectsMapTable" => (WEAK, WEAK),
+                                        _ => (registers[2], registers[3]),
+                                    };
+                                    foundation.alloc(
+                                        SyntheticObjectKind::MapTable { entries: Vec::new(), key_options, value_options },
+                                        false,
+                                    )?
+                                }
                                 (SyntheticClass::NsMutableSet, b"setWithArray:") => {
                                     let items = match foundation
                                         .objects
@@ -12945,6 +13699,32 @@ fn execute_with_io(
                                 }
                                 (SyntheticClass::NsNetService, b"dataFromTXTRecordDictionary:") => {
                                     allocate_foundation_data(&[], &mut foundation, &mut heap)?
+                                }
+                                // The transaction around a platform view frame's
+                                // submission: compose and show the frame.
+                                (SyntheticClass::NsObject, b"commit")
+                                    if platform_views.collecting_on(current_tid) =>
+                                {
+                                    if platform_views.end_submit(current_tid) {
+                                        sync_web_sizes!();
+                                        let tree = HostViewTree {
+                                            hierarchy: &view_hierarchy,
+                                            guest_views: &guest_views,
+                                            foundation: &foundation,
+                                            objects: &objects,
+                                            classes: &classes,
+                                            web: &services.web,
+                                        };
+                                        if let Some(frame) = platform_views.compose(
+                                            &tree,
+                                            root_controller_view,
+                                            display_scale,
+                                            rendered_frame_count + 1,
+                                        ) {
+                                            show_frame!(frame, step);
+                                        }
+                                    }
+                                    0
                                 }
                                 (
                                     SyntheticClass::NsObject,
@@ -13220,7 +14000,20 @@ fn execute_with_io(
                             .get(&receiver)
                             .map(|obj| obj.kind.clone())
                         {
+                            let styled = match kind {
+                                SyntheticObjectKind::View { .. } => {
+                                    style_message!(receiver, false, true, &selector)
+                                }
+                                SyntheticObjectKind::Layer => {
+                                    style_message!(receiver, true, false, &selector)
+                                }
+                                _ => None,
+                            };
+                            if matches!(selector.as_slice(), b"setFrame:" | b"initWithFrame:") {
+                                platform_views.frame_changed(receiver);
+                            }
                             match (kind, selector.as_slice()) {
+                                _ if styled.is_some() => styled.unwrap_or_default(),
                                 (kind, b"class") => {
                                     kind.class().address(GUEST_SYNTHETIC_CLASS_BASE)
                                 }
@@ -14643,7 +15436,7 @@ fn execute_with_io(
                                     SyntheticObjectKind::Array { .. },
                                     b"init" | b"initWithCapacity:",
                                 ) => receiver,
-                                (SyntheticObjectKind::View { .. }, b"initWithFrame:" | b"setFrame:" | b"setBounds:") => {
+                                (SyntheticObjectKind::View { bounds: old_bounds, .. }, b"initWithFrame:" | b"setFrame:" | b"setBounds:") => {
                                     let geometry = read_rect(&vectors);
                                     if let Some(SyntheticObjectKind::View { frame, bounds, .. }) =
                                         foundation.objects.get_mut(&receiver).map(|object| &mut object.kind)
@@ -14655,6 +15448,13 @@ fn execute_with_io(
                                             bounds[2..].copy_from_slice(&geometry[2..]);
                                         }
                                     }
+                                    autoresize_subviews(
+                                        receiver,
+                                        [f64::from_bits(old_bounds[2]), f64::from_bits(old_bounds[3])],
+                                        &view_hierarchy,
+                                        &mut guest_views,
+                                        &mut foundation,
+                                    );
                                     if selector == b"initWithFrame:" { receiver } else { 0 }
                                 }
                                 (SyntheticObjectKind::View { frame, bounds, .. }, b"frame" | b"bounds") => {
@@ -14673,11 +15473,15 @@ fn execute_with_io(
                                 }
                                 (SyntheticObjectKind::View { .. }, b"addSubview:") => {
                                     retain_subview(receiver, registers[2], &mut view_hierarchy, &mut objects, &mut foundation)?;
+                                    platform_views.view_changed(receiver);
                                     0
                                 }
                                 (SyntheticObjectKind::View { .. }, b"superview") =>
                                     view_hierarchy.parents.get(&receiver).copied().unwrap_or(0),
                                 (SyntheticObjectKind::View { .. }, b"removeFromSuperview") => {
+                                    if let Some(&parent) = view_hierarchy.parents.get(&receiver) {
+                                        platform_views.view_changed(parent);
+                                    }
                                     if view_hierarchy.detach(receiver) {
                                         release_managed_reference(receiver, &mut view_hierarchy, &mut guest_views, &mut objects, &mut foundation, &mut heap)?;
                                     }
@@ -14759,8 +15563,139 @@ fn execute_with_io(
                                         {
                                             *layer = Some(address);
                                         }
+                                        platform_views.forget(address);
+                                        platform_views.set_layer(receiver, address);
                                         address
                                     }
+                                }
+                                (SyntheticObjectKind::MapTable { .. }, b"initWithKeyOptions:valueOptions:capacity:") => {
+                                    if let Some(SyntheticObjectKind::MapTable { key_options, value_options, .. }) =
+                                        foundation.objects.get_mut(&receiver).map(|object| &mut object.kind)
+                                    {
+                                        *key_options = registers[2];
+                                        *value_options = registers[3];
+                                    }
+                                    receiver
+                                }
+                                (SyntheticObjectKind::MapTable { entries, key_options, value_options }, _)
+                                    if matches!(
+                                        selector.as_slice(),
+                                        b"setObject:forKey:"
+                                            | b"objectForKey:"
+                                            | b"removeObjectForKey:"
+                                            | b"removeAllObjects"
+                                            | b"count"
+                                            | b"objectEnumerator"
+                                            | b"keyEnumerator"
+                                    ) =>
+                                {
+                                    // NSPointerFunctionsWeakMemory and
+                                    // NSPointerFunctionsObjectPointerPersonality.
+                                    let weak = |options: u64| options & 0xff == 5;
+                                    let by_pointer = key_options & 0xff00 == 0x200 || weak(key_options);
+                                    let alive = |object: u64| {
+                                        objects.live.contains_key(&object)
+                                            || foundation.objects.contains_key(&object)
+                                            || block_references.contains_key(&object)
+                                            // A native Swift object, unless it was an
+                                            // app object that has been deallocated.
+                                            || !arc.is_deallocating(object)
+                                    };
+                                    let number = |object: u64| match foundation.objects.get(&object).map(|o| &o.kind) {
+                                        Some(SyntheticObjectKind::NumberInt(value)) => Some(*value as f64),
+                                        Some(SyntheticObjectKind::NumberBool(value)) => Some(f64::from(u8::from(*value))),
+                                        Some(SyntheticObjectKind::NumberFloat(value)) => Some(*value),
+                                        _ => None,
+                                    };
+                                    let same_key = |a: u64, b: u64| {
+                                        a == b
+                                            || (!by_pointer
+                                                && number(a).is_some()
+                                                && number(a) == number(b))
+                                    };
+                                    let present: Vec<(u64, u64)> = entries
+                                        .iter()
+                                        .copied()
+                                        .filter(|&(key, value)| {
+                                            (!weak(key_options) || alive(key)) && (!weak(value_options) || alive(value))
+                                        })
+                                        .collect();
+                                    let found = |key: u64| present.iter().position(|&(k, _)| same_key(k, key));
+                                    let mut updated = present.clone();
+                                    let result = match selector.as_slice() {
+                                        b"setObject:forKey:" => {
+                                            let (value, key) = (registers[2], registers[3]);
+                                            if !weak(value_options) {
+                                                deferred_retains.push(value);
+                                            }
+                                            if !weak(key_options) {
+                                                deferred_retains.push(key);
+                                            }
+                                            match found(key) {
+                                                Some(index) => {
+                                                    let (old_key, old_value) = updated[index];
+                                                    if !weak(value_options) {
+                                                        deferred_releases.push(old_value);
+                                                    }
+                                                    if !weak(key_options) {
+                                                        deferred_releases.push(old_key);
+                                                    }
+                                                    updated[index] = (key, value);
+                                                }
+                                                None => updated.push((key, value)),
+                                            }
+                                            0
+                                        }
+                                        b"objectForKey:" => found(registers[2]).map_or(0, |index| present[index].1),
+                                        b"removeObjectForKey:" => {
+                                            if let Some(index) = found(registers[2]) {
+                                                let (old_key, old_value) = updated.remove(index);
+                                                if !weak(value_options) {
+                                                    deferred_releases.push(old_value);
+                                                }
+                                                if !weak(key_options) {
+                                                    deferred_releases.push(old_key);
+                                                }
+                                            }
+                                            0
+                                        }
+                                        b"removeAllObjects" => {
+                                            for (key, value) in updated.drain(..) {
+                                                if !weak(value_options) {
+                                                    deferred_releases.push(value);
+                                                }
+                                                if !weak(key_options) {
+                                                    deferred_releases.push(key);
+                                                }
+                                            }
+                                            0
+                                        }
+                                        b"count" => present.len() as u64,
+                                        _ => {
+                                            let items = present
+                                                .iter()
+                                                .map(|&(key, value)| if selector == b"keyEnumerator" { key } else { value })
+                                                .collect();
+                                            foundation.alloc(SyntheticObjectKind::Enumerator { items, next: 0 }, false)?
+                                        }
+                                    };
+                                    if let Some(SyntheticObjectKind::MapTable { entries, .. }) =
+                                        foundation.objects.get_mut(&receiver).map(|object| &mut object.kind)
+                                    {
+                                        *entries = updated;
+                                    }
+                                    result
+                                }
+                                (SyntheticObjectKind::Enumerator { items, next }, b"nextObject") => {
+                                    if let Some(SyntheticObjectKind::Enumerator { next: stored, .. }) =
+                                        foundation.objects.get_mut(&receiver).map(|object| &mut object.kind)
+                                    {
+                                        *stored = next + 1;
+                                    }
+                                    items.get(next).copied().unwrap_or(0)
+                                }
+                                (SyntheticObjectKind::Enumerator { items, next }, b"allObjects") => {
+                                    foundation.alloc(SyntheticObjectKind::Array { items: items[next.min(items.len())..].to_vec() }, false)?
                                 }
                                 (SyntheticObjectKind::MutableSet { items }, b"count") => {
                                     items.len() as u64
@@ -15066,6 +16001,38 @@ fn execute_with_io(
                                 (SyntheticObjectKind::Array { items }, b"count") => {
                                     items.len() as u64
                                 }
+                                (SyntheticObjectKind::Array { items }, b"filteredArrayUsingPredicate:") => {
+                                    let block = match foundation.objects.get(&registers[2]).map(|object| &object.kind) {
+                                        Some(SyntheticObjectKind::Predicate { block }) => *block,
+                                        _ => return Err("filteredArrayUsingPredicate: needs a block predicate.".into()),
+                                    };
+                                    if items.is_empty() {
+                                        foundation.alloc(SyntheticObjectKind::Array { items }, false)?
+                                    } else {
+                                        let invoke = guest_bytes_at(
+                                            block,
+                                            readable_regions(&text, &threads, &heap, &data),
+                                        )
+                                        .ok_or_else(|| "Unmapped predicate block.".to_owned())
+                                        .and_then(|bytes| u64_at(bytes, 16))?;
+                                        let first = items[0];
+                                        sync_blocks.entry(current_tid).or_default().push(SyncBlockFrame {
+                                            return_pc: registers[30],
+                                            kind: SyncBlockKind::Filter {
+                                                block,
+                                                items,
+                                                next: 1,
+                                                kept: Vec::new(),
+                                            },
+                                        });
+                                        registers[0] = block;
+                                        registers[1] = first;
+                                        registers[2] = 0;
+                                        registers[30] = SYNC_BLOCK_RETURN;
+                                        pc = invoke;
+                                        continue;
+                                    }
+                                }
                                 (SyntheticObjectKind::Array { items }, b"enumerateObjectsUsingBlock:") => {
                                     let block = registers[2];
                                     if items.is_empty() || block == 0 {
@@ -15157,6 +16124,51 @@ fn execute_with_io(
                                     | b"setQualityOfService:"
                                     | b"setName:",
                                 ) => 0,
+                                (SyntheticObjectKind::Color { .. }, _)
+                                    if simulator_views::init_color(&selector, &[0.0; 8]).is_some() =>
+                                {
+                                    let mut d = [0.0; 8];
+                                    for (value, vector) in d.iter_mut().zip(&vectors) {
+                                        *value = f64::from_bits(u64_at(vector, 0)?);
+                                    }
+                                    if let (Some(rgba), Some(SyntheticObjectKind::Color { rgba: stored })) = (
+                                        simulator_views::init_color(&selector, &d),
+                                        foundation.objects.get_mut(&receiver).map(|object| &mut object.kind),
+                                    ) {
+                                        *stored = rgba;
+                                    }
+                                    receiver
+                                }
+                                // A colour is its own CGColor.
+                                (SyntheticObjectKind::Color { .. }, b"CGColor" | b"init") => receiver,
+                                (SyntheticObjectKind::Color { rgba }, b"colorWithAlphaComponent:") => {
+                                    let alpha = f64::from_bits(u64_at(&vectors[0], 0)?) as f32;
+                                    foundation.alloc(
+                                        SyntheticObjectKind::Color { rgba: [rgba[0], rgba[1], rgba[2], alpha] },
+                                        false,
+                                    )?
+                                }
+                                (SyntheticObjectKind::Color { rgba }, b"getRed:green:blue:alpha:" | b"getWhite:alpha:") => {
+                                    let components: Vec<f64> = if selector == b"getWhite:alpha:" {
+                                        vec![f64::from((rgba[0] + rgba[1] + rgba[2]) / 3.0), f64::from(rgba[3])]
+                                    } else {
+                                        rgba.iter().map(|&c| f64::from(c)).collect()
+                                    };
+                                    for (index, component) in components.into_iter().enumerate() {
+                                        let out = registers[2 + index];
+                                        if out != 0 {
+                                            deferred_writes.push((out, component.to_le_bytes().to_vec()));
+                                        }
+                                    }
+                                    1
+                                }
+                                (SyntheticObjectKind::Color { rgba }, b"isEqual:") => u64::from(
+                                    receiver == registers[2]
+                                        || matches!(
+                                            foundation.objects.get(&registers[2]).map(|object| &object.kind),
+                                            Some(SyntheticObjectKind::Color { rgba: other }) if *other == rgba
+                                        ),
+                                ),
                                 (SyntheticObjectKind::Layer, b"setAllowsGroupOpacity:" | b"setContentsScale:" | b"setRasterizationScale:" | b"setFramebufferOnly:" | b"setOpaque:" | b"setPixelFormat:" | b"setColorspace:") => 0,
                                 (
                                     SyntheticObjectKind::CfDictionary {
@@ -15442,6 +16454,25 @@ fn execute_with_io(
                                         String::new()
                                     };
                                     return Err(format!("Guest NSAssert failed: {desc}"));
+                                }
+                                (
+                                    SyntheticObjectKind::AssertionHandler,
+                                    b"handleFailureInFunction:file:lineNumber:description:",
+                                ) => {
+                                    let read = |object: u64| {
+                                        read_nsstring(object, &object_strings, &pointer_imports, |addr| {
+                                            guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                                        })
+                                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                                        .unwrap_or_default()
+                                    };
+                                    return Err(format!(
+                                        "Guest NSCAssert failed in {} ({}:{}): {}",
+                                        read(registers[2]),
+                                        read(registers[3]),
+                                        registers[4],
+                                        read(registers[5])
+                                    ));
                                 }
                                 (SyntheticObjectKind::Screen, b"bounds" | b"nativeBounds") => {
                                     let rect = if selector == b"nativeBounds" {
@@ -17248,13 +18279,17 @@ fn execute_with_io(
                             let mut method = None;
                             let mut synthetic_super = None;
                             let mut is_kind = false;
+                            // A message to `super` whose superclass Ycode models
+                            // skips the object's own methods.
+                            let skip_guest = super_dispatch.take() == Some((receiver, registers[1]));
                             for _ in 0..256 {
                                 is_kind |= current == registers[2];
                                 let record = classes
                                     .get(&current)
                                     .ok_or("Objective-C class is not registered.")?;
-                                if let Some((_, address)) =
-                                    guest_class_method(record, &selector, memory)?
+                                if !skip_guest
+                                    && let Some((_, address)) =
+                                        guest_class_method(record, &selector, memory)?
                                 {
                                     method = Some(address);
                                     break;
@@ -17304,7 +18339,31 @@ fn execute_with_io(
                                 pc = entry;
                                 continue;
                             }
+                            let mut drawn_as = None;
+                            let mut ancestor = synthetic_super;
+                            while let Some(sc) = ancestor {
+                                match sc {
+                                    SyntheticClass::UiView => drawn_as = Some(false),
+                                    SyntheticClass::CaLayer => drawn_as = Some(true),
+                                    _ => {}
+                                }
+                                ancestor = sc.superclass();
+                            }
+                            let styled = match drawn_as {
+                                Some(layer) => style_message!(receiver, layer, false, &selector),
+                                None => None,
+                            };
+                            if drawn_as == Some(false) && matches!(selector.as_slice(), b"setFrame:" | b"initWithFrame:") {
+                                platform_views.frame_changed(receiver);
+                            }
                             match selector.as_slice() {
+                                _ if styled.is_some() => styled.unwrap_or_default(),
+                                // A view subclass without its own initializer,
+                                // such as Flutter's ChildClippingView.
+                                b"initWithFrame:" if drawn_as == Some(false) => {
+                                    guest_views.entry(receiver).or_default().set_frame(read_rect(&vectors));
+                                    receiver
+                                }
                                 b"class" => *class,
                                 b"isKindOfClass:" => u64::from(is_kind),
                                 // UIAccessibilityCustomAction (Flutter's
@@ -17504,6 +18563,7 @@ fn execute_with_io(
                                         &mut objects,
                                         &mut foundation,
                                     )?;
+                                    platform_views.view_changed(receiver);
                                     0
                                 }
                                 b"addGestureRecognizer:"
@@ -17538,6 +18598,9 @@ fn execute_with_io(
                                     view_hierarchy.parents.get(&receiver).copied().unwrap_or(0)
                                 }
                                 b"removeFromSuperview" => {
+                                    if let Some(&parent) = view_hierarchy.parents.get(&receiver) {
+                                        platform_views.view_changed(parent);
+                                    }
                                     if view_hierarchy.detach(receiver) {
                                         release_managed_reference(
                                             receiver,
@@ -17577,6 +18640,8 @@ fn execute_with_io(
                                         let layer =
                                             foundation.alloc(SyntheticObjectKind::Layer, false)?;
                                         guest_views.entry(receiver).or_default().layer = Some(layer);
+                                        platform_views.forget(layer);
+                                        platform_views.set_layer(receiver, layer);
                                         layer
                                     }
                                 }
@@ -17592,12 +18657,14 @@ fn execute_with_io(
                                 }
                                 b"setFrame:" | b"setBounds:" => {
                                     let view = guest_views.entry(receiver).or_default();
+                                    let old = [f64::from_bits(view.bounds[2]), f64::from_bits(view.bounds[3])];
                                     let rect = read_rect(&vectors);
                                     if selector == b"setFrame:" {
                                         view.set_frame(rect);
                                     } else {
                                         view.bounds = rect;
                                     }
+                                    autoresize_subviews(receiver, old, &view_hierarchy, &mut guest_views, &mut foundation);
                                     0
                                 }
                                 b"autoresizingMask" => {
@@ -17910,6 +18977,23 @@ fn execute_with_io(
                                     .into(),
                             );
                         }
+                        if super_symbol.is_some_and(|symbol| symbol == "_OBJC_CLASS_$_WKWebView")
+                            && selector == b"initWithFrame:configuration:"
+                        {
+                            // An app subclass of WKWebView, such as
+                            // webview_flutter's WebViewImpl.
+                            guest_views.entry(receiver).or_default().set_frame(read_rect(&vectors));
+                            if !services.web.is_web_view(receiver) {
+                                services.web.register(receiver);
+                            }
+                            super_dispatch = Some((receiver, registers[1]));
+                            registers[0] = receiver;
+                            pc = imports
+                                .iter()
+                                .find_map(|(&address, name)| (name == "_objc_msgSend").then_some(address))
+                                .ok_or("A message to super needs objc_msgSend.")?;
+                            continue;
+                        }
                         if selector == b"init" || selector.starts_with(b"initWith") {
                             if selector == b"initWithFrame:"
                                 && super_symbol.is_some_and(|s| {
@@ -18020,8 +19104,15 @@ fn execute_with_io(
                             });
                             continue;
                         }
-                        registers[0] = 0;
-                        pc = registers[30];
+                        // Any other message to a superclass Ycode models runs
+                        // Ycode's own implementation, as `[super setFrame:]`
+                        // from a view subclass's frame override does.
+                        super_dispatch = Some((receiver, registers[1]));
+                        registers[0] = receiver;
+                        pc = imports
+                            .iter()
+                            .find_map(|(&address, name)| (name == "_objc_msgSend").then_some(address))
+                            .ok_or("A message to super needs objc_msgSend.")?;
                         continue;
                     }
                     let mut method = None;
@@ -18160,6 +19251,9 @@ fn execute_with_io(
                         }
                         if let Some(object) = foundation.objects.get(&value) {
                             object.kind.class().address(GUEST_SYNTHETIC_CLASS_BASE)
+                        } else if object_strings.contains_key(&value) || is_cfstring(value, &pointer_imports) {
+                            // Ycode's own strings and string literals.
+                            SyntheticClass::NsString.address(GUEST_SYNTHETIC_CLASS_BASE)
                         } else if (GUEST_SEMAPHORE_BASE..GUEST_HEAP_BASE).contains(&value) {
                             // Dispatch queue, group, and source handles, as the
                             // `OS_dispatch_source` protocol extensions ask for Self.
@@ -18228,6 +19322,45 @@ fn execute_with_io(
                             "Swift metadata at {value:#x} has no registered Objective-C class."
                         ));
                     }
+                }
+                // Associated objects: the value is kept per object and key,
+                // retained or copied (as a retain) unless the policy is assign.
+                "_objc_setAssociatedObject" => {
+                    let (object, key, value, policy) = (registers[0], registers[1], registers[2], registers[3]);
+                    // OBJC_ASSOCIATION_ASSIGN.
+                    let retains = policy != 0;
+                    if retains && value != 0 {
+                        deferred_retains.push(value);
+                    }
+                    let old = if value == 0 {
+                        associated_objects.remove(&(object, key))
+                    } else {
+                        associated_objects.insert((object, key), (value, policy))
+                    };
+                    if let Some((old, old_policy)) = old
+                        && old_policy != 0
+                    {
+                        deferred_releases.push(old);
+                    }
+                    0
+                }
+                "_objc_getAssociatedObject" => associated_objects
+                    .get(&(registers[0], registers[1]))
+                    .map_or(0, |&(value, _)| value),
+                "_objc_removeAssociatedObjects" => {
+                    let object = registers[0];
+                    let keys: Vec<(u64, u64)> = associated_objects
+                        .range((object, 0)..=(object, u64::MAX))
+                        .map(|(&key, _)| key)
+                        .collect();
+                    for key in keys {
+                        if let Some((old, policy)) = associated_objects.remove(&key)
+                            && policy != 0
+                        {
+                            deferred_releases.push(old);
+                        }
+                    }
+                    0
                 }
                 "_objc_lookUpClass" | "_objc_getClass" => {
                     let name = guest_string(registers[0])?;
@@ -24935,6 +26068,71 @@ fn execute_with_io(
                 }
                 _ => host_call(name, registers[0])?,
             };
+            // Results a message returns through memory, written once its
+            // handler no longer borrows guest memory.
+            for (address, bytes) in deferred_writes.drain(..) {
+                writable_slice(address, bytes.len(), &mut threads, &mut heap, &mut data)
+                    .ok_or("Unwritable message result.")?
+                    .copy_from_slice(&bytes);
+            }
+            for value in std::mem::take(&mut deferred_retains) {
+                if let Some((_, count)) = objects.live.get_mut(&value) {
+                    *count = count.saturating_add(1);
+                } else if foundation.objects.contains_key(&value) {
+                    foundation.retain(value);
+                } else if let Some(count) = block_references.get_mut(&value) {
+                    *count = count.saturating_add(1);
+                } else if value != 0
+                    && crate::simulator_swift::is_native_object(
+                        &SwiftGuest {
+                            text: &text,
+                            threads: &mut threads,
+                            heap: &mut heap,
+                            data: &mut data,
+                            object_strings: &mut object_strings,
+                            pointer_imports: &pointer_imports,
+                            classes: &classes,
+                            foundation: &mut foundation,
+                        },
+                        value,
+                    )
+                {
+                    // The Swift runtime counts a native Swift object; its
+                    // retain runs no guest code.
+                    let mut x = registers;
+                    x[0] = value;
+                    let mut swift_call = SwiftCall {
+                        name: "_swift_retain",
+                        x: &mut x,
+                        v: &mut vectors,
+                        sp,
+                        tid: current_tid,
+                        host: &mut SwiftGuest {
+                            text: &text,
+                            threads: &mut threads,
+                            heap: &mut heap,
+                            data: &mut data,
+                            object_strings: &mut object_strings,
+                            pointer_imports: &pointer_imports,
+                            classes: &classes,
+                            foundation: &mut foundation,
+                        },
+                    };
+                    swift.call(&mut swift_call).ok_or("The Swift runtime did not retain an object.")??;
+                }
+            }
+            // Releases of app and Foundation objects go through the release
+            // queue, which runs -dealloc where one is due. (A native Swift
+            // object a host container held keeps its reference.)
+            let releases: Vec<u64> = std::mem::take(&mut deferred_releases)
+                .into_iter()
+                .filter(|value| objects.live.contains_key(value) || foundation.objects.contains_key(value))
+                .collect();
+            if !releases.is_empty() {
+                release_queues.entry(current_tid).or_default().push((releases, registers[30], registers[0]));
+                pc = RELEASE_QUEUE_RETURN;
+                continue;
+            }
             // objc_alloc_init allocates as objc_alloc does, then sends -init.
             if alloc_init && registers[0] != 0 {
                 registers[1] =

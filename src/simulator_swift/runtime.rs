@@ -156,6 +156,16 @@ const UNOWNED_OPERATIONS: [&str; 10] = [
     "IsEqual",
 ];
 
+/// The object `YCODE_TRACE_RC` names, whose Swift reference counting is logged.
+fn trace_rc() -> Option<u64> {
+    static TRACE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| {
+        std::env::var("YCODE_TRACE_RC")
+            .ok()
+            .and_then(|text| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok())
+    })
+}
+
 /// The message `swift_abortRetainUnowned` reports.
 fn unowned_after_dealloc(object: u64) -> String {
     format!(
@@ -235,6 +245,13 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         return Some(unknown_unowned(state, call, operation));
     }
     let [a, b] = [call.x[0], call.x[1]];
+    if trace_rc() == Some(a) && (name.contains("etain") || name.contains("elease")) {
+        eprintln!(
+            "[ycode-rc] {name} {a:#x} bits={:#x} lr={:#x}",
+            call.host.read_u64(a + 8).unwrap_or(0),
+            call.x[30]
+        );
+    }
     Some(match name {
         "_swift_allocObject" => alloc_object(state, call),
         // (metadata, object): a class instance the compiler promoted to the
@@ -427,7 +444,15 @@ fn mutable_bits(host: &dyn SwiftHost, object: u64) -> Result<Option<u64>, String
     if object as i64 <= 0 {
         return Ok(None);
     }
-    let bits = host.read_u64(object + 8)?;
+    // A Foundation object Ycode keeps on the host has no memory to count in;
+    // its references are counted with the object.
+    let Some(bits) = host
+        .read(object + 8, 8)
+        .and_then(|bytes| bytes.first_chunk::<8>().copied())
+        .map(u64::from_le_bytes)
+    else {
+        return Ok(None);
+    };
     if bits & IMMORTAL_MASK == IMMORTAL_MASK {
         return Ok(None);
     }
@@ -685,7 +710,12 @@ fn unowned_retain_strong(host: &mut dyn SwiftHost, object: u64) -> Result<(), St
 /// `swift_unownedCheck`.
 fn unowned_check(host: &dyn SwiftHost, object: u64) -> Result<(), String> {
     if object as i64 > 0 && host.read_u64(object + 8)? & IS_DEINITING != 0 {
-        return Err(unowned_after_dealloc(object));
+        let class = host
+            .read_u64(object)
+            .and_then(|isa| host.class_name(isa & ISA_MASK))
+            .map(|name| String::from_utf8_lossy(&name).into_owned())
+            .unwrap_or_default();
+        return Err(format!("{} ({class})", unowned_after_dealloc(object)));
     }
     Ok(())
 }

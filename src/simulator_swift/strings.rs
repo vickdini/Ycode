@@ -57,6 +57,8 @@ const BOOL_FROM_STRING: &str = "_$sSbySbSgSScfC";
 const STRING_ACCESSOR: &str = "_$sSSMa";
 const INT_ACCESSOR: &str = "_$sSiMa";
 const INT64_ACCESSOR: &str = "_$ss5Int64VMa";
+const UINT_ACCESSOR: &str = "_$sSuMa";
+pub const UINT_METADATA: &str = "_$sSuN";
 const STRING_DESCRIPTION: &str = "_$sSSs23CustomStringConvertiblesSsADP11descriptionSSvgTW";
 const STRING_WRITE: &str = "_$sSSs20TextOutputStreamablesSsADP5write2toyqd__z_ts0aB6StreamRd__lFTW";
 const INT_DESCRIPTION: &str = "_$sSis23CustomStringConvertiblesSsADP11descriptionSSvgTW";
@@ -198,6 +200,7 @@ pub struct State {
     string_metadata: u64,
     int_metadata: u64,
     int64_metadata: u64,
+    uint_metadata: u64,
     bool_metadata: u64,
     double_metadata: u64,
     string_description: u64,
@@ -213,6 +216,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     let bool_metadata = metadata_slot(data, BOOL_METADATA);
     let double_metadata = metadata_slot(data, DOUBLE_METADATA);
     let int64_metadata = metadata_slot(data, INT64_METADATA);
+    let uint_metadata = metadata_slot(data, UINT_METADATA);
     let module = data.symbol(SWIFT_MODULE, 12);
     let swift = data.c_string(b"Swift");
     data.set_u32(module, CONTEXT_MODULE);
@@ -234,6 +238,9 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     let int64_descriptor =
         struct_descriptor(data, "_$ss5Int64VMn", module, b"Int64", INT64_ACCESSOR);
     struct_metadata(data, int64_metadata, int_vwt, int64_descriptor);
+    // UInt has Int's layout and value witnesses.
+    let uint_descriptor = struct_descriptor(data, "_$sSuMn", module, b"UInt", UINT_ACCESSOR);
+    struct_metadata(data, uint_metadata, int_vwt, uint_descriptor);
     let bool_vwt = value_witnesses(
         data,
         "_$sSbWV",
@@ -416,6 +423,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         string_metadata,
         int_metadata,
         int64_metadata,
+        uint_metadata,
         bool_metadata,
         double_metadata,
         string_description,
@@ -576,11 +584,13 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         // The value and its metadata in x0/x1, then the CustomStringConvertible table.
         APPEND_DESCRIBABLE | APPEND_STREAMABLE => append_describable(strings, call),
         TYPE_NAME => type_name_call(call),
-        STRING_ACCESSOR | INT_ACCESSOR | INT64_ACCESSOR | BOOL_ACCESSOR | DOUBLE_ACCESSOR => {
+        STRING_ACCESSOR | INT_ACCESSOR | INT64_ACCESSOR | UINT_ACCESSOR | BOOL_ACCESSOR
+        | DOUBLE_ACCESSOR => {
             call.x[0] = match call.name {
                 STRING_ACCESSOR => strings.string_metadata,
                 INT_ACCESSOR => strings.int_metadata,
                 INT64_ACCESSOR => strings.int64_metadata,
+                UINT_ACCESSOR => strings.uint_metadata,
                 BOOL_ACCESSOR => strings.bool_metadata,
                 _ => strings.double_metadata,
             };

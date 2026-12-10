@@ -259,6 +259,15 @@ SOFTWARE.
 Ycode downloads the Flutter engine (`Flutter.framework`) and Flutter itself
 from Google's servers when it needs them; it doesn't redistribute them.
 
+## Web engines
+
+Web views use the host's own web engine at run time: WebKit on macOS, Microsoft
+Edge WebView2 on Windows, and WebKitGTK on Linux. Ycode doesn't ship or link
+them; it loads them when an app first makes a web view. On Windows it loads
+Microsoft's `WebView2Loader.dll` dynamically instead of linking the static
+loader that the `webview2-com-sys` crate carries, whose code the binary
+doesn't include.
+
 ## OpenH264
 
 Screen recordings ([simulator_record.rs](../src/simulator_record.rs)) are

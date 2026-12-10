@@ -432,12 +432,23 @@ pub fn update_class_metadata(
             u64::from(read_u32(host, superclass + CLASS_INSTANCE_ALIGN_MASK)? & 0xffff),
         )
     } else {
-        (
-            u64::from(read_u32(host, read_only + RO_INSTANCE_START)?),
-            OBJC_ALIGN_MASK,
-        )
+        // An Objective-C superclass may be bigger at run time than the
+        // compiler saw, with instance variables its @implementation declares
+        // (such as FlutterStandardReader's): the Objective-C runtime then
+        // slides this class's instance variables past them, as here. A class
+        // Ycode models itself keeps no state in the object.
+        let compiled = u64::from(read_u32(host, read_only + RO_INSTANCE_START)?);
+        let parent_size = host.objc_instance_size(superclass).unwrap_or(0);
+        (compiled.max((parent_size + OBJC_ALIGN_MASK) & !OBJC_ALIGN_MASK), OBJC_ALIGN_MASK)
     };
     let start = u64::from(read_u32(host, read_only + RO_INSTANCE_START)?);
+    if super::trace_swift() {
+        eprintln!(
+            "[swift] updateClassMetadata {} start={start} size={size} superclass={}",
+            String::from_utf8_lossy(&host.class_name(class).unwrap_or_default()),
+            String::from_utf8_lossy(&host.class_name(superclass).unwrap_or_default()),
+        );
+    }
     if start < size {
         write_u32(host, read_only + RO_INSTANCE_START, size as u32)?;
     } else {

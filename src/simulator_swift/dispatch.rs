@@ -97,6 +97,10 @@ const BARRIER: u64 = 0x1;
 const CONCURRENT: u64 = 0x2;
 const INITIALLY_INACTIVE: u64 = 0x4;
 const SET_ALGEBRA_INIT: &str = "_$ss10SetAlgebraPyxqd__ncSTRd__7ElementQyd__ACRtzlufCTj";
+/// `SetAlgebra.init(arrayLiteral:)`, the default an option set's array literal
+/// reaches, such as `[.weakMemory, .objectPointerPersonality]`.
+const SET_ALGEBRA_ARRAY_LITERAL: &str =
+    "_$ss10SetAlgebraPs7ElementQz012ArrayLiteralC0RtzrlE05arrayE0xAFd_tcfC";
 const FLAGS_SET_ALGEBRA: &str = "_$s8Dispatch0A13WorkItemFlagsVs10SetAlgebraAAMc";
 const ATTRIBUTES_SET_ALGEBRA: &str =
     "_$sSo17OS_dispatch_queueC8DispatchE10AttributesVs10SetAlgebraACMc";
@@ -970,6 +974,7 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             ))
         })(),
         SET_ALGEBRA_INIT => option_set_from_sequence(state, call),
+        SET_ALGEBRA_ARRAY_LITERAL => option_set_from_array_literal(state, call),
         OPTION_SET_UNSUPPORTED_WITNESS => Err(
             "Dispatch option sets support only SetAlgebra.init(_:) in the simulator.".into(),
         ),
@@ -1144,27 +1149,65 @@ fn option_set_from_sequence(
 ) -> Result<Outcome, String> {
     // x0: the sequence (owned, indirect), x1: its metadata, x2: its Sequence
     // conformance, x3: Self, x4: Self's SetAlgebra witness table, x8: the result.
+    // Dispatch's options are 8-byte values; other option sets say their
+    // width in their value witnesses.
     let dispatch = &state.dispatch;
-    if ![
+    let size = if [
         dispatch.flags_set_algebra,
         dispatch.attributes_set_algebra,
         dispatch.timer_flags_set_algebra,
     ]
     .contains(&call.x[4])
     {
+        8
+    } else {
+        let vwt = call.host.read_u64(call.x[3].wrapping_sub(8))?;
+        call.host.read_u64(vwt + 64)? as usize
+    };
+    if !matches!(size, 1 | 2 | 4 | 8) {
         return Err(format!(
-            "SetAlgebra.init(_:) is supported only for DispatchWorkItemFlags, DispatchQueue.Attributes, and DispatchSource.TimerFlags, not witness table {:#x}.",
-            call.x[4]
+            "SetAlgebra.init(_:) supports option sets of integer raw values, not {size}-byte values."
         ));
     }
     let buffer = call.host.read_u64(call.x[0])?;
-    let elements = abi::read_array(call.host, buffer, 8)?;
-    let raw = elements
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .fold(0, |raw, element| raw | u64::from_le_bytes(*element));
-    call.host.write_u64(call.x[8], raw)?;
+    let elements = abi::read_array(call.host, buffer, size as u64)?;
+    let raw = elements.chunks_exact(size).fold(0_u64, |raw, element| {
+        let mut bytes = [0_u8; 8];
+        bytes[..size].copy_from_slice(element);
+        raw | u64::from_le_bytes(bytes)
+    });
+    call.host.write(call.x[8], &raw.to_le_bytes()[..size])?;
+    Ok(forward(
+        state.dispatch.imports[SWIFT_RELEASE],
+        vec![buffer],
+        returned,
+        0,
+    ))
+}
+
+/// `SetAlgebra.init(arrayLiteral:)` for an option set: the union of the
+/// elements' raw values. x0: the array (owned), x1: Self, x2: Self's
+/// `SetAlgebra` witness table, x8: the result.
+fn option_set_from_array_literal(
+    state: &SwiftState,
+    call: &mut SwiftCall<'_>,
+) -> Result<Outcome, String> {
+    let buffer = call.x[0];
+    // The value witness table's size field.
+    let vwt = call.host.read_u64(call.x[1].wrapping_sub(8))?;
+    let size = call.host.read_u64(vwt + 64)? as usize;
+    if !matches!(size, 1 | 2 | 4 | 8) {
+        return Err(format!(
+            "SetAlgebra.init(arrayLiteral:) supports option sets of integer raw values, not {size}-byte values."
+        ));
+    }
+    let elements = abi::read_array(call.host, buffer, size as u64)?;
+    let raw = elements.chunks_exact(size).fold(0_u64, |raw, element| {
+        let mut bytes = [0_u8; 8];
+        bytes[..size].copy_from_slice(element);
+        raw | u64::from_le_bytes(bytes)
+    });
+    call.host.write(call.x[8], &raw.to_le_bytes()[..size])?;
     Ok(forward(
         state.dispatch.imports[SWIFT_RELEASE],
         vec![buffer],

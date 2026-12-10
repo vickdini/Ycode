@@ -16,10 +16,11 @@ mod casts;
 mod collections;
 mod cryptokit;
 mod dispatch;
-mod foundation;
+pub mod foundation;
 mod hashed;
 mod metadata;
 mod network;
+mod option_sets;
 mod runtime;
 mod strings;
 mod varargs;
@@ -233,6 +234,22 @@ pub trait SwiftHost {
     }
 
     /// The class object with an Objective-C name, if the simulator knows one.
+    /// The URL, method, headers, body, and timeout of an `NSURLRequest`.
+    fn url_request(&self, object: u64) -> Result<foundation::RequestFields, String> {
+        Err(format!("{object:#x} is not an NSURLRequest the simulator knows."))
+    }
+
+    /// A new `NSURLRequest`, at +1.
+    fn make_url_request(&mut self, _fields: &foundation::RequestFields) -> Result<u64, String> {
+        Err("URL requests are unavailable here.".into())
+    }
+
+    /// The instance size of an app Objective-C class, after the runtime slid
+    /// its instance variables; `None` for classes Ycode models itself.
+    fn objc_instance_size(&self, _class: u64) -> Option<u64> {
+        None
+    }
+
     fn class_named(&self, _name: &[u8]) -> Option<u64> {
         None
     }
@@ -391,7 +408,7 @@ impl SwiftData {
 
 /// Whether `YCODE_TRACE_SWIFT` asks to name each handler that fails, for
 /// diagnosing runtime gaps.
-fn trace_swift() -> bool {
+pub(crate) fn trace_swift() -> bool {
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TRACE.get_or_init(|| std::env::var_os("YCODE_TRACE_SWIFT").is_some())
 }
@@ -432,6 +449,7 @@ impl SwiftState {
         cryptokit::install(&mut state, &mut data);
         network::install(&mut state, &mut data);
         varargs::install(&mut state, &mut data);
+        option_sets::install(&mut state, &mut data);
         casts::finish_install(&mut state, &data);
         if data.bytes.len() > SWIFT_DATA_LIMIT {
             return Err("Swift data symbols exceed the simulator budget.".into());
@@ -476,7 +494,8 @@ impl SwiftState {
             .or_else(|| dispatch::call(self, call))
             .or_else(|| cryptokit::call(self, call))
             .or_else(|| network::call(self, call))
-            .or_else(|| varargs::call(self, call))?;
+            .or_else(|| varargs::call(self, call))
+            .or_else(|| option_sets::call(self, call))?;
         if let Err(error) = &outcome
             && trace_swift()
         {

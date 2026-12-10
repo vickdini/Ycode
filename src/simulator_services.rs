@@ -20,6 +20,7 @@
 //! `YCODE_PUSH` delivers APNs payload files once the app has drawn a frame.
 
 use crate::{
+    simulator_webview,
     simulator_container::Container,
     simulator_darwin::SyntheticClass,
     simulator_location::{self, Authorization, Event, Fix, LocationScript, Locations, Scenario},
@@ -98,6 +99,7 @@ pub fn is_service_class(class: SyntheticClass) -> bool {
     ) || simulator_urlsession::is_url_class(class)
         || simulator_photos::is_photo_class(class)
         || simulator_metal::is_metal_class(class)
+        || simulator_webview::is_web_class(class)
 }
 
 /// `UNNotificationContent`'s properties.
@@ -187,6 +189,8 @@ pub enum ServiceObject {
     Photo(PhotoObject),
     /// Metal devices, GPU objects, and `CAMetalLayer`s (simulator_metal.rs).
     Metal(simulator_metal::MetalObject),
+    /// WebKit's objects around a web view (simulator_webview.rs).
+    Web(simulator_webview::WebObject),
 }
 
 impl ServiceObject {
@@ -215,6 +219,7 @@ impl ServiceObject {
             Self::Url(object) => object.class(),
             Self::Photo(object) => object.class(),
             Self::Metal(object) => object.class(),
+            Self::Web(object) => object.class(),
         }
     }
 }
@@ -317,6 +322,15 @@ pub trait ServicesGuest {
     }
     fn read_bytes(&self, _address: u64, _length: usize) -> Option<Vec<u8>> {
         None
+    }
+    /// Whether an app object implements a method, as `respondsToSelector:`.
+    fn guest_responds(&self, _object: u64, _selector: &[u8]) -> bool {
+        true
+    }
+    /// The host URL of a file URL in the app's file system, for the host's
+    /// web engine.
+    fn host_url(&self, url: &str) -> String {
+        url.to_owned()
     }
 }
 
@@ -575,6 +589,8 @@ pub struct Services {
     pub photos: Photos,
     /// The Metal device and the blocks Metal calls.
     pub metal: simulator_metal::Metal,
+    /// The app's web views (simulator_webview.rs).
+    pub web: simulator_webview::WebViews,
 }
 
 /// How long the simulated user takes to tap a banner.
@@ -621,12 +637,15 @@ impl Services {
             url: UrlSessions::default(),
             photos: Photos::new(preview)?,
             metal: simulator_metal::Metal::default(),
+            web: simulator_webview::WebViews::default(),
         })
     }
 
     /// Whether the main thread has service work to do at `now`.
     pub fn has_work(&self, now: u64, host_events: bool) -> bool {
         !self.calls.is_empty()
+            || self.web.has_calls()
+            || crate::webview_host::has_events()
             || self.url.has_results()
             || self.photos.has_work(host_events)
             || self
@@ -642,12 +661,12 @@ impl Services {
 
     /// Whether an `NSURLSession` request is running on the host.
     pub fn network_pending(&self) -> bool {
-        self.url.pending()
+        self.url.pending() || self.web.busy()
     }
 
     /// Whether a finished `NSURLSession` request waits for the main thread.
     pub fn network_results(&self) -> bool {
-        self.url.has_results()
+        self.url.has_results() || crate::webview_host::has_events()
     }
 
     /// When the next notification fires.
@@ -663,6 +682,11 @@ impl Services {
             .min()
     }
 
+    /// Queues a call for the main thread's next idle moment.
+    pub fn push_call(&mut self, call: Call) {
+        self.calls.push_back(call);
+    }
+
     /// The next call for the main thread, firing due notifications and, with
     /// `host_events`, delivering scripted pushes.
     pub fn next_call(
@@ -674,6 +698,12 @@ impl Services {
     ) -> Result<Option<Call>, String> {
         self.now = self.now.max(now);
         if let Some(call) = self.calls.pop_front() {
+            return Ok(Some(call));
+        }
+        if crate::webview_host::has_events() {
+            self.web.poll(guest)?;
+        }
+        if let Some(call) = self.web.next_call() {
             return Ok(Some(call));
         }
         if let Some(call) = self.url.next_call(guest)? {
@@ -929,6 +959,9 @@ impl Services {
         argument: u64,
         guest: &mut dyn ServicesGuest,
     ) -> Result<u64, String> {
+        if self.web.decided(block, argument) {
+            return Ok(0);
+        }
         let Some(&kind) = self.host_blocks.get(&block) else {
             return Err(format!("Unknown service completion handler {block:#x}."));
         };
@@ -1210,6 +1243,11 @@ impl Services {
         if simulator_metal::is_metal_class(class) {
             return simulator_metal::class_message(&mut self.metal, class, selector, args, guest);
         }
+        if simulator_webview::is_web_class(class)
+            && let Some(reply) = self.web.class_message(class, selector, guest)?
+        {
+            return Ok(Some(reply));
+        }
         let x = &args.x;
         if simulator_urlsession::is_url_class(class)
             && let Some(reply) = self.url.class_message(class, selector, args, guest)?
@@ -1399,6 +1437,11 @@ impl Services {
         }
         if matches!(guest.object(receiver), Some(ServiceObject::Photo(_))) {
             return self.photos.instance_message(receiver, selector, args, guest, container);
+        }
+        if let Some(ServiceObject::Web(object)) = guest.object(receiver).cloned()
+            && let Some(reply) = self.web.instance_message(receiver, &object, selector, args, guest)?
+        {
+            return Ok(Some(reply));
         }
         let Some(object) = guest.object(receiver).cloned() else {
             return Ok(None);
@@ -2333,6 +2376,9 @@ pub fn block_argument(selector: &[u8]) -> Option<usize> {
     if let Some(index) = simulator_metal::block_argument(selector) {
         return Some(index);
     }
+    if let Some(index) = simulator_webview::block_argument(selector) {
+        return Some(index);
+    }
     Some(match selector {
         b"getNotificationSettingsWithCompletionHandler:"
         | b"getPendingNotificationRequestsWithCompletionHandler:"
@@ -2387,7 +2433,8 @@ fn new_instance(class: SyntheticClass) -> Option<ServiceObject> {
         _ => {
             return simulator_urlsession::new_instance(class)
                 .or_else(|| simulator_photos::new_instance(class).map(ServiceObject::Photo))
-                .or_else(|| simulator_metal::new_instance(class).map(ServiceObject::Metal));
+                .or_else(|| simulator_metal::new_instance(class).map(ServiceObject::Metal))
+                .or_else(|| simulator_webview::new_instance(class).map(ServiceObject::Web));
         }
     })
 }

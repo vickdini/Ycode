@@ -588,9 +588,35 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         conformances::GET_EXISTENTIAL_METADATA => conformances::get_existential_metadata(casts, call),
         GET_FOREIGN_TYPE => get_foreign_type(casts, call),
         DYNAMIC_CAST => dynamic_cast(casts, call),
-        "_swift_dynamicCastObjCClass" | "_swift_dynamicCastObjCClassUnconditional" => {
-            cast_objc_class(call)
-        }
+        // (object, count, protocols): the object when its class adopts every
+        // protocol, which match by name; every object is an NSObject.
+        "_swift_dynamicCastObjCProtocolConditional" | "_swift_dynamicCastObjCProtocolUnconditional" => (|| {
+            let [object, count, protocols] = [call.x[0], call.x[1], call.x[2]];
+            if object == 0 {
+                return Ok(Outcome::Return);
+            }
+            let class = call.host.object_class(object)?;
+            for index in 0..count.min(64) {
+                let protocol = call.host.read_u64(protocols + 8 * index)?;
+                let name = call.host.read_c_string(call.host.read_u64(protocol + 8)?)?;
+                if name != b"NSObject" && !class_conforms_to_objc_protocol(&*call.host, class, &name)? {
+                    if call.name.ends_with("Unconditional") {
+                        return Err(format!(
+                            "Could not cast object {object:#x} to protocol {}.",
+                            String::from_utf8_lossy(&name)
+                        ));
+                    }
+                    call.x[0] = 0;
+                    break;
+                }
+            }
+            Ok(Outcome::Return)
+        })(),
+        // A Swift class's metadata is its Objective-C class object.
+        "_swift_dynamicCastObjCClass"
+        | "_swift_dynamicCastObjCClassUnconditional"
+        | "_swift_dynamicCastClass"
+        | "_swift_dynamicCastClassUnconditional" => cast_objc_class(call),
         GET_DYNAMIC_TYPE => get_dynamic_type(casts, call),
         // (request, elements..., labels, proposed witnesses) for two and three
         // elements; the general form takes (request, flags with the count in the
@@ -1093,6 +1119,20 @@ fn context_name(host: &dyn SwiftHost, descriptor: u64) -> Result<String, String>
 }
 
 /// Whether metadata is `Swift.<name>`, judged by its nominal type descriptor.
+/// Whether `metadata` is the type `name` of module `module`.
+fn is_module_type(host: &dyn SwiftHost, metadata: u64, module: &str, name: &str) -> Result<bool, String> {
+    let Some(descriptor) = descriptor(host, metadata)? else {
+        return Ok(false);
+    };
+    if context_name(host, descriptor)? != name {
+        return Ok(false);
+    }
+    let parent = indirectable(host, descriptor + 4)?;
+    Ok(parent != 0
+        && read_u32(host, parent)? & 0x1f == CONTEXT_MODULE
+        && context_name(host, parent)? == module)
+}
+
 fn is_swift_type(host: &dyn SwiftHost, metadata: u64, name: &str) -> Result<bool, String> {
     let Some(descriptor) = descriptor(host, metadata)? else {
         return Ok(false);
@@ -1501,6 +1541,58 @@ fn get_type(
             cache: (arguments == 0).then_some(name),
         },
     )
+}
+
+/// `swift_getAssociatedTypeWitness` for a conformance the collections group
+/// doesn't know: the witness table's entry for the associated type is either
+/// its metadata or, until resolved, a mangled name (marked by the low bit) in
+/// the context of the non-generic conforming type, which resolves as
+/// `swift_getTypeByMangledNameInContext` does and is then cached in the
+/// table.
+pub(super) fn associated_type(
+    state: &mut SwiftState,
+    call: &mut SwiftCall<'_>,
+) -> Result<Outcome, String> {
+    let [request, table, base, associated] = [call.x[0], call.x[1], call.x[3], call.x[4]];
+    if associated <= base || (associated - base) % 8 != 0 || associated - base > 8 * 256 {
+        return Err(format!(
+            "Associated type descriptor {associated:#x} isn't a requirement after {base:#x}."
+        ));
+    }
+    let slot = table + (associated - base);
+    let witness = call.host.read_u64(slot)?;
+    if witness & 1 == 0 && witness != 0 {
+        [call.x[0], call.x[1]] = [witness, 0];
+        return Ok(Outcome::Return);
+    }
+    let mut name = witness & !1;
+    if name == 0 {
+        return Err(format!("Witness table {table:#x} has no associated type at {slot:#x}."));
+    }
+    // A leading 0xFF marks a name in the protocol's context.
+    if read_u8(call.host, name)? == 0xff {
+        name += 1;
+    }
+    // Symbolic references carry four bytes after their marker.
+    let mut length = 0;
+    loop {
+        let byte = read_u8(call.host, name + length)?;
+        match byte {
+            0 => break,
+            1..=0x17 => length += 5,
+            0x18..=0x1f => length += 9,
+            _ => length += 1,
+        }
+        if length > 4096 {
+            return Err("Associated type name is too long.".into());
+        }
+    }
+    let outcome = get_type(&mut state.casts, call, request, name, length, 0)?;
+    if matches!(outcome, Outcome::Return) && call.x[0] != 0 {
+        call.host.write_u64(slot, call.x[0])?;
+        call.x[1] = 0;
+    }
+    Ok(outcome)
 }
 
 /// `swift_getForeignTypeMetadata(request, candidate)`: metadata the compiler emits
@@ -2522,6 +2614,14 @@ fn dynamic_cast(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome, 
         [call.x[0], call.x[1], call.x[2], call.x[3], call.x[4]];
     let take = flags & CAST_TAKE_ON_SUCCESS != 0;
     let mut steps = Vec::new();
+    if super::trace_swift() {
+        eprintln!(
+            "[swift] cast {} -> {} src words {:x?}",
+            describe(casts, call.host, source),
+            describe(casts, call.host, target),
+            (0..5).map(|i| call.host.read_u64(src + 8 * i).unwrap_or(0)).collect::<Vec<_>>()
+        );
+    }
     if cast(
         casts, call.host, dest, src, source, target, take, &mut steps,
     )? {
@@ -2920,6 +3020,44 @@ fn bridge_from_object(
     }
     let class = host.object_class(object)?;
     let to_bool = Some(target) == casts.standard_type("_$sSbN");
+    // An NSURLRequest becomes a URLRequest holding a copy of it.
+    if is_module_type(host, target, "Foundation", "URLRequest").unwrap_or(false)
+        && (inherits_named(host, class, b"NSURLRequest")?
+            || inherits_named(host, class, b"NSMutableURLRequest")?)
+    {
+        let fields = host.url_request(object)?;
+        let copy = host.make_url_request(&fields)?;
+        host.write_u64(dest, copy)?;
+        if take {
+            steps.push(Step::call(casts.stub(UNKNOWN_RELEASE)?, vec![object]));
+        }
+        return Ok(true);
+    }
+    // Fixed-width integers take an NSNumber whose value they hold exactly.
+    for (symbol, bytes, signed) in [("_$ss5Int64VN", 8, true), ("_$ss4Int8VN", 1, true), ("_$sSuN", 8, false)] {
+        if Some(target) == casts.standard_type(symbol) && inherits_named(host, class, b"NSNumber")? {
+            let value = match host.nsnumber_value(object)? {
+                NumberValue::Int(value) => Some(value),
+                NumberValue::Bool(value) => Some(i64::from(value)),
+                NumberValue::Double(value) => (value.fract() == 0.0 && value.abs() < 9.2e18).then_some(value as i64),
+            };
+            let fits = value.is_some_and(|value| {
+                if bytes == 8 {
+                    signed || value >= 0
+                } else {
+                    i8::try_from(value).is_ok()
+                }
+            });
+            let (Some(value), true) = (value, fits) else {
+                return Ok(false);
+            };
+            host.write(dest, &value.to_le_bytes()[..bytes])?;
+            if take {
+                steps.push(Step::call(casts.stub(UNKNOWN_RELEASE)?, vec![object]));
+            }
+            return Ok(true);
+        }
+    }
     if (to_bool || Some(target) == casts.standard_type("_$sSdN"))
         && inherits_named(host, class, b"NSNumber")?
     {
@@ -2951,15 +3089,13 @@ fn bridge_from_object(
             1,
         )
     } else {
-        for symbol in ["_$sSfN", "_$sSuN"] {
-            if Some(target) == casts.standard_type(symbol)
-                && inherits_named(host, class, b"NSNumber")?
-            {
-                return Err(format!(
-                    "Bridging NSNumber to '{}' is unsupported.",
-                    describe(casts, host, target)
-                ));
-            }
+        if Some(target) == casts.standard_type("_$sSfN")
+            && inherits_named(host, class, b"NSNumber")?
+        {
+            return Err(format!(
+                "Bridging NSNumber to '{}' is unsupported.",
+                describe(casts, host, target)
+            ));
         }
         return Ok(false);
     };
@@ -3210,6 +3346,13 @@ fn bridge_any_object_to_any(
 fn bridge_anything(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
     let [value, metadata] = [call.x[0], call.x[1]];
     let mut steps = Vec::new();
+    if super::trace_swift() {
+        eprintln!(
+            "[swift] bridge {} words {:x?}",
+            describe(casts, call.host, metadata),
+            (0..5).map(|i| call.host.read_u64(value + 8 * i).unwrap_or(0)).collect::<Vec<_>>()
+        );
+    }
     match bridge_value(casts, call.host, value, metadata, 0, &mut steps)? {
         Some(object) => run(casts, call, steps, Finish::Value(object)),
         None => run(casts, call, steps, Finish::Result),
@@ -3264,6 +3407,12 @@ fn bridge_value(
                 DATA_TO_NSDATA,
                 vec![host.read_u64(value)?, host.read_u64(value + 8)?],
             )
+        } else if Some(metadata) == casts.standard_type("_$ss5Int64VN")
+            || Some(metadata) == casts.standard_type("_$sSuN")
+        {
+            // Int64 and UInt bridge to NSNumber as Int does.
+            let number = host.read_u64(value)? as i64;
+            return host.make_nsnumber(NumberValue::Int(number)).map(Some);
         } else if Some(metadata) == casts.standard_type("_$sSbN") {
             let flag = read_u8(host, value)? & 1 != 0;
             return host.make_nsnumber(NumberValue::Bool(flag)).map(Some);
