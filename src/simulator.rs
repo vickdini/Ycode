@@ -5583,6 +5583,15 @@ struct CopiedBlock {
     helper: Option<u64>,
 }
 
+/// Logs a heap block's copy for `YCODE_TRACE_DEALLOC`, with its invoke
+/// function, so blocks that are never freed can be told apart.
+fn trace_block_copy(address: u64, invoke: u64) {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *TRACE.get_or_init(|| std::env::var_os("YCODE_TRACE_DEALLOC").is_some()) {
+        eprintln!("[ycode-block] copy {address:#x} invoke {invoke:#x}");
+    }
+}
+
 /// `_Block_copy` without running the copy helper, which the caller runs from guest
 /// code when [`CopiedBlock::helper`] is set.
 fn copy_guest_block(
@@ -5633,6 +5642,7 @@ fn copy_guest_block(
     let offset = (address - heap.base()) as usize;
     heap.bytes_mut()[offset..offset + size].copy_from_slice(&copy);
     block_references.insert(address, 1);
+    trace_block_copy(address, u64_at(&copy, 16)?);
     Ok(CopiedBlock { address, helper })
 }
 
@@ -11067,6 +11077,7 @@ fn execute_with_io(
                             let offset = (address - heap.base()) as usize;
                             heap.bytes_mut()[offset..offset + size].copy_from_slice(&copy);
                             block_references.insert(address, 1);
+                            trace_block_copy(address, u64_at(&copy, 16)?);
                             if let Some(helper) = helper {
                                 block_helpers.entry(current_tid).or_default().push((
                                     registers[30],
@@ -17121,6 +17132,7 @@ fn execute_with_io(
                                             heap.bytes_mut()[offset..offset + size]
                                                 .copy_from_slice(&copy);
                                             block_references.insert(address, 1);
+                                            trace_block_copy(address, u64_at(&copy, 16)?);
                                             if let Some(helper) = helper {
                                                 block_helpers.entry(current_tid).or_default().push(
                                                     (
@@ -17149,39 +17161,15 @@ fn execute_with_io(
                                     }
                                     receiver
                                 }
-                                b"autorelease" => receiver,
-                                b"release" => {
-                                    if let Some(count) = block_references.get_mut(&receiver) {
-                                        *count -= 1;
-                                        if *count == 0 {
-                                            block_references.remove(&receiver);
-                                            let memory = |address| {
-                                                guest_bytes_at(
-                                                    address,
-                                                    readable_regions(&text, &threads, &heap, &data),
-                                                )
-                                            };
-                                            let bytes = memory(receiver)
-                                                .ok_or("Unmapped guest heap block.")?;
-                                            if u32_at(bytes, 8)? & BLOCK_HAS_COPY_DISPOSE != 0 {
-                                                let descriptor = memory(u64_at(bytes, 24)?)
-                                                    .ok_or("Unmapped guest block descriptor.")?;
-                                                let helper = u64_at(descriptor, 24)?;
-                                                block_helpers
-                                                    .entry(current_tid)
-                                                    .or_default()
-                                                    .push((
-                                                        registers[30],
-                                                        BlockHelperResult::Dispose(receiver),
-                                                    ));
-                                                registers[0] = receiver;
-                                                registers[30] = BLOCK_HELPER_RETURN;
-                                                pc = helper;
-                                                continue;
-                                            }
-                                            heap.free(receiver)?;
-                                        }
+                                b"autorelease" => {
+                                    if block_references.contains_key(&receiver) {
+                                        arc.autorelease(current_tid, receiver);
                                     }
+                                    receiver
+                                }
+                                b"release" => {
+                                    let return_pc = registers[30];
+                                    release_block!(receiver, return_pc);
                                     0
                                 }
                                 b"class" => {
@@ -22166,6 +22154,7 @@ fn execute_with_io(
                                 let offset = (address - heap.base()) as usize;
                                 heap.bytes_mut()[offset..offset + size].copy_from_slice(&copy);
                                 block_references.insert(address, 1);
+                                trace_block_copy(address, u64_at(&copy, 16)?);
                                 if let Some(helper) = helper {
                                     block_helpers.entry(current_tid).or_default().push((
                                         registers[30],
