@@ -3042,16 +3042,19 @@ impl Emit<'_> {
                 let a = self.float_f64(rn, double);
                 let b = self.float_f64(rm, double);
                 self.unless_nan(insn, &[a, b], |emit| {
-                    let result = match opcode {
-                        0 => emit.b.ins().fmul(a, b),
+                    let raw = match opcode {
+                        0 | 8 => emit.b.ins().fmul(a, b),
                         1 => emit.b.ins().fdiv(a, b),
                         2 => emit.b.ins().fadd(a, b),
-                        3 => emit.b.ins().fsub(a, b),
-                        _ => {
-                            let product = emit.b.ins().fmul(a, b);
-                            emit.b.ins().fneg(product)
-                        }
+                        _ => emit.b.ins().fsub(a, b),
                     };
+                    // The inputs are numbers here, so a NaN is an invalid
+                    // operation's: ARM's default NaN is positive, x86's
+                    // negative. FNMUL then flips the sign, as FPNeg does.
+                    let nan = emit.b.ins().fcmp(FloatCC::Unordered, raw, raw);
+                    let default = emit.b.ins().f64const(f64::from_bits(0x7ff8_0000_0000_0000));
+                    let arm = emit.b.ins().select(nan, default, raw);
+                    let result = if opcode == 8 { emit.b.ins().fneg(arm) } else { arm };
                     emit.set_float_f64(rd, result, double);
                 });
             }

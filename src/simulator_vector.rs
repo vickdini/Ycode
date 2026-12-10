@@ -164,14 +164,21 @@ pub(super) fn execute(
             } else {
                 f64::from(f32::from_le_bytes(vectors[rm][..4].try_into().unwrap()))
             };
+            // An invalid operation on numbers gives ARM's default NaN, which
+            // is positive (x86's is negative); FNMUL then flips its sign, as
+            // FPNeg does. Sign flips use the bits so the compiler can't fold
+            // them into the multiplication.
+            let arm = |value: f64| {
+                if value.is_nan() && !a.is_nan() && !b.is_nan() { f64::from_bits(0x7ff8_0000_0000_0000) } else { value }
+            };
             let out = match opcode {
-                0 => a * b,
-                1 => a / b,
-                2 => a + b,
-                3 => a - b,
+                0 => arm(a * b),
+                1 => arm(a / b),
+                2 => arm(a + b),
+                3 => arm(a - b),
                 4 | 6 => a.max(b),
                 5 | 7 => a.min(b),
-                8 => -(a * b),
+                8 => f64::from_bits(arm(a * b).to_bits() ^ (1 << 63)),
                 _ => {
                     return Err(format!(
                         "Unsupported ARM64 opcode {instruction:#010x} at guest address {current_pc:#x}."
