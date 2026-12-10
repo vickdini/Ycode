@@ -358,6 +358,13 @@ def main():
         ambiguous = control.ask({"cmd": "tap_element", "role": "button", "label": "e"})
         assert not ambiguous["ok"] and "matches" in ambiguous["error"] and "index" in ambiguous["error"], ambiguous
         check_actions(control)
+        # A long press on a text field opens Flutter's edit menu through
+        # UIEditMenuConfiguration (iOS 16); the app must keep running.
+        field = find(control.ask({"cmd": "ui_tree"}), role="text field")
+        x, y = field["center"]["x"], field["center"]["y"]
+        assert control.ask({"cmd": "swipe", "x1": x, "y1": y, "x2": x, "y2": y, "ms": 1500})["ok"]
+        time.sleep(2)
+        assert control.ask({"cmd": "screenshot"}).get("ok") and simulator.poll() is None, "long press stopped the app"
         print(f"{args.device_profile}: the accessibility tree, tap_element, actions, scrolling, and focus work")
     finally:
         try:

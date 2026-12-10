@@ -13105,6 +13105,12 @@ fn execute_with_io(
                                         .timers.push(timer);
                                     timer
                                 }
+                                // UIEditMenuConfiguration (iOS 16), which Flutter's text
+                                // input asks for on a long press to show the edit menu.
+                                // Ycode draws no menu yet; the interaction accepts it.
+                                (SyntheticClass::NsObject, b"configurationWithIdentifier:sourcePoint:") => {
+                                    foundation.alloc(SyntheticObjectKind::PlainObject, false)?
+                                }
                                 // UITextInteraction, which Flutter's text input view adds.
                                 (SyntheticClass::NsObject, b"textInteractionForMode:") => {
                                     foundation.alloc(SyntheticObjectKind::PlainObject, false)?
@@ -14612,6 +14618,14 @@ fn execute_with_io(
                                     vectors[0][..8].copy_from_slice(&display_scale.to_le_bytes());
                                     0
                                 }
+                                // UIEditMenuInteraction: no menu is drawn yet.
+                                (
+                                    SyntheticObjectKind::PlainObject,
+                                    b"presentEditMenuWithConfiguration:"
+                                    | b"dismissMenu"
+                                    | b"reloadVisibleMenu"
+                                    | b"updateVisibleMenuPositionAnimated:",
+                                ) => 0,
                                 (SyntheticObjectKind::Screen, b"maximumFramesPerSecond") => SCREEN_FPS,
                                 (
                                     SyntheticObjectKind::MutableDictionary { .. },
@@ -14624,7 +14638,7 @@ fn execute_with_io(
                                 )
                                 | (SyntheticObjectKind::Layer, b"init")
                                 | (SyntheticObjectKind::View { .. }, b"init")
-                                | (SyntheticObjectKind::PlainObject, b"init")
+                                | (SyntheticObjectKind::PlainObject, b"init" | b"initWithDelegate:")
                                 | (
                                     SyntheticObjectKind::Array { .. },
                                     b"init" | b"initWithCapacity:",
