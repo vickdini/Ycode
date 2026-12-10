@@ -511,7 +511,7 @@ fn create(id: u64, width: f64, height: f64, scale: f64, settings: Settings) -> R
                 error: LoadError {
                     domain: "WKErrorDomain".into(),
                     code: 1,
-                    description: "WebView2 could not make a web view.".into(),
+                    description: format!("WebView2 could not make a web view ({result:?})."),
                     url: String::new(),
                 },
                 state: PageState::default(),
