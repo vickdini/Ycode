@@ -70,6 +70,7 @@ STEPS = [
     ("pinch", "pinch", "pinch", [["frames/pinch", "--device-profile", p] for p in BOTH_PHONES]),
     ("lifecycle", "lifecycle", "lifecycle", [["frames/lifecycle", "--device-profile", p] for p in BOTH_PHONES]),
     ("keyboard", "keyboard", "keyboard", [["frames/keyboard", "--device-profile", p] for p in BOTH_PHONES]),
+    ("soft_keyboard", "soft-keyboard", "soft_keyboard", [["frames/soft-keyboard", "--device-profile", p] for p in BOTH_PHONES]),
     # Starts local HTTP and HTTPS servers; set YCODE_TEST_EXTERNAL_NETWORK=1
     # to also fetch https://example.com.
     ("network", "network", "network", [["frames/network", "--device-profile", p] for p in BOTH_PHONES]),
@@ -108,7 +109,7 @@ STEPS = [
 ]
 
 # Rough relative run times, so the slowest runs start first.
-SLOW = {"location_os": 6, "location_os17": 6, "photos_os": 4, "photos_os17": 4, "permissions": 6, "permission_handler": 2, "keyboard": 4, "location": 6, "lifecycle": 4, "network": 4, "photos": 4, "deep_links": 3,
+SLOW = {"location_os": 6, "location_os17": 6, "photos_os": 4, "photos_os17": 4, "permissions": 6, "permission_handler": 2, "keyboard": 4, "soft_keyboard": 4, "location": 6, "lifecycle": 4, "network": 4, "photos": 4, "deep_links": 3,
         "shared_preferences": 2, "shared_preferences_async": 2, "secure_storage": 2, "traits": 2,
         "semantics": 3}
 

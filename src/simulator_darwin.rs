@@ -574,6 +574,9 @@ pub enum SyntheticObjectKind {
     NumberBool(bool),
     NumberInt(i64),
     NumberFloat(f64),
+    /// An `NSValue` holding a `CGRect` (x, y, width, height); points keep
+    /// their coordinates in the first two.
+    RectValue([f64; 4]),
     Data {
         address: u64,
         length: usize,
@@ -734,7 +737,7 @@ impl SyntheticObjectKind {
         match self {
             Self::FileManager => SyntheticClass::NsFileManager,
             Self::Url { .. } => SyntheticClass::NsUrl,
-            Self::NumberBool(_) | Self::NumberInt(_) | Self::NumberFloat(_) => {
+            Self::NumberBool(_) | Self::NumberInt(_) | Self::NumberFloat(_) | Self::RectValue(_) => {
                 SyntheticClass::NsNumber
             }
             Self::Data { .. } => SyntheticClass::NsData,
@@ -1251,6 +1254,30 @@ pub const SYNTHETIC_STRING_GLOBALS: &[(&str, &[u8])] = &[
     (
         "_UIKeyboardWillChangeFrameNotification",
         b"UIKeyboardWillChangeFrameNotification",
+    ),
+    (
+        "_UIKeyboardDidShowNotification",
+        b"UIKeyboardDidShowNotification",
+    ),
+    (
+        "_UIKeyboardDidHideNotification",
+        b"UIKeyboardDidHideNotification",
+    ),
+    (
+        "_UIKeyboardDidChangeFrameNotification",
+        b"UIKeyboardDidChangeFrameNotification",
+    ),
+    (
+        "_UIKeyboardAnimationCurveUserInfoKey",
+        b"UIKeyboardAnimationCurveUserInfoKey",
+    ),
+    (
+        "_UIKeyboardCenterBeginUserInfoKey",
+        b"UIKeyboardCenterBeginUserInfoKey",
+    ),
+    (
+        "_UIKeyboardCenterEndUserInfoKey",
+        b"UIKeyboardCenterEndUserInfoKey",
     ),
     (
         "_UIKeyboardIsLocalUserInfoKey",

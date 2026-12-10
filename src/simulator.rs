@@ -19,7 +19,7 @@ use crate::{
     simulator_defaults::UserDefaults,
     simulator_chained, simulator_exports, simulator_json,
     simulator_keyboard::{self, KeyInput, KeyboardIo},
-    simulator_pasteboard,
+    simulator_pasteboard, simulator_soft_keyboard,
     simulator_keychain::{self, Keychain, SecurityGuest},
     simulator_lifecycle::{Argument as LifecycleArgument, Lifecycle, LifecycleEvent, LifecycleIo, Receiver as LifecycleReceiver, Screen, Subject},
     simulator_location, simulator_metal, simulator_net, simulator_views, simulator_webview,
@@ -388,6 +388,9 @@ pub enum TextInputEvent {
     DeleteBackward,
     /// Forward Delete, performed with the text input's `UITextInput` methods.
     DeleteForward,
+    /// The on-screen keyboard's return key, which asks the text input before
+    /// it inserts a newline.
+    Return,
     /// Input method text still being composed (`setMarkedText:selectedRange:`),
     /// with the selected range inside it as location and length in UTF-16 units.
     SetMarked { text: String, selection: (usize, usize) },
@@ -411,6 +414,8 @@ pub enum SimulatorCommand {
     /// Shake the device: `motionBegan:withEvent:` and `motionEnded:withEvent:`
     /// with `UIEventSubtypeMotionShake`.
     Shake,
+    /// I/O ▸ Keyboard: connect a hardware keyboard or toggle the on-screen one.
+    SoftwareKeyboard(simulator_soft_keyboard::KeyboardSetting),
     /// Press Home, open the app from the home screen, lock or unlock the
     /// device, or quit the app.
     Lifecycle(LifecycleEvent),
@@ -543,9 +548,24 @@ struct InteractiveIo<'a> {
     keyboard: KeyboardIo,
     /// Requests for the accessibility tree, answered together by the next walk.
     accessibility_requests: Vec<AccessibilityRequest>,
+    /// The on-screen keyboard (simulator_soft_keyboard.rs).
+    soft_keyboard: simulator_soft_keyboard::SoftKeyboard,
+    /// Keys to tap on the on-screen keyboard once it shows
+    /// (`YCODE_SOFT_KEYS`), by label or name.
+    soft_keys: VecDeque<String>,
 }
 
 impl InteractiveIo<'_> {
+    /// The on-screen keyboard has something to do on the main thread: a
+    /// notification to post, a setting to apply, or a scripted key to tap.
+    fn soft_keyboard_ready(&self, now: u64) -> bool {
+        self.soft_keyboard.has_work(now)
+            || (!self.soft_keys.is_empty()
+                && self.pending_taps.is_empty()
+                && self.soft_keyboard.layout().is_some()
+                && self.soft_keyboard.idle())
+    }
+
     /// Returns false when the preview has closed.
     fn poll_commands(&mut self) -> bool {
         let Some(commands) = self.commands else {
@@ -564,6 +584,7 @@ impl InteractiveIo<'_> {
                     self.pending_settings = Some(settings);
                 }
                 Ok(SimulatorCommand::Shake) => self.pending_motion.extend([true, false]),
+                Ok(SimulatorCommand::SoftwareKeyboard(setting)) => simulator_soft_keyboard::apply(setting),
                 Ok(SimulatorCommand::Lifecycle(event)) => self.lifecycle.commands.push_back(event),
                 Ok(SimulatorCommand::AccessibilityTree(reply)) => {
                     self.accessibility_requests.push(AccessibilityRequest::Tree(reply))
@@ -755,6 +776,14 @@ fn run_scripted(
         None => Vec::new(),
     };
     let scripted_keys = !key_steps.is_empty();
+    let software_keyboard = simulator_soft_keyboard::apply_env()? && simulator_soft_keyboard::software_wanted();
+    let soft_keys: VecDeque<String> = std::env::var("YCODE_SOFT_KEYS")
+        .ok()
+        .map(|spec| spec.split(';').map(str::trim).filter(|key| !key.is_empty()).map(str::to_owned).collect())
+        .unwrap_or_default();
+    if !soft_keys.is_empty() && !simulator_soft_keyboard::software_wanted() {
+        return Err("YCODE_SOFT_KEYS needs the on-screen keyboard: set YCODE_SOFTWARE_KEYBOARD=on.".into());
+    }
     let screenshot_path = std::env::var("YCODE_SCREENSHOT_PPM").ok();
     let frame1_screenshot_path = std::env::var("YCODE_SCREENSHOT_FRAME1_PPM").ok();
     let scripted_orientation = match std::env::var_os("YCODE_ROTATE_AFTER_FIRST_FRAME").as_deref() {
@@ -856,6 +885,7 @@ fn run_scripted(
                         && scripted_orientation.is_none()
                         && !scripted_links
                         && !scripted_lifecycle
+                        && !software_keyboard
                         && scripted_settings.is_none())
                         || input_complete);
                 rendered = Some(frame);
@@ -872,6 +902,8 @@ fn run_scripted(
             service_commands: VecDeque::new(),
             pending_motion: VecDeque::new(),
             accessibility_requests: Vec::new(),
+            soft_keyboard: simulator_soft_keyboard::SoftKeyboard::new(device_profile),
+            soft_keys,
             lifecycle: LifecycleIo {
                 script: lifecycle_script,
                 commands: VecDeque::new(),
@@ -989,6 +1021,8 @@ pub fn run_app_with_channels(
         accessibility_requests: Vec::new(),
         lifecycle: LifecycleIo::default(),
         keyboard: KeyboardIo::default(),
+        soft_keyboard: simulator_soft_keyboard::SoftKeyboard::new(device_profile),
+        soft_keys: VecDeque::new(),
     };
     let _ = execute_with_io(
         &loaded,
@@ -1043,6 +1077,8 @@ pub fn run_app_capture_frames(
             accessibility_requests: Vec::new(),
             lifecycle: LifecycleIo::default(),
             keyboard: KeyboardIo::default(),
+            soft_keyboard: simulator_soft_keyboard::SoftKeyboard::new(DeviceProfile::default()),
+            soft_keys: VecDeque::new(),
         };
         let _ = execute_with_io(
             &loaded,
@@ -5055,6 +5091,9 @@ enum SyncBlockKind {
         next: usize,
         stop: u64,
     },
+    /// Blocks to call one after another, each with its `BOOL` argument if
+    /// any, before the call returns 0 (`animateWithDuration:…`).
+    Blocks(Vec<(u64, Option<u64>)>),
     /// `filteredArrayUsingPredicate:` with a block predicate: the items, the
     /// next index, and the items the block kept.
     Filter {
@@ -6591,13 +6630,24 @@ fn execute_with_io(
     let mut app_launched = false;
     let mut root_controller_view: u64 = 0;
     let mut first_responder: Option<u64> = None;
+    // The app's last frame without the on-screen keyboard, to draw the
+    // keyboard again when only it changed.
+    let mut soft_keyboard_base: Option<RenderedFrame> = None;
+    // The pixels of the last frame composed with platform views, so drawing
+    // them again only shows a frame when something visible changed (a view
+    // removed while transparent, such as Flutter's faded splash screen,
+    // doesn't).
+    let mut last_composed: Option<Vec<u8>> = None;
+    // Keyboard notifications waiting for their observers: the observer, its
+    // selector's name, and the notification.
+    let mut keyboard_deliveries: VecDeque<(u64, Vec<u8>, u64)> = VecDeque::new();
     let mut nested_run_loops: BTreeMap<usize, Vec<NestedRunLoop>> = BTreeMap::new();
     // The exclusive monitor: the thread and address of the last LDXR. A
     // switch to another thread clears it, so a store-exclusive after one fails
     // and the guest's loop retries, as on hardware, instead of overwriting
     // what the other thread stored in between.
     let mut exclusive: Option<(usize, u64)> = None;
-    let mut forward_delete: Option<simulator_keyboard::ForwardDelete> = None;
+    let mut forward_delete: Option<simulator_keyboard::TextEdit> = None;
     // UIKit views that were told `on` (UISwitch), with `on` and `enabled`.
     // Flutter's switch and check box semantics answer with a UISwitch's
     // accessibility value and traits.
@@ -6811,6 +6861,7 @@ fn execute_with_io(
                         || !io.pending_links.is_empty()
                         || io.pending_settings.is_some()
                         || !settings_calls.is_empty()
+                        || (app_launched && io.soft_keyboard_ready(guest_time_ns))
                         || (app_launched && !io.accessibility_requests.is_empty()))
                     && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. })
                 {
@@ -6885,6 +6936,7 @@ fn execute_with_io(
                         || (app_launched && !io.service_commands.is_empty())
                         || (app_launched && !io.lifecycle.commands.is_empty())
                         || (app_launched && !io.accessibility_requests.is_empty())
+                        || (app_launched && io.soft_keyboard_ready(guest_time_ns))
                         || !io.pending_taps.is_empty()
                         || !io.pending_motion.is_empty()
                         || io.keyboard.has_input(rendered_frame_count)
@@ -6942,6 +6994,12 @@ fn execute_with_io(
                         .flatten(),
                     )
                     .chain(dispatcher.next_deadline())
+                    .chain(
+                        (app_launched
+                            && matches!(threads[0].state, ThreadState::BlockedOnRunLoop { .. }))
+                        .then(|| interactive.as_deref().and_then(|io| io.soft_keyboard.next_deadline()))
+                        .flatten(),
+                    )
                     .chain(network_deadline)
                     .min()
                     .or(listener_deadline)
@@ -7016,6 +7074,7 @@ fn execute_with_io(
                                         || !io.pending_links.is_empty()
                                         || io.pending_settings.is_some()
                                         || (app_launched && (!io.service_commands.is_empty()
+                                            || io.soft_keyboard_ready(guest_time_ns)
                                             || !io.lifecycle.commands.is_empty()
                                             || !io.accessibility_requests.is_empty())));
                             }
@@ -7049,7 +7108,9 @@ fn execute_with_io(
                                 && !waiting_for_orientation_frame
                                 && active_touch.is_none(),
                         ))
-                            || (app_launched && lifecycle.has_work(guest_time_ns, rendered_frame_count >= 1)))
+                            || (app_launched && lifecycle.has_work(guest_time_ns, rendered_frame_count >= 1))
+                            || (app_launched
+                                && interactive.as_deref().is_some_and(|io| io.soft_keyboard_ready(guest_time_ns))))
                     {
                         threads[0].state = ThreadState::Runnable;
                     }
@@ -7164,6 +7225,16 @@ fn execute_with_io(
                 }
                 let mut frame = frame;
                 frame.frame_number = rendered_frame_count;
+                if let Some(io) = interactive.as_deref_mut() {
+                    if simulator_soft_keyboard::software_wanted() || io.soft_keyboard.layout().is_some() {
+                        soft_keyboard_base = Some(frame.clone());
+                    } else {
+                        soft_keyboard_base = None;
+                    }
+                    io.soft_keyboard.take_redraw();
+                    io.soft_keyboard
+                        .overlay(&mut frame, settings.appearance == simulator_settings::Appearance::Dark);
+                }
                 if let Some(io) = interactive.as_deref_mut()
                     && (io.on_frame)(
                         frame,
@@ -7175,7 +7246,9 @@ fn execute_with_io(
                             && io.pending_links.is_empty()
                             && io.pending_settings.is_none()
                             && settings_calls.is_empty()
-                            && lifecycle.idle(),
+                            && lifecycle.idle()
+                            && io.soft_keyboard.idle()
+                            && io.soft_keys.is_empty(),
                     )
                 {
                     return Ok(0);
@@ -8897,6 +8970,27 @@ fn execute_with_io(
                         pc = frame.return_pc;
                     }
                 },
+                SyncBlockKind::Blocks(mut calls) => {
+                    if calls.is_empty() {
+                        registers[0] = 0;
+                        pc = frame.return_pc;
+                    } else {
+                        let (block, argument) = calls.remove(0);
+                        let invoke = guest_bytes_at(block, readable_regions(&text, &threads, &heap, &data))
+                            .ok_or_else(|| "Unmapped animation block.".to_owned())
+                            .and_then(|bytes| u64_at(bytes, 16))?;
+                        sync_blocks.entry(current_tid).or_default().push(SyncBlockFrame {
+                            return_pc: frame.return_pc,
+                            kind: SyncBlockKind::Blocks(calls),
+                        });
+                        registers[0] = block;
+                        if let Some(argument) = argument {
+                            registers[1] = argument;
+                        }
+                        registers[30] = SYNC_BLOCK_RETURN;
+                        pc = invoke;
+                    }
+                }
                 SyncBlockKind::Enumerate {
                     block,
                     items,
@@ -9708,7 +9802,9 @@ fn execute_with_io(
                     root_controller_view,
                     display_scale,
                     rendered_frame_count + 1,
-                ) {
+                ) && last_composed.as_ref() != Some(&frame.pixels)
+                {
+                    last_composed = Some(frame.pixels.clone());
                     show_frame!(frame, step);
                 }
             }
@@ -9719,6 +9815,40 @@ fn execute_with_io(
             }
             // The preview lets text editing shortcuts through to a focused text field.
             simulator_keyboard::set_text_input_focused(first_responder.is_some());
+            // The on-screen keyboard follows the first responder.
+            if current_tid == 0
+                && app_launched
+                && let Some(io) = interactive.as_deref_mut()
+            {
+                if let Some(query) = io.soft_keyboard.step(first_responder, orientation, guest_time_ns) {
+                    io.accessibility_requests.push(AccessibilityRequest::Messages {
+                        messages: query.messages,
+                        until_yes: false,
+                        reply: query.reply,
+                    });
+                }
+                // Scripted keys tap the keyboard once it has settled.
+                if io.pending_taps.is_empty()
+                    && io.soft_keyboard.idle()
+                    && let Some(layout) = io.soft_keyboard.layout()
+                    && let Some(name) = io.soft_keys.pop_front()
+                {
+                    match layout.find(&name) {
+                        Some([x, y]) => {
+                            io.pending_taps.push_back(TouchEvent::Began { x, y });
+                            io.pending_taps.push_back(TouchEvent::Ended { x, y });
+                        }
+                        None => eprintln!("YCODE_SOFT_KEYS: the keyboard has no key {name:?}."),
+                    }
+                }
+            }
+            if rendered_frame_count >= 1
+                && !waiting_for_orientation_frame
+                && interactive.as_deref_mut().is_some_and(|io| io.soft_keyboard.take_redraw())
+                && let Some(base) = soft_keyboard_base.clone()
+            {
+                show_frame!(base, step);
+            }
             let rl = if let Some(rl) = threads[current_tid].run_loop {
                 rl
             } else {
@@ -9760,6 +9890,12 @@ fn execute_with_io(
                                 simulator_keyboard::Argument::Integer(value) => value as u64,
                                 simulator_keyboard::Argument::EmptyString => {
                                     intern_nsstring(b"", &mut object_strings, &mut data)?
+                                }
+                                simulator_keyboard::Argument::String(text) => {
+                                    intern_nsstring(text, &mut object_strings, &mut data)?
+                                }
+                                simulator_keyboard::Argument::Selector(name) => {
+                                    guest_selector(name, &mut foundation, &mut object_strings, &mut data)?
                                 }
                             };
                         }
@@ -9877,7 +10013,14 @@ fn execute_with_io(
                         Err(finished) => {
                             if let Some((_, _, request)) = accessibility_job.take() {
                                 match (request, finished) {
-                                    (AccessibilityRequest::Trees(replies), Finished::Tree(tree, truncated)) => {
+                                    (AccessibilityRequest::Trees(replies), Finished::Tree(mut tree, truncated)) => {
+                                        // The on-screen keyboard's keys.
+                                        if let Some(keyboard) = interactive
+                                            .as_deref()
+                                            .and_then(|io| io.soft_keyboard.accessibility_node())
+                                        {
+                                            tree.push(keyboard);
+                                        }
                                         for reply in replies {
                                             let _ = reply.send(Ok((tree.clone(), truncated)));
                                         }
@@ -10095,6 +10238,7 @@ fn execute_with_io(
                             SyntheticObjectKind::Service(ServiceObject::AppNotification {
                                 name: name.as_bytes().to_vec(),
                                 object,
+                                user_info: 0,
                             }),
                             false,
                         )?
@@ -10476,6 +10620,69 @@ fn execute_with_io(
                 registers[1] = selector;
                 registers[30] = MAIN_EVENT_LOOP_RETURN;
                 pc = method;
+            } else if current_tid == 0
+                && let Some((observer, selector_name, notification)) = keyboard_deliveries.pop_front()
+            {
+                // One observer of a keyboard notification.
+                let memory = |address| {
+                    guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                };
+                let parent_lookup = |class| {
+                    guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+                };
+                let method = match objects.live.get(&observer) {
+                    Some(&(class, _)) => {
+                        inherited_guest_method(class, &selector_name, &classes, memory, parent_lookup)?
+                    }
+                    None => None,
+                };
+                if let Some((selector, method)) = method {
+                    registers[0] = observer;
+                    registers[1] = selector;
+                    registers[2] = notification;
+                    registers[30] = MAIN_EVENT_LOOP_RETURN;
+                    pc = method;
+                }
+            } else if current_tid == 0
+                && app_launched
+                && let Some(post) = interactive
+                    .as_deref_mut()
+                    .and_then(|io| io.soft_keyboard.next_post(guest_time_ns))
+            {
+                // Post a keyboard notification: its observers hear it in
+                // registration order, one per pass.
+                use simulator_soft_keyboard::UserInfoValue;
+                let mut entries = BTreeMap::new();
+                for (key, value) in post.user_info() {
+                    let object = foundation.alloc(
+                        match value {
+                            UserInfoValue::Rect(rect) => SyntheticObjectKind::RectValue(rect),
+                            UserInfoValue::Point([x, y]) => SyntheticObjectKind::RectValue([x, y, 0.0, 0.0]),
+                            UserInfoValue::Double(value) => SyntheticObjectKind::NumberFloat(value),
+                            UserInfoValue::Integer(value) => SyntheticObjectKind::NumberInt(value),
+                            UserInfoValue::Bool(value) => SyntheticObjectKind::NumberBool(value),
+                        },
+                        false,
+                    )?;
+                    entries.insert(key.as_bytes().to_vec(), object);
+                }
+                let user_info = foundation.alloc(SyntheticObjectKind::MutableDictionary { entries }, false)?;
+                let notification = foundation.alloc(
+                    SyntheticObjectKind::Service(ServiceObject::AppNotification {
+                        name: post.name.as_bytes().to_vec(),
+                        object: 0,
+                        user_info,
+                    }),
+                    false,
+                )?;
+                if trace_flutter {
+                    eprintln!("[ycode-trace] {} {:?} -> {:?}", post.name, post.begin, post.end);
+                }
+                for observer in &foundation.observers {
+                    if observer.name == post.name.as_bytes() && !observer.selector.is_empty() && observer.object == 0 {
+                        keyboard_deliveries.push_back((observer.observer, observer.selector.clone(), notification));
+                    }
+                }
             } else if let Some(touch_event) = (rendered_frame_count >= 1 && !waiting_for_orientation_frame)
                 .then(|| {
                     let web_busy = services.web.busy();
@@ -10488,13 +10695,77 @@ fn execute_with_io(
                                 || !web_busy
                                 || !matches!(io.pending_taps.front(), Some(TouchEvent::Began { .. }))
                         })
+                        // A new touch waits while the keyboard asks a new
+                        // first responder for its traits.
+                        // A scripted one also waits for the keyboard to finish
+                        // showing or hiding.
+                        .filter(|io| {
+                            !(io.soft_keyboard.deciding() || (io.commands.is_none() && !io.soft_keyboard.idle()))
+                                || !matches!(io.pending_taps.front(), Some(TouchEvent::Began { .. }))
+                        })
                         .and_then(|io| io.pending_taps.pop_front())
                 })
                 .flatten()
                 && let Some(vc_address) = root_view_controller
                 && let Some(&(vc_class, _)) = objects.live.get(&vc_address)
             {
+                // A touch that starts on the on-screen keyboard stays with it.
+                let keyboard_touch = match touch_event {
+                    TouchEvent::Began { x, y } => Some((simulator_soft_keyboard::TouchPhase::Began, x, y)),
+                    TouchEvent::Moved { x, y } => Some((simulator_soft_keyboard::TouchPhase::Moved, x, y)),
+                    TouchEvent::Ended { x, y } => Some((simulator_soft_keyboard::TouchPhase::Ended, x, y)),
+                    TouchEvent::Cancelled { x, y } => {
+                        Some((simulator_soft_keyboard::TouchPhase::Cancelled, x, y))
+                    }
+                    TouchEvent::Pair { .. } => None,
+                };
+                if let Some((phase, x, y)) = keyboard_touch
+                    && !(phase == simulator_soft_keyboard::TouchPhase::Began && active_touch.is_some())
+                    && let Some(io) = interactive.as_deref_mut()
+                    && let Some(typed) = io.soft_keyboard.touch(phase, x, y, guest_time_ns)
+                {
+                    last_touch_frame = rendered_frame_count;
+                    for typed in typed {
+                        match typed {
+                            simulator_soft_keyboard::Typed::Insert(text) => {
+                                io.pending_text.push_back(TextInputEvent::Insert(text))
+                            }
+                            simulator_soft_keyboard::Typed::Return => io.pending_text.push_back(TextInputEvent::Return),
+                            simulator_soft_keyboard::Typed::DeleteBackward => {
+                                io.pending_text.push_back(TextInputEvent::DeleteBackward)
+                            }
+                            simulator_soft_keyboard::Typed::Dismiss => {
+                                if let Some(input) = io.soft_keyboard.input() {
+                                    let (reply, _) = mpsc::channel();
+                                    io.accessibility_requests.push(AccessibilityRequest::Messages {
+                                        messages: vec![simulator_accessibility::Message {
+                                            receiver: input,
+                                            selector: b"resignFirstResponder".as_slice().into(),
+                                            argument: None,
+                                            want: simulator_accessibility::Want::Word,
+                                        }],
+                                        until_yes: false,
+                                        reply,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    // Show the key going down or up.
+                    if let Some(base) = soft_keyboard_base.clone() {
+                        show_frame!(base, step);
+                    }
+                    continue;
+                }
                 last_touch_frame = rendered_frame_count;
+                // Give the app time to move the focus before the next
+                // scripted touch or the end of the run.
+                if matches!(touch_event, TouchEvent::Ended { .. })
+                    && simulator_soft_keyboard::software_wanted()
+                    && let Some(io) = interactive.as_deref_mut()
+                {
+                    io.soft_keyboard.sent(guest_time_ns);
+                }
                 if let Some(trace) = input_trace.as_mut() {
                     trace.touch_in_flight = true;
                     trace.event(
@@ -10724,6 +10995,7 @@ fn execute_with_io(
                 match text_event {
                     TextInputEvent::Insert(typed) => services.web.type_text(&typed),
                     TextInputEvent::DeleteBackward => services.web.type_text("\u{8}"),
+                    TextInputEvent::Return => services.web.type_text("\n"),
                     _ => {}
                 }
             } else if let Some(responder) = (rendered_frame_count >= 1 && !waiting_for_orientation_frame).then_some(first_responder).flatten()
@@ -10733,13 +11005,25 @@ fn execute_with_io(
                     .filter(|io| io.pending_taps.is_empty())
                     .and_then(|io| io.pending_text.pop_front())
             {
+                if simulator_soft_keyboard::visible()
+                    && let Some(io) = interactive.as_deref_mut()
+                {
+                    io.soft_keyboard.sent(guest_time_ns);
+                }
                 let mut range = None;
                 if matches!(text_event, TextInputEvent::DeleteForward) {
-                    forward_delete = Some(simulator_keyboard::ForwardDelete::new(responder));
+                    forward_delete = Some(simulator_keyboard::TextEdit::ForwardDelete(
+                        simulator_keyboard::ForwardDelete::new(responder),
+                    ));
+                    continue;
+                }
+                if matches!(text_event, TextInputEvent::Return) {
+                    forward_delete =
+                        Some(simulator_keyboard::TextEdit::Return(simulator_keyboard::ReturnKey::new(responder)));
                     continue;
                 }
                 let (selector_name, arg) = match text_event {
-                    TextInputEvent::DeleteForward => unreachable!(),
+                    TextInputEvent::DeleteForward | TextInputEvent::Return => unreachable!(),
                     TextInputEvent::Insert(text) => (
                         b"insertText:".as_slice(),
                         Some(intern_nsstring(text.as_bytes(), &mut object_strings, &mut data)?),
@@ -13553,8 +13837,16 @@ fn execute_with_io(
                                     SyntheticClass::NsNumber,
                                     b"valueWithNonretainedObject:" | b"valueWithPointer:",
                                 ) => foundation.alloc(SyntheticObjectKind::NumberInt(registers[2] as i64), false)?,
-                                (SyntheticClass::NsNumber, b"valueWithCGRect:") => foundation
-                                    .alloc(SyntheticObjectKind::NumberInt(0), false)?,
+                                (SyntheticClass::NsNumber, b"valueWithCGRect:" | b"valueWithCGPoint:" | b"valueWithCGSize:") => {
+                                    let mut rect = read_rect(&vectors).map(f64::from_bits);
+                                    if selector == b"valueWithCGSize:" {
+                                        rect = [0.0, 0.0, rect[0], rect[1]];
+                                    } else if selector == b"valueWithCGPoint:" {
+                                        rect[2] = 0.0;
+                                        rect[3] = 0.0;
+                                    }
+                                    foundation.alloc(SyntheticObjectKind::RectValue(rect), false)?
+                                }
                                 (SyntheticClass::UiStoryboard, b"storyboardWithName:bundle:") => {
                                     let memory = |address| {
                                         guest_bytes_at(
@@ -13721,10 +14013,54 @@ fn execute_with_io(
                                             display_scale,
                                             rendered_frame_count + 1,
                                         ) {
+                                            last_composed = Some(frame.pixels.clone());
                                             show_frame!(frame, step);
                                         }
                                     }
                                     0
+                                }
+                                (
+                                    SyntheticClass::UiView,
+                                    b"animateWithDuration:animations:completion:"
+                                    | b"animateWithDuration:animations:"
+                                    | b"animateWithDuration:delay:options:animations:completion:"
+                                    | b"performWithoutAnimation:",
+                                ) => {
+                                    // Ycode doesn't animate views: the changes
+                                    // apply at once, and the completion runs
+                                    // with `finished` set before the call
+                                    // returns.
+                                    let (animations, completion) = match selector.as_slice() {
+                                        b"animateWithDuration:animations:completion:" => (registers[2], registers[3]),
+                                        b"animateWithDuration:delay:options:animations:completion:" => {
+                                            (registers[3], registers[4])
+                                        }
+                                        _ => (registers[2], 0),
+                                    };
+                                    let mut calls = vec![(animations, None), (completion, Some(1))];
+                                    calls.retain(|(block, _)| *block != 0);
+                                    if calls.is_empty() {
+                                        0
+                                    } else {
+                                        let (block, argument) = calls.remove(0);
+                                        let invoke = guest_bytes_at(
+                                            block,
+                                            readable_regions(&text, &threads, &heap, &data),
+                                        )
+                                        .ok_or_else(|| "Unmapped animation block.".to_owned())
+                                        .and_then(|bytes| u64_at(bytes, 16))?;
+                                        sync_blocks.entry(current_tid).or_default().push(SyncBlockFrame {
+                                            return_pc: registers[30],
+                                            kind: SyncBlockKind::Blocks(calls),
+                                        });
+                                        registers[0] = block;
+                                        if let Some(argument) = argument {
+                                            registers[1] = argument;
+                                        }
+                                        registers[30] = SYNC_BLOCK_RETURN;
+                                        pc = invoke;
+                                        continue;
+                                    }
                                 }
                                 (
                                     SyntheticClass::NsObject,
@@ -13736,12 +14072,7 @@ fn execute_with_io(
                                 )
                                 | (
                                     SyntheticClass::UiView,
-                                    b"animateWithDuration:animations:completion:"
-                                    | b"animateWithDuration:animations:"
-                                    | b"animateWithDuration:delay:options:animations:completion:"
-                                    | b"performWithoutAnimation:"
-                                    | b"setAnimationsEnabled:"
-                                    | b"areAnimationsEnabled",
+                                    b"setAnimationsEnabled:" | b"areAnimationsEnabled",
                                 ) => 0,
                                 (
                                     SyntheticClass::CtFont,
@@ -16001,6 +16332,21 @@ fn execute_with_io(
                                 (SyntheticObjectKind::Array { items }, b"count") => {
                                     items.len() as u64
                                 }
+                                (SyntheticObjectKind::Array { items }, b"componentsJoinedByString:") => {
+                                    let memory = |addr| {
+                                        guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                                    };
+                                    let separator =
+                                        read_nsstring(registers[2], &object_strings, &pointer_imports, memory)?;
+                                    let mut joined = Vec::new();
+                                    for (index, item) in items.iter().enumerate() {
+                                        if index > 0 {
+                                            joined.extend_from_slice(&separator);
+                                        }
+                                        joined.extend(read_nsstring(*item, &object_strings, &pointer_imports, memory)?);
+                                    }
+                                    intern_nsstring(&joined, &mut object_strings, &mut data)?
+                                }
                                 (SyntheticObjectKind::Array { items }, b"filteredArrayUsingPredicate:") => {
                                     let block = match foundation.objects.get(&registers[2]).map(|object| &object.kind) {
                                         Some(SyntheticObjectKind::Predicate { block }) => *block,
@@ -16939,6 +17285,20 @@ fn execute_with_io(
                                 (SyntheticObjectKind::NumberInt(v), b"floatValue") => {
                                     vectors[0] = [0; 16];
                                     vectors[0][..4].copy_from_slice(&(v as f32).to_le_bytes());
+                                    0
+                                }
+                                (
+                                    SyntheticObjectKind::RectValue(rect),
+                                    b"CGRectValue" | b"CGPointValue" | b"CGSizeValue",
+                                ) => {
+                                    let values = match selector.as_slice() {
+                                        b"CGSizeValue" => [rect[2], rect[3], 0.0, 0.0],
+                                        _ => rect,
+                                    };
+                                    for (vector, value) in vectors.iter_mut().zip(values) {
+                                        *vector = [0; 16];
+                                        vector[..8].copy_from_slice(&value.to_le_bytes());
+                                    }
                                     0
                                 }
                                 (SyntheticObjectKind::NumberFloat(v), b"doubleValue") => {
@@ -27910,6 +28270,8 @@ mod tests {
             accessibility_requests: Vec::new(),
             lifecycle: LifecycleIo::default(),
             keyboard: KeyboardIo::default(),
+            soft_keyboard: simulator_soft_keyboard::SoftKeyboard::new(DeviceProfile::default()),
+            soft_keys: VecDeque::new(),
         };
         assert_eq!(
             execute_with_io(
@@ -27960,6 +28322,8 @@ mod tests {
             accessibility_requests: Vec::new(),
             lifecycle: LifecycleIo::default(),
             keyboard: KeyboardIo::default(),
+            soft_keyboard: simulator_soft_keyboard::SoftKeyboard::new(DeviceProfile::default()),
+            soft_keys: VecDeque::new(),
         };
         let error = execute_with_io(&image, [0, 0], |_, _| Ok(0), None, 100_000, Some(&mut io))
             .unwrap_err();

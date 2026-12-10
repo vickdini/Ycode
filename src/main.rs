@@ -57,6 +57,7 @@ mod simulator_record;
 mod simulator_services;
 mod simulator_system_libs;
 mod simulator_settings;
+mod simulator_soft_keyboard;
 mod simulator_strings;
 mod simulator_swift;
 mod simulator_threads;
@@ -76,7 +77,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode flutter run [<project>] [--device <name>] [--device-profile <name>] [--screenshot <png-path>] [--record <mp4-path>]\n    ycode flutter build ipa [<project>]\n    ycode flutter install [--force]\n    ycode ios signing-request [<folder>]\n    ycode mcp  (Model Context Protocol server for AI agents)\n    ycode flutter setup-device [--remove]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o | bundle-id> [--device <name>] [--screenshot <png-path>]\n        [--screenshot-with-frame <png-path>] [--record <mp4-or-gif-path>]\n        [--record-with-frame <mp4-or-gif-path>] [--launch-url <url>] [--open-url <url>]...\n        [--push <apns-json>]... [--tap-notification <identifier>]...\n        [--privacy <grant|revoke|reset services>]...\n        [--location <none|lat,lon[,alt[,accuracy]]|apple|city-run|city-bicycle-ride|freeway-drive|file.gpx[@m/s]>]\n        [--lifecycle <[seconds s:]home|open|lock|unlock|terminate;...>] [--home-screenshot <png-path>]\n    ycode preview [app-bundle | bundle-id] [--device <name>]\n    ycode device <create|list|profiles|rename|clone|erase|delete|set|install|uninstall|apps|container|launch|terminate|shutdown> ...\n        (named persistent devices; `ycode device` for details. YCODE_DEVICE=<name> also selects one)\n    ycode tool [--dir <folder>] <macos-arm64-tool> [arguments]...\n    ycode --version\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
+const USAGE: &str = "Usage: ycode [open <flutter-project>]\n    ycode flutter run [<project>] [--device <name>] [--device-profile <name>] [--screenshot <png-path>] [--record <mp4-path>]\n    ycode flutter build ipa [<project>]\n    ycode flutter install [--force]\n    ycode ios signing-request [<folder>]\n    ycode mcp  (Model Context Protocol server for AI agents)\n    ycode flutter setup-device [--remove]\n    ycode <doctor|build> <project-path>\n    ycode simulate <app-bundle | freestanding-mach-o | bundle-id> [--device <name>] [--screenshot <png-path>]\n        [--screenshot-with-frame <png-path>] [--record <mp4-or-gif-path>]\n        [--record-with-frame <mp4-or-gif-path>] [--launch-url <url>] [--open-url <url>]...\n        [--push <apns-json>]... [--tap-notification <identifier>]...\n        [--privacy <grant|revoke|reset services>]...\n        [--location <none|lat,lon[,alt[,accuracy]]|apple|city-run|city-bicycle-ride|freeway-drive|file.gpx[@m/s]>]\n        [--lifecycle <[seconds s:]home|open|lock|unlock|terminate;...>] [--home-screenshot <png-path>]\n    ycode preview [app-bundle | bundle-id] [--device <name>]\n    ycode device <create|list|profiles|rename|clone|erase|delete|set|install|uninstall|apps|container|launch|terminate|shutdown> ...\n        (named persistent devices; `ycode device` for details. YCODE_DEVICE=<name> also selects one)\n    ycode tool [--dir <folder>] <macos-arm64-tool> [arguments]...\n    ycode keyboard-layout [--device-profile <name>] [--landscape] [--keyboard-type <n>] [--return-key <n>] [--no-suggestions]\n    ycode --version\n\n    Flutter: pass the directory containing pubspec.yaml.\n    Tauri 2: pass the project root containing src-tauri.\n\n\
     .NET MAUI: pass the app's .csproj to check support.\n\n    Set YCODE_XCROSS to the path of an xcross executable to override PATH.";
 
 fn main() -> ExitCode {
@@ -115,6 +116,35 @@ fn run_tool(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String
     simulator::run_tool(&binary, arguments, &work_dir)
 }
 
+/// `ycode keyboard-layout`: prints the on-screen keyboard's frame and keys
+/// for a device as JSON, in screen points, so scripts can tap keys.
+fn keyboard_layout(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
+    const LAYOUT_USAGE: &str = "Usage: ycode keyboard-layout [--device-profile <name>] [--landscape] \
+[--keyboard-type <UIKeyboardType>] [--return-key <UIReturnKeyType>] [--no-suggestions]";
+    let mut profile = simulator::DeviceProfile::from_env()?;
+    let mut orientation = simulator::DeviceOrientation::Portrait;
+    let mut traits = simulator_soft_keyboard::Traits::default();
+    let mut args = args.map(|arg| arg.to_string_lossy().into_owned());
+    let number = |value: Option<String>| value.and_then(|value| value.parse::<u64>().ok()).ok_or(LAYOUT_USAGE);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--device-profile" | "--device" => {
+                let name = args.next().ok_or(LAYOUT_USAGE)?;
+                profile = simulator::DeviceProfile::from_option(&name)
+                    .ok_or_else(|| format!("Unknown device profile {name:?}."))?;
+            }
+            "--landscape" => orientation = simulator::DeviceOrientation::Landscape,
+            "--keyboard-type" => traits.keyboard_type = number(args.next())?,
+            "--return-key" => traits.return_key = number(args.next())?,
+            "--no-suggestions" => traits.autocorrection = 1,
+            _ => return Err(LAYOUT_USAGE.into()),
+        }
+    }
+    let json = simulator_soft_keyboard::layout_json(profile, orientation, traits);
+    println!("{}", serde_json::to_string_pretty(&json).map_err(|error| error.to_string())?);
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     let Some(action) = args.next() else {
         return desktop::launch(None);
@@ -126,6 +156,9 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     if action == "--version" || action == "-V" {
         println!("ycode {}", env!("CARGO_PKG_VERSION"));
         return Ok(ExitCode::SUCCESS);
+    }
+    if action == "keyboard-layout" {
+        return keyboard_layout(args);
     }
     if action == "device" {
         return devices::run(args);

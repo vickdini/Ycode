@@ -36,11 +36,12 @@ The window shows the app inside a drawing of the device, with its rounded screen
 - 🔍 opens the view menu: **Show device bezel** switches between the device and the screen alone, **Show status bar** draws the system status bar and home indicator, and the scale modes size the device. **Physical size** shows the device at about its real size, **Point accurate** shows one device point per window point, **Pixel accurate** shows one device pixel per display pixel, and **Fit to window** fits the device in the window. **Zoom in** and **Zoom out** change the size in steps. The window resizes to fit the device when you change the device, rotate, or change the scale. Physical size assumes 96 window points per inch on Windows and Linux and 110 on macOS; set `YCODE_HOST_DPI` to your display's points per inch to make it exact.
 - ☰ opens the side panel with the other controls: **Save screenshot…**, **Restart app**, **Device**, **Open URL**, and the settings.
 
-Above the title bar, the **File**, **Edit**, **Device**, **Features**, and **View** menus hold the same commands, arranged like the menus of Xcode's Simulator:
+Above the title bar, the **File**, **Edit**, **Device**, **I/O**, **Features**, and **View** menus hold the same commands, arranged like the menus of Xcode's Simulator:
 
 - **File**: **Open App…** opens another `.app` bundle in the window, **Save Screenshot…**, **Record Screen…** (**Stop Recording** while it records), **Restart App**, and **Close**.
 - **Edit**: **Automatically Sync Pasteboard**, described in [Keyboard and pasteboard](#keyboard-and-pasteboard).
 - **Device**: the device model, **Rotate Left**, **Rotate Right**, **Shake**, **Home**, **Lock**, and **Restart**. **Home** and **Lock** move the app between the foreground and the background, as described below. **Shake** sends the app a shake motion event: UIKit's `motionBegan:withEvent:` and `motionEnded:withEvent:` with `UIEventSubtypeMotionShake`, to the first responder or the root view controller. If neither handles motion, the terminal shows `Shake: the app doesn't handle motion events.` Flutter's own view controller doesn't, so a Flutter app only sees a shake through a plugin that does.
+- **I/O**: **Keyboard** ▸ **Connect Hardware Keyboard** and **Toggle Software Keyboard**, described in [On-screen keyboard](#on-screen-keyboard).
 - **Features**: **Appearance**, **Text Size**, **Bold Text**, **Increase Contrast**, and **Reduce Motion**, which work like the side panel's settings; **Open URL…**; **Permission Prompt**, which answers the prompt the app is waiting on; **Open Latest Notification**, which taps the latest notification banner; and **Location**, which has no simulated locations yet.
 - **View**: the view options of 🔍 and **Show Controls**, which opens the side panel, and **Stay on Top**, which keeps the window above other windows. It's on by default; turning it off is remembered for later runs, and `YCODE_PREVIEW_ON_TOP=off` turns it off for one run.
 
@@ -55,6 +56,8 @@ The keyboard shortcuts are those of Xcode's Simulator. On Windows and Linux, pre
 | Rotate Left | ⌘← | Ctrl+Left |
 | Rotate Right | ⌘→ | Ctrl+Right |
 | Shake | ⌃⌘Z | Ctrl+Shift+Z |
+| Toggle Software Keyboard | ⌘K | Ctrl+K |
+| Connect Hardware Keyboard | ⇧⌘K | Ctrl+Shift+K |
 
 Shake uses Ctrl+Shift+Z on Windows and Linux because Ctrl+Alt acts as AltGr on many keyboard layouts. The shortcuts don't work while a text field in the window, such as the Open URL field, has the keyboard focus. While a text field in the app has the focus, Rotate Left and Rotate Right go to the app, where they move to the start and end of the line, and on Windows and Linux so does Ctrl+Shift+Z, which is Redo there; the other shortcuts still run their commands. The preview supports one landscape direction, so **Rotate Left** works from portrait and **Rotate Right** returns to portrait.
 
@@ -88,6 +91,14 @@ Your computer's keyboard works as a hardware keyboard connected to the device wh
 The app has a pasteboard (`UIPasteboard`), which Flutter's `Clipboard` uses. With **Edit** > **Automatically Sync Pasteboard** selected, which is the default, text the app copies goes to your computer's clipboard, and text you copy on your computer is what the app pastes. Clear it to keep the two apart, or set `YCODE_PREVIEW_PASTEBOARD_SYNC=off` to start without it.
 
 In `simulate`, the pasteboard starts empty and stays apart from your clipboard. Set `YCODE_PASTEBOARD` to put text on it at launch. Set `YCODE_KEYS` to press keys after the first frame: steps separated by semicolons, each a key with optional modifiers joined by `+`, or `type:` followed by text to type key by key. Keys are letters, digits, punctuation characters, `left`, `right`, `up`, `down`, `home`, `end`, `pageup`, `pagedown`, `return`, `tab`, `esc`, `space`, `backspace`, `delete` (Forward Delete), `capslock`, `semicolon`, `plus`, and `f1` to `f12`; modifiers are `shift`, `ctrl`, `alt` (or `option`), and `cmd`. Text uses a US keyboard layout, and characters without a key on it arrive as typed text. `mark:` followed by text sets marked text, as an input method does while composing, and `commit:` followed by text replaces it. Each step waits until the app has drawn a frame since the previous one. For example, `YCODE_KEYS='type:Hello;shift+left;shift+left;cmd+c;right;cmd+v'` types "Hello", selects "lo", copies it, and pastes it at the end.
+
+### On-screen keyboard
+
+When a text field in the app gets the focus and no hardware keyboard is connected, the on-screen keyboard appears at the bottom of the screen, as on a device. The app gets UIKit's keyboard notifications with the keyboard's frame, a Flutter app's `MediaQuery.viewInsets.bottom` becomes the keyboard's height, and a `Scaffold` shrinks above it. Click its keys to type: shift capitalizes the next letter (click it twice quickly for caps lock), **123** and **#+=** show digits and symbols, **ABC** returns to letters, and return does what the field's text input action says, such as **done** or **search**. The field's keyboard type chooses the keyboard: email and URL fields get **@** or **.com** keys, and number and phone fields get a number pad. The keyboard has light and dark colors and is Ycode's own drawing, so it looks plainer than Apple's; its heights are those of Apple's Simulator. When the field loses the focus, the keyboard hides.
+
+In the window, the hardware keyboard starts disconnected, so the on-screen keyboard shows; your computer's keys still type into the app. **I/O** > **Keyboard** > **Connect Hardware Keyboard** (⇧⌘K) connects it, and the on-screen keyboard stops showing, as in Apple's Simulator; the choice is remembered. **Toggle Software Keyboard** (⌘K) shows or hides the on-screen keyboard without changing the connection. Set `YCODE_SOFTWARE_KEYBOARD=on` or `off` to choose for one run.
+
+In `simulate`, a hardware keyboard is connected unless you set `YCODE_SOFTWARE_KEYBOARD=on`, so scripted runs that type with `YCODE_TEXT` or `YCODE_KEYS` behave as before. With it on, set `YCODE_SOFT_KEYS` to tap keys after the keyboard shows: key labels separated by semicolons, such as `YCODE_SOFT_KEYS='shift;h;i;123;1;return'`, where `shift`, `delete`, `space`, `return`, `123`, `abc`, and `#+=` name the other keys. `ycode keyboard-layout` prints a keyboard's keys and the points to tap them as JSON, for `--device-profile`, `--landscape`, `--keyboard-type` (UIKit's `UIKeyboardType` number), `--return-key`, and `--no-suggestions`. An agent connected through `ycode mcp` uses the `set_keyboard` tool.
 
 ### Home screen, lock, and the app lifecycle
 
@@ -506,6 +517,7 @@ The agent then has these tools:
 | `get_announcements` | What the app announced to VoiceOver: `SemanticsService.announce`, live regions, and screen changes (`all: true` adds layout and scroll notifications). By default, only those since the last call. |
 | `hot_reload`, `hot_restart` | Sends `r` or `R` to `flutter run` and returns its output. |
 | `get_logs` | `flutter run`'s output: `print` output, exceptions, build errors. |
+| `set_keyboard` | **I/O** > **Keyboard**: connects or disconnects the hardware keyboard or shows the on-screen keyboard, and lists the on-screen keyboard's keys with the points to tap them. |
 | `open_url`, `press_home`, `open_app` | Deep links and the home screen. |
 | `start_recording`, `stop_recording` | Records the screen to an MP4 or GIF (a path relative to the project, optionally with the device frame) and, when stopped, returns the file's path, length, frame count, and size. See [Record the screen](#record-the-screen). |
 | `stop_app` | Quits the app and `flutter run`. |

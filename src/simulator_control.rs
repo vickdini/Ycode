@@ -28,7 +28,11 @@
 //! - `{"cmd": "focus", <element> | "move": "next" | "previous" | "first" |
 //!   "last"}`: moves the screen reader's focus, as VoiceOver's swipes do;
 //! - `{"cmd": "announcements", "all", "new_only"}`: what the app posted with
-//!   `UIAccessibilityPostNotification`.
+//!   `UIAccessibilityPostNotification`;
+//! - `{"cmd": "keyboard", "hardware": bool, "software": true | false |
+//!   "toggle"}`: I/O ▸ Keyboard's Connect Hardware Keyboard and Toggle
+//!   Software Keyboard; answers with both settings, whether the on-screen
+//!   keyboard is showing, and its keys (simulator_soft_keyboard.rs).
 //!
 //! The element in these commands is named as for `tap_element`.
 //!
@@ -192,6 +196,40 @@ fn run(
             perform(&app, state, action, request)
         }
         "focus" => focus(&app, state, request),
+        "keyboard" => {
+            use crate::simulator_soft_keyboard::{self as soft, KeyboardSetting};
+            let mut settings = Vec::new();
+            if let Some(connected) = request["hardware"].as_bool() {
+                settings.push(KeyboardSetting::HardwareConnected(connected));
+            }
+            match &request["software"] {
+                serde_json::Value::Null => {}
+                serde_json::Value::Bool(show) => settings.push(KeyboardSetting::Software(*show)),
+                serde_json::Value::String(value) if value == "toggle" => {
+                    settings.push(KeyboardSetting::ToggleSoftware)
+                }
+                _ => return Err("software must be true, false, or \"toggle\"".into()),
+            }
+            let changed = !settings.is_empty();
+            for setting in settings {
+                soft::apply(setting);
+                send(SimulatorCommand::SoftwareKeyboard(setting))?;
+            }
+            if changed {
+                // Let the app show or hide the keyboard first.
+                thread::sleep(Duration::from_millis(500));
+            }
+            let mut reply = serde_json::json!({
+                "ok": true,
+                "hardware": soft::hardware_connected(),
+                "software": soft::software_wanted(),
+                "visible": soft::visible(),
+            });
+            if let Some(keys) = soft::visible_keys() {
+                reply["keys"] = keys;
+            }
+            Ok(reply)
+        }
         "announcements" => {
             let all = request["all"].as_bool().unwrap_or(false);
             let since = if request["new_only"].as_bool().unwrap_or(false) { state.announcements_seen } else { 0 };
