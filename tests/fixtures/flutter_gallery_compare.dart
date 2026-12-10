@@ -9,7 +9,9 @@
 // Simulator has no command-line taps, the environment variable GALLERY_SCENE
 // (set with SIMCTL_CHILD_GALLERY_SCENE, which Ycode also passes on, and read
 // by the native side in flutter_gallery_compare.swift) opens them at launch: `dialog` shows the dialog, `keyboard` focuses the text field,
-// and `bmp` decodes the images from BMP instead of PNG data.
+// `bmp` decodes the images from BMP instead of PNG data, and `formats` from
+// an animated GIF, an ICO and a lossless WebP.
+import 'dart:convert' show base64Decode;
 import 'dart:io' show zlib;
 import 'dart:typed_data';
 
@@ -27,6 +29,15 @@ Future<void> main() async {
     final r = (x * 4) & 0xFF, g = (y * 4) & 0xFF, b = ((x ^ y) * 4) & 0xFF;
     return (r << 16) | (g << 8) | b;
   });
+  checker2 = checker;
+  if (scene == 'formats') {
+    // The same pixels: the checker as a two-frame GIF whose first frame
+    // shows for a minute and as an ICO holding a PNG, the photo as a
+    // lossless WebP.
+    checker = base64Decode(_checkerGif);
+    checker2 = base64Decode(_checkerIco);
+    photo = base64Decode(_photoWebp);
+  }
   runApp(const GalleryCompareApp());
 }
 
@@ -117,8 +128,13 @@ Uint8List png(int width, int height, Pixels rgb) {
 }
 
 // GALLERY_SCENE=bmp draws the same images from BMP data.
-late final Uint8List checker;
-late final Uint8List photo;
+late Uint8List checker;
+late Uint8List checker2;
+late Uint8List photo;
+
+const _checkerGif = 'R0lGODlhCAAIAIEAAPDAICAgIAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAcBcAACwAAAAACAAIAAAIGQADABBIEMDAgwQLFkSIUOFBhgkhGnQYICAAIfkEAXAXAgAsAAAAAAgACACB8MAgICAgAAAAAAAACBkAAQQQSDDAwIMECxZEiFDhQYYJIRp0CCAgADs=';
+const _checkerIco = 'AAABAAEACAgAAAAAIABUAAAAFgAAAIlQTkcNChoKAAAADUlIRFIAAAAIAAAACAgCAAAAS20p3AAAABtJREFUeJxjUFBQ+HBAAZNkwCqqoKDAMCh1AAB0XUYBf5hv7AAAAABJRU5ErkJggg==';
+const _photoWebp = 'UklGRhoBAABXRUJQVlA4TA0BAAAvP8APAM1lRP9jIRZM5s/dl0DhB7z/EyD9gRq3bSMO+f+rezmZCwwBC8i2hUQHP4ZhGIZhGIZhGIZhGIZhGIZhGIZhGIZngpHbtpHQztbNOgTCvIFIpltRDcP3oviL8eh4UVVNRseLIuIrIqYzAduwnxrUbCZgHV7u5mMBRV2bxVhAccv13AIs+ziudee1BVj1cVzrznsLsO7juNadzxZg08dxrrvjuG0fx7nujuN2fRynurvc7ds5inprDu0cRbk1x5wj9o5TzhF7xznniL3jknPE3nHNOWLvuOUcsXfcc47YOx45x7t3+gLevdMX8O6dvoB37/QFvHmnd/zNO73jL94Zvhd1uhV///8OBQA=';
 
 class GalleryPage extends StatefulWidget {
   const GalleryPage({super.key});
@@ -237,7 +253,7 @@ class _GalleryPageState extends State<GalleryPage> {
             children: [
               // A nearest-neighbour upscale, a smooth upscale and a downscale.
               Image.memory(checker, width: 48, height: 48, fit: BoxFit.fill, filterQuality: FilterQuality.none),
-              Image.memory(checker, width: 48, height: 48, fit: BoxFit.fill, filterQuality: FilterQuality.medium),
+              Image.memory(checker2, width: 48, height: 48, fit: BoxFit.fill, filterQuality: FilterQuality.medium),
               Image.memory(photo, width: 48, height: 48, fit: BoxFit.cover),
               ClipOval(child: Image.memory(photo, width: 48, height: 48)),
               Container(

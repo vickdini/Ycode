@@ -456,6 +456,10 @@ struct FlutterHooks {
     trace_animator_render: Option<u64>,
     trace_rasterizer_draw: Option<u64>,
     gradient_vtables: [Option<u64>; 3],
+    /// The frame counts of Skia's GIF and WebP codecs and Flutter's APNG
+    /// generator. The loader makes them answer one frame (see
+    /// `load_library_tree`).
+    frame_count_functions: [Option<u64>; 3],
     image_decode: Option<u64>,
     single_frame_callback: Option<u64>,
     /// compiler-rt's `__isPlatformVersionAtLeast`, linked into the engine for
@@ -1517,6 +1521,11 @@ fn scan_flutter_hooks(image: &[u8], symbols: Option<&[u8]>) -> Result<FlutterHoo
                 hooks.single_frame_callback = Some(value)
             }
             b"___isPlatformVersionAtLeast" => hooks.platform_version_check = Some(value),
+            b"__ZN12SkWuffsCodec15onGetFrameCountEv" => hooks.frame_count_functions[0] = Some(value),
+            b"__ZN11SkWebpCodec15onGetFrameCountEv" => hooks.frame_count_functions[1] = Some(value),
+            b"__ZNK7flutter18APNGImageGenerator13GetFrameCountEv" => {
+                hooks.frame_count_functions[2] = Some(value)
+            }
             b"__ZN7flutter10IOSContext6CreateERKNSt4__fl10shared_ptrIKN3fml10SyncSwitchEEERKNS_8SettingsE" => {
                 hooks.metal_only = true
             }
@@ -4532,9 +4541,24 @@ fn load_library_tree(
             })
             .collect::<Result<Vec<_>, String>>()?;
         apply_library_rebases(&library.rebases, library.text_base, base, &mut mapped)?;
+        let mut library_text = library.text.to_vec();
+        // Flutter plays an animated GIF, WebP, or PNG through its
+        // MultiFrameCodec, which without a GPU or Impeller context never
+        // answers. With a frame count of one, the engine takes the
+        // single-frame path that Ycode decodes, so the first frame shows.
+        for address in library.flutter_hooks.frame_count_functions.into_iter().flatten() {
+            let code = address
+                .checked_sub(library.text_base)
+                .and_then(|offset| usize::try_from(offset).ok())
+                .and_then(|offset| library_text.get_mut(offset..offset.checked_add(8)?));
+            if let Some(code) = code {
+                code[..4].copy_from_slice(&0x5280_0020_u32.to_le_bytes()); // mov w0, #1
+                code[4..].copy_from_slice(&0xd65f_03c0_u32.to_le_bytes()); // ret
+            }
+        }
         text.push((
             relocate(library.text_base, library.text.len())?,
-            Cow::Owned(library.text.to_vec()),
+            Cow::Owned(library_text),
         ));
         data.extend(mapped);
         for (&address, &name) in &library.imports {
