@@ -544,7 +544,10 @@ pub enum SyntheticObjectKind {
         background_color: u64,
         scroll: Option<ScrollViewProperties>,
     },
-    Color,
+    /// A `UIColor` (also its `CGColor`): red, green, blue, and alpha.
+    Color {
+        rgba: [f32; 4],
+    },
     ViewController {
         view: u64,
     },
@@ -631,6 +634,11 @@ pub enum SyntheticObjectKind {
         shake: bool,
     },
     PlainObject,
+    /// An `NSPredicate` made with `predicateWithBlock:`; the block isn't
+    /// copied, so it's evaluated before the caller's frame returns.
+    Predicate {
+        block: u64,
+    },
     /// A Swift value boxed as an object: its type metadata and a heap copy.
     SwiftValue { metadata: u64, storage: u64 },
     /// `NSUserDefaults` for a suite, or for the app's own domain when `None`.
@@ -672,7 +680,7 @@ impl SyntheticObjectKind {
                 scroll: Some(_), ..
             } => SyntheticClass::UiScrollView,
             Self::View { .. } => SyntheticClass::UiView,
-            Self::Color => SyntheticClass::UiColor,
+            Self::Color { .. } => SyntheticClass::UiColor,
             Self::ViewController { .. } => SyntheticClass::UiViewController,
             Self::SafariViewController { .. } => SyntheticClass::SfSafariViewController,
             Self::Storyboard { .. } => SyntheticClass::UiStoryboard,
@@ -703,7 +711,7 @@ impl SyntheticObjectKind {
             Self::KeyboardKey { .. } => SyntheticClass::UiKey,
             Self::Press { .. } => SyntheticClass::UiPress,
             Self::PressesEvent { .. } => SyntheticClass::UiPressesEvent,
-            Self::PlainObject => SyntheticClass::NsObject,
+            Self::PlainObject | Self::Predicate { .. } => SyntheticClass::NsObject,
             Self::SwiftValue { .. } => SyntheticClass::SwiftValue,
             Self::UserDefaults { .. } => SyntheticClass::NsUserDefaults,
             Self::TimeZone { .. } => SyntheticClass::NsTimeZone,

@@ -246,6 +246,30 @@ build_network() {
   echo "built network$SUFFIX"
 }
 
+# The platform view fixture registers a native view factory from its
+# Objective-C plugin registrant, which replaces the generated one after
+# Flutter writes the Xcode project.
+build_platform_views() {
+  local work=$(mktemp -d ${TMPDIR:-/private/tmp}/ycode-platform-views.XXXXXX)
+  cd $work && flutter create --platforms=ios --project-name ycode_platform_views_fixture app >/dev/null
+  cd $work/app
+  cp $REPO/tests/fixtures/flutter_platform_views.dart lib/main.dart
+  flutter build ios --simulator --debug --config-only >/dev/null
+  cp $REPO/tests/fixtures/flutter_platform_views.m ios/Runner/GeneratedPluginRegistrant.m
+  xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
+    -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+    -derivedDataPath build/DerivedData ARCHS=arm64 "${XCODE_SETTINGS[@]}" IPHONEOS_DEPLOYMENT_TARGET=$DEPLOYMENT_TARGET \
+    CODE_SIGN_IDENTITY=- >$work/xcodebuild.log 2>&1 \
+    || { tail -20 $work/xcodebuild.log >&2; return 1; }
+  cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
+  rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
+  cd $work && ditto -c -k --keepParent Runner.app flutter-platform-views$SUFFIX.zip
+  rm -rf $OUT/platform-views$SUFFIX && mkdir -p $OUT/platform-views$SUFFIX
+  cp -R Runner.app flutter-platform-views$SUFFIX.zip $OUT/platform-views$SUFFIX/
+  cd / && rm -rf $work
+  echo "built platform-views$SUFFIX"
+}
+
 # The keyboard fixture has no plugins; it builds for iOS 15 outside synced
 # folders like the others.
 build_keyboard() {
@@ -366,6 +390,7 @@ build_fixture() {
     semantics) build_semantics ;;
     counter) build counter counter ;;
     gallery-compare) build gallery-compare gallery_compare ;;
+    platform-views) build_platform_views ;;
     path-provider) build path-provider path_provider ;;
     swift-lifetimes) build swift-lifetimes lifetimes ;;
     url-launcher) build url-launcher url_launcher ;;
@@ -390,7 +415,7 @@ build_fixture() {
   esac
 }
 
-all=(counter gallery-compare path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity permission-handler traits deep-links permissions location lifecycle network keyboard semantics photos counter-350 shared-preferences-350 bitmaps-350 semantics-350)
+all=(counter gallery-compare path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity permission-handler traits deep-links permissions location lifecycle network keyboard semantics photos platform-views counter-350 shared-preferences-350 bitmaps-350 semantics-350)
 for fixture in ${@:-$all}; do
   (build_fixture $fixture)
 done

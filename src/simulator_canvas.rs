@@ -668,6 +668,14 @@ impl SoftwareCanvas {
         }
     }
 
+    /// A canvas that starts transparent, for a surface composed over
+    /// others (a Flutter overlay above a platform view).
+    pub fn new_transparent(width: u32, height: u32) -> Self {
+        let mut canvas = Self::new(width, height);
+        canvas.pixels.fill(0);
+        canvas
+    }
+
     pub fn into_frame(mut self, frame_number: u64) -> RenderedFrame {
         while !self.stack.is_empty() {
             self.restore();

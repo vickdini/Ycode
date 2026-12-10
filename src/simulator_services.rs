@@ -663,6 +663,11 @@ impl Services {
             .min()
     }
 
+    /// Queues a call for the main thread's next idle moment.
+    pub fn push_call(&mut self, call: Call) {
+        self.calls.push_back(call);
+    }
+
     /// The next call for the main thread, firing due notifications and, with
     /// `host_events`, delivering scripted pushes.
     pub fn next_call(
