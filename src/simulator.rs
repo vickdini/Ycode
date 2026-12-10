@@ -14873,7 +14873,8 @@ fn execute_with_io(
                                     if let Some(SyntheticObjectKind::MutableSet { items }) =
                                         foundation.objects.get_mut(&receiver).map(|o| &mut o.kind)
                                     {
-                                        items.clear();
+                                        let removed = std::mem::take(items);
+                                        foundation.disown_all(removed);
                                     }
                                     0
                                 }
@@ -14888,11 +14889,19 @@ fn execute_with_io(
                                         }
                                         _ => Vec::new(),
                                     };
+                                    let mut removed = Vec::new();
                                     if let Some(SyntheticObjectKind::MutableSet { items }) =
                                         foundation.objects.get_mut(&receiver).map(|o| &mut o.kind)
                                     {
-                                        items.retain(|item| !other.contains(item));
+                                        items.retain(|&item| {
+                                            let keep = !other.contains(&item);
+                                            if !keep {
+                                                removed.push(item);
+                                            }
+                                            keep
+                                        });
                                     }
+                                    foundation.disown_all(removed);
                                     0
                                 }
                                 (SyntheticObjectKind::MutableSet { .. }, b"unionSet:") => {
@@ -15364,6 +15373,7 @@ fn execute_with_io(
                                             )
                                         },
                                     );
+                                    let mut replaced = None;
                                     if let Some(SyntheticObjectKind::MutableDictionary {
                                         entries,
                                     }) = foundation
@@ -15371,11 +15381,16 @@ fn execute_with_io(
                                         .get_mut(&receiver)
                                         .map(|o| &mut o.kind)
                                     {
-                                        if val == 0 {
-                                            entries.remove(&key);
+                                        replaced = if val == 0 {
+                                            entries.remove(&key)
                                         } else {
-                                            entries.insert(key, val);
-                                        }
+                                            entries.insert(key, val)
+                                        };
+                                    }
+                                    // The dictionary's reference to the value it
+                                    // held for the key goes.
+                                    if let Some(old) = replaced.filter(|&old| old != val) {
+                                        foundation.disown(old);
                                     }
                                     0
                                 }
@@ -15401,8 +15416,9 @@ fn execute_with_io(
                                         .objects
                                         .get_mut(&receiver)
                                         .map(|o| &mut o.kind)
+                                        && let Some(removed) = entries.remove(&key)
                                     {
-                                        entries.remove(&key);
+                                        foundation.disown(removed);
                                     }
                                     0
                                 }
@@ -16106,14 +16122,19 @@ fn execute_with_io(
                                     } else {
                                         (registers[2] as usize, registers[3])
                                     };
+                                    let mut replaced = None;
                                     if let Some(SyntheticObjectKind::Array { items }) =
                                         foundation.objects.get_mut(&receiver).map(|o| &mut o.kind)
                                     {
                                         if idx < items.len() {
-                                            items[idx] = obj;
+                                            replaced = Some(std::mem::replace(&mut items[idx], obj));
                                         } else if idx == items.len() {
                                             items.push(obj);
                                         }
+                                    }
+                                    // The array's reference to what it held there goes.
+                                    if let Some(old) = replaced.filter(|&old| old != obj) {
+                                        foundation.disown(old);
                                     }
                                     0
                                 }
@@ -16131,11 +16152,13 @@ fn execute_with_io(
                                         let target = key(registers[2]);
                                         items.iter().copied().filter(|&item| item != registers[2] && key(item) != target).collect()
                                     };
+                                    let mut removed = Vec::new();
                                     if let Some(SyntheticObjectKind::Array { items }) =
                                         foundation.objects.get_mut(&receiver).map(|o| &mut o.kind)
                                     {
-                                        *items = kept;
+                                        removed = std::mem::replace(items, kept);
                                     }
+                                    foundation.disown_all(removed);
                                     0
                                 }
                                 (SyntheticObjectKind::Array { .. }, b"removeObjectAtIndex:") => {
@@ -16144,15 +16167,17 @@ fn execute_with_io(
                                         foundation.objects.get_mut(&receiver).map(|o| &mut o.kind)
                                         && idx < items.len()
                                     {
-                                        items.remove(idx);
+                                        let removed = items.remove(idx);
+                                        foundation.disown(removed);
                                     }
                                     0
                                 }
                                 (SyntheticObjectKind::Array { .. }, b"removeLastObject") => {
                                     if let Some(SyntheticObjectKind::Array { items }) =
                                         foundation.objects.get_mut(&receiver).map(|o| &mut o.kind)
+                                        && let Some(removed) = items.pop()
                                     {
-                                        items.pop();
+                                        foundation.disown(removed);
                                     }
                                     0
                                 }
@@ -16160,7 +16185,8 @@ fn execute_with_io(
                                     if let Some(SyntheticObjectKind::Array { items }) =
                                         foundation.objects.get_mut(&receiver).map(|o| &mut o.kind)
                                     {
-                                        items.clear();
+                                        let removed = std::mem::take(items);
+                                        foundation.disown_all(removed);
                                     }
                                     0
                                 }
@@ -16217,7 +16243,8 @@ fn execute_with_io(
                                         entries,
                                     }) = foundation.objects.get_mut(&receiver).map(|o| &mut o.kind)
                                     {
-                                        entries.clear();
+                                        let removed: Vec<u64> = std::mem::take(entries).into_values().collect();
+                                        foundation.disown_all(removed);
                                     }
                                     0
                                 }
@@ -16233,6 +16260,7 @@ fn execute_with_io(
                                         Some(SyntheticObjectKind::Array { items }) => items.clone(),
                                         _ => Vec::new(),
                                     };
+                                    let mut removed = Vec::new();
                                     for k_ptr in keys {
                                         let key = dict_key_bytes(
                                             k_ptr,
@@ -16253,9 +16281,10 @@ fn execute_with_io(
                                             .get_mut(&receiver)
                                             .map(|o| &mut o.kind)
                                         {
-                                            entries.remove(&key);
+                                            removed.extend(entries.remove(&key));
                                         }
                                     }
+                                    foundation.disown_all(removed);
                                     0
                                 }
                                 (
