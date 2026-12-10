@@ -75,6 +75,22 @@ Projects and frames go to `target/shell-plugins`. The first command uses the
 `flutter` on PATH (3.32.8 here, the classic shells), the second Flutter 3.50.1
 (the scene shells).
 
+### Comparing rendering with Apple's Simulator
+
+[compare_simulator.py](../tests/compare_simulator.py) measures how Ycode's frames differ from Apple's Simulator on a Mac with Xcode. It runs one `Runner.app` headless in Ycode and on a matching Apple simulator (Ycode's `iphone-16` profile on an "iPhone 16", `iphone-se` on an "iPhone SE (3rd generation)", `ipad-pro-11` on an "iPad Pro 11-inch (M4)", and so on), takes a screenshot of each at the device's pixel size, and writes them with a side-by-side image, a difference heat map, and `metrics.json`: the mean absolute difference, the share of pixels off by more than 16, an 8×8-window SSIM of the luma, and the mean colours, for the content, the status bar and home indicator strips, horizontal bands, and any `--region` or `--crop` (in points; crops are also saved zoomed). It creates its own simulator device, overrides its status bar to 9:41, sets the appearance and text size, and deletes the device afterwards unless `--keep-device` is given. It waits until Apple's screen stops changing (up to `--settle-timeout`; a blinking text cursor keeps it waiting that long). Apple's Simulator has no command-line taps, so input must happen at launch: `--env NAME=VALUE` reaches the app as `NAME` on both sides through `SIMCTL_CHILD_NAME`.
+
+```sh
+python3 -m venv target/compare-venv && target/compare-venv/bin/pip install pillow numpy
+tests/fixtures/build-fixtures.sh gallery-compare
+target/compare-venv/bin/python tests/compare_simulator.py \
+  --app target/fixtures/gallery-compare/Runner.app --device iphone-16 --out target/compare/gallery \
+  --crop card:0,590,140,60
+target/compare-venv/bin/python tests/compare_simulator.py --app target/fixtures/gallery-compare/Runner.app \
+  --device iphone-16 --out target/compare/gallery-dark-ax3 --appearance dark --content-size ax3
+```
+
+The `gallery-compare` fixture ([flutter_gallery_compare.dart](../tests/fixtures/flutter_gallery_compare.dart)) is a static Material screen: an app bar, text styles and a wrapped paragraph, buttons, a text field, selection controls, a slider, a card with a shadow, list tiles, chips, decoded images at several scales, a clipped image, gradients, icons, a floating action button and a navigation bar. `--env GALLERY_SCENE=dialog` opens an alert dialog at launch, `keyboard` focuses the text field, and `bmp` decodes its images from BMP instead of PNG data; its app delegate ([flutter_gallery_compare.swift](../tests/fixtures/flutter_gallery_compare.swift)) passes the variable to Dart, whose `Platform.environment` is empty on iOS. Plain Ycode screenshots have no status bar or home indicator, so those strips are reported apart from the content; `--system-ui` adds Ycode's own, with its rounded screen corners and sensor housing, and masks Apple's corners black. Keep the screenshots out of the repository: they contain Apple's rendering.
+
 ### Flutter counter compatibility test
 
 The test uses the unmodified Flutter 3.32.8 counter template built in debug mode for the iOS simulator with Xcode 16.4. Prepare the bundle on a local Mac with that toolchain:
