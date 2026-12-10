@@ -1680,15 +1680,66 @@ impl SoftwareCanvas {
         let y0 = out.top.floor() as u32;
         let x1 = (out.right.ceil() as u32).min(self.width);
         let y1 = (out.bottom.ceil() as u32).min(self.height);
+        if x0 >= x1 {
+            return;
+        }
+        let mut line = vec![0.0_f32; (x1 - x0) as usize];
+        // A plain colour drawn source-over without a clip mask is blended
+        // inline.
+        let solid = match color {
+            Some(color) if self.paint.blend_mode == 3 && self.mask.is_none() => Some(color),
+            None if self.paint.blend_mode == 3
+                && self.mask.is_none()
+                && self.paint.gradient.is_none() =>
+            {
+                Some(self.paint.color)
+            }
+            _ => None,
+        };
         for y in y0..y1 {
-            let row = (y as i32 - ay) as usize;
-            for x in x0..x1 {
-                let coverage = mask[row * width + (x as i32 - ax) as usize].min(1.0);
-                if coverage > 1.0 / 512.0 {
-                    if let Some(color) = color {
-                        self.blend_pixel(x, y, color, coverage, self.paint.blend_mode);
-                    } else {
-                        self.blend_paint_pixel(x, y, coverage);
+            let start = (y as i32 - ay) as usize * width + (x0 as i32 - ax) as usize;
+            let count = line.len();
+            line.copy_from_slice(&mask[start..start + count]);
+            let row_start = (y as usize * self.width as usize + x0 as usize) * 4;
+            for (i, &coverage) in line.iter().enumerate() {
+                let coverage = coverage.min(1.0);
+                if coverage <= 1.0 / 512.0 {
+                    continue;
+                }
+                match solid {
+                    Some(src) => {
+                        let sa = (src.a * coverage).clamp(0.0, 1.0);
+                        let pixel = &mut self.pixels[row_start + i * 4..row_start + i * 4 + 4];
+                        // As blend_pixel does for SrcOver.
+                        if sa >= 0.999 {
+                            pixel.copy_from_slice(&[
+                                (src.r * 255.0).round() as u8,
+                                (src.g * 255.0).round() as u8,
+                                (src.b * 255.0).round() as u8,
+                                255,
+                            ]);
+                            continue;
+                        }
+                        let da = f32::from(pixel[3]) / 255.0;
+                        let inv = 1.0 - sa;
+                        let out_a = sa + da * inv;
+                        if out_a <= 1e-6 {
+                            continue;
+                        }
+                        let dst_weight = da * inv / 255.0;
+                        for (channel, value) in pixel[..3].iter_mut().zip([src.r, src.g, src.b]) {
+                            let mixed = (value * sa + f32::from(*channel) * dst_weight) / out_a;
+                            *channel = (mixed.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        }
+                        pixel[3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    }
+                    None => {
+                        let x = x0 + i as u32;
+                        if let Some(color) = color {
+                            self.blend_pixel(x, y, color, coverage, self.paint.blend_mode);
+                        } else {
+                            self.blend_paint_pixel(x, y, coverage);
+                        }
                     }
                 }
             }
@@ -1836,8 +1887,7 @@ fn shadow_spot_color(color: RgbaColor) -> RgbaColor {
 /// direction, whose widths come from W3C's filter effects recommendation.
 fn gaussian_blur(mask: &mut [f32], width: usize, height: usize, sigma: f32) {
     let d = (sigma * 3.0 * (2.0 * std::f32::consts::PI).sqrt() / 4.0 + 0.5).floor().max(1.0) as usize;
-    let mut scratch = vec![0.0_f32; width.max(height)];
-    let mut line = vec![0.0_f32; width.max(height)];
+    let mut scratch = vec![0.0_f32; width];
     // Three passes of a box of width d. For an even d, as the recommendation
     // says, two boxes of width d sit half a pixel left and right of the
     // output pixel and the third, of width d + 1, is centred on it.
@@ -1868,16 +1918,31 @@ fn gaussian_blur(mask: &mut [f32], width: usize, height: usize, sigma: f32) {
             pass(row, &mut scratch[..width], offset);
         }
     }
-    for x in 0..width {
+    // Columns run as whole rows of running sums, which keeps memory access
+    // sequential.
+    let mut sums = vec![0.0_f32; width];
+    let mut out = vec![0.0_f32; mask.len()];
+    for &(left, right) in &offsets {
+        let scale = 1.0 / (left + right + 1) as f32;
+        sums.fill(0.0);
+        for row in mask.chunks(width).take(right + 1) {
+            sums.iter_mut().zip(row).for_each(|(sum, &value)| *sum += value);
+        }
         for y in 0..height {
-            line[y] = mask[y * width + x];
+            out[y * width..(y + 1) * width]
+                .iter_mut()
+                .zip(&sums)
+                .for_each(|(out, &sum)| *out = sum * scale);
+            if y + right + 1 < height {
+                let next = &mask[(y + right + 1) * width..(y + right + 2) * width];
+                sums.iter_mut().zip(next).for_each(|(sum, &value)| *sum += value);
+            }
+            if y >= left {
+                let old = &mask[(y - left) * width..(y - left + 1) * width];
+                sums.iter_mut().zip(old).for_each(|(sum, &value)| *sum -= value);
+            }
         }
-        for &offset in &offsets {
-            pass(&mut line[..height], &mut scratch[..height], offset);
-        }
-        for y in 0..height {
-            mask[y * width + x] = line[y];
-        }
+        mask.copy_from_slice(&out);
     }
 }
 
