@@ -243,6 +243,37 @@ impl Server {
                 let lines: Vec<String> = items.iter().map(describe_notification).collect();
                 done(&lines.join("\n"))
             }
+            "set_keyboard" => {
+                let mut request = json!({ "cmd": "keyboard" });
+                if let Some(hardware) = arguments["hardware_keyboard"].as_bool() {
+                    request["hardware"] = json!(hardware);
+                }
+                if !arguments["software_keyboard"].is_null() {
+                    request["software"] = arguments["software_keyboard"].clone();
+                }
+                let reply = session.control(request)?;
+                let mut line = format!(
+                    "Hardware keyboard {}; on-screen keyboard {} for text fields, {}.",
+                    if reply["hardware"].as_bool() == Some(true) { "connected" } else { "disconnected" },
+                    if reply["software"].as_bool() == Some(true) { "shown" } else { "hidden" },
+                    if reply["visible"].as_bool() == Some(true) { "showing now" } else { "not showing now" },
+                );
+                if let Some(keys) = reply["keys"].as_array() {
+                    let names: Vec<String> = keys
+                        .iter()
+                        .map(|key| {
+                            format!(
+                                "{} ({}, {})",
+                                key["name"].as_str().unwrap_or_default(),
+                                key["center"][0],
+                                key["center"][1]
+                            )
+                        })
+                        .collect();
+                    line.push_str(&format!(" Keys to tap: {}.", names.join(", ")));
+                }
+                done(&line)
+            }
             "open_url" => {
                 session.control(json!({ "cmd": "open_url", "url": string("url")? }))?;
                 done("Opened the URL.")
@@ -439,6 +470,15 @@ fn tools() -> Vec<Value> {
             json!({
                 "lines": { "type": "integer", "description": "At most this many of the latest lines (default 200)." },
                 "new_only": { "type": "boolean", "description": "Only lines since the last get_logs call (default true)." }
+            }),
+            &[],
+        ),
+        tool(
+            "set_keyboard",
+            "I/O > Keyboard in the iOS Simulator: connect or disconnect the hardware keyboard, or show or hide the on-screen keyboard for text fields. With no arguments, reports the settings and, when the on-screen keyboard is showing, its keys and where to tap them.",
+            json!({
+                "hardware_keyboard": { "type": "boolean", "description": "Connect Hardware Keyboard: with one connected, text fields don't show the on-screen keyboard." },
+                "software_keyboard": { "description": "true or false to show or hide the on-screen keyboard for text fields, or \"toggle\" (Toggle Software Keyboard)." }
             }),
             &[],
         ),

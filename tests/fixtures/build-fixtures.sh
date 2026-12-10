@@ -293,6 +293,31 @@ build_keyboard() {
   echo "built keyboard$SUFFIX"
 }
 
+# The on-screen keyboard fixture keeps a custom plugin registrant
+# (flutter_soft_keyboard.m) that forwards UIKit's keyboard notifications, so it
+# builds like the keyboard fixture with the registrant copied in after the
+# project is generated.
+build_soft_keyboard() {
+  local work=$(mktemp -d ${TMPDIR:-/private/tmp}/ycode-soft-keyboard.XXXXXX)
+  cd $work && flutter create --platforms=ios --project-name ycode_soft_keyboard_fixture app >/dev/null
+  cd $work/app
+  cp $REPO/tests/fixtures/flutter_soft_keyboard.dart lib/main.dart
+  flutter build ios --simulator --debug --config-only >/dev/null
+  cp $REPO/tests/fixtures/flutter_soft_keyboard.m ios/Runner/GeneratedPluginRegistrant.m
+  xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
+    -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+    -derivedDataPath build/DerivedData ARCHS=arm64 "${XCODE_SETTINGS[@]}" IPHONEOS_DEPLOYMENT_TARGET=$DEPLOYMENT_TARGET \
+    CODE_SIGN_IDENTITY=- >$work/xcodebuild.log 2>&1 \
+    || { tail -20 $work/xcodebuild.log >&2; return 1; }
+  cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
+  rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
+  cd $work && ditto -c -k --keepParent Runner.app flutter-soft-keyboard$SUFFIX.zip
+  rm -rf $OUT/soft-keyboard$SUFFIX && mkdir -p $OUT/soft-keyboard$SUFFIX
+  cp -R Runner.app flutter-soft-keyboard$SUFFIX.zip $OUT/soft-keyboard$SUFFIX/
+  cd / && rm -rf $work
+  echo "built soft-keyboard$SUFFIX"
+}
+
 # The semantics fixture has no plugins; agents read its accessibility tree
 # (tests/flutter_semantics.py). It builds like the keyboard fixture.
 build_semantics() {
@@ -388,6 +413,7 @@ build_fixture() {
   case $1 in
     network) build_network ;;
     keyboard) build_keyboard ;;
+    soft-keyboard) build_soft_keyboard ;;
     semantics) build_semantics ;;
     counter) build counter counter ;;
     gallery-compare) build gallery-compare gallery_compare ;;
@@ -417,7 +443,7 @@ build_fixture() {
   esac
 }
 
-all=(counter gallery-compare path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity permission-handler traits deep-links permissions location lifecycle network keyboard semantics photos platform-views webview counter-350 shared-preferences-350 bitmaps-350 semantics-350)
+all=(counter gallery-compare path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity permission-handler traits deep-links permissions location lifecycle network keyboard soft-keyboard semantics photos platform-views webview counter-350 shared-preferences-350 bitmaps-350 semantics-350)
 for fixture in ${@:-$all}; do
   (build_fixture $fixture)
 done

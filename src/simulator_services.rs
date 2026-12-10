@@ -182,6 +182,8 @@ pub enum ServiceObject {
     AppNotification {
         name: Vec<u8>,
         object: u64,
+        /// The `userInfo` dictionary, or 0.
+        user_info: u64,
     },
     /// URL loading objects.
     Url(UrlObject),
@@ -1471,7 +1473,7 @@ impl Services {
             (_, b"copy" | b"copyWithZone:") => receiver,
             (ServiceObject::AppNotification { name, .. }, b"name") => guest.string(name)?,
             (ServiceObject::AppNotification { object, .. }, b"object") => *object,
-            (ServiceObject::AppNotification { .. }, b"userInfo") => 0,
+            (ServiceObject::AppNotification { user_info, .. }, b"userInfo") => *user_info,
             (ServiceObject::NotificationCenter, b"delegate") => self.delegate,
             (ServiceObject::NotificationCenter, b"setDelegate:") => {
                 self.delegate = x[2];

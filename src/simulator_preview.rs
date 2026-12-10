@@ -8,6 +8,7 @@ use crate::{
     simulator_device::IOS_VERSION,
     simulator_fixture::counter_fixture,
     simulator_keyboard, simulator_pasteboard,
+    simulator_soft_keyboard::{self, KeyboardSetting},
     simulator_lifecycle::{LifecycleEvent, Screen},
     simulator_preview_home::{Show, Springboard},
     simulator_preview_keyboard::KeyboardBridge,
@@ -59,6 +60,11 @@ pub fn launch_app(app_path: PathBuf) -> Result<ExitCode, String> {
     // Like Xcode's Simulator, the preview shares the pasteboard with the
     // host clipboard unless YCODE_PREVIEW_PASTEBOARD_SYNC is off.
     simulator_pasteboard::set_host_sync(simulator_bezel::env_switch("YCODE_PREVIEW_PASTEBOARD_SYNC"));
+    // The on-screen keyboard shows for text fields unless a hardware
+    // keyboard was connected in the I/O menu or YCODE_SOFTWARE_KEYBOARD=off.
+    if !simulator_soft_keyboard::apply_env()? {
+        simulator_soft_keyboard::apply(KeyboardSetting::HardwareConnected(hardware_keyboard_saved()));
+    }
     let app = AppSimulatorWindow::spawn(app_path, DeviceProfile::from_env()?, GuestSettings::from_env()?);
     app.serve_control();
     crate::simulator_record::start_from_env(app.device_profile)?;
@@ -578,13 +584,17 @@ enum MenuAction {
     RotateLeft,
     RotateRight,
     Shake,
+    ToggleSoftwareKeyboard,
+    ConnectHardwareKeyboard,
 }
 
 impl MenuAction {
     /// Most specific first: `consume_shortcut` ignores extra Shift and Alt.
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
         Self::Home,
         Self::Shake,
+        Self::ConnectHardwareKeyboard,
+        Self::ToggleSoftwareKeyboard,
         Self::SaveScreenshot,
         Self::Record,
         Self::Lock,
@@ -604,7 +614,12 @@ impl MenuAction {
         match self {
             Self::RotateLeft | Self::RotateRight => true,
             Self::Shake => !mac,
-            Self::SaveScreenshot | Self::Record | Self::Home | Self::Lock => false,
+            Self::SaveScreenshot
+            | Self::Record
+            | Self::Home
+            | Self::Lock
+            | Self::ToggleSoftwareKeyboard
+            | Self::ConnectHardwareKeyboard => false,
         }
     }
 
@@ -622,6 +637,8 @@ impl MenuAction {
             Self::RotateRight => (command, Key::ArrowRight),
             Self::Shake if mac => (Modifiers::MAC_CMD | Modifiers::CTRL, Key::Z),
             Self::Shake => (command | Modifiers::SHIFT, Key::Z),
+            Self::ToggleSoftwareKeyboard => (command, Key::K),
+            Self::ConnectHardwareKeyboard => (command | Modifiers::SHIFT, Key::K),
         };
         KeyboardShortcut::new(modifiers, key)
     }
@@ -712,6 +729,26 @@ fn save_stay_on_top(on: bool) {
         let _ = std::fs::create_dir_all(dir);
     }
     let _ = std::fs::write(file, if on { "on\n" } else { "off\n" });
+}
+
+fn hardware_keyboard_file() -> Option<PathBuf> {
+    crate::flutter_install::data_dir().map(|dir| dir.join("preview-hardware-keyboard"))
+}
+
+/// Whether I/O ▸ Keyboard ▸ Connect Hardware Keyboard was left on. It is off
+/// by default, so text fields get the on-screen keyboard.
+fn hardware_keyboard_saved() -> bool {
+    hardware_keyboard_file()
+        .and_then(|file| std::fs::read_to_string(file).ok())
+        .is_some_and(|text| text.trim() == "on")
+}
+
+fn save_hardware_keyboard(connected: bool) {
+    let Some(file) = hardware_keyboard_file() else { return };
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(file, if connected { "on\n" } else { "off\n" });
 }
 
 fn window_level(on_top: bool) -> egui::WindowLevel {
@@ -821,7 +858,27 @@ impl AppSimulatorWindow {
                     self.show_toast(Ok("Shake".to_owned()));
                 }
             }
+            MenuAction::ToggleSoftwareKeyboard => {
+                self.keyboard_setting(KeyboardSetting::ToggleSoftware);
+            }
+            MenuAction::ConnectHardwareKeyboard => {
+                let connected = !simulator_soft_keyboard::hardware_connected();
+                save_hardware_keyboard(connected);
+                self.keyboard_setting(KeyboardSetting::HardwareConnected(connected));
+                self.show_toast(Ok(if connected {
+                    "Hardware keyboard connected: text fields don't show the on-screen keyboard (⌘K shows it).".to_owned()
+                } else {
+                    "Hardware keyboard disconnected: text fields show the on-screen keyboard.".to_owned()
+                }));
+            }
         }
+    }
+
+    /// Applies an I/O ▸ Keyboard choice and wakes the app to show or hide
+    /// the on-screen keyboard.
+    fn keyboard_setting(&mut self, setting: KeyboardSetting) {
+        simulator_soft_keyboard::apply(setting);
+        let _ = self.commands.send(SimulatorCommand::SoftwareKeyboard(setting));
     }
 
     fn running(&self) -> bool {
@@ -855,6 +912,17 @@ impl AppSimulatorWindow {
                 }
             });
             ui.menu_button("Device", |ui| self.device_menu(ui));
+            ui.menu_button("I/O", |ui| {
+                ui.menu_button("Keyboard", |ui| {
+                    self.action_item(ui, "Toggle Software Keyboard", MenuAction::ToggleSoftwareKeyboard, true);
+                    let shortcut = ui.ctx().format_shortcut(&MenuAction::ConnectHardwareKeyboard.shortcut());
+                    let connected = simulator_soft_keyboard::hardware_connected();
+                    let label = if connected { "✔ Connect Hardware Keyboard" } else { "Connect Hardware Keyboard" };
+                    if ui.add(egui::Button::new(label).shortcut_text(shortcut)).clicked() {
+                        self.perform(MenuAction::ConnectHardwareKeyboard);
+                    }
+                });
+            });
             ui.menu_button("Features", |ui| self.features_menu(ui));
             ui.menu_button("View", |ui| {
                 self.view_items(ui);
@@ -1847,6 +1915,13 @@ mod tests {
             shortcut(Modifiers::MAC_CMD | Modifiers::CTRL, egui::Key::Z)
         );
         assert_eq!(MenuAction::Shake.shortcut_for(false), shortcut(command | Modifiers::SHIFT, egui::Key::Z));
+        for mac in [true, false] {
+            assert_eq!(MenuAction::ToggleSoftwareKeyboard.shortcut_for(mac), shortcut(command, egui::Key::K));
+            assert_eq!(
+                MenuAction::ConnectHardwareKeyboard.shortcut_for(mac),
+                shortcut(command | Modifiers::SHIFT, egui::Key::K)
+            );
+        }
         // Every shortcut is distinct, and a pressed shortcut triggers only its
         // own command even though matching ignores extra Shift.
         for mac in [true, false] {

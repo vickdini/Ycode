@@ -498,6 +498,10 @@ pub enum Argument {
     Object(u64),
     Integer(i64),
     EmptyString,
+    /// An interned string.
+    String(&'static [u8]),
+    /// A selector, by name.
+    Selector(&'static [u8]),
 }
 
 /// A message to send to the app: receiver, selector, and arguments.
@@ -557,6 +561,63 @@ impl ForwardDelete {
             6 if result == 0 => None,
             6 => message(input, b"replaceRange:withText:", vec![Argument::Object(result), Argument::EmptyString]),
             _ => None,
+        }
+    }
+}
+
+/// The on-screen keyboard's return key. UIKit's keyboard asks the text
+/// input's `shouldChangeTextInRange:replacementText:` before it inserts the
+/// newline, and Flutter answers there by performing the field's text input
+/// action (and declining the newline unless it is a multiline field).
+#[derive(Clone, Debug)]
+pub struct ReturnKey {
+    input: u64,
+    step: u8,
+}
+
+impl ReturnKey {
+    pub fn new(input: u64) -> Self {
+        Self { input, step: 0 }
+    }
+
+    /// Takes the previous message's result and returns the next message, or
+    /// `None` when the key is done.
+    pub fn advance(&mut self, result: u64) -> Option<Message> {
+        const SHOULD_CHANGE: &[u8] = b"shouldChangeTextInRange:replacementText:";
+        let input = self.input;
+        let message = |selector, arguments| Some(Message { receiver: input, selector, arguments });
+        let insert = || message(b"insertText:".as_slice(), vec![Argument::String(b"\n")]);
+        self.step += 1;
+        match self.step {
+            1 => message(b"respondsToSelector:", vec![Argument::Selector(SHOULD_CHANGE)]),
+            2 if result & 0xff == 0 => {
+                self.step = 4;
+                insert()
+            }
+            2 => message(b"selectedTextRange", vec![]),
+            3 if result == 0 => {
+                self.step = 4;
+                insert()
+            }
+            3 => message(SHOULD_CHANGE, vec![Argument::Object(result), Argument::String(b"\n")]),
+            4 if result & 0xff != 0 => insert(),
+            _ => None,
+        }
+    }
+}
+
+/// Text input edits that take several messages to the app.
+#[derive(Clone, Debug)]
+pub enum TextEdit {
+    ForwardDelete(ForwardDelete),
+    Return(ReturnKey),
+}
+
+impl TextEdit {
+    pub fn advance(&mut self, result: u64) -> Option<Message> {
+        match self {
+            Self::ForwardDelete(delete) => delete.advance(result),
+            Self::Return(key) => key.advance(result),
         }
     }
 }
@@ -669,6 +730,21 @@ mod tests {
             delete.advance(result);
         }
         assert_eq!(delete.advance(0), None);
+    }
+
+    #[test]
+    fn return_asks_the_text_input_first() {
+        let run = |results: &[u64]| -> Vec<&'static [u8]> {
+            let mut key = ReturnKey::new(1);
+            results.iter().map_while(|&result| key.advance(result).map(|message| message.selector)).collect()
+        };
+        let should = b"shouldChangeTextInRange:replacementText:".as_slice();
+        // Flutter performs the action and declines the newline.
+        assert_eq!(run(&[0, 1, 10, 0]), [b"respondsToSelector:".as_slice(), b"selectedTextRange", should]);
+        // A multiline field takes it.
+        assert_eq!(run(&[0, 1, 10, 1, 0]), [b"respondsToSelector:".as_slice(), b"selectedTextRange", should, b"insertText:"]);
+        // A text input without the method gets the newline at once.
+        assert_eq!(run(&[0, 0, 0]), [b"respondsToSelector:".as_slice(), b"insertText:"]);
     }
 
     #[test]
