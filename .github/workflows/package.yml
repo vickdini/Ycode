@@ -76,6 +76,7 @@ jobs:
           path: flutter-shells
       - run: cargo build --locked --release --target x86_64-pc-windows-msvc
       - run: python tools/third-party-licenses.py x86_64-pc-windows-msvc dist/THIRD-PARTY-LICENSES.txt
+      - run: python tools/webview2-loader.py x86_64-pc-windows-msvc dist
       - name: Build the per-user Windows installer
         shell: pwsh
         run: |
@@ -95,6 +96,7 @@ jobs:
           $setup = Start-Process -FilePath ./dist/Ycode-Setup-x64.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MERGETASKS="!installgit,!installflutter"' -Wait -PassThru
           if ($setup.ExitCode -ne 0) { throw "Installer failed: $($setup.ExitCode)" }
           $installed = Join-Path $env:LOCALAPPDATA 'Programs\Ycode\ycode.exe'
+          if (!(Test-Path (Join-Path $env:LOCALAPPDATA 'Programs\Ycode\WebView2Loader.dll'))) { throw 'The installer did not install WebView2Loader.dll.' }
           foreach ($kind in 'classic', 'scene', 'classic-plugins', 'scene-plugins') {
             $shell = Join-Path $env:LOCALAPPDATA "Programs\Ycode\flutter-shells\flutter-shell-$kind.zip"
             if (!(Test-Path $shell)) { throw "The installer did not install $shell." }

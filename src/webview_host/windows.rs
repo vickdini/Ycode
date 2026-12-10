@@ -32,7 +32,7 @@ use webview2_com::{
     ContentLoadingEventHandler, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
     ExecuteScriptCompletedHandler, Microsoft::Web::WebView2::Win32::*,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler, ProcessFailedEventHandler,
     WebMessageReceivedEventHandler,
 };
 use windows::{
@@ -216,7 +216,7 @@ fn state_of(web_view: &ICoreWebView2, progress: f64) -> PageState {
 thread_local! {
     /// Commands for views WebView2 is still making, which it does
     /// asynchronously: they run once the view exists.
-    static WAITING: RefCell<BTreeMap<u64, Vec<Command>>> = RefCell::new(BTreeMap::new());
+    static WAITING: RefCell<BTreeMap<u64, Vec<Command>>> = const { RefCell::new(BTreeMap::new()) };
 }
 
 fn with_view<R>(id: u64, f: impl FnOnce(&mut View) -> R) -> Option<R> {
@@ -744,6 +744,23 @@ fn connect(web_view: &ICoreWebView2, id: u64) -> windows::core::Result<()> {
                         url: view_state(id).url.unwrap_or_default(),
                     });
                     with_view(id, |view| request_snapshot(view, id));
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        // WebKit tells the navigation delegate when the web content process
+        // ends; WebView2's counterpart is a render process that exited.
+        web_view.add_ProcessFailed(
+            &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                args.ProcessFailedKind(&mut kind)?;
+                super::trace(format_args!("ProcessFailed {id} kind {}", kind.0));
+                if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                    || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+                {
+                    report(Event::Terminated { id });
                 }
                 Ok(())
             })),

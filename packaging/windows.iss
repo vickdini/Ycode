@@ -24,6 +24,9 @@ ChangesEnvironment=yes
 
 [Files]
 Source: "..\target\x86_64-pc-windows-msvc\release\ycode.exe"; DestDir: "{app}"; Flags: ignoreversion
+; Microsoft's WebView2 loader, which web views load at run time
+; (tools/webview2-loader.py copies it into dist).
+Source: "..\dist\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\extension-package\ycode.vsix"; DestDir: "{app}"; Flags: ignoreversion
 ; GPL-3.0 and the notices of the code ycode.exe contains.
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion

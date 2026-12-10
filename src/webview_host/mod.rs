@@ -211,9 +211,12 @@ pub struct Request {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavigationType {
     LinkActivated = 0,
+    // WebView2 doesn't say when a navigation submits a form.
+    #[cfg_attr(windows, allow(dead_code))]
     FormSubmitted = 1,
     BackForward = 2,
     Reload = 3,
+    #[cfg_attr(windows, allow(dead_code))]
     FormResubmitted = 4,
     Other = -1,
 }

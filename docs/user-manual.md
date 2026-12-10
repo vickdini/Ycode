@@ -258,7 +258,7 @@ Apps that show web pages with `WKWebView`, such as Flutter apps using [`webview_
 | Host | Engine | What you need |
 |---|---|---|
 | macOS | WebKit (`WKWebView`) | Nothing: WebKit is part of macOS. |
-| Windows | Microsoft Edge WebView2 | The WebView2 runtime, which ships with Windows 11 and current Windows 10 (otherwise install the Evergreen runtime from Microsoft), and Microsoft's `WebView2Loader.dll` next to `ycode.exe` or on the search path. Not yet tested. |
+| Windows | Microsoft Edge WebView2 | The WebView2 runtime, which ships with Windows 11 and current Windows 10 (otherwise install the Evergreen runtime from Microsoft), and Microsoft's `WebView2Loader.dll`, which the installer and the executable archive put next to `ycode.exe` (a `ycode.exe` you build yourself needs it next to it or on the search path; [webview2-loader.py](../tools/webview2-loader.py) copies it there). Web views need a desktop session: from a non-interactive one, such as an SSH login, WebView2 fails with `0x80070578`. |
 | Linux | WebKitGTK | GTK 3 and WebKitGTK 4.1 or 4.0 (`sudo apt install libwebkit2gtk-4.1-0` on Debian and Ubuntu, `sudo dnf install webkit2gtk4.1` on Fedora) and a display (X11 or Wayland). Not yet tested. |
 
 Ycode loads the engine only when an app first makes a web view, so it starts and runs other apps on a computer without one. Without an engine, or with `YCODE_WEBVIEW=off`, the app's page loads fail with an error that says why, and Ycode prints the reason. With `YCODE_NETWORK=off`, pages at addresses other than your computer's (`localhost`, `127.0.0.1`) fail to load with `NSURLErrorNotConnectedToInternet`, as in Airplane Mode; on macOS the block covers navigations, not yet a page's own requests.

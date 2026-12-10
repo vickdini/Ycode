@@ -29,6 +29,8 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path dist
           Copy-Item target/x86_64-pc-windows-msvc/release/ycode.exe dist/ycode.exe
+          python tools/webview2-loader.py x86_64-pc-windows-msvc dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo run --locked --release --target x86_64-pc-windows-msvc --example simulator_fixture -- dist/simulator-demo.macho
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $result = & ./dist/ycode.exe simulate ./dist/simulator-demo.macho

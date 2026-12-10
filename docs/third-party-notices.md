@@ -263,10 +263,50 @@ from Google's servers when it needs them; it doesn't redistribute them.
 
 Web views use the host's own web engine at run time: WebKit on macOS, Microsoft
 Edge WebView2 on Windows, and WebKitGTK on Linux. Ycode doesn't ship or link
-them; it loads them when an app first makes a web view. On Windows it loads
-Microsoft's `WebView2Loader.dll` dynamically instead of linking the static
-loader that the `webview2-com-sys` crate carries, whose code the binary
+the engines; it loads them when an app first makes a web view. On Windows it
+loads Microsoft's `WebView2Loader.dll` dynamically instead of linking the
+static loader that the `webview2-com-sys` crate carries, whose code the binary
 doesn't include.
+
+### WebView2Loader.dll
+
+The Windows installer and executable archive put Microsoft's
+`WebView2Loader.dll` next to `ycode.exe`. It is unchanged from the Microsoft
+Edge WebView2 SDK 1.0.3650.58 (the `Microsoft.Web.WebView2` NuGet package,
+file `build/native/x64/WebView2Loader.dll`, SHA-256
+`8427b1fc58ec707813e5c0a51eb5d69397bb333250a7b891be4d3b123f1e0f1c`), as the
+`webview2-com-sys` crate carries it. [webview2-loader.py](../tools/webview2-loader.py)
+copies it and checks the hash. The SDK's license:
+
+```text
+Copyright (C) Microsoft Corporation. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * The name of Microsoft Corporation, or the names of its contributors
+may not be used to endorse or promote products derived from this
+software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
 
 ## OpenH264
 
