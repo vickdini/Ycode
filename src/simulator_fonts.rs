@@ -51,7 +51,9 @@ impl FontDescriptor {
         };
         let mut face = ttf_parser::Face::parse(&bytes, self.face_index)
             .map_err(|error| format!("Could not parse the selected font: {error}."))?;
+        let substitute = self.is_system_font_substitute();
         for (&tag, &value) in variations {
+            let value = if substitute && tag == WEIGHT_AXIS { inter_weight(value) } else { value };
             face.set_variation(ttf_parser::Tag(tag), value as f32);
         }
         Ok(use_face(&face))
@@ -74,6 +76,27 @@ pub const SYSTEM_FONT: usize = 0;
 /// Apple's `UIFontWeight` values for the CSS weights 0, 100, ..., 1000,
 /// which Core Text reports as a font's weight trait.
 const UI_FONT_WEIGHTS: [f64; 11] = [-1.0, -0.8, -0.6, -0.4, 0.0, 0.23, 0.3, 0.4, 0.56, 0.62, 1.0];
+
+/// Inter's `wght` coordinates whose stems are as thick as the system font's
+/// at the weights 100, 200, ..., 900, measured on the "l" of the
+/// text-compare fixture at 17 and 34 points against Apple's Simulator
+/// (iOS 18.5). Inter's ExtraLight (200) is much heavier than the system
+/// font's Thin, and its Regular, SemiBold, and Bold are a few percent heavier.
+const INTER_WEIGHTS: [f64; 9] = [105.0, 165.0, 285.0, 385.0, 495.0, 565.0, 680.0, 810.0, 900.0];
+
+/// The `wght` coordinate Inter draws a requested system-font weight with.
+/// Fonts report the requested weight; only the outlines and advances use
+/// this one.
+pub fn inter_weight(weight: f64) -> f64 {
+    if !weight.is_finite() {
+        return weight;
+    }
+    let step = (weight / 100.0).clamp(1.0, 9.0) - 1.0;
+    let low = (step.floor() as usize).min(7);
+    let mapped = INTER_WEIGHTS[low] + (INTER_WEIGHTS[low + 1] - INTER_WEIGHTS[low]) * (step - low as f64);
+    // Outside 100–900 keep the requested distance from the ends.
+    mapped + (weight - weight.clamp(100.0, 900.0))
+}
 
 /// The `UIFontWeight` (Core Text weight trait, −1…1) for a CSS weight.
 pub fn ui_font_weight(weight: f64) -> f64 {
@@ -117,6 +140,43 @@ impl FontDescriptor {
             }
             _ => Cow::Borrowed(variations),
         }
+    }
+
+    /// Whether this is one of the embedded Inter faces standing in for
+    /// Apple's system font.
+    pub fn is_system_font_substitute(&self) -> bool {
+        matches!(self.source, FontSource::Embedded(bytes)
+            if std::ptr::eq(bytes, INTER_VARIABLE) || std::ptr::eq(bytes, INTER_VARIABLE_ITALIC))
+    }
+
+    /// The tracking, in ems, added to every advance of the system font's
+    /// substitute under `variations` (with the optical size already set, as
+    /// `at_size` sets it), so that text takes the system font's width.
+    ///
+    /// Measured against Apple's Simulator (iOS 18.5) with the text-compare
+    /// fixture, two strings at 12–48 points: Flutter draws its
+    /// `CupertinoSystemText` family at a fixed optical size of 17 and
+    /// `CupertinoSystemDisplay` at 29 (the size it creates that font at), and
+    /// neither changes with the point size, so Apple's per-size tracking
+    /// table doesn't apply to Flutter text. At 17 Inter is as wide as the
+    /// system font at weight 400; at 29 the system font's display design is
+    /// 2.8% of an em a glyph tighter than Inter's, while Inter tightens much
+    /// less along its `opsz` axis. Apple's heavier weights are also wider
+    /// than Inter's (about 1.2% of an em a glyph at 700, 2.7% at 900), and its
+    /// lightest a little wider too.
+    pub fn tracking(&self, variations: &std::collections::BTreeMap<u32, f64>) -> f64 {
+        if !self.is_system_font_substitute() {
+            return 0.0;
+        }
+        // Measured at 100, 200, ..., 900 (34 points, optical size 17).
+        const BY_WEIGHT: [f64; 9] = [0.008, 0.005, 0.002, -0.001, 0.004, 0.008, 0.012, 0.020, 0.027];
+        let weight = (self.effective_weight(variations) / 100.0).clamp(1.0, 9.0) - 1.0;
+        let low = (weight.floor() as usize).min(7);
+        let by_weight = BY_WEIGHT[low] + (BY_WEIGHT[low + 1] - BY_WEIGHT[low]) * (weight - low as f64);
+        // Tighter from optical size 17 on, by 0.028 em at 29.
+        let optical_size = variations.get(&OPTICAL_SIZE_AXIS).copied().filter(|size| size.is_finite());
+        let by_size = optical_size.map_or(0.0, |size| -0.028 * ((size - 17.0) / 12.0).max(0.0));
+        by_weight + by_size
     }
 
     /// The variations of the weights Core Text lists for this face, as it
@@ -396,6 +456,45 @@ mod tests {
                 .unwrap()
         };
         assert!(advance(900.0) > advance(100.0));
+    }
+
+    #[test]
+    fn inter_takes_the_system_fonts_stems_and_spacing() {
+        // Each weight maps into Inter's axis, in order, and past the ends
+        // keeps its distance from them.
+        let mapped: Vec<f64> = (1..=9).map(|step| inter_weight(f64::from(step) * 100.0)).collect();
+        assert!(mapped.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(inter_weight(400.0), INTER_WEIGHTS[3]);
+        assert_eq!(inter_weight(1000.0), 1000.0);
+        let catalog = discover();
+        let system = &catalog[SYSTEM_FONT];
+        assert!(system.is_system_font_substitute());
+        assert!(catalog[with_slant(&catalog, SYSTEM_FONT, true)].is_system_font_substitute());
+        // Only the substitute is tracked; the display optical size is tighter
+        // than the text one, and heavy weights looser than regular.
+        let ubuntu = catalog.iter().find(|face| face.family.contains("Ubuntu")).unwrap();
+        assert!(!ubuntu.is_system_font_substitute());
+        let at = |weight: f64, size: f64| BTreeMap::from([(WEIGHT_AXIS, weight), (OPTICAL_SIZE_AXIS, size)]);
+        assert_eq!(ubuntu.tracking(&at(400.0, 29.0)), 0.0);
+        assert!(system.tracking(&at(400.0, 29.0)) < system.tracking(&at(400.0, 17.0)) - 0.02);
+        assert!(system.tracking(&at(900.0, 17.0)) > system.tracking(&at(400.0, 17.0)) + 0.02);
+        // The requested weight is reported, the mapped one drawn.
+        assert_eq!(system.effective_weight(&at(700.0, 17.0)), 700.0);
+        let stem = |weight: f64| {
+            system
+                .with_face(&BTreeMap::from([(WEIGHT_AXIS, weight)]), |face| {
+                    face.glyph_hor_advance(face.glyph_index('l').unwrap()).unwrap()
+                })
+                .unwrap()
+        };
+        let unmapped = system
+            .with_face(&BTreeMap::new(), |face| {
+                let mut face = face.clone();
+                face.set_variation(ttf_parser::Tag(WEIGHT_AXIS), 700.0);
+                face.glyph_hor_advance(face.glyph_index('l').unwrap()).unwrap()
+            })
+            .unwrap();
+        assert!(stem(700.0) < unmapped);
     }
 
     #[test]

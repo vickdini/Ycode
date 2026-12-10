@@ -1434,7 +1434,7 @@ impl SoftwareCanvas {
         if outlined && !path.segments.is_empty() {
             self.text_glyphs += 1;
             self.draw_ops += 1;
-            self.fill_path(&path, None);
+            self.fill_path_as(&path, None, Coverage::Glyph);
         }
     }
 
@@ -1496,6 +1496,10 @@ impl SoftwareCanvas {
     }
 
     fn fill_path(&mut self, path: &Path2D, color: Option<RgbaColor>) {
+        self.fill_path_as(path, color, Coverage::Shape);
+    }
+
+    fn fill_path_as(&mut self, path: &Path2D, color: Option<RgbaColor>, kind: Coverage) {
         if color.unwrap_or(self.paint.color).a <= 0.0 && self.paint.blend_mode == 3 {
             return;
         }
@@ -1557,16 +1561,21 @@ impl SoftwareCanvas {
             return;
         }
 
-        // 4x vertical supersampling scanline rasterizer for crisp text and shapes.
-        const SUB_Y: usize = 4;
+        // Vertical supersampling scanline rasterizer with exact horizontal
+        // coverage: four rows a pixel for shapes, sixteen for glyphs, whose
+        // small horizontal strokes would otherwise snap to quarter pixels.
+        let sub_y: usize = match kind {
+            Coverage::Shape => 4,
+            Coverage::Glyph => 16,
+        };
         let row_len = (x1 - x0) as usize;
         let mut coverage = vec![0.0_f32; row_len];
         let mut crossings: Vec<(f32, i32)> = Vec::new();
 
         for y in y0..y1 {
             coverage.fill(0.0);
-            for sub in 0..SUB_Y {
-                let sy = y as f32 + (sub as f32 + 0.5) / SUB_Y as f32;
+            for sub in 0..sub_y {
+                let sy = y as f32 + (sub as f32 + 0.5) / sub_y as f32;
                 crossings.clear();
                 for &(ex0, ey0, ex1, ey1, dir) in &edges {
                     if sy >= ey0 && sy < ey1 {
@@ -1592,14 +1601,17 @@ impl SoftwareCanvas {
                     if !prev_inside && inside {
                         span_start = cx;
                     } else if prev_inside && !inside {
-                        accumulate_span(&mut coverage, x0, span_start, cx, 1.0 / SUB_Y as f32);
+                        accumulate_span(&mut coverage, x0, span_start, cx, 1.0 / sub_y as f32);
                     }
                 }
             }
             for (i, &cov) in coverage.iter().enumerate() {
                 if cov > 0.0 {
                     let x = x0 + i as u32;
-                    let cov = cov.min(1.0);
+                    let cov = match kind {
+                        Coverage::Shape => cov.min(1.0),
+                        Coverage::Glyph => glyph_mask_alpha(cov),
+                    };
                     if let Some(color) = color {
                         self.blend_pixel(x, y, color, cov, self.paint.blend_mode);
                     } else {
@@ -2166,6 +2178,34 @@ struct GlyphPathBuilder<'a> {
     oy: f32,
 }
 
+/// How `fill_path_as` turns the area a path covers in a pixel into alpha.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Coverage {
+    /// The covered area itself.
+    Shape,
+    /// A glyph mask as Flutter's iOS text renderer makes it: Impeller draws
+    /// each glyph black into an 8-bit alpha atlas through Skia, whose mask
+    /// gamma for black text (`SkTMaskGamma_build_correcting_lut` with
+    /// gamma 1.4 and no contrast) turns area `a` into `1 − (1 − a)^(1/1.4)`,
+    /// so that blending black over white in gamma-encoded space looks as
+    /// blending in a gamma-1.4 space would. Partially covered edge pixels
+    /// come out lighter: a half-covered pixel takes 0.39, not 0.5. The
+    /// atlas is tinted afterwards, so text of every colour gets this mask.
+    Glyph,
+}
+
+/// The 8-bit alpha of a glyph mask pixel `area` covers (see `Coverage::Glyph`).
+fn glyph_mask_alpha(area: f32) -> f32 {
+    static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let area = i as f64 / 255.0;
+            ((1.0 - (1.0 - area).powf(1.0 / 1.4)) * 255.0).round() as f32 / 255.0
+        })
+    });
+    table[(area.clamp(0.0, 1.0) * 255.0).round() as usize]
+}
+
 /// How a text run asks its glyphs to be drawn beyond the font itself: Skia's
 /// fake bold and fake italic.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2417,6 +2457,17 @@ mod embolden_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glyph_masks_take_skias_gamma_for_black_text() {
+        assert_eq!(glyph_mask_alpha(0.0), 0.0);
+        assert_eq!(glyph_mask_alpha(1.0), 1.0);
+        // Half covered (128 of 255): 1 - (127/255)^(1/1.4) = 0.39.
+        assert_eq!(glyph_mask_alpha(0.5), 100.0 / 255.0);
+        let values: Vec<f32> = (0..=20).map(|i| glyph_mask_alpha(i as f32 / 20.0)).collect();
+        assert!(values.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(values.iter().enumerate().all(|(i, &alpha)| alpha <= i as f32 / 20.0 + 1e-6));
+    }
 
     #[test]
     fn solid_rect_spans_match_pixel_blending_at_fractional_edges() {

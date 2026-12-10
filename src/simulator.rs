@@ -21652,7 +21652,10 @@ fn execute_with_io(
                     let catalog = fonts
                         .as_ref()
                         .ok_or("CoreText catalog is not initialized.")?;
-                    let (advances, total) = catalog[index].with_face(&catalog[index].at_size(&variations, size), |face| {
+                    let sized = catalog[index].at_size(&variations, size);
+                    // Inter takes the system font's spacing (see `tracking`).
+                    let tracking = catalog[index].tracking(&sized) * size;
+                    let (advances, total) = catalog[index].with_face(&sized, |face| {
                         let scale = size / f64::from(face.units_per_em()).max(1.0);
                         let mut advs = Vec::with_capacity(gids.len());
                         let mut sum = 0.0_f64;
@@ -21661,6 +21664,8 @@ fn execute_with_io(
                                 face.glyph_hor_advance(ttf_parser::GlyphId(gid))
                                     .unwrap_or(0),
                             ) * scale;
+                            // Marks that don't advance stay on their base.
+                            let adv = if adv > 0.0 { (adv + tracking).max(0.0) } else { adv };
                             advs.push(adv);
                             sum += adv;
                         }

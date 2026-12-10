@@ -354,6 +354,7 @@ semantics() { cp $REPO/tests/fixtures/flutter_semantics.dart lib/main.dart; }
 # A static Material screen that tests/compare_simulator.py compares with Apple's
 # Simulator.
 gallery_compare() { cp $REPO/tests/fixtures/flutter_gallery_compare.dart lib/main.dart; cp $REPO/tests/fixtures/flutter_gallery_compare.swift ios/Runner/AppDelegate.swift; }
+text_compare() { cp $REPO/tests/fixtures/flutter_text_compare.dart lib/main.dart; cp $REPO/tests/fixtures/flutter_gallery_compare.swift ios/Runner/AppDelegate.swift; }
 build_350() {
   local name=$1-350 setup=$2
   export PATH=$FLUTTER_350:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH
@@ -391,6 +392,7 @@ build_fixture() {
     semantics) build_semantics ;;
     counter) build counter counter ;;
     gallery-compare) build gallery-compare gallery_compare ;;
+    text-compare) build text-compare text_compare ;;
     platform-views) build_platform_views ;;
     webview) build webview webview ;;
     path-provider) build path-provider path_provider ;;
