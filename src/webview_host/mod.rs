@@ -25,8 +25,12 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(windows)]
+mod windows;
 
 /// What the app asked a web view to do.
 #[derive(Clone, Debug, PartialEq)]
@@ -266,7 +270,7 @@ pub enum Event {
         state: PageState,
     },
     /// Properties changed without a navigation event (title, progress).
-    #[allow(dead_code)]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     State {
         id: u64,
         state: PageState,
@@ -378,7 +382,15 @@ fn start() -> Result<Box<dyn Engine>, String> {
     {
         macos::start()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        windows::start()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::start()
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
         Err("This host has no supported web engine.".into())
     }
@@ -445,7 +457,7 @@ pub fn key_script(key: &str) -> String {
 /// JavaScript that clicks the element at (`x`, `y`) in the page, for engines
 /// whose offscreen views get no native input: pointer and mouse events
 /// around the element's `click()`, which also follows links.
-#[allow(dead_code)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn click_script(x: f64, y: f64) -> String {
     format!(
         "(function(x,y){{var e=document.elementFromPoint(x,y);if(!e)return;\

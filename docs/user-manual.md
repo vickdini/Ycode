@@ -251,6 +251,20 @@ To try the app without connectivity, set `YCODE_NETWORK=off`. As on a device in 
 
 To give the app values at launch, as `xcrun simctl launch` does, set host environment variables named `SIMCTL_CHILD_<name>`: the app's `getenv("<name>")` returns their values. Ycode doesn't simulate network latency, packet loss, or link conditions yet, and datagram (UDP) sockets and `poll` and `select` don't reach the host.
 
+### Web views
+
+Apps that show web pages with `WKWebView`, such as Flutter apps using [`webview_flutter`](https://pub.dev/packages/webview_flutter), get a real browser engine: Ycode backs each of the app's web views with the host computer's own engine and draws the page into the simulated screen where the app put the view, in the preview window as well as in screenshots, recordings, and headless runs. Taps on the page click it, drags scroll it, and typing goes into the page's focused field once you've tapped the page. The app's navigation delegate decides each navigation, JavaScript channels deliver the page's `postMessage` calls, and the app can run JavaScript and read its results.
+
+| Host | Engine | What you need |
+|---|---|---|
+| macOS | WebKit (`WKWebView`) | Nothing: WebKit is part of macOS. |
+| Windows | Microsoft Edge WebView2 | The WebView2 runtime, which ships with Windows 11 and current Windows 10 (otherwise install the Evergreen runtime from Microsoft), and Microsoft's `WebView2Loader.dll` next to `ycode.exe` or on the search path. Not yet tested. |
+| Linux | WebKitGTK | GTK 3 and WebKitGTK 4.1 or 4.0 (`sudo apt install libwebkit2gtk-4.1-0` on Debian and Ubuntu, `sudo dnf install webkit2gtk4.1` on Fedora) and a display (X11 or Wayland). Not yet tested. |
+
+Ycode loads the engine only when an app first makes a web view, so it starts and runs other apps on a computer without one. Without an engine, or with `YCODE_WEBVIEW=off`, the app's page loads fail with an error that says why, and Ycode prints the reason. With `YCODE_NETWORK=off`, pages at addresses other than your computer's (`localhost`, `127.0.0.1`) fail to load with `NSURLErrorNotConnectedToInternet`, as in Airplane Mode; on macOS the block covers navigations, not yet a page's own requests.
+
+Not yet: the accessibility tree doesn't include the page's content; JavaScript `alert`, `confirm`, and `prompt` dialogs close at once; key-value observers of a web view (webview_flutter's `onProgress`, `onUrlChange`) get no change values; cookies, website data, downloads, camera and microphone, file uploads, and video don't reach the host engine; and on macOS the page's own hover and drag gestures don't reach it (a drag scrolls).
+
 ### Appearance, text size, language, and time zone
 
 The settings in the preview window's side panel (☰) and **Features** menu change the running app's appearance and accessibility display options, as the Settings app does on a device: **Dark** turns on Dark Mode, the text size menu chooses a Dynamic Type size, and **Bold text**, **Increase contrast**, and **Reduce motion** turn on those options. The app receives each change right away, with the same notifications iOS sends, and Flutter apps redraw with the new settings. The settings stay the same when you restart the app or change the device.
