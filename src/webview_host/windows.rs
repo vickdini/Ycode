@@ -213,6 +213,12 @@ fn state_of(web_view: &ICoreWebView2, progress: f64) -> PageState {
     }
 }
 
+thread_local! {
+    /// Commands for views WebView2 is still making, which it does
+    /// asynchronously: they run once the view exists.
+    static WAITING: RefCell<BTreeMap<u64, Vec<Command>>> = RefCell::new(BTreeMap::new());
+}
+
 fn with_view<R>(id: u64, f: impl FnOnce(&mut View) -> R) -> Option<R> {
     VIEWS.with(|views| views.borrow_mut().get_mut(&id).map(f))
 }
@@ -232,7 +238,11 @@ fn run(command: Command) {
     let id = command.id();
     match command {
         Command::Create { id, width, height, scale, settings } => {
+            WAITING.with(|waiting| {
+                waiting.borrow_mut().entry(id).or_default();
+            });
             if let Err(error) = create(id, width, height, scale, settings) {
+                WAITING.with(|waiting| waiting.borrow_mut().remove(&id));
                 report(Event::Failed {
                     id,
                     provisional: true,
@@ -247,6 +257,7 @@ fn run(command: Command) {
             }
         }
         Command::Destroy { id } => {
+            WAITING.with(|waiting| waiting.borrow_mut().remove(&id));
             if let Some(view) = VIEWS.with(|views| views.borrow_mut().remove(&id)) {
                 unsafe {
                     let _ = view.controller.Close();
@@ -255,8 +266,28 @@ fn run(command: Command) {
             }
         }
         command => {
-            with_view(id, |view| command_for(view, id, command));
+            let waiting = WAITING.with(|waiting| match waiting.borrow_mut().get_mut(&id) {
+                Some(queue) => {
+                    queue.push(command);
+                    None
+                }
+                None => Some(command),
+            });
+            if let Some(command) = waiting {
+                with_view(id, |view| command_for(view, id, command));
+            }
         }
+    }
+}
+
+/// Runs the commands that came while view `id` was being made.
+fn release_waiting(id: u64) {
+    let mut commands = WAITING.with(|waiting| waiting.borrow_mut().remove(&id)).unwrap_or_default();
+    // Scripts and the user agent apply to documents made after them, so they
+    // go before the loads that came with them.
+    commands.sort_by_key(|command| !matches!(command, Command::Scripts { .. } | Command::SetUserAgent { .. }));
+    for command in commands {
+        with_view(id, |view| command_for(view, id, command));
     }
 }
 
@@ -277,7 +308,8 @@ fn command_for(view: &mut View, id: u64, command: Command) {
                 // A base URL isn't passed on: NavigateToString pages are
                 // about:blank documents.
                 view.own_loads += 1;
-                let _ = web_view.NavigateToString(&HSTRING::from(html));
+                let result = web_view.NavigateToString(&HSTRING::from(html));
+                super::trace(format_args!("NavigateToString {result:?}"));
             }
             Command::LoadRequest { request, .. } => {
                 if !view.settings.network && super::needs_network(&request.url) {
@@ -323,6 +355,14 @@ fn command_for(view: &mut View, id: u64, command: Command) {
                 view.settings.scripts = scripts;
                 view.settings.handlers = handlers;
                 install_scripts(view, id);
+                // WebView2 runs added scripts only in documents made after
+                // them; WebKit's message handlers work in the open page at
+                // once, so run the bridge and the start scripts there too.
+                let mut now = vec![bridge_script(&view.settings.handlers)];
+                now.extend(view.settings.scripts.iter().filter(|script| script.at_start).map(|script| script.source.clone()));
+                for source in now {
+                    evaluate(view, id, &source, None);
+                }
             }
             Command::SetUserAgent { user_agent, .. } => {
                 if let Ok(settings) = web_view.Settings()
@@ -505,6 +545,7 @@ fn create(id: u64, width: f64, height: f64, scale: f64, settings: Settings) -> R
     }
     let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, controller| {
         let Some(controller) = controller.filter(|_| result.is_ok()) else {
+            WAITING.with(|waiting| waiting.borrow_mut().remove(&id));
             report(Event::Failed {
                 id,
                 provisional: true,
@@ -552,6 +593,7 @@ fn create(id: u64, width: f64, height: f64, scale: f64, settings: Settings) -> R
             install_scripts(&mut view, id);
             VIEWS.with(|views| views.borrow_mut().insert(id, view));
         }
+        release_waiting(id);
         // Commands for this view that came while it was being made.
         drain();
         Ok(())
@@ -565,6 +607,7 @@ fn connect(web_view: &ICoreWebView2, id: u64) -> windows::core::Result<()> {
     unsafe {
         web_view.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                super::trace(format_args!("NavigationStarting {id}"));
                 let Some(args) = args else { return Ok(()) };
                 let mut uri = PWSTR::null();
                 args.Uri(&mut uri)?;
@@ -648,6 +691,7 @@ fn connect(web_view: &ICoreWebView2, id: u64) -> windows::core::Result<()> {
         )?;
         web_view.add_NavigationCompleted(
             &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                super::trace(format_args!("NavigationCompleted {id}"));
                 with_view(id, |view| view.progress = 1.0);
                 let state = view_state(id);
                 let mut success = windows::core::BOOL(1);

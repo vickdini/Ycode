@@ -337,6 +337,14 @@ pub fn tracing() -> bool {
     *TRACE.get_or_init(|| std::env::var_os("YCODE_TRACE_WEBVIEW").is_some())
 }
 
+/// Prints a backend detail when `YCODE_TRACE_WEBVIEW` is set.
+#[allow(dead_code)]
+pub(crate) fn trace(detail: std::fmt::Arguments<'_>) {
+    if tracing() {
+        eprintln!("[ycode-webview] {detail}");
+    }
+}
+
 pub(crate) fn report(event: Event) {
     if tracing() {
         let text = match &event {
