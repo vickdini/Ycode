@@ -85,10 +85,25 @@ STEPS = [
     ("bitmaps_350_xcross", "bitmaps-350-xcross", "bitmaps", [["frames/bitmaps-350-xcross.ppm"]]),
     ("semantics_350", "semantics-350", "semantics", [["frames/semantics-350"]]),
     ("semantics_350_xcross", "semantics-350-xcross", "semantics", [["frames/semantics-350-xcross"]]),
+    # Built with optimized Objective-C and Swift, as in a Release build, for
+    # iOS 15 (<name>-os) and iOS 17 (<name>-os17), which calls the runtime's
+    # newer ARC entry points (see build-fixtures.sh).
+    *[
+        (f"{script}{suffix.replace('-', '_')}", f"{fixture}{suffix}", script, [[f"frames/{fixture}{suffix}"]])
+        for suffix in ("-os", "-os17")
+        for fixture, script in (
+            ("location", "location"),
+            ("sqflite", "sqflite"),
+            ("permission-handler", "permission_handler"),
+            ("photos", "photos"),
+            ("device-info", "device_info"),
+            ("package-info", "package_info"),
+        )
+    ],
 ]
 
 # Rough relative run times, so the slowest runs start first.
-SLOW = {"permissions": 6, "permission_handler": 2, "keyboard": 4, "location": 6, "lifecycle": 4, "network": 4, "photos": 4, "deep_links": 3,
+SLOW = {"location_os": 6, "location_os17": 6, "photos_os": 4, "photos_os17": 4, "permissions": 6, "permission_handler": 2, "keyboard": 4, "location": 6, "lifecycle": 4, "network": 4, "photos": 4, "deep_links": 3,
         "shared_preferences": 2, "shared_preferences_async": 2, "secure_storage": 2, "traits": 2,
         "semantics": 3}
 

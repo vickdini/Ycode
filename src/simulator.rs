@@ -1756,6 +1756,23 @@ fn table(bytes: &[u8], offset: usize, count: u32, width: usize) -> Result<&[u8],
     range(bytes, offset, length)
 }
 
+/// The runtime entry points that do what another one does: the arm64 register
+/// variants `objc_retain_xN` and `objc_release_xN`, which take their object in
+/// xN and return as `objc_retain` and `objc_release` do (in x0), and
+/// `objc_claimAutoreleasedReturnValue`, which is
+/// `objc_retainAutoreleasedReturnValue` without the marker instruction.
+fn arc_entry_alias(name: &str) -> Option<(&'static str, Option<usize>)> {
+    if name == "_objc_claimAutoreleasedReturnValue" {
+        return Some(("_objc_retainAutoreleasedReturnValue", None));
+    }
+    let (base, register) = name
+        .strip_prefix("_objc_retain_x")
+        .map(|register| ("_objc_retain", register))
+        .or_else(|| name.strip_prefix("_objc_release_x").map(|register| ("_objc_release", register)))?;
+    let register: usize = register.parse().ok().filter(|&register| register <= 28)?;
+    Some((base, Some(register)))
+}
+
 fn is_callable_pointer(name: &str) -> bool {
     simulator_darwin::is_math_symbol(name)
         || matches!(
@@ -6415,6 +6432,8 @@ fn execute_with_io(
     let mut bitmap_bytes = 0usize;
     let mut objects = GuestObjects::default();
     let mut block_references = BTreeMap::<u64, usize>::new();
+    // The app's NSOperation objects an operation queue holds a reference to.
+    let mut queued_operations = BTreeSet::<u64>::new();
     let mut arc = crate::simulator_arc::Arc::default();
     // Thread → objects a popped autorelease pool still has to release, and
     // where the pop returns to.
@@ -6781,20 +6800,26 @@ fn execute_with_io(
             }
         }};
     }
-    // Releases a dispatched block once its work item returned, through its dispose
-    // helper when it has one, then continues at `$return_pc`.
-    macro_rules! release_dispatched_block {
+    let trace_dealloc = std::env::var_os("YCODE_TRACE_DEALLOC").is_some();
+    // One release of a heap block. At zero the block goes as in libclosure's
+    // _Block_release: its dispose helper, if it has one, runs first (and
+    // releases what the block captured), returning through
+    // BLOCK_HELPER_RETURN, which frees it and continues at `$return_pc`.
+    // Without a helper it is freed at once and execution falls through.
+    macro_rules! release_block {
         ($block:expr, $return_pc:expr) => {{
             let block: u64 = $block;
-            pc = $return_pc;
             if let Some(count) = block_references.get_mut(&block) {
                 *count -= 1;
                 if *count == 0 {
                     block_references.remove(&block);
+                    if trace_dealloc {
+                        eprintln!("[ycode-block] free {block:#x}");
+                    }
                     let memory = |address| {
                         guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
                     };
-                    let bytes = memory(block).ok_or("Unmapped dispatched guest block.")?;
+                    let bytes = memory(block).ok_or("Unmapped guest heap block.")?;
                     if u32_at(bytes, 8)? & BLOCK_HAS_COPY_DISPOSE != 0 {
                         let descriptor = memory(u64_at(bytes, 24)?)
                             .ok_or("Unmapped guest block descriptor.")?;
@@ -6806,11 +6831,19 @@ fn execute_with_io(
                         registers[0] = block;
                         registers[30] = BLOCK_HELPER_RETURN;
                         pc = helper;
-                    } else {
-                        heap.free(block)?;
+                        continue;
                     }
+                    heap.free(block)?;
                 }
             }
+        }};
+    }
+    // Releases a dispatched block once its work item returned, through its dispose
+    // helper when it has one, then continues at `$return_pc`.
+    macro_rules! release_dispatched_block {
+        ($block:expr, $return_pc:expr) => {{
+            pc = $return_pc;
+            release_block!($block, $return_pc);
         }};
     }
     // Returns a POSIX call's value, or stores the Darwin errno and returns -1.
@@ -6878,7 +6911,6 @@ fn execute_with_io(
     //
     // The objects ARC frees: guest instances whose classes descend from
     // NSObject. `None` keeps the earlier model for the object.
-    let trace_dealloc = std::env::var_os("YCODE_TRACE_DEALLOC").is_some();
     let trace_rc = std::env::var("YCODE_TRACE_RC")
         .ok()
         .and_then(|text| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok());
@@ -6998,6 +7030,8 @@ fn execute_with_io(
                     &mut foundation,
                     &mut heap,
                 )?;
+            } else if block_references.contains_key(&value) {
+                release_block!(value, $return_pc);
             }
         }};
     }
@@ -10383,6 +10417,20 @@ fn execute_with_io(
             None
         };
         if let Some(name) = import {
+            // Code built for iOS 16 and later calls the runtime's register
+            // variants (`objc_retain_x19` retains what x19 holds, as
+            // `objc_retain` does with x0) and `objc_claimAutoreleasedReturnValue`.
+            let normalized;
+            let name = match arc_entry_alias(name) {
+                Some((base, register)) => {
+                    if let Some(register) = register {
+                        registers[0] = registers[register];
+                    }
+                    normalized = base.to_owned();
+                    &normalized
+                }
+                None => name,
+            };
             let mut swift_call = SwiftCall {
                 name,
                 x: &mut registers,
@@ -10424,11 +10472,12 @@ fn execute_with_io(
             };
             if trace_rc.is_some_and(|object| registers[..4].contains(&object)) {
                 eprintln!(
-                    "[ycode-rc] {name} x0={:#x} x1={:#x} x2={:#x} count={:?} lr={:#x}",
+                    "[ycode-rc] {name} x0={:#x} x1={:#x} x2={:#x} count={:?} block count={:?} lr={:#x}",
                     registers[0],
                     registers[1],
                     registers[2],
                     objects.live.get(&trace_rc.unwrap()).map(|&(_, count)| count),
+                    block_references.get(&trace_rc.unwrap()),
                     registers[30]
                 );
             }
@@ -11224,7 +11273,7 @@ fn execute_with_io(
                     // ARC's return-value hand-off and autorelease, for guest
                     // objects when deallocation is on.
                     let arc_object = arc.enabled
-                        && objects.live.contains_key(&value)
+                        && (objects.live.contains_key(&value) || block_references.contains_key(&value))
                         && !arc.is_deallocating(value);
                     let mut is_retain = is_retain;
                     let mut is_release = is_release;
@@ -11269,31 +11318,8 @@ fn execute_with_io(
                         }
                     } else if let Some(count) = block_references.get_mut(&value) {
                         if is_release {
-                            *count -= 1;
-                            if *count == 0 {
-                                block_references.remove(&value);
-                                let memory = |address| {
-                                    guest_bytes_at(
-                                        address,
-                                        readable_regions(&text, &threads, &heap, &data),
-                                    )
-                                };
-                                let bytes = memory(value).ok_or("Unmapped guest heap block.")?;
-                                if u32_at(bytes, 8)? & BLOCK_HAS_COPY_DISPOSE != 0 {
-                                    let descriptor = memory(u64_at(bytes, 24)?)
-                                        .ok_or("Unmapped guest block descriptor.")?;
-                                    let helper = u64_at(descriptor, 24)?;
-                                    block_helpers
-                                        .entry(current_tid)
-                                        .or_default()
-                                        .push((registers[30], BlockHelperResult::Dispose(value)));
-                                    registers[0] = value;
-                                    registers[30] = BLOCK_HELPER_RETURN;
-                                    pc = helper;
-                                    continue;
-                                }
-                                heap.free(value)?;
-                            }
+                            let return_pc = registers[30];
+                            release_block!(value, return_pc);
                         } else if is_retain {
                             *count = count
                                 .checked_add(1)
@@ -11407,7 +11433,9 @@ fn execute_with_io(
                 }
                 "_objc_autorelease" => {
                     let value = registers[0];
-                    if objects.live.contains_key(&value) && !arc.is_deallocating(value) {
+                    if (objects.live.contains_key(&value) || block_references.contains_key(&value))
+                        && !arc.is_deallocating(value)
+                    {
                         arc.autorelease(current_tid, value);
                     }
                     value
@@ -11426,6 +11454,10 @@ fn execute_with_io(
                             *count = count
                                 .checked_add(1)
                                 .ok_or("Guest Objective-C reference count overflow.")?;
+                        } else if let Some(count) = block_references.get_mut(&new_value) {
+                            *count = count
+                                .checked_add(1)
+                                .ok_or("Guest block reference count overflow.")?;
                         } else {
                             foundation.retain(new_value);
                         }
@@ -11441,9 +11473,10 @@ fn execute_with_io(
                         // Objects of classes Ycode models itself (operations,
                         // views, ...) can sit in its own structures, which
                         // don't count references: those keep their last one.
-                        if arc.enabled
+                        if (arc.enabled
                             && objects.live.contains_key(&old_value)
-                            && dealloc_plan_for!(old_value).is_some()
+                            && dealloc_plan_for!(old_value).is_some())
+                            || block_references.contains_key(&old_value)
                         {
                             let return_pc = registers[30];
                             release_object!(old_value, return_pc);
@@ -11533,7 +11566,14 @@ fn execute_with_io(
                                 format!("objc_getProperty reads unmapped slot at {slot:#x}.")
                             })?;
                     let atomic = registers[3] & 1 != 0;
-                    if arc.enabled && objects.live.contains_key(&value) {
+                    if let Some(count) = block_references.get_mut(&value) {
+                        // A heap block in a strong or copy property: counted
+                        // as an object is.
+                        if atomic && arc.enabled {
+                            *count = count.saturating_add(1);
+                            arc.autorelease_return_value(current_tid, value);
+                        }
+                    } else if arc.enabled && objects.live.contains_key(&value) {
                         // As the runtime does: an atomic getter returns the
                         // value retained and autoreleased, a nonatomic one
                         // returns it as it is.
@@ -11564,6 +11604,7 @@ fn execute_with_io(
                     // A copy property moves a stack block to the heap, as
                     // `-[NSBlock copy]` does.
                     let mut block_helper = None;
+                    let mut copied_now = false;
                     if name.ends_with("_copy") && new_value != 0 {
                         let memory = |address| {
                             guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
@@ -11586,11 +11627,18 @@ fn execute_with_io(
                                 &mut block_references,
                             )?;
                             block_helper = copied.helper.map(|helper| (helper, new_value));
+                            copied_now = copied.address != new_value;
                             new_value = copied.address;
                         }
                     }
-                    if new_value != 0 && block_references.contains_key(&new_value) {
-                        // The copy holds the property's reference.
+                    if let Some(count) = block_references.get_mut(&new_value) {
+                        // A new copy holds the property's reference; copying a
+                        // heap block retains it, as `-[NSBlock copy]` does.
+                        if !copied_now {
+                            *count = count
+                                .checked_add(1)
+                                .ok_or("Guest block reference count overflow.")?;
+                        }
                     } else if new_value != 0 {
                         if let Some((_, count)) = objects.live.get_mut(&new_value) {
                             *count = count.saturating_add(1);
@@ -11603,8 +11651,22 @@ fn execute_with_io(
                             format!("{name} writes outside writable memory at {slot:#x}.")
                         })?
                         .copy_from_slice(&new_value.to_le_bytes());
+                    // The block this replaces is released once the new one's
+                    // copy helper ran, through the release queue, which runs
+                    // its dispose helper if this was its last reference.
+                    let mut return_pc = registers[30];
                     if old_value != 0 {
-                        if let Some((_, count)) = objects.live.get_mut(&old_value) {
+                        if let Some(count) = block_references.get_mut(&old_value) {
+                            if *count > 1 {
+                                *count -= 1;
+                            } else {
+                                release_queues
+                                    .entry(current_tid)
+                                    .or_default()
+                                    .push((vec![old_value], return_pc, 0));
+                                return_pc = RELEASE_QUEUE_RETURN;
+                            }
+                        } else if let Some((_, count)) = objects.live.get_mut(&old_value) {
                             if *count > 1 {
                                 *count -= 1;
                             }
@@ -11616,11 +11678,16 @@ fn execute_with_io(
                         block_helpers
                             .entry(current_tid)
                             .or_default()
-                            .push((registers[30], BlockHelperResult::Value(0)));
+                            .push((return_pc, BlockHelperResult::Value(0)));
                         registers[0] = new_value;
                         registers[1] = original;
                         registers[30] = BLOCK_HELPER_RETURN;
                         pc = helper;
+                        continue;
+                    }
+                    if return_pc == RELEASE_QUEUE_RETURN {
+                        registers[0] = 0;
+                        pc = RELEASE_QUEUE_RETURN;
                         continue;
                     }
                     0
@@ -11884,6 +11951,26 @@ fn execute_with_io(
                                     services.application_message(&selector, &args, &mut host)?
                                 }
                                 (_, Some(3)) => {
+                                    // A queue keeps its operations until they
+                                    // finish, as NSOperationQueue does: optimized
+                                    // code releases its own reference right after
+                                    // addOperation:.
+                                    if arc.enabled {
+                                        let added = match selector.as_slice() {
+                                            b"addOperation:" => vec![args.x[2]],
+                                            b"addOperations:waitUntilFinished:" => {
+                                                host.array_items(args.x[2]).unwrap_or_default()
+                                            }
+                                            _ => Vec::new(),
+                                        };
+                                        for operation in added {
+                                            if let Some((_, count)) = objects.live.get_mut(&operation)
+                                                && queued_operations.insert(operation)
+                                            {
+                                                *count = count.saturating_add(1);
+                                            }
+                                        }
+                                    }
                                     services.photos.queue_message(&selector, &args, &mut host)?
                                 }
                                 _ => services.instance_message(
@@ -17687,6 +17774,13 @@ fn execute_with_io(
                                             .ok()
                                         })
                                         .flatten();
+                                    // The queue lets go of a finished operation
+                                    // once the current callout returns.
+                                    if key.as_deref() == Some(b"isFinished".as_slice())
+                                        && queued_operations.remove(&receiver)
+                                    {
+                                        arc.autorelease(current_tid, receiver);
+                                    }
                                     services.photos.guest_operation_message(
                                         receiver,
                                         &selector,
@@ -26462,6 +26556,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn register_variants_map_to_the_runtime_entry_points() {
+        assert_eq!(arc_entry_alias("_objc_retain_x19"), Some(("_objc_retain", Some(19))));
+        assert_eq!(arc_entry_alias("_objc_release_x8"), Some(("_objc_release", Some(8))));
+        assert_eq!(arc_entry_alias("_objc_retain_x0"), Some(("_objc_retain", Some(0))));
+        assert_eq!(
+            arc_entry_alias("_objc_claimAutoreleasedReturnValue"),
+            Some(("_objc_retainAutoreleasedReturnValue", None))
+        );
+        assert_eq!(arc_entry_alias("_objc_retain_x29"), None);
+        assert_eq!(arc_entry_alias("_objc_retain_xa"), None);
+        assert_eq!(arc_entry_alias("_objc_retain"), None);
+        assert_eq!(arc_entry_alias("_objc_retainBlock"), None);
+    }
+
+    #[test]
     fn number_keys_round_trip() {
         let key = |kind: SyntheticObjectKind| {
             let mut foundation = FoundationState::new(0x1000_0000);
@@ -29007,6 +29116,117 @@ mod tests {
         code.extend_from_slice(&text);
         let image = guest_program(&code, BTreeMap::from([(MSG_SEND as u64, "_objc_msgSend")]));
         execute_entry(&image, [0, 0], call_import).unwrap()
+    }
+
+    /// Copies a stack block whose copy helper counts in x20 and whose dispose
+    /// helper counts in x19, then hands it around as optimized ARC code does:
+    /// a strong copy property, `objc_retain_x21` and `objc_release_x21`, and an
+    /// autorelease pool. The heap copy must outlive each step and go, through
+    /// its dispose helper, when the property lets go of the last reference, so
+    /// the program returns 11 (one dispose, one copy).
+    #[test]
+    fn guest_heap_blocks_are_counted_and_disposed_at_zero() {
+        const STUBS: usize = 0x100;
+        const RETAIN_BLOCK: usize = STUBS;
+        const SET_PROPERTY: usize = STUBS + 4;
+        const RELEASE: usize = STUBS + 8;
+        const RETAIN_X21: usize = STUBS + 12;
+        const RELEASE_X21: usize = STUBS + 16;
+        const PUSH: usize = STUBS + 20;
+        const POP: usize = STUBS + 24;
+        const RETAIN: usize = STUBS + 28;
+        const AUTORELEASE: usize = STUBS + 32;
+        const DESCRIPTOR: usize = 0x140;
+        const COPY: usize = 0x160;
+        const DISPOSE: usize = 0x168;
+        const INVOKE: usize = 0x170;
+        let mut words: Vec<u32> = Vec::new();
+        let at = |words: &Vec<u32>| words.len() * 4;
+        words.extend([
+            0xa9ba_7bfd, // stp x29, x30, [sp, #-96]!
+            0xa904_53f3, // stp x19, x20, [sp, #64]
+            0xa905_5bf5, // stp x21, x22, [sp, #80]
+            0xd280_0013, // mov x19, #0
+            0xd280_0014, // mov x20, #0
+            0xb000_0008, // adrp x8, 0x1000
+            0xf940_0109, // ldr x9, [x8] (stack block class)
+            0xf900_0be9, // str x9, [sp, #16]
+            0x52a0_400a, // mov w10, #0x2000000 (BLOCK_HAS_COPY_DISPOSE)
+            0xf900_0fea, // str x10, [sp, #24]
+        ]);
+        words.push(adr(at(&words), INVOKE, 10));
+        words.push(0xf900_13ea); // str x10, [sp, #32]
+        words.push(adr(at(&words), DESCRIPTOR, 10));
+        words.extend([
+            0xf900_17ea, // str x10, [sp, #40]
+            0xf900_1bff, // str xzr, [sp, #48] (capture)
+            0xf900_1fff, // str xzr, [sp, #56] (the property's ivar)
+            0x9100_43e0, // add x0, sp, #16
+        ]);
+        let call = |words: &mut Vec<u32>, target| {
+            let here = words.len() * 4;
+            words.push(bl(here, target));
+        };
+        call(&mut words, RETAIN_BLOCK);
+        words.push(0xaa00_03f5); // mov x21, x0 (the heap copy, count 1)
+        // self.handler = block: the property's copy retains the heap block.
+        words.extend([0x9100_e3e0, 0xd280_0001, 0xaa15_03e2, 0xd280_0003]);
+        call(&mut words, SET_PROPERTY);
+        words.push(0xaa15_03e0); // mov x0, x21
+        call(&mut words, RELEASE); // count 1: the property's
+        call(&mut words, RETAIN_X21);
+        call(&mut words, RELEASE_X21);
+        call(&mut words, PUSH);
+        words.push(0xaa00_03f6); // mov x22, x0
+        words.push(0xaa15_03e0); // mov x0, x21
+        call(&mut words, RETAIN);
+        words.push(0xaa15_03e0); // mov x0, x21
+        call(&mut words, AUTORELEASE);
+        words.push(0xaa16_03e0); // mov x0, x22
+        call(&mut words, POP); // count 1 again
+        // self.handler = nil: the last reference goes.
+        words.extend([0x9100_e3e0, 0xd280_0001, 0xd280_0002, 0xd280_0003]);
+        call(&mut words, SET_PROPERTY);
+        words.extend([
+            0xd280_0148, // mov x8, #10
+            0x9b08_5260, // madd x0, x19, x8, x20
+            0xa944_53f3, // ldp x19, x20, [sp, #64]
+            0xa945_5bf5, // ldp x21, x22, [sp, #80]
+            0xa8c6_7bfd, // ldp x29, x30, [sp], #96
+            0xd65f_03c0, // ret
+        ]);
+        assert!(at(&words) <= STUBS);
+        words.resize(STUBS / 4 + 9, 0xd503_201f);
+        let mut code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        code.resize(DESCRIPTOR, 0);
+        for value in [0_u64, 40, COPY as u64, DISPOSE as u64] {
+            code.extend_from_slice(&value.to_le_bytes());
+        }
+        for word in [
+            0x9100_0694_u32, // COPY: add x20, x20, #1
+            0xd65f_03c0,     // ret
+            0x9100_0673,     // DISPOSE: add x19, x19, #1
+            0xd65f_03c0,     // ret
+            0xd65f_03c0,     // INVOKE: ret
+        ] {
+            code.extend_from_slice(&word.to_le_bytes());
+        }
+        let mut image = guest_program(
+            &code,
+            BTreeMap::from([
+                (RETAIN_BLOCK as u64, "_objc_retainBlock"),
+                (SET_PROPERTY as u64, "_objc_setProperty_nonatomic_copy"),
+                (RELEASE as u64, "_objc_release"),
+                (RETAIN_X21 as u64, "_objc_retain_x21"),
+                (RELEASE_X21 as u64, "_objc_release_x21"),
+                (PUSH as u64, "_objc_autoreleasePoolPush"),
+                (POP as u64, "_objc_autoreleasePoolPop"),
+                (RETAIN as u64, "_objc_retain"),
+                (AUTORELEASE as u64, "_objc_autorelease"),
+            ]),
+        );
+        image.pointer_imports = BTreeMap::from([(0x1000, "__NSConcreteStackBlock")]);
+        assert_eq!(execute_entry(&image, [0, 0], call_import).unwrap(), 11);
     }
 
     /// Schedules a repeating block timer with
