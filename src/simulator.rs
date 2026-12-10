@@ -7398,52 +7398,7 @@ fn execute_with_io(
                         dpr,
                     } => canvas.draw_shadow(&cap.current_path, color, elevation, dpr),
                     PendingPathAction::ClipPath { is_difference } => {
-                        if !is_difference {
-                            // Conservative bounding-box clip for clipPath.
-                            let mut min_x = f32::INFINITY;
-                            let mut min_y = f32::INFINITY;
-                            let mut max_x = f32::NEG_INFINITY;
-                            let mut max_y = f32::NEG_INFINITY;
-                            for seg in &cap.current_path.segments {
-                                let pts: &[(f32, f32)] = match *seg {
-                                    simulator_canvas::PathSegment::MoveTo(x, y)
-                                    | simulator_canvas::PathSegment::LineTo(x, y) => &[(x, y)],
-                                    simulator_canvas::PathSegment::QuadTo(cx, cy, x, y) => {
-                                        &[(cx, cy), (x, y)]
-                                    }
-                                    simulator_canvas::PathSegment::CubicTo(
-                                        c1x,
-                                        c1y,
-                                        c2x,
-                                        c2y,
-                                        x,
-                                        y,
-                                    ) => &[(c1x, c1y), (c2x, c2y), (x, y)],
-                                    simulator_canvas::PathSegment::Close => &[],
-                                };
-                                for &(px, py) in pts {
-                                    min_x = min_x.min(px);
-                                    min_y = min_y.min(py);
-                                    max_x = max_x.max(px);
-                                    max_y = max_y.max(py);
-                                }
-                            }
-                            if min_x.is_finite()
-                                && min_y.is_finite()
-                                && max_x > min_x
-                                && max_y > min_y
-                            {
-                                canvas.clip_rect(
-                                    Rect {
-                                        left: min_x,
-                                        top: min_y,
-                                        right: max_x,
-                                        bottom: max_y,
-                                    },
-                                    false,
-                                );
-                            }
-                        }
+                        canvas.clip_path(&cap.current_path, is_difference)
                     }
                 }
             }
@@ -7858,18 +7813,23 @@ fn execute_with_io(
                             .get_mut(&current_tid)
                             .and_then(|c| c.canvas.as_mut())
                     {
-                        canvas.clip_rect(rect, is_diff);
+                        if slot == 26 {
+                            canvas.clip_rect(rect, is_diff);
+                        } else {
+                            canvas.clip_oval(rect, is_diff);
+                        }
                     }
                 }
                 28 | 29 => {
-                    // clipRoundRect / clipRoundSuperellipse
+                    // clipRoundRect / clipRoundSuperellipse (a superellipse
+                    // is clipped as the rounded rectangle of its radii).
                     let is_diff = (registers[2] as u32) == 0;
-                    if let Some(rect) = read_rect_f(registers[1])
+                    if let Some(rrect) = read_rrect_f(registers[1])
                         && let Some(canvas) = flutter_captures
                             .get_mut(&current_tid)
                             .and_then(|c| c.canvas.as_mut())
                     {
-                        canvas.clip_rect(rect, is_diff);
+                        canvas.clip_round_rect(rrect, is_diff);
                     }
                 }
                 30 => {
