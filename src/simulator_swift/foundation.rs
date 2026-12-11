@@ -113,10 +113,21 @@ const URL_ASSIGN_WITH_TAKE: &str = "$ycode_foundation_URL_assignWithTake";
 const URL_GET_ENUM_TAG: &str = "$ycode_foundation_URL_getEnumTagSinglePayload";
 const URL_STORE_ENUM_TAG: &str = "$ycode_foundation_URL_storeEnumTagSinglePayload";
 
+/// `Foundation.Notification`, which Ycode keeps as one strong `NSNotification`
+/// pointer, as it keeps `URL` as an `NSURL`; the two share value witnesses.
+const NOTIFICATION_METADATA_ACCESSOR: &str = "_$s10Foundation12NotificationVMa";
+const NOTIFICATION_FROM_OBJC: &str =
+    "_$s10Foundation12NotificationV36_unconditionallyBridgeFromObjectiveCyACSo14NSNotificationCSgFZ";
+const NOTIFICATION_NAME: &str = "_$s10Foundation12NotificationV4nameSo18NSNotificationNameavg";
+const NOTIFICATION_USER_INFO: &str =
+    "_$s10Foundation12NotificationV8userInfoSDys11AnyHashableVypGSgvg";
+
 #[derive(Default)]
 pub struct State {
     /// `Foundation.URL` type metadata.
     url_metadata: u64,
+    /// `Foundation.Notification` type metadata.
+    notification_metadata: u64,
     /// `Foundation.URLRequest` type metadata.
     request_metadata: u64,
     /// `Foundation.Date` type metadata.
@@ -243,6 +254,19 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     data.set_u64(request_full + 8, KIND_STRUCT);
     data.set_u64(request_full + 16, request_descriptor);
     state.foundation.request_metadata = request_full + 8;
+
+    let notification_descriptor = data.symbol("_$s10Foundation12NotificationVMn", 28);
+    data.set_u32(notification_descriptor, 0x51);
+    data.set_relative(notification_descriptor + 4, module);
+    let notification_name = data.c_string(b"Notification");
+    data.set_relative(notification_descriptor + 8, notification_name);
+    let notification_accessor = data.stub(NOTIFICATION_METADATA_ACCESSOR);
+    data.set_relative(notification_descriptor + 12, notification_accessor);
+    let notification_full = data.symbol("_$s10Foundation12NotificationVMf", 24);
+    data.set_u64(notification_full, vwt);
+    data.set_u64(notification_full + 8, KIND_STRUCT);
+    data.set_u64(notification_full + 16, notification_descriptor);
+    state.foundation.notification_metadata = notification_full + 8;
 
     let date_descriptor = data.symbol("_$s10Foundation4DateVMn", 28);
     data.set_u32(date_descriptor, 0x51);
@@ -415,6 +439,20 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             [call.x[0], call.x[1]] = [state.foundation.request_metadata, 0];
             Ok(())
         }
+        NOTIFICATION_METADATA_ACCESSOR => {
+            [call.x[0], call.x[1]] = [state.foundation.notification_metadata, 0];
+            Ok(())
+        }
+        // Writes the `Notification` to x8, keeping its own reference, as URL's does.
+        NOTIFICATION_FROM_OBJC => nsurl_to_url(call),
+        // Self indirect in x20; the name `NSString` at +1.
+        NOTIFICATION_NAME => (|| {
+            let notification = call.host.read_u64(call.x[20])?;
+            let (name, _) = call.host.nsnotification_parts(notification)?;
+            call.x[0] = call.host.make_nsstring(&name)?;
+            Ok(())
+        })(),
+        NOTIFICATION_USER_INFO => notification_user_info(state, call),
         name if REQUEST_FUNCTIONS.contains(&name) => request_function(state, call),
         DATE_METADATA_ACCESSOR => {
             [call.x[0], call.x[1]] = [state.foundation.date_metadata, 0];
@@ -582,8 +620,28 @@ fn nsdictionary_to_dictionary(
     Ok(())
 }
 
+/// `Notification.userInfo` with self indirect in x20: the dictionary as a new
+/// `[AnyHashable: Any]`, or nil (0).
+fn notification_user_info(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<(), String> {
+    let notification = call.host.read_u64(call.x[20])?;
+    let (_, user_info) = call.host.nsnotification_parts(notification)?;
+    call.x[0] = if user_info == 0 {
+        0
+    } else {
+        let key = state
+            .data_symbol("_$ss11AnyHashableVN")
+            .ok_or("AnyHashable metadata is missing.")?;
+        let value = state
+            .data_symbol("_$sypN")
+            .map(|full| full + 8)
+            .ok_or("Any metadata is missing.")?;
+        dictionary_from_nsdictionary(state, call.host, user_info, key, value)?
+    };
+    Ok(())
+}
+
 /// Builds native `Dictionary<Key, Value>` storage from an NSDictionary. Keys are
-/// Strings or, for `[CFString: Any]`, `[UIApplication.LaunchOptionsKey: Any]`, and
+/// Strings, `AnyHashable`s holding Strings, or, for `[CFString: Any]`, `[UIApplication.LaunchOptionsKey: Any]`, and
 /// similar, the key objects themselves.
 fn dictionary_from_nsdictionary(
     state: &mut SwiftState,
@@ -597,7 +655,17 @@ fn dictionary_from_nsdictionary(
         object => host.nsdictionary_entries(object)?,
     };
     let string_keys = is_swift_string(state, host, key)?;
-    if !string_keys && !hashed::is_object_key(host, key) {
+    // An `AnyHashable` key holds the String inline, then String's metadata and
+    // `Hashable` table (see casts/stdlib.rs).
+    let hashable_string = if state.data_symbol("_$ss11AnyHashableVN") == Some(key) {
+        Some([
+            state.data_symbol("_$sSSN").ok_or("String metadata is missing.")?,
+            state.data_symbol("_$sSSSHsWP").ok_or("String: Hashable is missing.")?,
+        ])
+    } else {
+        None
+    };
+    if !string_keys && hashable_string.is_none() && !hashed::is_object_key(host, key) {
         return Err(format!(
             "Bridging NSDictionary to a Swift dictionary with key type {key:#x} is not supported."
         ));
@@ -607,6 +675,13 @@ fn dictionary_from_nsdictionary(
         let key_bytes: Vec<u8> = if string_keys {
             let text = host.nsstring_bytes(key_object)?;
             abi::make_string(host, &text)?
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect()
+        } else if let Some([metadata, table]) = hashable_string {
+            let text = host.nsstring_bytes(key_object)?;
+            let [low, high] = abi::make_string(host, &text)?;
+            [low, high, 0, metadata, table]
                 .iter()
                 .flat_map(|word| word.to_le_bytes())
                 .collect()
@@ -1837,6 +1912,53 @@ mod tests {
         // Other key types are reported.
         let (result, ..) = run(NSDICTIONARY_TO_DICTIONARY, &[0, int, string, 0], |_, _| {});
         assert!(result.unwrap_err().contains("key type"));
+    }
+
+    #[test]
+    fn notifications_bridge_with_anyhashable_keyed_user_info() {
+        let (mut state, data) = SwiftState::install().unwrap();
+        let mut host = TestHost::new(data);
+        let key = host.object(FakeObject::String(b"UIKeyboardIsLocalUserInfoKey".to_vec()));
+        let value = host.object(FakeObject::String(b"yes".to_vec()));
+        let info = host.object(FakeObject::Dictionary(vec![(key, value)]));
+        let object = host.object(FakeObject::Notification(b"UIKeyboardWillShowNotification".to_vec(), info));
+
+        // Notification._unconditionallyBridgeFromObjectiveC keeps a reference.
+        let notification = host.alloc(8).unwrap();
+        let mut x = [0; 32];
+        [x[0], x[8]] = [object, notification];
+        call_in(&mut state, &mut host, NOTIFICATION_FROM_OBJC, &mut x);
+        assert_eq!(host.read_u64(notification).unwrap(), object);
+        assert_eq!(host.objc[&object].1, 2);
+
+        let mut x = [0; 32];
+        x[20] = notification;
+        call_in(&mut state, &mut host, NOTIFICATION_NAME, &mut x);
+        assert_eq!(host.nsstring_bytes(x[0]).unwrap(), b"UIKeyboardWillShowNotification");
+
+        // [AnyHashable: String]: each key holds a String with String's Hashable
+        // table, and probes as its String does.
+        let any_hashable = state.data_symbol("_$ss11AnyHashableVN").unwrap();
+        let string = state.data_symbol("_$sSSN").unwrap();
+        let mut x = [0; 32];
+        [x[0], x[1], x[2]] = [info, any_hashable, string];
+        call_in(&mut state, &mut host, NSDICTIONARY_TO_DICTIONARY, &mut x);
+        let entries = hashed::entries(&host, x[0], any_hashable, string).unwrap();
+        assert_eq!(entries.len(), 1);
+        let (key, _) = entries[0];
+        let words: Vec<u64> = (0..5).map(|index| host.read_u64(key + 8 * index).unwrap()).collect();
+        assert_eq!(abi::read_string(&host, [words[0], words[1]]).unwrap(), b"UIKeyboardIsLocalUserInfoKey");
+        assert_eq!(words[3], string);
+        assert_eq!(Some(words[4]), state.data_symbol("_$sSSSHsWP"));
+
+        // A notification without userInfo has a nil dictionary.
+        let bare = host.object(FakeObject::Notification(b"N".to_vec(), 0));
+        host.write_u64(notification, bare).unwrap();
+        let mut x = [0; 32];
+        x[20] = notification;
+        x[0] = 1;
+        call_in(&mut state, &mut host, NOTIFICATION_USER_INFO, &mut x);
+        assert_eq!(x[0], 0);
     }
 
     #[test]

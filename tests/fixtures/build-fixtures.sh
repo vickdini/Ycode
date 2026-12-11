@@ -296,8 +296,11 @@ build_keyboard() {
 # The on-screen keyboard fixture keeps a custom plugin registrant
 # (flutter_soft_keyboard.m) that forwards UIKit's keyboard notifications, so it
 # builds like the keyboard fixture with the registrant copied in after the
-# project is generated.
+# project is generated. soft-keyboard-v2 adds the block observers and the
+# eighth row (the soft-keyboard bundle predates them); soft-keyboard-350 is
+# the same app built with Flutter 3.50.1, whose keyboard inset code is Swift.
 build_soft_keyboard() {
+  local name=${1:-soft-keyboard}
   local work=$(mktemp -d ${TMPDIR:-/private/tmp}/ycode-soft-keyboard.XXXXXX)
   cd $work && flutter create --platforms=ios --project-name ycode_soft_keyboard_fixture app >/dev/null
   cd $work/app
@@ -311,11 +314,11 @@ build_soft_keyboard() {
     || { tail -20 $work/xcodebuild.log >&2; return 1; }
   cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
   rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
-  cd $work && ditto -c -k --keepParent Runner.app flutter-soft-keyboard$SUFFIX.zip
-  rm -rf $OUT/soft-keyboard$SUFFIX && mkdir -p $OUT/soft-keyboard$SUFFIX
-  cp -R Runner.app flutter-soft-keyboard$SUFFIX.zip $OUT/soft-keyboard$SUFFIX/
+  cd $work && ditto -c -k --keepParent Runner.app flutter-$name$SUFFIX.zip
+  rm -rf $OUT/$name$SUFFIX && mkdir -p $OUT/$name$SUFFIX
+  cp -R Runner.app flutter-$name$SUFFIX.zip $OUT/$name$SUFFIX/
   cd / && rm -rf $work
-  echo "built soft-keyboard$SUFFIX"
+  echo "built $name$SUFFIX"
 }
 
 # The semantics fixture has no plugins; agents read its accessibility tree
@@ -415,6 +418,10 @@ build_fixture() {
     network) build_network ;;
     keyboard) build_keyboard ;;
     soft-keyboard) build_soft_keyboard ;;
+    soft-keyboard-v2) build_soft_keyboard soft-keyboard-v2 ;;
+    soft-keyboard-350)
+      export PATH=$FLUTTER_350:$PATH
+      build_soft_keyboard soft-keyboard-350 ;;
     semantics) build_semantics ;;
     counter) build counter counter ;;
     gallery-compare) build gallery-compare gallery_compare ;;
@@ -445,7 +452,7 @@ build_fixture() {
   esac
 }
 
-all=(counter gallery-compare path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity permission-handler traits deep-links permissions location lifecycle network keyboard soft-keyboard semantics photos platform-views webview counter-350 shared-preferences-350 bitmaps-350 semantics-350)
+all=(counter gallery-compare path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity permission-handler traits deep-links permissions location lifecycle network keyboard soft-keyboard-v2 semantics photos platform-views webview counter-350 shared-preferences-350 bitmaps-350 semantics-350 soft-keyboard-350)
 for fixture in ${@:-$all}; do
   (build_fixture $fixture)
 done

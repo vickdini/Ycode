@@ -9,6 +9,12 @@
 // "scene" method with the SOFT_KEYBOARD_SCENE environment variable, which
 // `xcrun simctl launch` and Ycode set from SIMCTL_CHILD_SOFT_KEYBOARD_SCENE.
 //
+// It also observes five of the notifications with blocks
+// (addObserverForName:object:queue:usingBlock:), some on the main queue and
+// some with a nil queue, and sends their codes as "block" calls. The DidShow
+// block removes the WillChangeFrame block observer with removeObserver:, so
+// later WillChangeFrame notifications reach only the selector observer.
+//
 // Build a Flutter 3.32.8 template with flutter_soft_keyboard.dart as its
 // lib/main.dart, run "flutter build ios --simulator --debug --config-only",
 // copy this file over ios/Runner/GeneratedPluginRegistrant.m, then build with
@@ -90,6 +96,22 @@ static long Round(double value) { return (long)(value < 0 ? value - 0.5 : value 
 @end
 
 static YcodeSoftKeyboardObserver *observer;
+// The block observers' opaque observer objects, kept strongly as an app would.
+static id willChangeFrameToken;
+static NSMutableArray *blockTokens;
+
+static NSString *Code(NSString *name) {
+  NSDictionary *codes = @{
+    UIKeyboardWillChangeFrameNotification : @"C",
+    UIKeyboardWillShowNotification : @"S",
+    UIKeyboardWillHideNotification : @"H",
+    UIKeyboardDidChangeFrameNotification : @"c",
+    UIKeyboardDidShowNotification : @"s",
+    UIKeyboardDidHideNotification : @"h",
+  };
+  NSString *code = [codes objectForKey:name];
+  return code == nil ? @"?" : code;
+}
 
 @implementation GeneratedPluginRegistrant
 
@@ -132,6 +154,45 @@ static YcodeSoftKeyboardObserver *observer;
              selector:@selector(didHide:)
                  name:UIKeyboardDidHideNotification
                object:nil];
+  // The blocks capture the observer object strongly, so their copies keep it
+  // alive and releasing them releases it.
+  YcodeSoftKeyboardObserver *target = observer;
+  blockTokens = [NSMutableArray array];
+  NSArray *names = @[
+    UIKeyboardWillShowNotification, UIKeyboardWillHideNotification,
+    UIKeyboardDidChangeFrameNotification, UIKeyboardDidHideNotification
+  ];
+  for (NSUInteger index = 0; index < names.count; index++) {
+    NSOperationQueue *queue = index % 2 == 0 ? [NSOperationQueue mainQueue] : nil;
+    id token = [center addObserverForName:[names objectAtIndex:index]
+                                   object:nil
+                                    queue:queue
+                               usingBlock:^(NSNotification *notification) {
+                                 [target.channel invokeMethod:@"block"
+                                                    arguments:Code([notification name])];
+                               }];
+    [blockTokens addObject:token];
+  }
+  willChangeFrameToken = [center addObserverForName:UIKeyboardWillChangeFrameNotification
+                                             object:nil
+                                              queue:nil
+                                         usingBlock:^(NSNotification *notification) {
+                                           [target.channel invokeMethod:@"block"
+                                                              arguments:Code([notification name])];
+                                         }];
+  id didShowToken = [center addObserverForName:UIKeyboardDidShowNotification
+                                        object:nil
+                                         queue:[NSOperationQueue mainQueue]
+                                    usingBlock:^(NSNotification *notification) {
+                                      [target.channel invokeMethod:@"block"
+                                                         arguments:Code([notification name])];
+                                      if (willChangeFrameToken != nil) {
+                                        [[NSNotificationCenter defaultCenter]
+                                            removeObserver:willChangeFrameToken];
+                                        willChangeFrameToken = nil;
+                                      }
+                                    }];
+  [blockTokens addObject:didShowToken];
 }
 
 @end

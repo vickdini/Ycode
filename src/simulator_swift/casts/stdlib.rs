@@ -46,6 +46,10 @@ const ANY_HASHABLE_INIT: &str = "_$ss11AnyHashableVyABxcSHRzlufC";
 const ANY_HASHABLE_EQUALS: &str = "_$ss11AnyHashableV2eeoiySbAB_ABtFZ";
 const ANY_HASHABLE_HASH_VALUE: &str = "_$ss11AnyHashableV9hashValueSivg";
 const ANY_HASHABLE_BASE: &str = "_$ss11AnyHashableV4baseypvg";
+/// `AnyHashable._rawHashValue(seed:)`, which inlined dictionary lookups call.
+const ANY_HASHABLE_RAW_HASH_VALUE: &str = "_$ss11AnyHashableV13_rawHashValue4seedS2i_tF";
+/// `Hashable._rawHashValue(seed:)`'s slot after the protocol descriptor.
+const RAW_HASH_VALUE_SLOT: u64 = 4;
 const ANY_HASHABLE_SIZE: u64 = BUFFER_BYTES + 16;
 
 pub(super) const ALLOC_ERROR: &str = "_swift_allocError";
@@ -148,6 +152,18 @@ pub(super) fn call(
             Ok(Outcome::Call {
                 target: call.host.read_u64(table + 8 * HASH_VALUE_SLOT)?,
                 args: vec![metadata, table],
+                context: Some(value),
+                resume: restore_x20,
+                data: vec![call.x[20]],
+            })
+        })(),
+        // x0 the seed, x20 self: the base's own `_rawHashValue(seed:)`, so a
+        // key hashes as the dictionaries the host builds place it.
+        ANY_HASHABLE_RAW_HASH_VALUE => (|| {
+            let (value, metadata, table) = open_any_hashable(call.host, call.x[20])?;
+            Ok(Outcome::Call {
+                target: call.host.read_u64(table + 8 * RAW_HASH_VALUE_SLOT)?,
+                args: vec![call.x[0], metadata, table],
                 context: Some(value),
                 resume: restore_x20,
                 data: vec![call.x[20]],

@@ -560,6 +560,10 @@ enum KeyKind {
     /// A Core Foundation or Objective-C object, such as the `CFString` keys of a
     /// Security framework query (`[CFString: Any]`).
     Object,
+    /// An `AnyHashable` holding one of the above, as in a bridged
+    /// `[AnyHashable: Any]` such as `Notification.userInfo`: the metadata of
+    /// `String` and `Int`. It hashes and compares as its base does.
+    AnyHashable { string: u64, int: u64 },
 }
 
 /// Metadata kinds of object keys: foreign (Core Foundation) classes, Objective-C
@@ -575,6 +579,11 @@ fn key_kind(state: &SwiftState, host: &dyn SwiftHost, key: &Element) -> Result<K
         Ok(KeyKind::Int)
     } else if is_object_key(host, key.metadata) {
         Ok(KeyKind::Object)
+    } else if state.data_symbol("_$ss11AnyHashableVN") == Some(key.metadata) {
+        Ok(KeyKind::AnyHashable {
+            string: state.data_symbol(super::strings::STRING_METADATA).unwrap_or(0),
+            int: state.data_symbol(super::strings::INT_METADATA).unwrap_or(0),
+        })
     } else {
         Err(format!(
             "Dictionary keys of the type with metadata {:#x} are unsupported; use String, Int, or an object.",
@@ -619,6 +628,23 @@ fn read_key(host: &dyn SwiftHost, kind: KeyKind, address: u64) -> Result<KeyValu
                 Ok(text) => KeyValue::ObjectText(text),
                 Err(_) => KeyValue::Object(object),
             }
+        }
+        KeyKind::AnyHashable { string, int } => {
+            // The base sits inline in the container's three-word buffer, its type
+            // after it (see casts/stdlib.rs).
+            let base = host.read_u64(address + 24)?;
+            let kind = if base == string {
+                KeyKind::String
+            } else if base == int {
+                KeyKind::Int
+            } else if is_object_type(host, base) {
+                KeyKind::Object
+            } else {
+                return Err(format!(
+                    "AnyHashable dictionary keys holding the type with metadata {base:#x} are unsupported."
+                ));
+            };
+            read_key(host, kind, address)?
         }
     })
 }

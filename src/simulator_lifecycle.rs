@@ -205,6 +205,9 @@ pub enum Receiver {
     AppDelegate,
     SceneDelegate,
     Object(u64),
+    /// A block observer (`addObserverForName:object:queue:usingBlock:`),
+    /// called with the notification.
+    Block(u64),
 }
 
 /// A message for the main thread to send.
@@ -463,13 +466,21 @@ impl Lifecycle {
                 // receive it, in registration order. Ycode keeps no
                 // object filter for its synthetic application and scene.
                 for observer in observers {
-                    if observer.name == name.as_bytes() && !observer.selector.is_empty() {
-                        self.messages.push_back(Message {
-                            receiver: Receiver::Object(observer.observer),
-                            selector: observer.selector.clone(),
-                            argument: Argument::Notification(name, subject),
-                        });
+                    if observer.name != name.as_bytes() {
+                        continue;
                     }
+                    let (receiver, selector) = if observer.block != 0 {
+                        (Receiver::Block(observer.block), Vec::new())
+                    } else if !observer.selector.is_empty() {
+                        (Receiver::Object(observer.observer), observer.selector.clone())
+                    } else {
+                        continue;
+                    };
+                    self.messages.push_back(Message {
+                        receiver,
+                        selector,
+                        argument: Argument::Notification(name, subject),
+                    });
                 }
             }
             Step::Show(screen) => {
@@ -501,6 +512,7 @@ mod tests {
             selector: b"changed:".to_vec(),
             name: name.as_bytes().to_vec(),
             object: 0,
+            block: 0,
         }
     }
 

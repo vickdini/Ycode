@@ -45,6 +45,20 @@ pub const ANIMATION_CURVE: i64 = 7;
 /// `UIKeyboardAnimationDurationUserInfoKey` for showing and hiding, 0.25 s,
 /// measured in Apple's Simulator.
 const ANIMATION_NS: u64 = 250_000_000;
+/// How long the keyboard slides. Curve 7 makes UIKit animate with a
+/// `CASpringAnimation` of mass 3, stiffness 1000, damping 500, and no initial
+/// velocity, whose `duration` is 0.5 s (its settling duration 0.6 s), as a
+/// view animated with the notification's duration and curve reports in
+/// Apple's Simulator (iOS 18.5). The Did notifications follow when it ends;
+/// Apple's arrive 0.54 to 0.62 s after the Will ones.
+const SLIDE_NS: u64 = 500_000_000;
+/// A frame of the slide, at 60 Hz.
+const SLIDE_FRAME_NS: u64 = 16_666_667;
+/// When the focus moves to an input with a keyboard of another height,
+/// Apple's Simulator posts the Show notifications for the change, then about
+/// this much later a second set with the new frame as both begin and end
+/// (25 ms for UIKit text fields, 36 ms for a Flutter 3.50 app).
+const SECOND_SET_NS: u64 = 25_000_000;
 /// A text input that loses first responder hides the keyboard only if no
 /// other one takes it within this time, as when the focus moves between two
 /// fields.
@@ -346,14 +360,16 @@ pub fn height(profile: DeviceProfile, orientation: DeviceOrientation, pad: bool,
             if pad { 181.0 } else { 181.0 + 38.0 * bar }
         }
         // An iPad keeps its shortcuts bar and full keyboard for every
-        // keyboard type.
+        // keyboard type. Landscape was measured with a UIKit probe that
+        // requires full screen and supports only landscape.
         (IpadAir11M3, Portrait) => 337.0,
         (IpadAir13M3, Portrait) => 403.0,
         (Ipad9thGeneration, Portrait) => 320.0,
         (_, Portrait) => 340.0,
-        // Not measured: iPad apps in Apple's Simulator didn't rotate for the
-        // probe.
-        (_, Landscape) => 398.0 + 55.0 * bar,
+        (IpadAir11M3, Landscape) => 422.0,
+        (IpadAir13M3, Landscape) => 498.0,
+        (Ipad9thGeneration, Landscape) => 408.0,
+        (_, Landscape) => 428.0,
     }
 }
 
@@ -688,6 +704,15 @@ pub enum UserInfoValue {
     Bool(bool),
 }
 
+/// The keyboard sliding between two offsets below its resting place, in
+/// points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Slide {
+    start: u64,
+    from: f64,
+    to: f64,
+}
+
 /// A question to the app: the messages that read a responder's traits, and
 /// where the answers go.
 pub struct Query {
@@ -725,6 +750,13 @@ pub struct SoftKeyboard {
     /// A touch the keyboard owns, with the key under it.
     touch: Option<Option<usize>>,
     posts: VecDeque<(u64, Post)>,
+    /// The slide in progress, and the layout sliding out while hiding.
+    slide: Option<Slide>,
+    leaving: Option<Layout>,
+    /// The time of the last step, for drawing the slide.
+    clock: u64,
+    /// When to draw the next frame of the slide.
+    next_slide_frame: u64,
     /// The drawing changed since the last frame.
     redraw: bool,
     cache: Option<(CacheKey, Pixmap)>,
@@ -759,6 +791,10 @@ impl SoftKeyboard {
             last_typed: None,
             touch: None,
             posts: VecDeque::new(),
+            slide: None,
+            leaving: None,
+            clock: 0,
+            next_slide_frame: 0,
             redraw: false,
             cache: None,
         }
@@ -768,6 +804,18 @@ impl SoftKeyboard {
     /// Returns a query to send when a new responder needs its traits read.
     pub fn step(&mut self, first_responder: Option<u64>, orientation: DeviceOrientation, now: u64) -> Option<Query> {
         let mut query = None;
+        self.clock = now;
+        if let Some(slide) = self.slide {
+            if now >= slide.start + SLIDE_NS {
+                // The slide is over: draw the keyboard where it rests.
+                self.slide = None;
+                self.leaving = None;
+                self.redraw = true;
+            } else if now >= self.next_slide_frame {
+                self.next_slide_frame = now + SLIDE_FRAME_NS;
+                self.redraw = true;
+            }
+        }
         // The traits are read only while the keyboard may show, so apps with
         // a hardware keyboard connected see no extra messages or delays.
         let wanted = software_wanted();
@@ -792,11 +840,13 @@ impl SoftKeyboard {
             let object = *object;
             self.query = None;
             self.hide_at = None;
+            let previous = self.input.map(|input| input.object);
             self.input = Traits::read(&answers).map(|traits| Input { object, traits });
             if let Some(input) = self.input {
                 self.reset_keys(input.traits);
             }
-            self.update(now);
+            let switched = previous.is_some_and(|previous| previous != object) && self.input.is_some();
+            self.update_for(now, switched);
         }
         if self.hide_at.is_some_and(|at| at <= now) {
             self.hide_at = None;
@@ -831,6 +881,35 @@ impl SoftKeyboard {
 
     /// Shows, moves, or hides the keyboard to match the focused input.
     fn update(&mut self, now: u64) {
+        self.update_for(now, false);
+    }
+
+    /// The keyboard's offset below its resting place, in points, while it
+    /// slides: the critically damped form of UIKit's keyboard spring (the
+    /// curve Flutter's engine also computes for it), which matches the
+    /// positions a view animated with curve 7 takes in Apple's Simulator.
+    fn offset(&self, now: u64) -> f64 {
+        let Some(slide) = self.slide else {
+            return 0.0;
+        };
+        let elapsed = now.saturating_sub(slide.start);
+        if elapsed >= SLIDE_NS {
+            return slide.to;
+        }
+        let omega = (1000.0_f64 / 3.0).sqrt();
+        let t = elapsed as f64 / 1e9;
+        slide.to + (slide.from - slide.to) * (-omega * t).exp() * (1.0 + omega * t)
+    }
+
+    /// Starts a slide from where the keyboard is now.
+    fn slide_to(&mut self, now: u64, from: f64, to: f64) {
+        self.slide = Some(Slide { start: now, from, to });
+        self.next_slide_frame = now;
+    }
+
+    /// Like [`Self::update`]; `switched` when the focus moved from one text
+    /// input to another.
+    fn update_for(&mut self, now: u64, switched: bool) {
         let target = self
             .input
             .filter(|_| self.wanted)
@@ -839,21 +918,37 @@ impl SoftKeyboard {
         match (self.shown.take(), target) {
             (None, None) => {}
             (None, Some(layout)) => {
-                // It rises from below the screen.
+                // It rises from below the screen, or from where it is while
+                // still sliding out.
                 let begin = [0.0, height, width, 0.0];
                 self.animate(now, "Show", begin, layout.frame);
+                let from = match self.leaving.take() {
+                    Some(leaving) if leaving.frame[3] == layout.frame[3] => self.offset(now),
+                    _ => layout.frame[3],
+                };
+                self.slide_to(now, from, 0.0);
                 self.shown = Some(layout);
             }
             (Some(old), None) => {
                 let [x, _, w, h] = old.frame;
                 self.animate(now, "Hide", old.frame, [x, height, w, h]);
                 self.touch = None;
+                self.slide_to(now, self.offset(now), h);
+                self.leaving = Some(old);
             }
             (Some(old), Some(layout)) => {
-                // Apple's Simulator posts the Show notifications at once, with
-                // a duration of 0, when another text input changes the height.
+                // When the focus moves to another text input, Apple's
+                // Simulator posts the Show notifications at once, with a
+                // duration of 0: for a keyboard of another height, the change
+                // and then a second set with the new frame as both begin and
+                // end; for one of the same height, that set alone.
                 if old.frame != layout.frame {
                     self.animate_with(now, "Show", old.frame, layout.frame, 0);
+                    if switched {
+                        self.animate_with(now + SECOND_SET_NS, "Show", layout.frame, layout.frame, 0);
+                    }
+                } else if switched {
+                    self.animate_with(now, "Show", layout.frame, layout.frame, 0);
                 }
                 self.shown = Some(layout);
             }
@@ -862,19 +957,23 @@ impl SoftKeyboard {
         self.redraw = true;
     }
 
+    /// Posts a slide's notifications, with the reported duration of 0.25 s;
+    /// the Did ones come when the slide ends.
     fn animate(&mut self, now: u64, kind: &'static str, begin: [f64; 4], end: [f64; 4]) {
         self.animate_with(now, kind, begin, end, ANIMATION_NS);
     }
 
     fn animate_with(&mut self, now: u64, kind: &'static str, begin: [f64; 4], end: [f64; 4], length: u64) {
         let duration = length as f64 / 1e9;
+        let length = if length == 0 { 0 } else { SLIDE_NS };
         let (will, did) = if kind == "Show" {
             ("UIKeyboardWillShowNotification", "UIKeyboardDidShowNotification")
         } else {
             ("UIKeyboardWillHideNotification", "UIKeyboardDidHideNotification")
         };
-        // A later change replaces Did notifications still waiting.
-        self.posts.retain(|(_, post)| post.name.contains("Will"));
+        // A later change replaces Did notifications still waiting, except
+        // those of a change posted together at the same time.
+        self.posts.retain(|&(at, ref post)| post.name.contains("Will") || at <= now);
         for (at, name) in [
             (now, "UIKeyboardWillChangeFrameNotification"),
             (now, will),
@@ -900,7 +999,16 @@ impl SoftKeyboard {
 
     /// When the keyboard next needs the main thread.
     pub fn next_deadline(&self) -> Option<u64> {
-        self.posts.front().map(|(at, _)| *at).into_iter().chain(self.hide_at).chain(self.settle_at).min()
+        let slide = self.slide.map(|slide| self.next_slide_frame.min(slide.start + SLIDE_NS));
+        self.posts
+            .iter()
+            .map(|(at, _)| *at)
+            .min()
+            .into_iter()
+            .chain(self.hide_at)
+            .chain(self.settle_at)
+            .chain(slide)
+            .min()
     }
 
     pub fn has_work(&self, now: u64) -> bool {
@@ -914,7 +1022,11 @@ impl SoftKeyboard {
 
     /// Nothing is waiting: no question to the app and no notification.
     pub fn idle(&self) -> bool {
-        self.posts.is_empty() && self.query.is_none() && self.hide_at.is_none() && self.settle_at.is_none()
+        self.posts.is_empty()
+            && self.query.is_none()
+            && self.hide_at.is_none()
+            && self.settle_at.is_none()
+            && self.slide.is_none()
     }
 
     /// A question to the app is still out, so touches should wait for its
@@ -930,6 +1042,11 @@ impl SoftKeyboard {
 
     pub fn layout(&self) -> Option<&Layout> {
         self.shown.as_ref()
+    }
+
+    /// Whether the keyboard is on screen, also while it slides out.
+    pub fn drawn(&self) -> bool {
+        self.shown.is_some() || self.leaving.is_some()
     }
 
     /// Whether the drawing changed since the last call.
@@ -1042,7 +1159,8 @@ impl SoftKeyboard {
 
     /// Draws the keyboard over a frame of the app.
     pub fn overlay(&mut self, frame: &mut RenderedFrame, dark: bool) {
-        let Some(layout) = self.shown.as_ref() else {
+        let offset = self.offset(self.clock);
+        let Some(layout) = self.shown.as_ref().or(self.leaving.as_ref()) else {
             return;
         };
         let logical = DeviceOrientation::from_frame(frame).logical_size(self.profile);
@@ -1073,9 +1191,12 @@ impl SoftKeyboard {
         let Some((_, pixmap)) = &self.cache else {
             return;
         };
+        // While sliding, the keyboard is drawn lower, cut off by the bottom
+        // of the screen.
+        let shift = (offset * scale).round().max(0.0) as usize;
         let width = frame.width as usize;
         for (row, source) in pixmap.data().chunks_exact(width * 4).enumerate() {
-            let start = (top as usize + row) * width * 4;
+            let start = (top as usize + shift + row) * width * 4;
             let Some(target) = frame.pixels.get_mut(start..start + width * 4) else {
                 break;
             };
@@ -1442,6 +1563,9 @@ mod tests {
         assert_eq!(height(DeviceProfile::IphoneSe, Portrait, false, true), 260.0);
         assert_eq!(height(DeviceProfile::IphoneSe, Landscape, true, false), 162.0);
         assert_eq!(height(DeviceProfile::IpadAir13M3, Portrait, false, true), 403.0);
+        assert_eq!(height(DeviceProfile::IpadAir13M3, Landscape, false, true), 498.0);
+        assert_eq!(height(DeviceProfile::IpadPro11M4, Landscape, false, true), 428.0);
+        assert_eq!(height(DeviceProfile::Ipad9thGeneration, Landscape, false, true), 408.0);
         // The layout's bar and keys fill the measured height.
         let shown = layout(DeviceProfile::Iphone16, Portrait, traits(), Plane::Letters, false);
         assert_eq!(shown.frame, [0.0, 852.0 - 336.0, 393.0, 336.0]);
@@ -1505,13 +1629,21 @@ mod tests {
         let mut keyboard = shown(traits());
         let names: Vec<_> = std::iter::from_fn(|| keyboard.next_post(1)).map(|post| post.name).collect();
         assert_eq!(names, ["UIKeyboardWillChangeFrameNotification", "UIKeyboardWillShowNotification"]);
-        assert!(keyboard.next_post(ANIMATION_NS).is_none());
-        let did: Vec<_> = std::iter::from_fn(|| keyboard.next_post(ANIMATION_NS + 1)).collect();
+        // The Did notifications come when the slide ends.
+        assert!(keyboard.next_post(SLIDE_NS).is_none());
+        assert!(!keyboard.idle());
+        let did: Vec<_> = std::iter::from_fn(|| keyboard.next_post(SLIDE_NS + 1)).collect();
         assert_eq!(did.len(), 2);
         assert_eq!(did[1].name, "UIKeyboardDidShowNotification");
         assert_eq!(did[1].end, [0.0, 844.0 - 336.0, 390.0, 336.0]);
         assert_eq!(did[1].begin, [0.0, 844.0, 390.0, 0.0]);
         assert_eq!(did[1].duration, 0.25);
+        // It slid up from below the screen.
+        assert_eq!(keyboard.offset(1), 336.0);
+        assert!((keyboard.offset(250_000_001) - 336.0 * 0.058).abs() < 1.0);
+        keyboard.step(Some(0x1000), Portrait, SLIDE_NS + 1);
+        assert_eq!(keyboard.offset(SLIDE_NS + 1), 0.0);
+        assert!(keyboard.idle());
 
         // Shift types one capital; a double tap locks it.
         assert!(tap(&mut keyboard, "shift", 10).is_empty());
@@ -1533,14 +1665,26 @@ mod tests {
         assert!(keyboard.touch(TouchPhase::Began, 100.0, 100.0, 2).is_none());
 
         // Another input with a number pad moves it at once, with a duration
-        // of 0, as Apple's Simulator does.
+        // of 0, then posts a second set for the new frame, as Apple's
+        // Simulator does.
         let query = keyboard.step(Some(0x3000), Portrait, 1_500_000_000).unwrap();
         query.reply.send([1, 4, 0, 0, 0, 0].map(Answer::Word).to_vec()).unwrap();
         keyboard.step(Some(0x3000), Portrait, 1_500_000_001);
         let moved: Vec<_> = std::iter::from_fn(|| keyboard.next_post(1_500_000_001)).collect();
         assert_eq!(moved.len(), 4);
         assert_eq!(moved[3].name, "UIKeyboardDidShowNotification");
-        assert_eq!((moved[3].begin[3], moved[3].end, moved[3].duration), (336.0, [0.0, 844.0 - 291.0, 390.0, 291.0], 0.0));
+        let pad = [0.0, 844.0 - 291.0, 390.0, 291.0];
+        assert_eq!((moved[3].begin[3], moved[3].end, moved[3].duration), (336.0, pad, 0.0));
+        let again: Vec<_> = std::iter::from_fn(|| keyboard.next_post(1_500_000_001 + SECOND_SET_NS)).collect();
+        assert_eq!(again.len(), 4);
+        assert!(again.iter().all(|post| post.begin == pad && post.end == pad && post.duration == 0.0));
+        // One of the same height gets that second set alone.
+        let query = keyboard.step(Some(0x4000), Portrait, 1_600_000_000).unwrap();
+        query.reply.send([1, 4, 0, 0, 0, 0].map(Answer::Word).to_vec()).unwrap();
+        keyboard.step(Some(0x4000), Portrait, 1_600_000_001);
+        let same: Vec<_> = std::iter::from_fn(|| keyboard.next_post(u64::MAX)).collect();
+        assert_eq!(same.len(), 4);
+        assert!(same.iter().all(|post| post.begin == pad && post.end == pad));
 
         // Losing the responder hides it after a moment, unless another
         // input takes over.
@@ -1549,6 +1693,12 @@ mod tests {
         assert!(keyboard.layout().is_some());
         keyboard.step(None, Portrait, now + HIDE_DELAY_NS);
         assert!(keyboard.layout().is_none());
+        // It slides down out of the screen.
+        assert!(keyboard.drawn());
+        assert_eq!(keyboard.offset(now + HIDE_DELAY_NS), 0.0);
+        assert!(keyboard.offset(now + HIDE_DELAY_NS + 100_000_000) > 100.0);
+        keyboard.step(None, Portrait, now + HIDE_DELAY_NS + SLIDE_NS);
+        assert!(!keyboard.drawn());
         let names: Vec<_> = std::iter::from_fn(|| keyboard.next_post(u64::MAX)).map(|post| post.name).collect();
         assert_eq!(
             names,
@@ -1600,5 +1750,19 @@ mod tests {
         let dark = palette(true).background;
         keyboard.overlay(&mut frame, true);
         assert_eq!(pixel(&frame, 375, 1334 - 2), dark[..3]);
+
+        // Sliding up, 0.1 s in: the spring has 45.5 % of the way left, so
+        // the keyboard's top is that much of its height lower.
+        let height = keyboard.shown.as_ref().unwrap().frame[3];
+        keyboard.slide_to(0, height, 0.0);
+        keyboard.clock = 100_000_000;
+        let left = keyboard.offset(keyboard.clock) / height;
+        assert!((left - 0.4553).abs() < 0.001, "{left}");
+        let mut frame = RenderedFrame { pixels: vec![0; 750 * 1334 * 4], ..frame };
+        keyboard.overlay(&mut frame, false);
+        let top = ((667.0 - height) * 2.0) as usize;
+        let shifted = top + (left * height * 2.0).round() as usize;
+        assert_eq!(pixel(&frame, 375, shifted - 2), [0, 0, 0]);
+        assert_eq!(pixel(&frame, 375, shifted + 1), background[..3]);
     }
 }

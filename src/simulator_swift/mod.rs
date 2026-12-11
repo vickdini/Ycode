@@ -153,6 +153,12 @@ pub trait SwiftHost {
         Err("Swift cannot create NSDictionary objects here.".into())
     }
 
+    /// The name and `userInfo` dictionary (0 when nil, unretained) of an
+    /// `NSNotification`.
+    fn nsnotification_parts(&self, object: u64) -> Result<(Vec<u8>, u64), String> {
+        Err(format!("Swift cannot read NSNotification {object:#x} here."))
+    }
+
     /// The string an `NSURL` was created from: a plain path for file URLs made with
     /// `fileURLWithPath:`, or the full URL text.
     fn nsurl_string(&self, object: u64) -> Result<Vec<u8>, String> {
@@ -616,6 +622,8 @@ pub mod test_support {
         Array(Vec<u64>),
         Dictionary(Vec<(u64, u64)>),
         Data(Vec<u8>),
+        /// An `NSNotification`: its name and `userInfo` dictionary (or 0).
+        Notification(Vec<u8>, u64),
         SwiftValue { metadata: u64, storage: u64 },
         Null,
     }
@@ -765,6 +773,13 @@ pub mod test_support {
                 self.foundation_retain(value)?;
             }
             Ok(self.object(FakeObject::Dictionary(entries.to_vec())))
+        }
+
+        fn nsnotification_parts(&self, object: u64) -> Result<(Vec<u8>, u64), String> {
+            match self.fake(object)? {
+                FakeObject::Notification(name, user_info) => Ok((name.clone(), *user_info)),
+                other => Err(format!("{other:?} is not an NSNotification.")),
+            }
         }
 
         fn nsurl_string(&self, object: u64) -> Result<Vec<u8>, String> {

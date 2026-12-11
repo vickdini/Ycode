@@ -15,8 +15,11 @@
 // a field to focus at launch: `focus` (the first field), `plain` (no
 // autocorrection or suggestions), `number`, `email`, or `url`; add
 // `landscape` to turn the app to landscape, as in `plain,landscape`; `switch`
-// moves the focus to the number field two seconds later, and `hide` takes the
-// focus away two seconds later. The app
+// moves the focus to the number field two seconds later (`same`: to the email
+// field, whose keyboard has the same height), `late` waits four seconds before
+// the first focus (Apple's Simulator starts slowly), and `hide` takes the
+// focus away two seconds later. The block observers' notification codes go
+// in an eighth row, after `b`. The app
 // prints the insets, so running it in Apple's Simulator measures the keyboard.
 
 import 'package:flutter/material.dart';
@@ -43,6 +46,7 @@ class _SoftKeyboardProbeState extends State<SoftKeyboardProbe> {
   final focus = [for (var i = 0; i < 5; i++) FocusNode()];
   int submitted = 0;
   String codes = '';
+  String blockCodes = '';
   String lastWill = '-';
   String lastDid = '-';
   String printed = '';
@@ -57,7 +61,9 @@ class _SoftKeyboardProbeState extends State<SoftKeyboardProbe> {
       node.addListener(() => setState(() {}));
     }
     channel.setMethodCallHandler((call) async {
-      if (call.method == 'event') {
+      if (call.method == 'block') {
+        setState(() => blockCodes += call.arguments as String);
+      } else if (call.method == 'event') {
         final line = call.arguments as String;
         print('SOFTKB event $line');
         setState(() {
@@ -79,6 +85,9 @@ class _SoftKeyboardProbeState extends State<SoftKeyboardProbe> {
     if (scene.contains('landscape')) {
       await SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft]);
     }
+    if (scene.contains('late')) {
+      await Future<void>.delayed(const Duration(seconds: 4));
+    }
     const names = ['focus', 'plain', 'number', 'email', 'url'];
     for (var i = 0; i < names.length; i++) {
       if (scene.contains(names[i])) {
@@ -87,9 +96,9 @@ class _SoftKeyboardProbeState extends State<SoftKeyboardProbe> {
         focus[i].requestFocus();
       }
     }
-    if (scene.contains('switch')) {
+    if (scene.contains('switch') || scene.contains('same')) {
       await Future<void>.delayed(const Duration(seconds: 2));
-      focus[2].requestFocus();
+      focus[scene.contains('same') ? 3 : 2].requestFocus();
     }
     if (scene.contains('hide')) {
       await Future<void>.delayed(const Duration(seconds: 2));
@@ -130,6 +139,7 @@ class _SoftKeyboardProbeState extends State<SoftKeyboardProbe> {
       clip(lastWill),
       clip(lastDid),
       clip('k${fields[2].text}'),
+      clip('b$blockCodes'),
     ];
     return Scaffold(
       backgroundColor: const Color(0xFF101820),

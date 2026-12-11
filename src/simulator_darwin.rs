@@ -970,12 +970,45 @@ pub struct SyntheticObject {
     pub refcount: usize,
 }
 
-#[allow(dead_code)]
+/// An `NSNotificationCenter` observer: an object and its selector
+/// (`addObserver:selector:name:object:`), or a copied block with an opaque
+/// observer object (`addObserverForName:object:queue:usingBlock:`), for which
+/// `selector` is empty and `block` is the block.
 pub struct NotificationObserver {
     pub observer: u64,
     pub selector: Vec<u8>,
     pub name: Vec<u8>,
     pub object: u64,
+    /// The block, or 0 for a selector observer.
+    pub block: u64,
+}
+
+/// Whom a posted notification reaches: an object's method, by selector name,
+/// or a block, which takes the notification as its argument.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotificationTarget {
+    Selector { observer: u64, selector: Vec<u8> },
+    Block(u64),
+}
+
+impl NotificationObserver {
+    /// Whether a notification with this name and object reaches the observer.
+    pub fn receives(&self, name: &[u8], object: u64) -> bool {
+        self.name == name && (self.object == 0 || self.object == object) && (self.block != 0 || !self.selector.is_empty())
+    }
+
+    pub fn target(&self) -> NotificationTarget {
+        if self.block != 0 {
+            NotificationTarget::Block(self.block)
+        } else {
+            NotificationTarget::Selector { observer: self.observer, selector: self.selector.clone() }
+        }
+    }
+}
+
+/// The observers a notification reaches, in registration order.
+pub fn notification_targets(observers: &[NotificationObserver], name: &[u8], object: u64) -> Vec<NotificationTarget> {
+    observers.iter().filter(|observer| observer.receives(name, object)).map(NotificationObserver::target).collect()
 }
 
 pub const MAX_SYNTHETIC_OBJECTS: u64 = 65_536;

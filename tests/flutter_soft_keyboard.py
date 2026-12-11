@@ -5,7 +5,9 @@ of grey cells, MediaQuery.viewInsets.bottom, the first field's text, how often
 its return key submitted it and whether it has the focus, the UIKit keyboard
 notifications it received (C, S, H for WillChangeFrame, WillShow, WillHide;
 c, s, h for the Did ones) with the userInfo of the last Will and Did ones, and
-the number field's text. A green bar sits at the bottom of its Scaffold body.
+the number field's text, and the notifications its block observers received
+(addObserverForName:object:queue:usingBlock:; the DidShow block removes the
+WillChangeFrame one). A green bar sits at the bottom of its Scaffold body.
 
 With YCODE_SOFTWARE_KEYBOARD=on, this test:
 
@@ -17,6 +19,9 @@ With YCODE_SOFTWARE_KEYBOARD=on, this test:
     focus, the keyboard hides with the Hide notifications, and the inset is 0;
   - taps keys at the coordinates `ycode keyboard-layout` prints, through
     YCODE_TAP, into the number field, whose number pad has no QuickType bar;
+  - taps the first field, then the number field: the keyboard changes height
+    with two sets of Show notifications with a duration of 0, as Apple's
+    Simulator sends them, and the block observers hear them too;
   - in dark mode, checks the keyboard's dark background;
   - without YCODE_SOFTWARE_KEYBOARD (a hardware keyboard connected), checks
     that focusing the field shows no keyboard and leaves the inset at 0.
@@ -42,8 +47,8 @@ DARK_BACKGROUND = (36, 36, 38)
 
 def field_center(profile, index):
     (width, _), _, top = PROFILES[profile]
-    # Seven rows of 8-point cells with 8 points around them, then 48-point fields.
-    return width / 2, top + 8 + 7 * 8 + 8 + 48 * index + 24
+    # Eight rows of 8-point cells with 8 points around them, then 48-point fields.
+    return width / 2, top + 8 + 8 * 8 + 8 + 48 * index + 24
 
 
 def run(args, extra, final):
@@ -91,7 +96,8 @@ def main():
     typed = out / f"soft-keyboard-{profile}-typed.ppm"
     run(args, dict(tap_field, YCODE_SOFT_KEYS=keys), typed)
     will = f"S,{height},{width},0,0,{height - letters},{width},{letters},250,7,1"
-    check(typed, profile, [f"i{letters}", "tHi1", "a0,1", "nCScs", clip(will), clip("s" + will[1:]), "k"], f"{profile} typed")
+    check(typed, profile, [f"i{letters}", "tHi1", "a0,1", "nCScs", clip(will), clip("s" + will[1:]), "k", "bCScs"],
+          f"{profile} typed")
     # The Scaffold's green bar ends where the keyboard starts, and the
     # keyboard's background shows between its keys and along its bottom.
     expect_pixel(typed, profile, 4, height - letters - 6, GREEN, "bar above the keyboard")
@@ -101,7 +107,9 @@ def main():
     submitted = out / f"soft-keyboard-{profile}-submitted.ppm"
     run(args, dict(tap_field, YCODE_SOFT_KEYS=keys + ";return"), submitted)
     hide = f"H,{height - letters},{width},{letters},0,{height},{width},{letters},250,7,1"
-    check(submitted, profile, ["i0", "tHi1", "a1,0", "nCScsCHch", clip(hide), clip("h" + hide[1:]), "k"], f"{profile} submitted")
+    # The WillChangeFrame block observer was removed after DidShow.
+    check(submitted, profile, ["i0", "tHi1", "a1,0", "nCScsCHch", clip(hide), clip("h" + hide[1:]), "k", "bCScsHch"],
+          f"{profile} submitted")
     expect_pixel(submitted, profile, 4, height - 6, GREEN, "bar at the bottom")
 
     # Tap the number pad's keys by their coordinates.
@@ -118,7 +126,21 @@ def main():
         # The taps wait for the keyboard's notifications to finish.
         "YCODE_TARGET_FRAMES": "6",
     }, number)
-    check(number, profile, [f"i{pad}", "t", "a0,0", "nCScs", None, None, "k42"], f"{profile} number pad")
+    check(number, profile, [f"i{pad}", "t", "a0,0", "nCScs", None, None, "k42", "bCScs"], f"{profile} number pad")
+
+    # Moving the focus to the number field: the change, then a second set
+    # with the new frame, both with a duration of 0.
+    switched = out / f"soft-keyboard-{profile}-switched.ppm"
+    run(args, {
+        "YCODE_SOFTWARE_KEYBOARD": "on",
+        "YCODE_TAP": ";".join(f"{x},{y}" for x, y in [field_center(profile, 0), field_center(profile, 2)]),
+        "YCODE_TARGET_FRAMES": "6",
+    }, switched)
+    top, rest = height - pad, f"{width},{pad},0,7,1"
+    check(switched, profile, [
+        f"i{pad}", "t", "a0,0", "nCScsCScsCScs", clip(f"S,{top},{width},{pad},0,{top},{rest}"),
+        clip(f"s,{top},{width},{pad},0,{top},{rest}"), "k", "bCScsScsScs",
+    ], f"{profile} switched")
 
     dark = out / f"soft-keyboard-{profile}-dark.ppm"
     run(args, dict(tap_field, YCODE_SOFT_KEYS="o;k", YCODE_APPEARANCE="dark"), dark)

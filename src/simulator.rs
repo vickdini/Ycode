@@ -10,8 +10,8 @@ use crate::{
     },
     simulator_darwin::{
         self, FoundationState, GuestFdKind, GuestHeap, GuestVfs, KEVENT_BYTES,
-        NotificationObserver, RUNE_LOCALE_SIZE, SYNTHETIC_STRING_GLOBALS, SyntheticClass,
-        SyntheticObjectKind,
+        NotificationObserver, NotificationTarget, RUNE_LOCALE_SIZE, SYNTHETIC_STRING_GLOBALS, SyntheticClass,
+        SyntheticObjectKind, notification_targets,
     },
     simulator_container::{
         Container, DIRENT_BYTES, EBADF, ENAMETOOLONG, EPERM, O_CREAT, O_DIRECTORY, STAT_BYTES,
@@ -3090,6 +3090,15 @@ impl SwiftHost for SwiftGuest<'_, '_> {
             .alloc(SyntheticObjectKind::MutableDictionary { entries: keyed }, false)
     }
 
+    fn nsnotification_parts(&self, object: u64) -> Result<(Vec<u8>, u64), String> {
+        match self.foundation_kind(object)? {
+            SyntheticObjectKind::Service(ServiceObject::AppNotification {
+                name, user_info, ..
+            }) => Ok((name.clone(), *user_info)),
+            _ => Err(format!("Foundation object {object:#x} is not an NSNotification.")),
+        }
+    }
+
     fn nsurl_string(&self, object: u64) -> Result<Vec<u8>, String> {
         match self.foundation_kind(object)? {
             SyntheticObjectKind::Url { path } => Ok(path.clone()),
@@ -5887,6 +5896,35 @@ fn trace_block_copy(address: u64, invoke: u64) {
     }
 }
 
+/// A block's invoke function.
+fn block_invoke<'a>(block: u64, memory: impl Fn(u64) -> Option<&'a [u8]>) -> Result<u64, String> {
+    memory(block).ok_or_else(|| format!("Unmapped guest block {block:#x}.")).and_then(|bytes| u64_at(bytes, 16))
+}
+
+/// The call that delivers a notification to one observer: x0, x1, the
+/// function, and x2. A selector observer gets `-observer:notification`; a
+/// block observer gets the block with the notification. `None` when the
+/// observer is gone or doesn't implement its selector.
+fn notification_call<'a>(
+    target: &NotificationTarget,
+    notification: u64,
+    objects: &GuestObjects,
+    classes: &BTreeMap<u64, GuestClass>,
+    memory: impl Fn(u64) -> Option<&'a [u8]> + Copy,
+    parent: impl Fn(u64) -> Result<Option<u64>, String>,
+) -> Result<Option<(u64, u64, u64, u64)>, String> {
+    match target {
+        NotificationTarget::Block(block) => Ok(Some((*block, notification, block_invoke(*block, memory)?, 0))),
+        NotificationTarget::Selector { observer, selector } => {
+            let Some(&(class, _)) = objects.live.get(observer) else {
+                return Ok(None);
+            };
+            Ok(inherited_guest_method(class, selector, classes, memory, parent)?
+                .map(|(selector, method)| (*observer, selector, method, notification)))
+        }
+    }
+}
+
 /// `_Block_copy` without running the copy helper, which the caller runs from guest
 /// code when [`CopiedBlock::helper`] is set.
 fn copy_guest_block(
@@ -6215,7 +6253,11 @@ fn execute_with_io(
         .map_or_else(GuestSettings::default, |io| io.settings.clone());
     // Observer callbacks (receiver, selector, method) still to run for a
     // settings change.
-    let mut settings_calls = VecDeque::<(u64, u64, u64)>::new();
+    // Change callbacks and notification deliveries for new settings and the
+    // pasteboard: x0, x1, the function, and x2 (the notification for a
+    // selector observer). A block observer gets the block in x0 and the
+    // notification in x1.
+    let mut settings_calls = VecDeque::<(u64, u64, u64, u64)>::new();
     let mut orientation = DeviceOrientation::default();
     let mut waiting_for_orientation_frame = false;
     let display_scale = device_profile.display_scale();
@@ -6640,7 +6682,7 @@ fn execute_with_io(
     let mut last_composed: Option<Vec<u8>> = None;
     // Keyboard notifications waiting for their observers: the observer, its
     // selector's name, and the notification.
-    let mut keyboard_deliveries: VecDeque<(u64, Vec<u8>, u64)> = VecDeque::new();
+    let mut keyboard_deliveries: VecDeque<(NotificationTarget, u64)> = VecDeque::new();
     let mut nested_run_loops: BTreeMap<usize, Vec<NestedRunLoop>> = BTreeMap::new();
     // The exclusive monitor: the thread and address of the last LDXR. A
     // switch to another thread clears it, so a store-exclusive after one fails
@@ -7226,7 +7268,7 @@ fn execute_with_io(
                 let mut frame = frame;
                 frame.frame_number = rendered_frame_count;
                 if let Some(io) = interactive.as_deref_mut() {
-                    if simulator_soft_keyboard::software_wanted() || io.soft_keyboard.layout().is_some() {
+                    if simulator_soft_keyboard::software_wanted() || io.soft_keyboard.drawn() {
                         soft_keyboard_base = Some(frame.clone());
                     } else {
                         soft_keyboard_base = None;
@@ -10080,12 +10122,12 @@ fn execute_with_io(
                     }
                 }
             } else if current_tid == 0
-                && let Some((receiver, selector, method)) = settings_calls.pop_front()
+                && let Some((receiver, selector, method, argument)) = settings_calls.pop_front()
             {
                 // Deliver one change callback for new device settings.
                 registers[0] = receiver;
                 registers[1] = selector;
-                registers[2] = 0;
+                registers[2] = argument;
                 registers[30] = MAIN_EVENT_LOOP_RETURN;
                 pc = method;
             } else if current_tid == 0
@@ -10129,21 +10171,23 @@ fn execute_with_io(
                     (changes.content_size, b"UIContentSizeCategoryDidChangeNotification"),
                 ];
                 for (_, name) in names.into_iter().filter(|(changed, _)| *changed) {
-                    for observer in &foundation.observers {
-                        if observer.name != name || observer.selector.is_empty() {
-                            continue;
-                        }
-                        let Some(&(class, _)) = objects.live.get(&observer.observer) else {
-                            continue;
-                        };
-                        if let Some((selector, method)) = inherited_guest_method(
-                            class,
-                            &observer.selector,
-                            &classes,
-                            memory,
-                            parent_lookup,
-                        )? {
-                            settings_calls.push_back((observer.observer, selector, method));
+                    let targets = notification_targets(&foundation.observers, name, 0);
+                    if targets.is_empty() {
+                        continue;
+                    }
+                    let notification = foundation.alloc(
+                        SyntheticObjectKind::Service(ServiceObject::AppNotification {
+                            name: name.to_vec(),
+                            object: 0,
+                            user_info: 0,
+                        }),
+                        false,
+                    )?;
+                    for target in targets {
+                        if let Some(call) =
+                            notification_call(&target, notification, &objects, &classes, memory, parent_lookup)?
+                        {
+                            settings_calls.push_back(call);
                         }
                     }
                 }
@@ -10158,7 +10202,7 @@ fn execute_with_io(
                         parent_lookup,
                     )?
                 {
-                    settings_calls.push_back((vc_address, selector, method));
+                    settings_calls.push_back((vc_address, selector, method, 0));
                 }
             } else if current_tid == 0
                 && app_launched
@@ -10218,7 +10262,7 @@ fn execute_with_io(
                 let receiver = match message.receiver {
                     LifecycleReceiver::AppDelegate => app_delegate,
                     LifecycleReceiver::SceneDelegate => scene_delegate,
-                    LifecycleReceiver::Object(object) => object,
+                    LifecycleReceiver::Object(object) | LifecycleReceiver::Block(object) => object,
                 };
                 let argument = match message.argument {
                     LifecycleArgument::Application => app,
@@ -10251,6 +10295,10 @@ fn execute_with_io(
                     guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
                 };
                 let method = match objects.live.get(&receiver) {
+                    _ if matches!(message.receiver, LifecycleReceiver::Block(_)) => {
+                        // A block observer takes the notification.
+                        Some((argument, block_invoke(receiver, memory)?))
+                    }
                     Some(&(class, _)) => inherited_guest_method(
                         class,
                         &message.selector,
@@ -10621,7 +10669,7 @@ fn execute_with_io(
                 registers[30] = MAIN_EVENT_LOOP_RETURN;
                 pc = method;
             } else if current_tid == 0
-                && let Some((observer, selector_name, notification)) = keyboard_deliveries.pop_front()
+                && let Some((target, notification)) = keyboard_deliveries.pop_front()
             {
                 // One observer of a keyboard notification.
                 let memory = |address| {
@@ -10630,16 +10678,12 @@ fn execute_with_io(
                 let parent_lookup = |class| {
                     guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
                 };
-                let method = match objects.live.get(&observer) {
-                    Some(&(class, _)) => {
-                        inherited_guest_method(class, &selector_name, &classes, memory, parent_lookup)?
-                    }
-                    None => None,
-                };
-                if let Some((selector, method)) = method {
-                    registers[0] = observer;
-                    registers[1] = selector;
-                    registers[2] = notification;
+                if let Some((x0, x1, method, x2)) =
+                    notification_call(&target, notification, &objects, &classes, memory, parent_lookup)?
+                {
+                    registers[0] = x0;
+                    registers[1] = x1;
+                    registers[2] = x2;
                     registers[30] = MAIN_EVENT_LOOP_RETURN;
                     pc = method;
                 }
@@ -10678,10 +10722,8 @@ fn execute_with_io(
                 if trace_flutter {
                     eprintln!("[ycode-trace] {} {:?} -> {:?}", post.name, post.begin, post.end);
                 }
-                for observer in &foundation.observers {
-                    if observer.name == post.name.as_bytes() && !observer.selector.is_empty() && observer.object == 0 {
-                        keyboard_deliveries.push_back((observer.observer, observer.selector.clone(), notification));
-                    }
+                for target in notification_targets(&foundation.observers, post.name.as_bytes(), 0) {
+                    keyboard_deliveries.push_back((target, notification));
                 }
             } else if let Some(touch_event) = (rendered_frame_count >= 1 && !waiting_for_orientation_frame)
                 .then(|| {
@@ -14502,24 +14544,28 @@ fn execute_with_io(
                                         let parent_lookup = |class| {
                                             guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
                                         };
-                                        for observer in &foundation.observers {
-                                            if observer.name != b"UIPasteboardChangedNotification"
-                                                || observer.selector.is_empty()
-                                                || (observer.object != 0 && observer.object != receiver)
-                                            {
-                                                continue;
-                                            }
-                                            let Some(&(class, _)) = objects.live.get(&observer.observer) else {
-                                                continue;
-                                            };
-                                            if let Some((selector, method)) = inherited_guest_method(
-                                                class,
-                                                &observer.selector,
-                                                &classes,
-                                                memory,
-                                                parent_lookup,
-                                            )? {
-                                                settings_calls.push_back((observer.observer, selector, method));
+                                        let name = b"UIPasteboardChangedNotification";
+                                        let targets = notification_targets(&foundation.observers, name, receiver);
+                                        if !targets.is_empty() {
+                                            let notification = foundation.alloc(
+                                                SyntheticObjectKind::Service(ServiceObject::AppNotification {
+                                                    name: name.to_vec(),
+                                                    object: receiver,
+                                                    user_info: 0,
+                                                }),
+                                                false,
+                                            )?;
+                                            for target in targets {
+                                                if let Some(call) = notification_call(
+                                                    &target,
+                                                    notification,
+                                                    &objects,
+                                                    &classes,
+                                                    memory,
+                                                    parent_lookup,
+                                                )? {
+                                                    settings_calls.push_back(call);
+                                                }
                                             }
                                         }
                                     }
@@ -17064,6 +17110,7 @@ fn execute_with_io(
                                         selector: obs_selector,
                                         name: notif_name,
                                         object: registers[5],
+                                        block: 0,
                                     });
                                     0
                                 }
@@ -17071,8 +17118,41 @@ fn execute_with_io(
                                     SyntheticObjectKind::NotificationCenter,
                                     b"addObserverForName:object:queue:usingBlock:",
                                 ) => {
+                                    // The center keeps a copy of the block and an
+                                    // opaque observer object, which it returns
+                                    // (+0 to the caller, as Foundation's
+                                    // autoreleased return; the count of 1 is the
+                                    // center's reference) and which
+                                    // removeObserver: accepts. Ycode posts its
+                                    // notifications from the main run loop and runs
+                                    // NSOperationQueue work there too, so the block
+                                    // runs on the main thread for a nil queue (the
+                                    // posting thread), the main queue, and other
+                                    // queues alike.
+                                    let block = registers[5];
                                     let token = foundation
                                         .alloc(SyntheticObjectKind::PlainObject, false)?;
+                                    let copied = if block == 0 {
+                                        None
+                                    } else {
+                                        let memory = |address| {
+                                            guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                                        };
+                                        let bytes = memory(block)
+                                            .map(|bytes| bytes[..bytes.len().min(4096)].to_vec())
+                                            .ok_or("Unmapped notification observer block.")?;
+                                        let descriptor = memory(u64_at(&bytes, 24)?)
+                                            .and_then(|bytes| bytes.get(..32))
+                                            .map(<[u8]>::to_vec);
+                                        Some(copy_guest_block(
+                                            block,
+                                            &bytes,
+                                            descriptor.as_deref(),
+                                            &synthetic_globals,
+                                            &mut heap,
+                                            &mut block_references,
+                                        )?)
+                                    };
                                     let notif_name = if registers[2] != 0 {
                                         read_nsstring(
                                             registers[2],
@@ -17088,12 +17168,26 @@ fn execute_with_io(
                                     } else {
                                         Vec::new()
                                     };
-                                    foundation.observers.push(NotificationObserver {
-                                        observer: token,
-                                        selector: Vec::new(),
-                                        name: notif_name,
-                                        object: registers[3],
-                                    });
+                                    if let Some(copied) = &copied {
+                                        foundation.observers.push(NotificationObserver {
+                                            observer: token,
+                                            selector: Vec::new(),
+                                            name: notif_name,
+                                            object: registers[3],
+                                            block: copied.address,
+                                        });
+                                    }
+                                    if let Some(helper) = copied.and_then(|copied| copied.helper.map(|helper| (helper, copied.address))) {
+                                        block_helpers
+                                            .entry(current_tid)
+                                            .or_default()
+                                            .push((registers[30], BlockHelperResult::Value(token)));
+                                        registers[0] = helper.1;
+                                        registers[1] = block;
+                                        registers[30] = BLOCK_HELPER_RETURN;
+                                        pc = helper.0;
+                                        continue;
+                                    }
                                     token
                                 }
                                 (
@@ -17101,7 +17195,31 @@ fn execute_with_io(
                                     b"removeObserver:" | b"removeObserver:name:object:",
                                 ) => {
                                     let target = registers[2];
-                                    foundation.observers.retain(|obs| obs.observer != target);
+                                    let name = if selector == b"removeObserver:name:object:" && registers[3] != 0 {
+                                        Some(read_nsstring(registers[3], &object_strings, &pointer_imports, |addr| {
+                                            guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                                        })?)
+                                    } else {
+                                        None
+                                    };
+                                    let object = if selector == b"removeObserver:name:object:" { registers[4] } else { 0 };
+                                    let mut removed_blocks = Vec::new();
+                                    foundation.observers.retain(|observer| {
+                                        let matches = observer.observer == target
+                                            && name.as_ref().is_none_or(|name| observer.name == *name)
+                                            && (object == 0 || observer.object == object);
+                                        if matches && observer.block != 0 {
+                                            removed_blocks.push(observer.block);
+                                        }
+                                        !matches
+                                    });
+                                    // A block observer's entry goes with its
+                                    // block and the center's reference to the
+                                    // observer object.
+                                    if let Some(&block) = removed_blocks.first() {
+                                        foundation.release(target);
+                                        release_block!(block, registers[30]);
+                                    }
                                     0
                                 }
                                 (
