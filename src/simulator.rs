@@ -462,6 +462,10 @@ enum AccessibilityRequest {
 #[derive(Clone, Copy, Debug, Default)]
 struct FlutterHooks {
     surface_frame_submit: Option<u64>,
+    /// `SurfaceFrame::Encode`, which Flutter 3.50's platform view controller
+    /// calls on the raster thread before it submits the frames in
+    /// `performSubmit:`; encoding consumes the frame's display list.
+    surface_frame_encode: Option<u64>,
     surface_frame_build_dl: Option<u64>,
     display_list_dispatch: Option<u64>,
     dl_path_dispatch: Option<u64>,
@@ -531,6 +535,8 @@ struct FlutterFrameCapture {
     saved_vectors: [[u8; 16]; 32],
     saved_flags: Flags,
     canvas: Option<SoftwareCanvas>,
+    /// Captured at `SurfaceFrame::Encode`: drawn now, shown at its submit.
+    encode_only: bool,
     nested_dl_lrs: Vec<u64>,
     current_path: Path2D,
     pending_path: Option<PendingPathOp>,
@@ -1530,6 +1536,7 @@ fn scan_flutter_hooks(image: &[u8], symbols: Option<&[u8]>) -> Result<FlutterHoo
         let value = u64_at(entry, 8)?;
         match name {
             b"__ZN7flutter12SurfaceFrame6SubmitEv" => hooks.surface_frame_submit = Some(value),
+            b"__ZN7flutter12SurfaceFrame6EncodeEv" => hooks.surface_frame_encode = Some(value),
             b"__ZN7flutter12SurfaceFrame16BuildDisplayListEv" => {
                 hooks.surface_frame_build_dl = Some(value)
             }
@@ -3148,6 +3155,9 @@ impl SwiftHost for SwiftGuest<'_, '_> {
         keyed
             .into_iter()
             .map(|(key, value)| {
+                if let Some(object) = object_key(&key) {
+                    return Ok((object, value));
+                }
                 if key.first() == Some(&0) {
                     return Err("Swift bridging supports NSDictionary string keys only.".into());
                 }
@@ -3172,6 +3182,10 @@ impl SwiftHost for SwiftGuest<'_, '_> {
                 },
             );
             self.foundation.retain(value);
+            if let Some(object) = object_key(&key) {
+                // The dictionary keeps an object key alive.
+                self.foundation.retain(object);
+            }
             keyed.insert(key, value);
         }
         self.foundation
@@ -4815,6 +4829,9 @@ fn load_library_tree(
         if let Some(addr) = library.flutter_hooks.surface_frame_submit {
             flutter_hooks.surface_frame_submit = Some(relocate(addr, 4)?);
         }
+        if let Some(addr) = library.flutter_hooks.surface_frame_encode {
+            flutter_hooks.surface_frame_encode = Some(relocate(addr, 4)?);
+        }
         if let Some(addr) = library.flutter_hooks.surface_frame_build_dl {
             flutter_hooks.surface_frame_build_dl = Some(relocate(addr, 4)?);
         }
@@ -5156,8 +5173,16 @@ fn dict_key_bytes<'a>(
         Some(SyntheticObjectKind::NumberFloat(f)) => format!("\0flt:{f}").into_bytes(),
         Some(SyntheticObjectKind::Url { path }) => path.clone(),
         Some(SyntheticObjectKind::Locale { identifier }) => identifier.clone(),
-        _ => address.to_le_bytes().to_vec(),
+        _ => format!("\0obj:{address:x}").into_bytes(),
     }
+}
+
+/// The object a mutable dictionary key that [`dict_key_bytes`] made from an
+/// object other than a string, number, URL, or locale stands for, such as a
+/// boxed Swift enum (`__SwiftValue`) key.
+fn object_key(key: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(key.strip_prefix(b"\0obj:")?).ok()?;
+    u64::from_str_radix(text, 16).ok()
 }
 
 /// The `NSNumber` a mutable dictionary key that [`dict_key_bytes`] made from a
@@ -7576,6 +7601,12 @@ fn execute_with_io(
         .surface_frame_submit
         .filter(|_| flutter_hooks.is_ready())
         .unwrap_or(u64::MAX);
+    let frame_encode_pc = flutter_hooks
+        .surface_frame_encode
+        .filter(|_| flutter_hooks.is_ready())
+        .unwrap_or(u64::MAX);
+    // Frames drawn when `SurfaceFrame::Encode` ran, shown at their submit.
+    let mut encoded_frames: BTreeMap<u64, RenderedFrame> = BTreeMap::new();
     let mut fast_stop_pc = u64::MAX;
     // Deallocation of guest objects (see simulator_arc). These expand inside
     // the step loop and end the step with `continue` when they start guest
@@ -7830,9 +7861,27 @@ fn execute_with_io(
             }
         }
         if pc == frame_submit_pc
+            && let Some(frame) = encoded_frames.remove(&registers[0])
+        {
+            // A platform view frame encoded earlier: submit what it drew.
+            if let Some(slot) = writable_slice(registers[0], 2, &mut threads, &mut heap, &mut data) {
+                slot[0] = 1; // submitted_ = true
+            }
+            if platform_views.collecting_on(current_tid) {
+                platform_views.collect(frame);
+            } else {
+                platform_views.clear_composition();
+                show_frame!(frame, step);
+            }
+            registers[0] = 1;
+            pc = registers[30];
+            continue;
+        }
+        if (pc == frame_submit_pc || pc == frame_encode_pc)
             && flutter_hooks.is_ready()
             && !flutter_captures.contains_key(&current_tid)
         {
+            let encode_only = pc == frame_encode_pc;
             let frame_ptr = registers[0];
             let builder_ptr = guest_bytes_at(
                 frame_ptr.wrapping_add(8),
@@ -7884,6 +7933,7 @@ fn execute_with_io(
                             saved_vectors: vectors,
                             saved_flags: flags.clone(),
                             canvas: None,
+                            encode_only,
                             nested_dl_lrs: Vec::new(),
                             current_path: Path2D::default(),
                             pending_path: None,
@@ -8019,8 +8069,9 @@ fn execute_with_io(
                 })
                 .unwrap_or(0);
             if dl_ptr != 0 {
-                let transparent = platform_views.collecting_on(current_tid);
+                let collecting = platform_views.collecting_on(current_tid);
                 if let Some(cap) = flutter_captures.get_mut(&current_tid) {
+                    let transparent = collecting || cap.encode_only;
                     cap.canvas = Some(if transparent {
                         SoftwareCanvas::new_transparent(cap.width, cap.height)
                     } else {
@@ -8079,12 +8130,16 @@ fn execute_with_io(
             if let Some(slot) =
                 writable_slice(cap.frame_ptr, 2, &mut threads, &mut heap, &mut data)
             {
-                slot[0] = 1; // submitted_ = true
+                if !cap.encode_only {
+                    slot[0] = 1; // submitted_ = true
+                }
                 slot[1] = 1; // encoded_ = true
             }
             if let Some(canvas) = cap.canvas {
                 let frame = canvas.into_frame(rendered_frame_count + 1);
-                if platform_views.collecting_on(current_tid) {
+                if cap.encode_only {
+                    encoded_frames.insert(cap.frame_ptr, frame);
+                } else if platform_views.collecting_on(current_tid) {
                     // An overlay or the background of a frame with platform
                     // views: shown once the transaction commits.
                     platform_views.collect(frame);
@@ -14156,6 +14211,9 @@ fn execute_with_io(
                                     u64::from(current_tid == 0)
                                 }
                                 (SyntheticClass::NsThread, b"setThreadPriority:") => 1,
+                                // Ycode has no symbolicated guest stack to report.
+                                (SyntheticClass::NsThread, b"callStackSymbols") => foundation
+                                    .alloc(SyntheticObjectKind::Array { items: Vec::new() }, false)?,
                                 (SyntheticClass::NsNotificationCenter, b"defaultCenter") => {
                                     foundation.singleton(
                                         |s| &mut s.notification_center,
@@ -16746,6 +16804,11 @@ fn execute_with_io(
                                 (SyntheticObjectKind::Thread { tid }, b"isMainThread") => {
                                     u64::from(tid == 0)
                                 }
+                                (SyntheticObjectKind::Thread { tid }, b"name") => intern_nsstring(
+                                    if tid == 0 { b"main" } else { b"" },
+                                    &mut object_strings,
+                                    &mut data,
+                                )?,
                                 (
                                     SyntheticObjectKind::Thread { .. },
                                     b"setThreadPriority:"
@@ -16982,9 +17045,10 @@ fn execute_with_io(
                                 ) => {
                                     let mut keys = Vec::with_capacity(entries.len());
                                     for k in entries.keys() {
-                                        keys.push(match number_key(k) {
-                                            Some(number) => foundation.alloc(number, false)?,
-                                            None => intern_nsstring(k, &mut object_strings, &mut data)?,
+                                        keys.push(match (object_key(k), number_key(k)) {
+                                            (Some(object), _) => object,
+                                            (_, Some(number)) => foundation.alloc(number, false)?,
+                                            _ => intern_nsstring(k, &mut object_strings, &mut data)?,
                                         });
                                     }
                                     foundation.alloc(
@@ -21606,6 +21670,7 @@ fn execute_with_io(
                                 for (key, value) in entries {
                                     let key = match number_key(&key) {
                                         Some(number) => foundation.alloc(number, false)?,
+                                        None if object_key(&key).is_some() => object_key(&key).unwrap_or(0),
                                         None if key.first() == Some(&0) => {
                                             return Err(
                                                 "CFDictionaryApplyFunction supports string and number keys only."
@@ -26967,7 +27032,7 @@ fn execute_with_io(
                 pointer_import_bloom: &pointer_import_bloom,
                 pointer_imports: &pointer_imports,
             };
-            let stops = [platform_version_pc, image_decode_pc, frame_submit_pc];
+            let stops = [platform_version_pc, image_decode_pc, frame_submit_pc, frame_encode_pc];
             let executed = if let Some(translator) = translator.as_mut() {
                 jit::run(
                     translator,
@@ -28585,6 +28650,11 @@ mod tests {
         assert_eq!(key(SyntheticObjectKind::NumberBool(true)), Some("NumberBool(true)".into()));
         assert_eq!(key(SyntheticObjectKind::NumberFloat(0.25)), Some("NumberFloat(0.25)".into()));
         assert!(number_key(b"int:3").is_none());
+        // Other objects key by address and come back as themselves.
+        let foundation = FoundationState::new(0x1000_0000);
+        let bytes = dict_key_bytes(0x7000_1234, &BTreeMap::new(), &BTreeMap::new(), &foundation, |_| None);
+        assert_eq!(object_key(&bytes), Some(0x7000_1234));
+        assert_eq!(number_key(&bytes).map(|kind| format!("{kind:?}")), None);
     }
 
     #[test]

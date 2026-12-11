@@ -90,6 +90,14 @@ pub enum Command {
         token: u64,
         allow: bool,
     },
+    /// The app's answer to an [`Event::Dialog`]: whether the user
+    /// accepted it (OK rather than Cancel) and, for a prompt, the text.
+    AnswerDialog {
+        id: u64,
+        token: u64,
+        accept: bool,
+        text: Option<String>,
+    },
     /// User scripts and script message handlers changed.
     Scripts {
         id: u64,
@@ -143,6 +151,7 @@ impl Command {
             | Self::Reload { id }
             | Self::Stop { id }
             | Self::Decide { id, .. }
+            | Self::AnswerDialog { id, .. }
             | Self::Scripts { id, .. }
             | Self::SetUserAgent { id, .. }
             | Self::Touch { id, .. }
@@ -241,6 +250,14 @@ pub struct PageState {
     pub can_go_forward: bool,
 }
 
+/// A JavaScript dialog: `alert`, `confirm`, or `prompt`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialogKind {
+    Alert,
+    Confirm,
+    Prompt,
+}
+
 /// What the host engine reports.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -291,6 +308,19 @@ pub enum Event {
         token: u64,
         result: Result<serde_json::Value, String>,
     },
+    /// The page opened a JavaScript dialog, which waits for the app's
+    /// [`Command::AnswerDialog`] with `token`.
+    Dialog {
+        id: u64,
+        token: u64,
+        kind: DialogKind,
+        message: String,
+        /// A prompt's default text.
+        default_text: Option<String>,
+        /// The URL of the frame that opened it.
+        url: String,
+        main_frame: bool,
+    },
     /// The page's pixels: premultiplied RGBA, `width` by `height`.
     Snapshot {
         id: u64,
@@ -315,6 +345,7 @@ impl Event {
             | Self::State { id, .. }
             | Self::Message { id, .. }
             | Self::Evaluated { id, .. }
+            | Self::Dialog { id, .. }
             | Self::Snapshot { id, .. }
             | Self::Terminated { id } => *id,
         }

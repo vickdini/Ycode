@@ -1039,7 +1039,7 @@ impl Cpu {
 #[inline(never)]
 pub(super) fn run(
     budget: u64,
-    stops: [u64; 3],
+    stops: [u64; 4],
     pc: &mut u64,
     sp: &mut u64,
     registers: &mut [u64; 32],

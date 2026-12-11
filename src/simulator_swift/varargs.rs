@@ -13,6 +13,9 @@
 //!   `UnsafePointer: CVarArg` conformance's witness returns the address.
 //! - `getVaList` encodes the elements whose conformance the host installed
 //!   (the pointer, and `Int`-sized integers by their metadata).
+//! - Foundation's Swift `NSLog(_:_:)` takes the format as a String and the
+//!   arguments as `[any CVarArg]`; it prints like Objective-C's `NSLog`, with
+//!   `%@` and `%s` taking String arguments and other conversions left as written.
 
 use std::collections::HashMap;
 
@@ -26,6 +29,10 @@ const POINTER_CONFORMANCE: &str = "_$sSPyxGs7CVarArgsMc";
 const POINTER_WITNESS_TABLE: &str = "_$sSPyxGs7CVarArgsWP";
 const POINTER_ENCODING: &str = "_$sSPyxGs7CVarArgs16_cVarArgEncodingSaySiGvgTW";
 const GET_VA_LIST: &str = "_$ss9getVaListys03CVaC7PointerVSays7CVarArg_pGF";
+const NSLOG: &str = "_$s10Foundation5NSLogyySS_s7CVarArg_pdtF";
+/// Foundation's `String: CVarArg`, whose arguments only `NSLog` reads.
+const STRING_CONFORMANCE: &str = "_$sSSs7CVarArg10FoundationMc";
+const STRING_ENCODING: &str = "_ycode$sSSs7CVarArg10FoundationWP.unsupported";
 /// `Int8` type metadata.
 pub const INT8_METADATA: &str = "_$ss4Int8VN";
 const INT8_DESCRIPTOR: &str = "_$ss4Int8VMn";
@@ -129,6 +136,17 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     data.set_u64(table + 8, encoding);
     data.stub(GET_VA_LIST);
 
+    if let Some(string_descriptor) = data.existing("_$sSSMn") {
+        let table = data.anonymous(16);
+        let conformance = data.symbol(STRING_CONFORMANCE, 16);
+        data.set_relative(conformance, protocol);
+        data.set_relative(conformance + 4, string_descriptor);
+        data.set_relative(conformance + 8, table);
+        data.set_u64(table, conformance);
+        let encoding = data.stub(STRING_ENCODING);
+        data.set_u64(table + 8, encoding);
+    }
+
     state.varargs = State {
         pointer_vwt,
         pointer_descriptor: descriptor,
@@ -157,8 +175,64 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             Ok(Outcome::Return)
         })(),
         GET_VA_LIST => get_va_list(state, call),
+        NSLOG => ns_log(state, call),
+        STRING_ENCODING => Err("A String's C variadic encoding is only available to NSLog.".into()),
         _ => return None,
     })
+}
+
+/// `NSLog(_ format: String, _ args: CVarArg...)`: x0 and x1 the format, x2
+/// the arguments. Prints when the app's console output is on, as the
+/// Objective-C `NSLog` does.
+fn ns_log(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    if !crate::simulator_console::enabled() {
+        return Ok(Outcome::Return);
+    }
+    let format = abi::read_string(call.host, [call.x[0], call.x[1]])?;
+    let string = state.data_symbol(super::strings::STRING_METADATA);
+    let mut strings = Vec::new();
+    let buffer = call.x[2];
+    if buffer >= 0x1000 {
+        let count = call.host.read_u64(buffer + abi::ARRAY_COUNT_OFFSET)?.min(64);
+        for index in 0..count {
+            let element = buffer + abi::ARRAY_ELEMENTS_OFFSET + index * EXISTENTIAL_STRIDE;
+            let metadata = call.host.read_u64(element + 24)?;
+            strings.push(if Some(metadata) == string {
+                Some(abi::read_string(call.host, [call.host.read_u64(element)?, call.host.read_u64(element + 8)?])?)
+            } else {
+                None
+            });
+        }
+    }
+    crate::simulator_console::line(&String::from_utf8_lossy(&substitute(&format, &strings)));
+    Ok(Outcome::Return)
+}
+
+/// Replaces `%@` and `%s` with the String arguments in order, and `%%` with `%`.
+fn substitute(format: &[u8], strings: &[Option<Vec<u8>>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(format.len());
+    let mut next = strings.iter();
+    let mut index = 0;
+    while index < format.len() {
+        match (format[index], format.get(index + 1)) {
+            (b'%', Some(b'%')) => {
+                out.push(b'%');
+                index += 2;
+            }
+            (b'%', Some(&kind @ (b'@' | b's'))) => {
+                match next.next() {
+                    Some(Some(text)) => out.extend_from_slice(text),
+                    _ => out.extend_from_slice(&[b'%', kind]),
+                }
+                index += 2;
+            }
+            (byte, _) => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    out
 }
 
 /// `UnsafePointer<Pointee>` metadata, unique per Pointee.
@@ -215,4 +289,16 @@ fn get_va_list(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outco
     host.write(list, &slots)?;
     call.x[0] = list;
     Ok(Outcome::Return)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::substitute;
+
+    #[test]
+    fn ns_log_substitutes_string_arguments() {
+        let strings = [Some(b"stack".to_vec()), None];
+        assert_eq!(substitute(b"%@ at 100%% %d %@", &strings), b"stack at 100% %d %@");
+        assert_eq!(substitute(b"plain", &[]), b"plain");
+    }
 }

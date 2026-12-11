@@ -32,7 +32,7 @@ use objc2::{
 };
 
 use super::{
-    Command, Engine, Event, LoadError, NavigationType, PageState, Request, Settings, TouchPhase,
+    Command, DialogKind, Engine, Event, LoadError, NavigationType, PageState, Request, Settings, TouchPhase,
     UserScript, report,
 };
 
@@ -238,6 +238,30 @@ fn error_of(error: *mut AnyObject, url: &str) -> LoadError {
     }
 }
 
+/// A JavaScript dialog's completion handler.
+enum DialogHandler {
+    Alert(RcBlock<dyn Fn()>),
+    Confirm(RcBlock<dyn Fn(Bool)>),
+    Prompt(RcBlock<dyn Fn(*mut AnyObject)>),
+}
+
+impl DialogHandler {
+    /// Closes the dialog: OK (`accept`) or Cancel, with a prompt's text.
+    fn answer(&self, accept: bool, text: Option<&str>) {
+        match self {
+            Self::Alert(block) => block.call(()),
+            Self::Confirm(block) => block.call((Bool::new(accept),)),
+            Self::Prompt(block) => {
+                let text = text.filter(|_| accept).map(ns_string);
+                let text_ptr = text.as_deref().map_or(ptr::null_mut(), |text| {
+                    text as *const AnyObject as *mut AnyObject
+                });
+                block.call((text_ptr,));
+            }
+        }
+    }
+}
+
 /// A host web view and what it keeps for its delegate callbacks.
 struct View {
     web_view: Retained<AnyObject>,
@@ -251,6 +275,8 @@ struct View {
     scale: f64,
     settings: Settings,
     decisions: BTreeMap<u64, RcBlock<dyn Fn(isize)>>,
+    /// The completion handlers of JavaScript dialogs the app is answering.
+    dialogs: BTreeMap<u64, DialogHandler>,
     snapshot_in_flight: bool,
     snapshot_again: bool,
     /// Where the current touch began, and whether it has moved into a
@@ -370,6 +396,10 @@ fn run(command: Command) {
         }
         Command::Destroy { id } => {
             if let Some(view) = VIEWS.with(|views| views.borrow_mut().remove(&id)) {
+                // WebKit insists that each dialog's handler is called.
+                for handler in view.dialogs.values() {
+                    handler.answer(false, None);
+                }
                 unsafe {
                     let _: () = msg_send![&*view.web_view, stopLoading];
                     let configuration: Retained<AnyObject> = msg_send![&*view.web_view, configuration];
@@ -476,6 +506,11 @@ fn command_for(view: &mut View, id: u64, command: Command) {
                 if let Some(block) = view.decisions.remove(&token) {
                     // WKNavigationActionPolicyAllow and Cancel.
                     block.call((if allow { 1 } else { 0 },));
+                }
+            }
+            Command::AnswerDialog { token, accept, text, .. } => {
+                if let Some(handler) = view.dialogs.remove(&token) {
+                    handler.answer(accept, text.as_deref());
                 }
             }
             Command::Scripts { scripts, handlers, .. } => {
@@ -648,6 +683,10 @@ fn request_snapshot(view: &mut View, id: u64) {
         let _: () = msg_send![&*configuration, setSnapshotWidth: &*snapshot_width];
         let _: () = msg_send![&*configuration, setAfterScreenUpdates: Bool::YES];
         let block = RcBlock::new(move |image: *mut AnyObject, _error: *mut AnyObject| {
+            // Same-document changes such as `location.hash` don't reach
+            // the navigation delegate, so the state goes along with each
+            // snapshot; the app only hears about what changed.
+            report(Event::State { id, state: view_state(id) });
             if let Some(rgba) = image_pixels(image, pixels.0, pixels.1) {
                 report(Event::Snapshot {
                     id,
@@ -790,6 +829,7 @@ fn create(id: u64, width: f64, height: f64, scale: f64, settings: Settings) -> R
             scale,
             settings,
             decisions: BTreeMap::new(),
+            dialogs: BTreeMap::new(),
             snapshot_in_flight: false,
             snapshot_again: false,
             touch: None,
@@ -994,45 +1034,87 @@ unsafe extern "C-unwind" fn did_terminate(this: &AnyObject, _: Sel, _: *mut AnyO
     report(Event::Terminated { id: id_of(this) });
 }
 
-/// `window.alert`, `confirm`, and `prompt` answer at once, as a user
-/// dismissing them would: Ycode has no dialogs for web pages yet.
+/// Whether a `WKFrameInfo` is the main frame, and its URL.
+fn frame_of(frame: *mut AnyObject) -> (bool, String) {
+    if frame.is_null() {
+        return (true, String::new());
+    }
+    unsafe {
+        let main: Bool = msg_send![frame, isMainFrame];
+        let request: *mut AnyObject = msg_send![frame, request];
+        (main.as_bool(), request_of(request).url)
+    }
+}
+
+/// Hands a JavaScript dialog to the app, which answers it with
+/// [`Command::AnswerDialog`]; the page waits until then, as it waits for a
+/// user on a device.
+fn open_dialog(
+    id: u64,
+    kind: DialogKind,
+    message: *mut AnyObject,
+    default_text: Option<String>,
+    frame: *mut AnyObject,
+    handler: DialogHandler,
+) {
+    let token = NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (main_frame, url) = frame_of(frame);
+    let Some(handler) = with_view(id, |view| view.dialogs.insert(token, handler)) else {
+        return;
+    };
+    // A token is never reused, so nothing was replaced.
+    debug_assert!(handler.is_none());
+    report(Event::Dialog {
+        id,
+        token,
+        kind,
+        message: rust_string(message).unwrap_or_default(),
+        default_text,
+        url,
+        main_frame,
+    });
+}
+
 unsafe extern "C-unwind" fn alert_panel(
-    _: &AnyObject,
+    this: &AnyObject,
     _: Sel,
     _: *mut AnyObject,
-    _: *mut AnyObject,
-    _: *mut AnyObject,
+    message: *mut AnyObject,
+    frame: *mut AnyObject,
     handler: *mut AnyObject,
 ) {
     if let Some(block) = unsafe { RcBlock::<dyn Fn()>::copy(handler.cast()) } {
-        block.call(());
+        open_dialog(id_of(this), DialogKind::Alert, message, None, frame, DialogHandler::Alert(block));
     }
 }
 
 unsafe extern "C-unwind" fn confirm_panel(
-    _: &AnyObject,
+    this: &AnyObject,
     _: Sel,
     _: *mut AnyObject,
-    _: *mut AnyObject,
-    _: *mut AnyObject,
+    message: *mut AnyObject,
+    frame: *mut AnyObject,
     handler: *mut AnyObject,
 ) {
     if let Some(block) = unsafe { RcBlock::<dyn Fn(Bool)>::copy(handler.cast()) } {
-        block.call((Bool::NO,));
+        let handler = DialogHandler::Confirm(block);
+        open_dialog(id_of(this), DialogKind::Confirm, message, None, frame, handler);
     }
 }
 
 unsafe extern "C-unwind" fn prompt_panel(
-    _: &AnyObject,
+    this: &AnyObject,
     _: Sel,
     _: *mut AnyObject,
-    _: *mut AnyObject,
-    _: *mut AnyObject,
-    _: *mut AnyObject,
+    prompt: *mut AnyObject,
+    default_text: *mut AnyObject,
+    frame: *mut AnyObject,
     handler: *mut AnyObject,
 ) {
     if let Some(block) = unsafe { RcBlock::<dyn Fn(*mut AnyObject)>::copy(handler.cast()) } {
-        block.call((ptr::null_mut(),));
+        let handler = DialogHandler::Prompt(block);
+        let default_text = rust_string(default_text);
+        open_dialog(id_of(this), DialogKind::Prompt, prompt, default_text, frame, handler);
     }
 }
 
@@ -1047,13 +1129,7 @@ unsafe extern "C-unwind" fn did_receive_message(
         let name: *mut AnyObject = msg_send![message, name];
         let body: *mut AnyObject = msg_send![message, body];
         let frame: *mut AnyObject = msg_send![message, frameInfo];
-        let (main_frame, url) = if frame.is_null() {
-            (true, String::new())
-        } else {
-            let main: Bool = msg_send![frame, isMainFrame];
-            let request: *mut AnyObject = msg_send![frame, request];
-            (main.as_bool(), request_of(request).url)
-        };
+        let (main_frame, url) = frame_of(frame);
         report(Event::Message {
             id,
             name: rust_string(name).unwrap_or_default(),

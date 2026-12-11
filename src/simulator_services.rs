@@ -961,7 +961,7 @@ impl Services {
         argument: u64,
         guest: &mut dyn ServicesGuest,
     ) -> Result<u64, String> {
-        if self.web.decided(block, argument) {
+        if self.web.decided(block, argument) || self.web.dialog_answered(block, argument, guest) {
             return Ok(0);
         }
         let Some(&kind) = self.host_blocks.get(&block) else {

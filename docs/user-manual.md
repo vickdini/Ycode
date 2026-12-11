@@ -264,7 +264,7 @@ To give the app values at launch, as `xcrun simctl launch` does, set host enviro
 
 ### Web views
 
-Apps that show web pages with `WKWebView`, such as Flutter apps using [`webview_flutter`](https://pub.dev/packages/webview_flutter), get a real browser engine: Ycode backs each of the app's web views with the host computer's own engine and draws the page into the simulated screen where the app put the view, in the preview window as well as in screenshots, recordings, and headless runs. Taps on the page click it, drags scroll it, and typing goes into the page's focused field once you've tapped the page. The app's navigation delegate decides each navigation, JavaScript channels deliver the page's `postMessage` calls, and the app can run JavaScript and read its results.
+Apps that show web pages with `WKWebView`, such as Flutter apps using [`webview_flutter`](https://pub.dev/packages/webview_flutter), get a real browser engine: Ycode backs each of the app's web views with the host computer's own engine and draws the page into the simulated screen where the app put the view, in the preview window as well as in screenshots, recordings, and headless runs. Taps on the page click it, drags scroll it, and typing goes into the page's focused field once you've tapped the page. The app's navigation delegate decides each navigation, JavaScript channels deliver the page's `postMessage` calls, and the app can run JavaScript and read its results. The app hears about the page's loading progress, address, title, and history (webview_flutter's `onProgress` and `onUrlChange`), and the page's JavaScript `alert`, `confirm`, and `prompt` dialogs go to the app's UI delegate (webview_flutter's `setOnJavaScriptAlertDialog`, `setOnJavaScriptConfirmDialog`, and `setOnJavaScriptTextInputDialog`): the page waits until the app answers, and gets the app's answer back. An app without a dialog handler gets what iOS gives it: the alert closes, `confirm` returns `false`, and `prompt` returns `null`.
 
 | Host | Engine | What you need |
 |---|---|---|
@@ -274,7 +274,7 @@ Apps that show web pages with `WKWebView`, such as Flutter apps using [`webview_
 
 Ycode loads the engine only when an app first makes a web view, so it starts and runs other apps on a computer without one. Without an engine, or with `YCODE_WEBVIEW=off`, the app's page loads fail with an error that says why, and Ycode prints the reason. With `YCODE_NETWORK=off`, pages at addresses other than your computer's (`localhost`, `127.0.0.1`) fail to load with `NSURLErrorNotConnectedToInternet`, as in Airplane Mode; on macOS the block covers navigations, not yet a page's own requests.
 
-Not yet: the accessibility tree doesn't include the page's content; JavaScript `alert`, `confirm`, and `prompt` dialogs close at once; key-value observers of a web view (webview_flutter's `onProgress`, `onUrlChange`) get no change values; cookies, website data, downloads, camera and microphone, file uploads, and video don't reach the host engine; and on macOS the page's own hover and drag gestures don't reach it (a drag scrolls).
+Not yet: the accessibility tree doesn't include the page's content; cookies, website data, downloads, camera and microphone, file uploads, and video don't reach the host engine; and on macOS the page's own hover and drag gestures don't reach it (a drag scrolls). Dialogs, and address changes within a page (such as `location.hash`), have been tried only on macOS so far.
 
 ### Appearance, text size, language, and time zone
 

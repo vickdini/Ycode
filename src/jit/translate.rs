@@ -111,7 +111,7 @@ pub(super) fn resolve_fixed_loads(block: &mut [Insn], resolve: impl Fn(u64) -> O
 /// before a sentinel or hook address.
 pub(super) fn scan(
     pc: u64,
-    stops: [u64; 3],
+    stops: [u64; 4],
     mut fetch: impl FnMut(u64) -> Option<u32>,
 ) -> Vec<Insn> {
     let mut block = Vec::new();

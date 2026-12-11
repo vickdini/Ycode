@@ -32,6 +32,7 @@ build() {
 }
 counter() { :; }
 webview() { cp $REPO/tests/fixtures/flutter_webview.dart lib/main.dart; flutter pub add webview_flutter:4.13.1 webview_flutter_wkwebview:3.23.0 webview_flutter_platform_interface:2.14.0 >/dev/null; }
+webview_more() { cp $REPO/tests/fixtures/flutter_webview_more.dart lib/main.dart; flutter pub add webview_flutter:4.13.1 webview_flutter_wkwebview:3.23.0 webview_flutter_platform_interface:2.14.0 >/dev/null; }
 path_provider() { cp $REPO/tests/fixtures/flutter_path_provider.dart lib/main.dart; flutter pub add path_provider:2.1.5 path_provider_foundation:2.4.1 >/dev/null; }
 lifetimes() { cp $REPO/tests/fixtures/flutter_swift_lifetimes.dart lib/main.dart; cp $REPO/tests/fixtures/flutter_swift_lifetimes.swift ios/Runner/AppDelegate.swift; }
 url_launcher() { cp $REPO/tests/fixtures/flutter_url_launcher.dart lib/main.dart; flutter pub add url_launcher:6.3.2 url_launcher_ios:6.3.4 >/dev/null; /usr/libexec/PlistBuddy -c "Add :LSApplicationQueriesSchemes array" -c "Add :LSApplicationQueriesSchemes:0 string https" -c "Add :LSApplicationQueriesSchemes:1 string tel" ios/Runner/Info.plist; }
@@ -439,6 +440,7 @@ build_fixture() {
     animated-images) build animated-images animated_images ;;
     platform-views) build_platform_views ;;
     webview) build webview webview ;;
+    webview-more) build webview-more webview_more ;;
     path-provider) build path-provider path_provider ;;
     swift-lifetimes) build swift-lifetimes lifetimes ;;
     url-launcher) build url-launcher url_launcher ;;
@@ -459,11 +461,13 @@ build_fixture() {
     shared-preferences-350) build_350 shared-preferences prefs ;;
     bitmaps-350) build_350 bitmaps bitmaps ;;
     semantics-350) build_350 semantics semantics ;;
+    webview-350) build_350 webview webview ;;
+    webview-more-350) build_350 webview-more webview_more ;;
     *) echo "Unknown fixture: $1" >&2; return 2 ;;
   esac
 }
 
-all=(counter gallery-compare system-ui animated-images path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity permission-handler traits deep-links permissions location lifecycle network keyboard soft-keyboard-v2 semantics photos platform-views webview counter-350 shared-preferences-350 bitmaps-350 semantics-350 soft-keyboard-350)
+all=(counter gallery-compare system-ui animated-images path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity permission-handler traits deep-links permissions location lifecycle network keyboard soft-keyboard-v2 semantics photos platform-views webview webview-more counter-350 shared-preferences-350 bitmaps-350 semantics-350 soft-keyboard-350 webview-350 webview-more-350)
 for fixture in ${@:-$all}; do
   (build_fixture $fixture)
 done

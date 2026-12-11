@@ -146,7 +146,13 @@ pub(crate) fn decode(instruction: u32) -> Opcode {
         instruction
             if instruction & 0xffff_f01f == 0xd503_201f
                 || (instruction & 0xffff_f01f == 0xd503_301f
-                    && (instruction & 0x0000_00e0) != 0) =>
+                    && (instruction & 0x0000_00e0) != 0)
+                // Prefetches (PRFM immediate, literal, and register, and
+                // PRFUM) are hints with no visible effect.
+                || instruction & 0xffc0_0000 == 0xf980_0000
+                || instruction & 0xff00_0000 == 0xd800_0000
+                || instruction & 0xffe0_0c00 == 0xf8a0_0800
+                || instruction & 0xffe0_0c00 == 0xf880_0000 =>
         {
             HintOrBarrier
         }
@@ -460,6 +466,8 @@ mod tests {
         let pc = 0x1000;
         assert_eq!(cache.decode(pc, 0xd503_201f), Opcode::HintOrBarrier);
         assert_eq!(cache.decode(pc, 0xd503_201f), Opcode::HintOrBarrier);
+        // prfm pldl3keep, [x8]
+        assert_eq!(cache.decode(pc + 4, 0xf980_0104), Opcode::HintOrBarrier);
         assert_eq!(cache.decode(pc, 0xd65f_03c0), Opcode::Return);
         assert_eq!(cache.decode(pc, 0), Opcode::NeonFallback);
     }

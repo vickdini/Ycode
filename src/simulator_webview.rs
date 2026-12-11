@@ -13,7 +13,8 @@
 //! key-value observing of it, and the delegates: the navigation delegate's
 //! policy decision and navigation callbacks, `WKScriptMessageHandler`s, and
 //! the objects they receive (`WKNavigationAction`, `WKFrameInfo`,
-//! `WKScriptMessage`, `WKNavigation`). Each web view has a host web view;
+//! `WKScriptMessage`, `WKNavigation`), and the UI delegate's JavaScript
+//! dialogs (`alert`, `confirm`, `prompt`). Each web view has a host web view;
 //! the page's pixels come back as snapshots that composition draws over the
 //! view's bounds, and touches on the view go to the host page.
 //!
@@ -30,7 +31,7 @@ use crate::{
     simulator_darwin::SyntheticClass,
     simulator_services::{Args, Call, Reply, ServiceObject, ServicesGuest},
     simulator_urlsession::UrlObject,
-    webview_host::{self, Command, Event, PageState, Request, Settings, TouchPhase, UserScript},
+    webview_host::{self, Command, DialogKind, Event, PageState, Request, Settings, TouchPhase, UserScript},
 };
 
 /// WebKit's objects other than the web view itself.
@@ -220,6 +221,9 @@ pub struct WebViews {
     decisions: BTreeMap<u64, (u64, u64)>,
     /// Completion handlers of `evaluateJavaScript:`, by token.
     evaluations: BTreeMap<u64, u64>,
+    /// Completion handler blocks given to the UI delegate for JavaScript
+    /// dialogs: the web view, the host's token, and the dialog's kind.
+    dialogs: BTreeMap<u64, (u64, u64, DialogKind)>,
     next_token: u64,
     calls: VecDeque<Call>,
     /// Why the host has no web engine, once reported.
@@ -288,7 +292,12 @@ impl WebViews {
     /// Whether host work is outstanding that will produce events, so a
     /// headless run waits for it rather than ending.
     pub fn busy(&self) -> bool {
+        let patient = |view: &View| view.last_activity.is_some_and(|at| at.elapsed() < HOST_PATIENCE);
         !self.evaluations.is_empty()
+            || self
+                .dialogs
+                .values()
+                .any(|(view, ..)| self.views.get(view).is_some_and(patient))
             || self.views.values().any(|view| {
                 (view.waiting || view.awaiting_snapshot)
                     && view
@@ -1171,6 +1180,36 @@ impl WebViews {
         true
     }
 
+    /// The guest invoked a JavaScript dialog's completion handler block:
+    /// with nothing for an alert, a `BOOL` for a confirm, and an `NSString`
+    /// or nil for a prompt.
+    pub fn dialog_answered(&mut self, block: u64, argument: u64, guest: &dyn ServicesGuest) -> bool {
+        let Some((view, token, kind)) = self.dialogs.remove(&block) else {
+            return false;
+        };
+        let (accept, text) = match kind {
+            DialogKind::Alert => (true, None),
+            DialogKind::Confirm => (argument & 0xff != 0, None),
+            DialogKind::Prompt => {
+                let text = (argument != 0)
+                    .then(|| guest.string_bytes(argument))
+                    .flatten()
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                (text.is_some(), text)
+            }
+        };
+        let Some(state) = self.views.get_mut(&view) else {
+            return true;
+        };
+        // The page goes on; wait for what it draws.
+        state.awaiting_snapshot = true;
+        state.last_activity = Some(Instant::now());
+        let id = state.host;
+        self.send(Command::AnswerDialog { id, token, accept, text });
+        self.send(Command::Snapshot { id });
+        true
+    }
+
     /// Sends a key-value observer the property's current value.
     fn notify(
         &mut self,
@@ -1189,12 +1228,14 @@ impl WebViews {
                 None => return Ok(()),
             },
         };
-        let _ = new_value;
-        // The change dictionary isn't passed yet: Swift observers that map
-        // over it need Dictionary's Collection conformance, which Ycode's
-        // Swift runtime lacks, so observers get the notification with a nil
-        // change and read the property themselves.
-        let change = 0;
+        // The change dictionary WebKit sends: NSKeyValueChangeKindKey
+        // (NSKeyValueChangeSetting) and, as the observer asked,
+        // NSKeyValueChangeNewKey. A nil new value is left out.
+        let mut entries = vec![(b"kind".to_vec(), guest.number(1)?)];
+        if observer.options & 1 != 0 && new_value != 0 {
+            entries.push((b"new".to_vec(), new_value));
+        }
+        let change = guest.dictionary(entries)?;
         let key = guest.string(&observer.key)?;
         self.calls.push_back(Call::Message {
             receiver: observer.observer,
@@ -1424,6 +1465,58 @@ impl WebViews {
                     self.calls.push_back(Call::Block {
                         block,
                         args: [value, error, 0],
+                    });
+                }
+                Event::Dialog {
+                    id,
+                    token,
+                    kind,
+                    message,
+                    default_text,
+                    url,
+                    main_frame,
+                } => {
+                    let ui_delegate = self.views.get(&view).map_or(0, |state| state.ui_delegate);
+                    let selector: &'static [u8] = match kind {
+                        DialogKind::Alert => {
+                            b"webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:"
+                        }
+                        DialogKind::Confirm => {
+                            b"webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:"
+                        }
+                        DialogKind::Prompt => {
+                            b"webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:"
+                        }
+                    };
+                    if ui_delegate == 0 || !guest.guest_responds(ui_delegate, selector) {
+                        // As WebKit does without a UI delegate: the alert
+                        // closes, confirm returns false, prompt null.
+                        self.send(Command::AnswerDialog {
+                            id,
+                            token,
+                            accept: false,
+                            text: None,
+                        });
+                        continue;
+                    }
+                    let message = guest.string(message.as_bytes())?;
+                    let frame = frame_info(view, main_frame, &url, guest)?;
+                    let block = guest.host_block()?;
+                    self.dialogs.insert(block, (view, token, kind));
+                    let args = match kind {
+                        DialogKind::Prompt => {
+                            let default_text = match default_text {
+                                Some(text) => guest.string(text.as_bytes())?,
+                                None => 0,
+                            };
+                            vec![view, message, default_text, frame, block]
+                        }
+                        _ => vec![view, message, frame, block],
+                    };
+                    self.calls.push_back(Call::Message {
+                        receiver: ui_delegate,
+                        candidates: vec![(selector, args)],
+                        on_missing: None,
                     });
                 }
                 Event::Snapshot {
