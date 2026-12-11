@@ -12,7 +12,12 @@
 #![allow(dead_code)]
 
 pub mod abi;
+mod calendar;
 mod casts;
+pub use calendar::set_guest_time;
+mod codable;
+mod files;
+pub use files::Files;
 mod collections;
 mod cryptokit;
 mod dispatch;
@@ -185,6 +190,22 @@ pub trait SwiftHost {
     fn make_nsdata(&mut self, bytes: &[u8]) -> Result<u64, String> {
         let _ = bytes;
         Err("Swift cannot create NSData objects here.".into())
+    }
+
+    /// The domain and code of an `NSError`, or `None` for other objects.
+    fn nserror_parts(&self, _object: u64) -> Option<(Vec<u8>, i64)> {
+        None
+    }
+
+    /// A new `NSError` with a localized description, returned +1.
+    fn make_nserror(
+        &mut self,
+        domain: &[u8],
+        code: i64,
+        description: &[u8],
+    ) -> Result<u64, String> {
+        let _ = (domain, code, description);
+        Err("Swift cannot create NSError objects here.".into())
     }
 
     /// Retains an Objective-C object the simulator's Foundation manages. Other
@@ -436,6 +457,9 @@ pub struct SwiftState {
     pub cryptokit: cryptokit::State,
     pub network: network::State,
     pub varargs: varargs::State,
+    pub codable: codable::State,
+    pub calendar: calendar::State,
+    pub files: files::State,
 }
 
 impl SwiftState {
@@ -456,6 +480,9 @@ impl SwiftState {
         network::install(&mut state, &mut data);
         varargs::install(&mut state, &mut data);
         option_sets::install(&mut state, &mut data);
+        codable::install(&mut state, &mut data);
+        calendar::install(&mut state, &mut data);
+        files::install(&mut state, &mut data);
         casts::finish_install(&mut state, &data);
         if data.bytes.len() > SWIFT_DATA_LIMIT {
             return Err("Swift data symbols exceed the simulator budget.".into());
@@ -482,6 +509,20 @@ impl SwiftState {
         self.stubs.iter().map(|(&address, &name)| (address, name))
     }
 
+    /// Runs `Data`'s file reads and writes with the simulator's file system, or
+    /// returns `None` for other calls.
+    pub fn file_call(
+        &mut self,
+        call: &mut SwiftCall<'_>,
+        files: &mut dyn Files,
+    ) -> Option<Result<u64, String>> {
+        if !files::is_file_call(call.name) {
+            return None;
+        }
+        let return_pc = call.x[30];
+        Some(files::file_call(self, call, files).map(|()| return_pc))
+    }
+
     /// Runs the handler for `call.name`, or returns `None` when no group owns it.
     /// On success the executor continues at the returned pc with the registers set.
     pub fn call(&mut self, call: &mut SwiftCall<'_>) -> Option<Result<u64, String>> {
@@ -501,7 +542,10 @@ impl SwiftState {
             .or_else(|| cryptokit::call(self, call))
             .or_else(|| network::call(self, call))
             .or_else(|| varargs::call(self, call))
-            .or_else(|| option_sets::call(self, call))?;
+            .or_else(|| option_sets::call(self, call))
+            .or_else(|| codable::call(self, call))
+            .or_else(|| calendar::call(self, call))
+            .or_else(|| files::call(self, call))?;
         if let Err(error) = &outcome
             && trace_swift()
         {

@@ -23,6 +23,7 @@ use std::collections::HashMap;
 
 use super::{Outcome, SwiftCall, SwiftData, SwiftHost, SwiftState, abi};
 
+mod algorithms;
 mod builtin;
 mod generic;
 mod growth;
@@ -94,6 +95,7 @@ const RAW_VALUE_TYPE_SLOT: u64 = 1;
 const RAW_VALUE_GETTER_SLOT: u64 = 3;
 
 /// Value witness table indices and flags.
+const VW_DESTROY: usize = 1;
 const VW_INIT_WITH_COPY: usize = 2;
 const VW_STORE_TAG: usize = 7;
 const VWT_SIZE: usize = 88;
@@ -481,6 +483,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         array_descriptor,
         bidirectional_table,
     );
+    algorithms::install(data, module, array_descriptor, bidirectional_table);
     let (contiguous_descriptor, contiguous_conformance) = generic::install(data, module, sequence);
     let (range_descriptor, range_vwt, range_iterator_vwt, range_conformance) =
         ranges::install(data, module, collection);
@@ -546,6 +549,7 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         INDEXING_ITERATOR_ACCESSOR => indexing_iterator_accessor(state, call),
         name if ITERATOR_WITNESSES.contains(&name) => indexing_iterator_witness(state, call),
         ARRAY_DESCRIPTION => description(state, call),
+        name if algorithms::NAMES.contains(&name) => algorithms::call(state, call),
         growth::APPEND => growth::append(state, call),
         growth::COUNT => growth::count(call),
         growth::ALLOCATE_BUFFER => growth::allocate_buffer_uninitialized(state, call),
@@ -641,7 +645,7 @@ pub(super) fn array_items(
 
 // MARK: - Data layout
 
-fn swift_module(data: &mut SwiftData) -> u64 {
+pub(super) fn swift_module(data: &mut SwiftData) -> u64 {
     if let Some(address) = data.existing(SWIFT_MODULE) {
         return address;
     }
@@ -654,7 +658,7 @@ fn swift_module(data: &mut SwiftData) -> u64 {
 
 /// Lays out a protocol descriptor and returns its address. `signature` lists the
 /// protocols `Self` inherits; `requirements` are `(flags, default implementation)`.
-fn protocol(
+pub(super) fn protocol(
     data: &mut SwiftData,
     symbol: &'static str,
     module: u64,
@@ -693,7 +697,7 @@ fn protocol(
 }
 
 /// Address of requirement `index` in a protocol descriptor.
-fn requirement(protocol: u64, signature_len: usize, index: usize) -> u64 {
+pub(super) fn requirement(protocol: u64, signature_len: usize, index: usize) -> u64 {
     protocol + 24 + 12 * signature_len as u64 + 8 * index as u64
 }
 
@@ -1152,6 +1156,11 @@ fn first(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, St
 fn is_empty(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
     let (metadata, table, self_address) = (call.x[0], call.x[1], call.x[20]);
     let layout = state.collections.layout;
+    if state.data_symbol(super::files::DATA_COLLECTION) == Some(call.host.read_u64(table)?) {
+        let words = [call.host.read_u64(self_address)?, call.host.read_u64(self_address + 8)?];
+        call.x[0] = u64::from(super::foundation::data_bytes(call.host, words)?.is_empty());
+        return Ok(Outcome::Return);
+    }
     if table != layout.collection_table
         && call.host.read_u64(table)? != layout.collection_conformance
     {
@@ -1209,7 +1218,10 @@ fn array_element(layout: &Layout, host: &dyn SwiftHost, metadata: u64) -> Result
     if host.read_u64(metadata)? != STRUCT_METADATA_KIND
         || (descriptor != layout.array_descriptor && descriptor != layout.contiguous_descriptor)
     {
-        return Err("This Swift collection operation only supports Array.".into());
+        return Err(format!(
+            "This Swift collection operation only supports Array (metadata {metadata:#x}, kind {:#x}, descriptor {descriptor:#x}).",
+            host.read_u64(metadata).unwrap_or(0)
+        ));
     }
     host.read_u64(metadata + 16)
 }

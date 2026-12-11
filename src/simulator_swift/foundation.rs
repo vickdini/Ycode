@@ -141,7 +141,7 @@ pub struct State {
     /// Metadata for heap objects the host allocates (`__DataStorage` and array
     /// buffers). It is a plain Swift heap object whose destroy entry frees the
     /// allocation; nothing inspects these buffers' class.
-    heap_metadata: u64,
+    pub(super) heap_metadata: u64,
     /// The `isEqual:` selector that `NSObject ==` sends.
     sel_is_equal: u64,
 }
@@ -1184,7 +1184,7 @@ pub struct RequestFields {
 
 /// The decoded path of a URL string, as `URL.path` returns it. Text without a
 /// scheme is a plain file system path from `fileURLWithPath:` and is not decoded.
-fn file_path(text: &[u8]) -> Vec<u8> {
+pub(super) fn file_path(text: &[u8]) -> Vec<u8> {
     let mut path = match text.windows(3).position(|window| window == b"://") {
         Some(index) => {
             let rest = &text[index + 3..];
@@ -1411,7 +1411,7 @@ fn data_to_string(call: &mut SwiftCall<'_>) -> Result<(), String> {
 }
 
 /// Builds a `Data` value in its `_Representation` encoding.
-fn make_data(
+pub(super) fn make_data(
     host: &mut dyn SwiftHost,
     heap_metadata: u64,
     bytes: &[u8],
@@ -1440,7 +1440,7 @@ fn make_data(
 }
 
 /// Reads the bytes of a `Data` value in any `_Representation` case.
-fn data_bytes(host: &dyn SwiftHost, [low, high]: [u64; 2]) -> Result<Vec<u8>, String> {
+pub(super) fn data_bytes(host: &dyn SwiftHost, [low, high]: [u64; 2]) -> Result<Vec<u8>, String> {
     let (lower, upper, storage) = match high >> DATA_TAG_SHIFT {
         DATA_EMPTY => return Ok(Vec::new()),
         DATA_INLINE => {

@@ -41,6 +41,8 @@ const THUNKS: [(&str, usize, u64); 5] = [
 
 pub(super) const ANY_HASHABLE_METADATA: &str = "_$ss11AnyHashableVN";
 const ANY_HASHABLE_DESCRIPTOR: &str = "_$ss11AnyHashableVMn";
+/// AnyHashable's Equatable and Hashable witnesses, which only host functions use.
+pub(super) const ANY_HASHABLE_WITNESS: &str = "_ycode$ss11AnyHashableVSHsWP.unsupported";
 const ANY_HASHABLE_ACCESSOR: &str = "_$ss11AnyHashableVMa";
 const ANY_HASHABLE_INIT: &str = "_$ss11AnyHashableVyABxcSHRzlufC";
 const ANY_HASHABLE_EQUALS: &str = "_$ss11AnyHashableV2eeoiySbAB_ABtFZ";
@@ -124,6 +126,34 @@ pub(super) fn install(casts: &mut State, data: &mut SwiftData, module: u64) {
     data.set_u64(metadata, KIND_STRUCT);
     data.set_u64(metadata + 8, descriptor);
     casts.any_hashable = metadata;
+    // AnyHashable: Hashable and Equatable. Clients pass the tables to the
+    // host's Dictionary functions, which hash AnyHashable keys themselves.
+    let unsupported = data.stub(ANY_HASHABLE_WITNESS);
+    let equatable_table = data.symbol("_$ss11AnyHashableVSQsWP", 16);
+    data.set_u64(equatable_table + 8, unsupported);
+    let hashable_table = data.symbol("_$ss11AnyHashableVSHsWP", 40);
+    data.set_u64(hashable_table + 8, equatable_table);
+    for slot in 2..5 {
+        data.set_u64(hashable_table + 8 * slot, unsupported);
+    }
+    if let Some(equatable) = data.existing("_$sSQMp") {
+        super::super::collections::conformance(
+            data,
+            "_$ss11AnyHashableVSQsMc",
+            equatable,
+            descriptor,
+            equatable_table,
+        );
+    }
+    if casts.hashable_protocol != 0 {
+        super::super::collections::conformance(
+            data,
+            "_$ss11AnyHashableVSHsMc",
+            casts.hashable_protocol,
+            descriptor,
+            hashable_table,
+        );
+    }
 }
 
 /// A Swift protocol of the standard library, by name.

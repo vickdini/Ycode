@@ -16,6 +16,7 @@ use super::{NumberValue, Outcome, SwiftCall, SwiftData, SwiftHost, SwiftState, a
 mod conformances;
 mod stdlib;
 mod dictionaries;
+mod result;
 use dictionaries::{
     DICTIONARY_LITERAL, DICTIONARY_STORAGE_DESTROY, DICTIONARY_TO_NSDICTIONARY,
     DICTIONARY_UP_CAST,
@@ -274,6 +275,9 @@ pub struct State {
     /// Witness table count → value witnesses of a class existential that holds them.
     class_existential_vwts: BTreeMap<usize, u64>,
     optional_descriptor: u64,
+    result_descriptor: u64,
+    /// (Success, Failure) → `Result` metadata.
+    results: BTreeMap<(u64, u64), u64>,
     /// Witness table count → value witnesses of an opaque existential that holds them.
     opaque_existential_vwts: BTreeMap<usize, u64>,
     /// Conformance and protocol records of the loaded images, read on first use.
@@ -398,6 +402,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     ]
     .into_iter()
     .chain(stdlib::stubs())
+    .chain(result::stubs())
     .chain(ANY_WITNESSES)
     .chain(OBJECT_WITNESSES)
     .chain(OPTIONAL_WITNESSES)
@@ -437,7 +442,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     casts.object_vwt = object_vwt;
 
     // Optional's nominal type descriptor: a generic enum with one payload case.
-    let optional = data.anonymous(48);
+    let optional = data.symbol("_$sSqMn", 48);
     data.set_u32(optional, CONTEXT_ENUM | CONTEXT_UNIQUE | CONTEXT_GENERIC);
     data.set_relative(optional + 4, module);
     let optional_name = data.c_string(b"Optional");
@@ -501,6 +506,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     install_never(casts, data, module, error);
     let swift = data.existing("_$ssMXM").unwrap_or(module);
     stdlib::install(casts, data, swift);
+    result::install(casts, data, swift);
 }
 
 /// Records the standard library's conformance descriptors once every group has
@@ -571,6 +577,9 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         return Some(result);
     }
     let casts = &mut state.casts;
+    if let Some(result) = result::call(casts, call) {
+        return Some(result);
+    }
     Some(match call.name {
         GET_TYPE => {
             let [name, length, _context, arguments] = [call.x[0], call.x[1], call.x[2], call.x[3]];
@@ -3128,6 +3137,10 @@ fn optional_is_nil(host: &dyn SwiftHost, value: u64, payload: u64) -> Result<boo
     if is_foundation_data(host, payload)? {
         return Ok(host.read_u64(value + 8)? & DATA_NONE_TAG == DATA_NONE_TAG);
     }
+    // `Optional<String>.none` is two zero words; no String has a zero object.
+    if kind(host, payload)? == Kind::Struct && is_swift_type(host, payload, "String")? {
+        return Ok(host.read_u64(value + 8)? == 0);
+    }
     let witnesses = Witnesses::of(host, payload)?;
     if witnesses.extra_inhabitants == 0 {
         return Ok(read_u8(host, value + witnesses.size)? != 0);
@@ -5185,6 +5198,76 @@ mod tests {
             .run(OPTIONAL_ACCESSOR, regs(&[0, wrapper]), &mut ignore)
             .unwrap();
         assert_eq!(x[0], optional);
+    }
+
+    #[test]
+    fn result_value_witnesses_follow_the_tagged_case() {
+        let mut guest = guest();
+        let root = guest.class("NSObject", 0, false);
+        let object = guest.object(root);
+        let wrapper = guest.wrapper(root);
+        let retain = guest.stub(UNKNOWN_RETAIN);
+        let release = guest.stub(UNKNOWN_RELEASE);
+        let int_vwt = guest.vwt(8, 7, 0);
+        let module = guest.context(CONTEXT_MODULE, 0, "Swift", 0);
+        let int_descriptor = guest.context(CONTEXT_STRUCT, module, "Int", 0);
+        let int = guest.value_type(KIND_STRUCT, int_vwt, int_descriptor);
+
+        // Result<Int, NSObject>: an 8-byte payload area and one tag byte.
+        let result = guest.run(result::RESULT_ACCESSOR, regs(&[0, int, wrapper]), &mut ignore).unwrap()[0];
+        let again = guest.run(result::RESULT_ACCESSOR, regs(&[0, int, wrapper]), &mut ignore).unwrap()[0];
+        assert_eq!(result, again);
+        let witnesses = Witnesses::of(&guest.host, result).unwrap();
+        assert_eq!(witnesses.size, 9);
+        assert_eq!(guest.host.read_u64(witnesses.table + VWT_STRIDE).unwrap(), 16);
+        assert_ne!(witnesses.flags & VW_NON_POD, 0);
+        assert_eq!(witnesses.extra_inhabitants, 254);
+
+        // failure(object): copying retains, destroying releases.
+        let failure = guest.host.alloc(16).unwrap();
+        guest.host.write_u64(failure, object).unwrap();
+        guest
+            .witness_call(result, VWT_GET_ENUM_TAG + 16, &[failure, 1, result])
+            .unwrap();
+        let tag = guest
+            .witness_call(result, VWT_GET_ENUM_TAG, &[failure, result])
+            .unwrap();
+        assert_eq!(tag[0], 1);
+        let copy = guest.host.alloc(16).unwrap();
+        let x = guest
+            .witness_call(result, VWT_INIT_COPY, &[copy, failure, result])
+            .unwrap();
+        assert_eq!(x[0], copy);
+        assert_eq!(guest.read_words(copy, 2), guest.read_words(failure, 2));
+        assert_eq!(guest.called(retain), [object]);
+        guest.witness_call(result, VWT_DESTROY, &[copy, result]).unwrap();
+        assert_eq!(guest.called(release), [object]);
+
+        // success(42) has tag 0 and copies bitwise.
+        let success = guest.words(&[42, 0]);
+        let tag = guest
+            .witness_call(result, VWT_GET_ENUM_TAG, &[success, result])
+            .unwrap();
+        assert_eq!(tag[0], 0);
+        guest.witness_call(result, VWT_INIT_COPY, &[copy, success, result]).unwrap();
+        // Int's (fake) copy witness gets the payload.
+        let int_copy = guest.witness(int, VWT_INIT_COPY);
+        assert_eq!(guest.called(int_copy), [copy]);
+        assert_eq!(read_u8(&guest.host, copy + 8).unwrap(), 0);
+
+        // Optional<Result>: `none` is the first extra inhabitant in the tag byte.
+        let tag = guest
+            .witness_call(result, VWT_GET_TAG, &[success, 1, result])
+            .unwrap();
+        assert_eq!(tag[0], 0);
+        guest
+            .witness_call(result, VWT_STORE_TAG, &[copy, 1, 1, result])
+            .unwrap();
+        assert_eq!(read_u8(&guest.host, copy + 8).unwrap(), 0xff);
+        let tag = guest
+            .witness_call(result, VWT_GET_TAG, &[copy, 1, result])
+            .unwrap();
+        assert_eq!(tag[0], 1);
     }
 
     /// A `swift_newtype` struct imported from Objective-C (`__C.<name>`) around one

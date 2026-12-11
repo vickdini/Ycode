@@ -2465,6 +2465,15 @@ impl GuestVfs {
         bytes.ok_or(EISDIR)
     }
 
+    /// Replaces the contents of the regular file at a guest path in the
+    /// container, creating it, as `Data.write(to:)` does.
+    pub fn write_path(&mut self, requested: &str, bytes: &[u8]) -> Result<(), i32> {
+        let fd = self.open_with(-2, requested, O_WRONLY | O_CREAT | O_TRUNC, 0o644, None)?;
+        let written = self.write_fd(fd, bytes, None);
+        self.close_fd(fd);
+        written.map(|_| ())
+    }
+
     /// Bytes an open regular file currently holds, for `mmap`.
     pub fn fd_contents(&self, fd: i32) -> Option<&[u8]> {
         let file = self.files.get(&fd)?;
@@ -3017,6 +3026,22 @@ impl GuestHeap {
 
     pub fn size(&self, address: u64) -> usize {
         self.live.get(&address).map_or(0, |&(size, _)| size)
+    }
+}
+
+/// The guest file system as Swift's `Data` file calls see it.
+pub struct VfsFiles<'a> {
+    pub vfs: &'a mut GuestVfs,
+    pub bundle_root: Option<&'a Path>,
+}
+
+impl crate::simulator_swift::Files for VfsFiles<'_> {
+    fn read(&mut self, path: &str) -> Result<Vec<u8>, i32> {
+        self.vfs.read_path(path, self.bundle_root)
+    }
+
+    fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), i32> {
+        self.vfs.write_path(path, bytes)
     }
 }
 

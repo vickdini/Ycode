@@ -107,10 +107,8 @@ STEPS = [
     ("webview_350_xcross", "webview-350-xcross", "webview", [["frames/webview-350-xcross"]]),
     ("webview_more_350", "webview-more-350", "webview_more", [["frames/webview-more-350"]]),
     ("webview_more_350_xcross", "webview-more-350-xcross", "webview_more", [["frames/webview-more-350-xcross"]]),
-    # Not yet: firebase_core (tests/flutter_firebase_core.py, build-fixtures.sh
-    # firebase-core) stops at Foundation's JSONEncoder; add
-    # ("firebase_core", "firebase-core", "firebase_core", [["frames/firebase-core"]])
-    # once it passes.
+    ("firebase_core", "firebase-core", "firebase_core",
+     [["frames/firebase-core", "--device-profile", p] for p in BOTH_PHONES]),
     # Built with optimized Objective-C and Swift, as in a Release build, for
     # iOS 15 (<name>-os) and iOS 17 (<name>-os17), which calls the runtime's
     # newer ARC entry points (see build-fixtures.sh).
