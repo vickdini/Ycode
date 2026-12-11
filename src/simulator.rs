@@ -251,6 +251,8 @@ const FLUTTER_DISPATCH_PATH_RETURN: u64 = u64::MAX - 16;
 const FLUTTER_IMAGE_DECODE_RETURN: u64 = u64::MAX - 17;
 const STORYBOARD_AWAKE_RETURN: u64 = u64::MAX - 18;
 const DELEGATE_WINDOW_RETURN: u64 = u64::MAX - 19;
+/// A class's or category's `+load` method returns here (see [`objc_load_calls`]).
+const OBJC_LOAD_RETURN: u64 = u64::MAX - 32;
 // u64::MAX - 20 is SWIFT_CONTINUATION_RETURN.
 /// A dispatch worker thread asks for its next work item here.
 const DISPATCH_WORKER_LOOP: u64 = u64::MAX - 21;
@@ -2658,6 +2660,23 @@ impl SwiftGuest<'_, '_> {
                 Some(value) => self.plist_object(&value)?,
                 None => 0,
             },
+            b"valueForKeyPath:" => {
+                // The first component names a default; the rest walk dictionaries.
+                let path = text(self, registers[2])?;
+                let mut parts = path.split('.');
+                let first = parts.next().unwrap_or_default();
+                let mut value = defaults.get(container, domain, first);
+                for part in parts {
+                    value = match value {
+                        Some(plist::Value::Dictionary(entries)) => entries.get(part).cloned(),
+                        _ => None,
+                    };
+                }
+                match value {
+                    Some(value) => self.plist_object(&value)?,
+                    None => 0,
+                }
+            }
             b"stringForKey:" | b"arrayForKey:" | b"dictionaryForKey:" | b"dataForKey:" => {
                 let value = get(self, defaults, container, registers[2])?.filter(|value| {
                     matches!(
@@ -3223,6 +3242,49 @@ impl SwiftHost for SwiftGuest<'_, '_> {
 
     fn make_nsdata(&mut self, bytes: &[u8]) -> Result<u64, String> {
         allocate_foundation_data(bytes, self.foundation, self.heap)
+    }
+
+    fn nserror_parts(&self, object: u64) -> Option<(Vec<u8>, i64)> {
+        match self.foundation_kind(object).ok()? {
+            SyntheticObjectKind::Service(crate::simulator_services::ServiceObject::Error {
+                domain,
+                code,
+                ..
+            }) => Some((domain.clone(), *code)),
+            _ => None,
+        }
+    }
+
+    fn nsdate_unix(&self, object: u64) -> Option<f64> {
+        match self.foundation_kind(object).ok()? {
+            SyntheticObjectKind::Service(crate::simulator_services::ServiceObject::Date { unix }) => {
+                Some(*unix)
+            }
+            _ => None,
+        }
+    }
+
+    fn make_nsdate(&mut self, unix: f64) -> Result<u64, String> {
+        self.foundation.alloc(
+            SyntheticObjectKind::Service(crate::simulator_services::ServiceObject::Date { unix }),
+            false,
+        )
+    }
+
+    fn make_nserror(
+        &mut self,
+        domain: &[u8],
+        code: i64,
+        description: &[u8],
+    ) -> Result<u64, String> {
+        self.foundation.alloc(
+            SyntheticObjectKind::Service(crate::simulator_services::ServiceObject::Error {
+                domain: domain.to_vec(),
+                code,
+                description: description.to_vec(),
+            }),
+            false,
+        )
     }
 
     fn foundation_retain(&mut self, object: u64) -> Result<(), String> {
@@ -3864,6 +3926,56 @@ fn writable_slice<'a>(
         segment.can_write(address, width).then_some(())?;
         Some(&mut segment.bytes[offset..offset + width])
     })
+}
+
+/// Whether `bytes` look like a `protocol_t` as an image stores it: a null isa, a
+/// name, and the record size field of the 64-bit layout.
+fn is_protocol_record(bytes: &[u8]) -> bool {
+    let word = |offset| u64_at(bytes, offset).unwrap_or(1);
+    word(0) == 0
+        && word(8) != 0
+        && u32_at(bytes, 64).is_ok_and(|size| (72..=128).contains(&size) && size.is_multiple_of(8))
+}
+
+/// The `+load` methods of the guest classes and their categories, as
+/// `(implementation, class)` in the order libobjc calls them: each class after
+/// its superclass, then the categories.
+fn objc_load_calls<'a>(
+    classes: &BTreeMap<u64, GuestClass>,
+    memory: impl Fn(u64) -> Option<&'a [u8]> + Copy,
+    superclass: impl Fn(u64) -> Option<u64>,
+) -> Result<Vec<(u64, u64)>, String> {
+    let mut calls = Vec::new();
+    let mut scheduled = BTreeSet::new();
+    for &class in classes.keys() {
+        // Walk up to the first scheduled ancestor, then schedule downwards.
+        let mut chain = Vec::new();
+        let mut current = Some(class);
+        while let Some(next) = current {
+            if scheduled.contains(&next) || !classes.contains_key(&next) || chain.len() > 256 {
+                break;
+            }
+            chain.push(next);
+            current = superclass(next);
+        }
+        for &class in chain.iter().rev() {
+            scheduled.insert(class);
+            let record = &classes[&class];
+            if record.metaclass_read_only != 0
+                && let Some((_, method)) = guest_method_in_ro(record.metaclass_read_only, b"load", memory)?
+            {
+                calls.push((method, class));
+            }
+        }
+    }
+    for (&class, record) in classes {
+        for &list in &record.category_class_methods {
+            if let Some((_, method)) = find_method_in_list(list, b"load", &memory)? {
+                calls.push((method, class));
+            }
+        }
+    }
+    Ok(calls)
 }
 
 struct GuestClass {
@@ -5213,11 +5325,14 @@ enum SyncBlockKind {
     /// Metal calls its next pending block, then the call returns this value
     /// (see `ServiceReply::CallPending`).
     Metal(u64),
-    /// `enumerateObjectsUsingBlock:`: the items, the next index, and the
-    /// guest's `BOOL *stop`.
+    /// `enumerateObjectsUsingBlock:` or `enumerateKeysAndObjectsUsingBlock:`:
+    /// the items, the next index, and the guest's `BOOL *stop`.
     Enumerate {
         block: u64,
         items: Vec<u64>,
+        /// `enumerateKeysAndObjectsUsingBlock:` passes the values instead of
+        /// indexes.
+        values: Option<Vec<u64>>,
         next: usize,
         stop: u64,
     },
@@ -6988,6 +7103,30 @@ fn execute_with_io(
         registers[3] = 0;
         registers[30] = HOST_CONTINUATION_RETURN;
         pc = first;
+    }
+    // `+load` methods run before the images' initializers, as libobjc's
+    // `load_images` runs them before dyld calls the initializers.
+    let mut objc_loads = objc_load_calls(&classes, |address| {
+        guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+    }, |class| {
+        let slot = class + 8;
+        if pointer_imports.contains_key(&slot) {
+            return None;
+        }
+        guest_bytes_at(slot, readable_regions(&text, &threads, &heap, &data))
+            .and_then(|bytes| u64_at(bytes, 0).ok())
+            .filter(|&parent| parent != 0)
+    })?;
+    let mut objc_load_resume = None;
+    if !objc_loads.is_empty() {
+        let load = guest_selector(b"load", &mut foundation, &mut object_strings, &mut data)?;
+        objc_loads.reverse();
+        objc_load_resume = Some((pc, [registers[0], registers[1], registers[2], registers[3]], registers[30], load));
+        let (method, class) = objc_loads.pop().unwrap();
+        registers[0] = class;
+        registers[1] = load;
+        registers[30] = OBJC_LOAD_RETURN;
+        pc = method;
     }
     let trace_flutter = std::env::var_os("YCODE_TRACE_FLUTTER").is_some();
     let app_console = crate::simulator_console::enabled();
@@ -9304,6 +9443,7 @@ fn execute_with_io(
                 SyncBlockKind::Enumerate {
                     block,
                     items,
+                    values,
                     next,
                     stop,
                 } => {
@@ -9317,7 +9457,7 @@ fn execute_with_io(
                             .and_then(|bytes| u64_at(bytes, 16))?;
                         registers[0] = block;
                         registers[1] = items[next];
-                        registers[2] = next as u64;
+                        registers[2] = values.as_ref().map_or(next as u64, |values| values[next]);
                         registers[3] = stop;
                         registers[30] = SYNC_BLOCK_RETURN;
                         sync_blocks.entry(current_tid).or_default().push(SyncBlockFrame {
@@ -9325,6 +9465,7 @@ fn execute_with_io(
                             kind: SyncBlockKind::Enumerate {
                                 block,
                                 items,
+                                values,
                                 next: next + 1,
                                 stop,
                             },
@@ -9579,6 +9720,22 @@ fn execute_with_io(
                 frames.pop();
                 registers[0] = saved_x0;
                 pc = return_pc;
+            }
+            continue;
+        }
+        if pc == OBJC_LOAD_RETURN {
+            let (resume_pc, saved, saved_lr, load) =
+                objc_load_resume.ok_or("Unexpected +load return.")?;
+            if let Some((method, class)) = objc_loads.pop() {
+                registers[0] = class;
+                registers[1] = load;
+                registers[30] = OBJC_LOAD_RETURN;
+                pc = method;
+            } else {
+                registers[..4].copy_from_slice(&saved);
+                registers[30] = saved_lr;
+                objc_load_resume = None;
+                pc = resume_pc;
             }
             continue;
         }
@@ -11691,6 +11848,7 @@ fn execute_with_io(
                 }
                 None => name,
             };
+            crate::simulator_swift::set_guest_time(guest_time_ns);
             let mut swift_call = SwiftCall {
                 name,
                 x: &mut registers,
@@ -11708,7 +11866,14 @@ fn execute_with_io(
                     foundation: &mut foundation,
                 },
             };
-            if let Some(next) = swift.call(&mut swift_call) {
+            let mut files = simulator_darwin::VfsFiles {
+                vfs: &mut vfs,
+                bundle_root: app_bundle_dir.as_deref(),
+            };
+            if let Some(next) = swift
+                .file_call(&mut swift_call, &mut files)
+                .or_else(|| swift.call(&mut swift_call))
+            {
                 pc = next?;
                 if pc == HOST_RETURN {
                     finish_entry!(registers[0]);
@@ -12771,6 +12936,10 @@ fn execute_with_io(
                                 isa == synthetic_globals["__NSConcreteStackBlock"]
                                     || isa == synthetic_globals["__NSConcreteGlobalBlock"]
                             })
+                        // A guest `Protocol` object (`protocol_t`, whose isa the
+                        // runtime would set) lives as long as its image.
+                        && !guest_bytes_at(value, readable_regions(&text, &threads, &heap, &data))
+                            .is_some_and(is_protocol_record)
                     {
                         let isa = guest_bytes_at(value, readable_regions(&text, &threads, &heap, &data))
                             .and_then(|bytes| u64_at(bytes, 0).ok())
@@ -13138,6 +13307,10 @@ fn execute_with_io(
                                 SyntheticObjectKind::Locale {
                                     identifier: settings.locale_identifier().into_bytes(),
                                 },
+                                false,
+                            )?,
+                            SyntheticClass::NsDateFormatter => foundation.alloc(
+                                SyntheticObjectKind::DateFormatter { format: Vec::new() },
                                 false,
                             )?,
                             SyntheticClass::UiGestureRecognizer => {
@@ -14079,6 +14252,18 @@ fn execute_with_io(
                                         None => 0,
                                     }
                                 }
+                                (SyntheticClass::NsTimeZone, b"timeZoneForSecondsFromGMT:") => {
+                                    if registers[2] != 0 {
+                                        return Err(format!(
+                                            "+[NSTimeZone timeZoneForSecondsFromGMT:] supports only GMT, not {} seconds.",
+                                            registers[2] as i64
+                                        ));
+                                    }
+                                    foundation.alloc(
+                                        SyntheticObjectKind::TimeZone { name: Some("GMT".to_owned()) },
+                                        false,
+                                    )?
+                                }
                                 (SyntheticClass::NsTimeZone, b"knownTimeZoneNames") => {
                                     let items = simulator_settings::TimeZone::names()
                                         .map(|name| {
@@ -14427,6 +14612,30 @@ fn execute_with_io(
                                     SyntheticClass::NsString,
                                     b"string" | b"stringWithCapacity:",
                                 ) => intern_nsstring(b"", &mut object_strings, &mut data)?,
+                                (SyntheticClass::NsString, b"pathWithComponents:") => {
+                                    let items = match foundation.objects.get(&registers[2]).map(|o| &o.kind) {
+                                        Some(SyntheticObjectKind::Array { items }) => items.clone(),
+                                        _ => return Err("+[NSString pathWithComponents:] needs an array.".into()),
+                                    };
+                                    let mut path = String::new();
+                                    for item in items {
+                                        let component = read_nsstring(
+                                            item,
+                                            &object_strings,
+                                            &pointer_imports,
+                                            |addr| guest_bytes_at(
+                                                addr, readable_regions(&text, &threads, &heap, &data),
+                                            ),
+                                        )?;
+                                        let component = String::from_utf8_lossy(&component);
+                                        path = if path.is_empty() {
+                                            component.into_owned()
+                                        } else {
+                                            simulator_darwin::join_guest_posix_path(&path, &component)
+                                        };
+                                    }
+                                    intern_nsstring(path.as_bytes(), &mut object_strings, &mut data)?
+                                }
                                 (SyntheticClass::NsString, b"stringWithString:") => {
                                     let bytes = read_nsstring(
                                         registers[2],
@@ -15930,7 +16139,31 @@ fn execute_with_io(
                                 }
                                 (
                                     SyntheticObjectKind::Dictionary { entries },
-                                    b"objectForKey:",
+                                    b"mutableCopy" | b"mutableCopyWithZone:",
+                                ) => {
+                                    // The plist values become objects in a mutable dictionary.
+                                    let mut guest = SwiftGuest {
+                                        text: &text,
+                                        threads: &mut threads,
+                                        heap: &mut heap,
+                                        data: &mut data,
+                                        object_strings: &mut object_strings,
+                                        pointer_imports: &pointer_imports,
+                                        classes: &classes,
+                                        foundation: &mut foundation,
+                                    };
+                                    let mut objects = BTreeMap::new();
+                                    for (key, value) in &entries {
+                                        objects.insert(key.as_bytes().to_vec(), guest.plist_object(value)?);
+                                    }
+                                    foundation.alloc(
+                                        SyntheticObjectKind::MutableDictionary { entries: objects },
+                                        false,
+                                    )?
+                                }
+                                (
+                                    SyntheticObjectKind::Dictionary { entries },
+                                    b"objectForKey:" | b"objectForKeyedSubscript:" | b"valueForKey:",
                                 ) => {
                                     let key = dict_key_bytes(
                                         registers[2],
@@ -15955,7 +16188,21 @@ fn execute_with_io(
                                             SyntheticObjectKind::NumberBool(*val),
                                             false,
                                         )?,
-                                        _ => 0,
+                                        Some(value) => {
+                                            let value = value.clone();
+                                            SwiftGuest {
+                                                text: &text,
+                                                threads: &mut threads,
+                                                heap: &mut heap,
+                                                data: &mut data,
+                                                object_strings: &mut object_strings,
+                                                pointer_imports: &pointer_imports,
+                                                classes: &classes,
+                                                foundation: &mut foundation,
+                                            }
+                                            .plist_object(&value)?
+                                        }
+                                        None => 0,
                                     }
                                 }
                                 (SyntheticObjectKind::ProcessInfo, b"arguments") => {
@@ -16012,6 +16259,23 @@ fn execute_with_io(
                                     SyntheticObjectKind::ProcessInfo,
                                     b"isiOSAppOnMac" | b"isMacCatalystApp" | b"isiOSAppOnVision",
                                 ) => 0,
+                                (SyntheticObjectKind::ProcessInfo, b"respondsToSelector:") => {
+                                    let wanted = guest_string(registers[2])?;
+                                    u64::from(matches!(
+                                        wanted,
+                                        b"arguments"
+                                            | b"environment"
+                                            | b"physicalMemory"
+                                            | b"isiOSAppOnMac"
+                                            | b"isMacCatalystApp"
+                                            | b"isiOSAppOnVision"
+                                            | b"isOperatingSystemAtLeastVersion:"
+                                            | b"processorCount"
+                                            | b"activeProcessorCount"
+                                            | b"globallyUniqueString"
+                                            | b"processName"
+                                    ))
+                                }
                                 (
                                     SyntheticObjectKind::ProcessInfo,
                                     b"isOperatingSystemAtLeastVersion:",
@@ -17120,6 +17384,7 @@ fn execute_with_io(
                                             kind: SyncBlockKind::Enumerate {
                                                 block,
                                                 items,
+                                                values: None,
                                                 next: 1,
                                                 stop,
                                             },
@@ -17156,6 +17421,54 @@ fn execute_with_io(
                                     };
                                     let target = key(registers[2]);
                                     u64::from(items.iter().any(|&item| item == registers[2] || key(item) == target))
+                                }
+                                // `compare:` and its case-insensitive
+                                // forms, over strings or numbers.
+                                (
+                                    SyntheticObjectKind::Array { items },
+                                    b"sortUsingSelector:" | b"sortedArrayUsingSelector:",
+                                ) => {
+                                    let fold = !matches!(guest_string(registers[2])?, b"compare:");
+                                    let memory = |addr| {
+                                        guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                                    };
+                                    let mut keyed: Vec<(Option<f64>, Vec<u8>, u64)> = items
+                                        .iter()
+                                        .map(|&item| {
+                                            let number = match foundation.objects.get(&item).map(|o| &o.kind) {
+                                                Some(SyntheticObjectKind::NumberInt(n)) => Some(*n as f64),
+                                                Some(SyntheticObjectKind::NumberBool(b)) => Some(f64::from(u8::from(*b))),
+                                                Some(SyntheticObjectKind::NumberFloat(f)) => Some(*f),
+                                                _ => None,
+                                            };
+                                            let mut text = dict_key_bytes(
+                                                item,
+                                                &object_strings,
+                                                &pointer_imports,
+                                                &foundation,
+                                                memory,
+                                            );
+                                            if fold {
+                                                text.make_ascii_lowercase();
+                                            }
+                                            (number, text, item)
+                                        })
+                                        .collect();
+                                    keyed.sort_by(|a, b| match (a.0, b.0) {
+                                        (Some(x), Some(y)) => x.total_cmp(&y),
+                                        _ => a.1.cmp(&b.1),
+                                    });
+                                    let sorted: Vec<u64> = keyed.into_iter().map(|(_, _, item)| item).collect();
+                                    if selector == b"sortUsingSelector:" {
+                                        if let Some(SyntheticObjectKind::Array { items }) =
+                                            foundation.objects.get_mut(&receiver).map(|o| &mut o.kind)
+                                        {
+                                            *items = sorted;
+                                        }
+                                        0
+                                    } else {
+                                        foundation.alloc(SyntheticObjectKind::Array { items: sorted }, false)?
+                                    }
                                 }
                                 (SyntheticObjectKind::Array { .. }, b"addObject:") => {
                                     let obj = registers[2];
@@ -17418,6 +17731,52 @@ fn execute_with_io(
                                 }
                                 (SyntheticObjectKind::MutableDictionary { entries }, b"count") => {
                                     entries.len() as u64
+                                }
+                                (
+                                    SyntheticObjectKind::MutableDictionary { entries },
+                                    b"enumerateKeysAndObjectsUsingBlock:",
+                                ) => {
+                                    let block = registers[2];
+                                    if entries.is_empty() || block == 0 {
+                                        0
+                                    } else {
+                                        let mut keys = Vec::with_capacity(entries.len());
+                                        let values: Vec<u64> = entries.values().copied().collect();
+                                        for k in entries.keys() {
+                                            keys.push(match (object_key(k), number_key(k)) {
+                                                (Some(object), _) => object,
+                                                (_, Some(number)) => foundation.alloc(number, false)?,
+                                                _ => intern_nsstring(k, &mut object_strings, &mut data)?,
+                                            });
+                                        }
+                                        let invoke = guest_bytes_at(
+                                            block,
+                                            readable_regions(&text, &threads, &heap, &data),
+                                        )
+                                        .ok_or_else(|| "Unmapped enumeration block.".to_owned())
+                                        .and_then(|bytes| u64_at(bytes, 16))?;
+                                        // The block's `BOOL *stop`.
+                                        let stop = heap.alloc(8, 16, true)?;
+                                        let offset = (stop - heap.base()) as usize;
+                                        heap.bytes_mut()[offset..offset + 8].fill(0);
+                                        registers[0] = block;
+                                        registers[1] = keys[0];
+                                        registers[2] = values[0];
+                                        registers[3] = stop;
+                                        sync_blocks.entry(current_tid).or_default().push(SyncBlockFrame {
+                                            return_pc: registers[30],
+                                            kind: SyncBlockKind::Enumerate {
+                                                block,
+                                                items: keys,
+                                                values: Some(values),
+                                                next: 1,
+                                                stop,
+                                            },
+                                        });
+                                        registers[30] = SYNC_BLOCK_RETURN;
+                                        pc = invoke;
+                                        continue;
+                                    }
                                 }
                                 (
                                     SyntheticObjectKind::MutableDictionary { entries },
@@ -17743,6 +18102,25 @@ fn execute_with_io(
                                         }
                                     }
                                 }
+                                (SyntheticObjectKind::DateFormatter { .. }, b"init") => receiver,
+                                (SyntheticObjectKind::DateFormatter { .. }, b"setDateFormat:") => {
+                                    let format = read_nsstring(registers[2], &object_strings, &pointer_imports, |addr| {
+                                        guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                                    })?;
+                                    if let Some(object) = foundation.objects.get_mut(&receiver) {
+                                        object.kind = SyntheticObjectKind::DateFormatter { format };
+                                    }
+                                    0
+                                }
+                                (SyntheticObjectKind::DateFormatter { format }, b"dateFormat") => {
+                                    intern_nsstring(&format, &mut object_strings, &mut data)?
+                                }
+                                // The formatter does not format yet, so it accepts and
+                                // drops its zone, locale, and calendar.
+                                (
+                                    SyntheticObjectKind::DateFormatter { .. },
+                                    b"setTimeZone:" | b"setLocale:" | b"setCalendar:",
+                                ) => 0,
                                 (SyntheticObjectKind::Locale { identifier }, b"regionCode") => {
                                     match locale_component(&identifier, b"countryCode") {
                                         Some(value) => {
@@ -18271,11 +18649,30 @@ fn execute_with_io(
                                     0
                                 }
                                 (
-                                    SyntheticObjectKind::Array { items }
-                                    | SyntheticObjectKind::MutableSet { items }
-                                    | SyntheticObjectKind::PointerArray { items },
+                                    kind @ (SyntheticObjectKind::Array { .. }
+                                    | SyntheticObjectKind::MutableSet { .. }
+                                    | SyntheticObjectKind::PointerArray { .. }
+                                    | SyntheticObjectKind::MutableDictionary { .. }),
                                     b"countByEnumeratingWithState:objects:count:",
                                 ) => {
+                                    let items = match kind {
+                                        SyntheticObjectKind::Array { items }
+                                        | SyntheticObjectKind::MutableSet { items }
+                                        | SyntheticObjectKind::PointerArray { items } => items,
+                                        // A dictionary enumerates its keys.
+                                        SyntheticObjectKind::MutableDictionary { entries } => {
+                                            let mut keys = Vec::with_capacity(entries.len());
+                                            for k in entries.keys() {
+                                                keys.push(match (object_key(k), number_key(k)) {
+                                                    (Some(object), _) => object,
+                                                    (_, Some(number)) => foundation.alloc(number, false)?,
+                                                    _ => intern_nsstring(k, &mut object_strings, &mut data)?,
+                                                });
+                                            }
+                                            keys
+                                        }
+                                        _ => unreachable!(),
+                                    };
                                     let state_ptr = registers[2];
                                     let stackbuf_ptr = registers[3];
                                     let max_count = registers[4] as usize;
@@ -18600,7 +18997,7 @@ fn execute_with_io(
                                 }
                                 (
                                     SyntheticObjectKind::MutableDictionary { .. },
-                                    b"addEntriesFromDictionary:",
+                                    b"addEntriesFromDictionary:" | b"setValuesForKeysWithDictionary:",
                                 ) => {
                                     let other = match foundation
                                         .objects
@@ -19426,46 +19823,104 @@ fn execute_with_io(
                                         readable_regions(&text, &threads, &heap, &data),
                                     )
                                 };
-                                let mut current = receiver;
-                                let mut method = None;
-                                for _ in 0..256 {
-                                    let record = classes
-                                        .get(&current)
-                                        .ok_or("Objective-C class is not registered.")?;
-                                    for &list in record.category_class_methods.iter().rev() {
-                                        if let Some((_, address)) =
-                                            find_method_in_list(list, &selector, &memory)?
-                                        {
-                                            method = Some(address);
-                                            break;
+                                // The class method for a selector, searched up the
+                                // class hierarchy.
+                                let class_method = |selector: &[u8]| -> Result<Option<u64>, String> {
+                                    let mut current = receiver;
+                                    for _ in 0..256 {
+                                        let record = classes
+                                            .get(&current)
+                                            .ok_or("Objective-C class is not registered.")?;
+                                        for &list in record.category_class_methods.iter().rev() {
+                                            if let Some((_, address)) =
+                                                find_method_in_list(list, selector, &memory)?
+                                            {
+                                                return Ok(Some(address));
+                                            }
                                         }
+                                        if record.metaclass_read_only != 0
+                                            && let Some((_, address)) = guest_method_in_ro(
+                                                record.metaclass_read_only,
+                                                selector,
+                                                memory,
+                                            )?
+                                        {
+                                            return Ok(Some(address));
+                                        }
+                                        let Some(parent) = parent_class(current)? else {
+                                            break;
+                                        };
+                                        current = parent;
                                     }
-                                    if method.is_some() {
-                                        break;
-                                    }
-                                    if record.metaclass_read_only != 0
-                                        && let Some((_, address)) = guest_method_in_ro(
-                                            record.metaclass_read_only,
-                                            &selector,
-                                            memory,
-                                        )?
-                                    {
-                                        method = Some(address);
-                                        break;
-                                    }
-                                    let Some(parent) = parent_class(current)? else {
-                                        break;
-                                    };
-                                    current = parent;
+                                    Ok(None)
+                                };
+                                let mut method = class_method(&selector)?;
+                                // NSObject's +alloc and +allocWithZone:, as
+                                // -[FIROptions copyWithZone:] sends.
+                                if method.is_none()
+                                    && matches!(selector.as_slice(), b"alloc" | b"allocWithZone:")
+                                {
+                                    method = imports.iter().find_map(|(&address, name)| {
+                                        matches!(name.as_str(), "_objc_alloc" | "_objc_allocWithZone")
+                                            .then_some(address)
+                                    });
                                 }
-                                pc = method.ok_or_else(|| {
-                                    format!(
-                                        "Unimplemented Objective-C class selector +[{} {}].",
-                                        String::from_utf8_lossy(&classes[&receiver].name),
-                                        String::from_utf8_lossy(&selector)
+                                // NSObject's +performSelector: forms, as FlutterFire
+                                // registers its library version with FIRApp.
+                                if method.is_none()
+                                    && matches!(
+                                        selector.as_slice(),
+                                        b"performSelector:"
+                                            | b"performSelector:withObject:"
+                                            | b"performSelector:withObject:withObject:"
                                     )
-                                })?;
-                                continue;
+                                {
+                                    let wanted = guest_string(registers[2])?.to_vec();
+                                    method = class_method(&wanted)?;
+                                    if method.is_none() {
+                                        return Err(format!(
+                                            "+[{} performSelector:] named the unimplemented class method {}.",
+                                            String::from_utf8_lossy(&classes[&receiver].name),
+                                            String::from_utf8_lossy(&wanted)
+                                        ));
+                                    }
+                                    registers[1] = registers[2];
+                                    registers[2] = registers[3];
+                                    registers[3] = registers[4];
+                                }
+                                // NSObject's +respondsToSelector:, which Firebase
+                                // sends before optional class methods.
+                                if method.is_none() && selector.as_slice() == b"conformsToProtocol:" {
+                                    let name = memory(registers[2])
+                                        .and_then(|bytes| u64_at(bytes, 8).ok())
+                                        .and_then(memory)
+                                        .and_then(|bytes| {
+                                            bytes.iter().position(|&b| b == 0).map(|end| &bytes[..end])
+                                        })
+                                        .ok_or("conformsToProtocol: needs a protocol.")?;
+                                    u64::from(guest_class_conforms(
+                                        receiver,
+                                        name,
+                                        &classes,
+                                        memory,
+                                        parent_class,
+                                    )?)
+                                } else if method.is_none() && selector.as_slice() == b"respondsToSelector:" {
+                                    let wanted = guest_string(registers[2])?;
+                                    u64::from(
+                                        matches!(wanted, b"alloc" | b"allocWithZone:" | b"new" | b"class")
+                                            || class_method(wanted)?.is_some(),
+                                    )
+                                } else {
+                                    pc = method.ok_or_else(|| {
+                                        format!(
+                                            "Unimplemented Objective-C class selector +[{} {}].",
+                                            String::from_utf8_lossy(&classes[&receiver].name),
+                                            String::from_utf8_lossy(&selector)
+                                        )
+                                    })?;
+                                    continue;
+                                }
                             }
                         } else if block_references.contains_key(&receiver)
                             || pointer_imports
@@ -20206,9 +20661,32 @@ fn execute_with_io(
                                         None => 0,
                                     }
                                 }
-                                b"copy"
-                                | b"copyWithZone:"
-                                | b"mutableCopy"
+                                // NSObject's -copy and -mutableCopy call the
+                                // class's -copyWithZone: and
+                                // -mutableCopyWithZone:, as FIROptions has.
+                                b"copy" | b"mutableCopy" => {
+                                    let with_zone: &[u8] = if selector.as_slice() == b"copy" {
+                                        b"copyWithZone:"
+                                    } else {
+                                        b"mutableCopyWithZone:"
+                                    };
+                                    match inherited_guest_method(
+                                        *class,
+                                        with_zone,
+                                        &classes,
+                                        memory,
+                                        parent_class,
+                                    )? {
+                                        Some((with_zone, method)) => {
+                                            registers[1] = with_zone;
+                                            registers[2] = 0;
+                                            pc = method;
+                                            continue;
+                                        }
+                                        None => receiver,
+                                    }
+                                }
+                                b"copyWithZone:"
                                 | b"mutableCopyWithZone:"
                                 | b"self"
                                 | b"retain"

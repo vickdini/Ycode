@@ -25,13 +25,23 @@ const USE_SLOW_RC: u64 = 1 << 63;
 
 /// Whether only one reference holds the native object, as `isUniquelyReferenced`
 /// checks before an array writes in place. Immortal buffers never are.
-fn is_unique(host: &dyn SwiftHost, object: u64) -> Result<bool, String> {
+pub(super) fn is_unique(host: &dyn SwiftHost, object: u64) -> Result<bool, String> {
     let bits = host.read_u64(object + 8)?;
     Ok(bits & USE_SLOW_RC == 0 && (bits >> STRONG_EXTRA_SHIFT) & STRONG_EXTRA_MASK == 0)
 }
 
+/// Drops one strong reference to a buffer that [`is_unique`] found shared, so
+/// it can't be the last. Immortal buffers keep theirs.
+pub(super) fn drop_shared_reference(host: &mut dyn SwiftHost, object: u64) -> Result<(), String> {
+    let bits = host.read_u64(object + 8)?;
+    if bits & USE_SLOW_RC == 0 && (bits >> STRONG_EXTRA_SHIFT) & STRONG_EXTRA_MASK != 0 {
+        host.write_u64(object + 8, bits - (1 << STRONG_EXTRA_SHIFT))?;
+    }
+    Ok(())
+}
+
 /// Allocates a native buffer for `capacity` elements holding none yet.
-fn allocate_buffer(
+pub(super) fn allocate_buffer(
     state: &SwiftState,
     host: &mut dyn SwiftHost,
     element: u64,

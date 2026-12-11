@@ -153,7 +153,10 @@ pub(super) fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<O
             let layout = state.collections.layout;
             let conformance = call.host.read_u64(table)?;
             if is_dictionary(state, call.host, table)? {
-                let metadata = if Some(associated) == state.data_symbol(ELEMENT) {
+                let values = super::super::hashed::is_values(state, table);
+                let metadata = if values && Some(associated) == state.data_symbol(ELEMENT) {
+                    super::super::hashed::values_element(call.host, conforming)?
+                } else if Some(associated) == state.data_symbol(ELEMENT) {
                     super::super::hashed::element_metadata(state, call.host, conforming)?
                 } else if Some(associated) == state.data_symbol(INDEX) {
                     state.data_symbol(INT_METADATA).ok_or("Missing Int metadata.")?
@@ -230,6 +233,16 @@ pub(super) fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<O
         // A read coroutine: x0 its frame buffer, x1 the index by address, x2 Self,
         // x3 Self: Collection, x20 self. Returns the continuation in x0 and the
         // element's address in x1; the caller copies the element out.
+        SUBSCRIPT_READ if super::super::hashed::is_values(state, call.x[3]) => {
+            let storage = call.host.read_u64(call.x[20])?;
+            let bucket = call.host.read_u64(call.x[1])?;
+            call.x[1] =
+                super::super::hashed::value_address(call.host, call.x[2], storage, bucket)?;
+            call.x[0] = state
+                .stub_address(SUBSCRIPT_READ_END)
+                .ok_or("Missing the Collection read continuation.")?;
+            Ok(Outcome::Return)
+        }
         SUBSCRIPT_READ if is_dictionary(state, call.host, call.x[3])? => {
             let [frame, metadata, self_address] = [call.x[0], call.x[2], call.x[20]];
             let storage = call.host.read_u64(self_address)?;
@@ -319,7 +332,9 @@ pub(in crate::simulator_swift) fn array_from_contiguous(
 ) -> Option<Result<Outcome, String>> {
     let [source, source_type] = [call.x[0], call.x[2]];
     let descriptor = call.host.read_u64(source_type + 8).ok()?;
-    if descriptor != state.collections.layout.contiguous_descriptor {
+    // An Array's buffer moves into the new Array as a ContiguousArray's does.
+    let layout = &state.collections.layout;
+    if descriptor != layout.contiguous_descriptor && descriptor != layout.array_descriptor {
         return None;
     }
     Some(call.host.read_u64(source).map(|buffer| {

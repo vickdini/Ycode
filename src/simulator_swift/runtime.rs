@@ -126,6 +126,18 @@ const UNKNOWN_WITNESSES: [&str; 8] = [
     "_$sBOWV.getEnumTagSinglePayload",
     "_$sBOWV.storeEnumTagSinglePayload",
 ];
+/// `Builtin.BridgeObject`: like an unknown reference, with the spare bits
+/// masked off before reference counting.
+const BRIDGE_WITNESSES: [&str; 8] = [
+    "_$sBbWV.initializeBufferWithCopyOfBuffer",
+    "_$sBbWV.destroy",
+    "_$sBbWV.initializeWithCopy",
+    "_$sBbWV.assignWithCopy",
+    "_$sBbWV.initializeWithTake",
+    "_$sBbWV.assignWithTake",
+    "_$sBbWV.getEnumTagSinglePayload",
+    "_$sBbWV.storeEnumTagSinglePayload",
+];
 const BOX_DESTROY: &str = "_swift_allocBox.destroy";
 const UNKNOWN_RETAIN: &str = "_swift_unknownObjectRetain";
 const UNKNOWN_RELEASE: &str = "_swift_unknownObjectRelease";
@@ -205,6 +217,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     data.set_u64(isa_mask, ISA_MASK);
     state.runtime.native_vwt = reference_vwt(data, "_$sBoWV", &NATIVE_WITNESSES);
     reference_vwt(data, "_$sBOWV", &UNKNOWN_WITNESSES);
+    reference_vwt(data, "_$sBbWV", &BRIDGE_WITNESSES);
     raw_pointer_vwt(data);
     state.runtime.box_destroy = data.stub(BOX_DESTROY);
     state.runtime.unknown_retain = data.stub(UNKNOWN_RETAIN);
@@ -255,6 +268,9 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
     }
     if let Some(index) = UNKNOWN_WITNESSES.iter().position(|w| *w == name) {
         return Some(witness(state, call, index, true));
+    }
+    if let Some(index) = BRIDGE_WITNESSES.iter().position(|w| *w == name) {
+        return Some(bridge_witness(state, call, index));
     }
     if let Some(operation) = name
         .strip_prefix("_swift_unknownObjectWeak")
@@ -1259,6 +1275,40 @@ fn witness(
     }
 }
 
+/// A `Builtin.BridgeObject` value witness: the unknown-object witness, with
+/// the referenced object's spare bits masked off for reference counting.
+fn bridge_witness(state: &mut SwiftState, call: &mut SwiftCall<'_>, index: usize) -> Result<Outcome, String> {
+    let strip = |value: u64| {
+        if value as i64 > 0 {
+            value & !BRIDGE_SPARE_BITS
+        } else {
+            0
+        }
+    };
+    let [a, b] = [call.x[0], call.x[1]];
+    let ops: Vec<(u64, u64)> = match index {
+        0 | 2 => {
+            let value = call.host.read_u64(b)?;
+            call.host.write_u64(a, value)?;
+            vec![(RETAIN, strip(value))]
+        }
+        1 => vec![(RELEASE, strip(call.host.read_u64(a)?))],
+        3 | 5 => {
+            let old = call.host.read_u64(a)?;
+            let new = call.host.read_u64(b)?;
+            call.host.write_u64(a, new)?;
+            if index == 3 {
+                vec![(RETAIN, strip(new)), (RELEASE, strip(old))]
+            } else {
+                vec![(RELEASE, strip(old))]
+            }
+        }
+        _ => return witness(state, call, index, true),
+    };
+    let result = (index != 1).then_some(a);
+    refcount_ops(state, call, true, result, &ops)
+}
+
 /// `getEnumTagSinglePayloadImpl` for an 8-byte pointer payload.
 fn enum_tag(host: &dyn SwiftHost, value: u64, empty_cases: u32) -> Result<u32, String> {
     pointer_enum_tag(host, value, 8, empty_cases)
@@ -1652,6 +1702,7 @@ mod tests {
         for (symbol, witnesses) in [
             ("_$sBoWV", NATIVE_WITNESSES),
             ("_$sBOWV", UNKNOWN_WITNESSES),
+            ("_$sBbWV", BRIDGE_WITNESSES),
         ] {
             let table = state.data_symbol(symbol).unwrap();
             for (index, witness) in witnesses.iter().enumerate() {
