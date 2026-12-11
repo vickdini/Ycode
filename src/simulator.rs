@@ -461,10 +461,12 @@ struct FlutterHooks {
     trace_animator_render: Option<u64>,
     trace_rasterizer_draw: Option<u64>,
     gradient_vtables: [Option<u64>; 3],
-    /// The frame counts of Skia's GIF and WebP codecs and Flutter's APNG
-    /// generator. The loader makes them answer one frame (see
-    /// `load_library_tree`).
-    frame_count_functions: [Option<u64>; 3],
+    /// `MultiFrameCodec::State::GetNextFrameAndInvokeCallback`, whose check
+    /// for a GPU the loader patches out, and
+    /// `ImageDecoderImpeller::UploadTextureToStorage`, which Ycode answers
+    /// (see `load_library_tree` and `UPLOAD_TEXTURE_IMPORT`).
+    multi_frame_next: Option<u64>,
+    upload_to_storage: Option<u64>,
     image_decode: Option<u64>,
     single_frame_callback: Option<u64>,
     /// compiler-rt's `__isPlatformVersionAtLeast`, linked into the engine for
@@ -797,6 +799,8 @@ fn run_scripted(
             let mut settings = initial_settings.clone();
             settings
                 .apply_spec(&spec)
+    // Every frame as `frame-<n>.ppm` in this folder, to follow animations.
+    let every_frame_dir = std::env::var_os("YCODE_SCREENSHOT_EACH_FRAME_DIR").map(PathBuf::from);
                 .map_err(|error| format!("YCODE_SETTINGS_AFTER_FIRST_FRAME: {error}"))?;
             Some(settings)
         }
@@ -887,6 +891,9 @@ fn run_scripted(
                         && !scripted_lifecycle
                         && !software_keyboard
                         && scripted_settings.is_none())
+                if let Some(dir) = &every_frame_dir {
+                    let _ = fs::write(dir.join(format!("frame-{}.ppm", frame.frame_number)), frame.to_ppm());
+                }
                         || input_complete);
                 rendered = Some(frame);
                 done
@@ -1557,10 +1564,11 @@ fn scan_flutter_hooks(image: &[u8], symbols: Option<&[u8]>) -> Result<FlutterHoo
                 hooks.single_frame_callback = Some(value)
             }
             b"___isPlatformVersionAtLeast" => hooks.platform_version_check = Some(value),
-            b"__ZN12SkWuffsCodec15onGetFrameCountEv" => hooks.frame_count_functions[0] = Some(value),
-            b"__ZN11SkWebpCodec15onGetFrameCountEv" => hooks.frame_count_functions[1] = Some(value),
-            b"__ZNK7flutter18APNGImageGenerator13GetFrameCountEv" => {
-                hooks.frame_count_functions[2] = Some(value)
+            name if name.starts_with(b"__ZN7flutter15MultiFrameCodec5State29GetNextFrameAndInvokeCallback") => {
+                hooks.multi_frame_next = Some(value)
+            }
+            name if name.starts_with(b"__ZN7flutter20ImageDecoderImpeller22UploadTextureToStorage") => {
+                hooks.upload_to_storage = Some(value)
             }
             b"__ZN7flutter10IOSContext6CreateERKNSt4__fl10shared_ptrIKN3fml10SyncSwitchEEERKNS_8SettingsE" => {
                 hooks.metal_only = true
@@ -1594,6 +1602,75 @@ fn decode_flutter_bitmap<'a>(
     // generator and the image info. Raw descriptors carry an optional stride.
     // Flutter 3.32 keeps the generator, then an SkImageInfo (color type at
     // 0x48, size at 0x50). Flutter 3.50 keeps its own ImageInfo first (size
+/// The import name under which Ycode answers Flutter's
+/// `ImageDecoderImpeller::UploadTextureToStorage`.
+const UPLOAD_TEXTURE_IMPORT: &str = "__ycode_flutter_UploadTextureToStorage";
+
+/// Makes `MultiFrameCodec::State::GetNextFrameAndInvokeCallback` at `offset`
+/// in `code` go on to decode the frame when the IO manager has no Impeller
+/// context, as it does when there is one. The function's first block tests
+/// the context (`ldr xN, [x7]`, the shared pointer's object) and skips the
+/// work when it is null: a following `cbz` becomes a `nop`, and a `cbnz` or
+/// `b.ne` that jumps to the work becomes a plain branch. Returns how many
+/// branches changed; none when the code doesn't have this shape.
+fn patch_out_noop_backend_check(code: &mut [u8], offset: usize) -> usize {
+    const NOP: u32 = 0xd503_201f;
+    let word = |code: &[u8], at: usize| {
+        code.get(at..at + 4).map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+    };
+    // A conditional branch's 19-bit word offset as a 26-bit `b`.
+    let branch = |insn: u32| {
+        let imm19 = (insn >> 5) & 0x7_ffff;
+        let words = ((imm19 << 13) as i32) >> 13;
+        0x1400_0000 | (words as u32 & 0x03ff_ffff)
+    };
+    let mut patched = 0;
+    for index in 0..64 {
+        let at = offset + index * 4;
+        let Some(load) = word(code, at) else { break };
+        if load & 0xffff_ffe0 != 0xf940_00e0 {
+            continue;
+        }
+        let register = load & 31;
+        for next in 1..=3 {
+            let at = at + next * 4;
+            let Some(insn) = word(code, at) else { break };
+            let replacement = match insn & 0xff00_001f {
+                op if op == 0xb400_0000 | register => NOP,
+                op if op == 0xb500_0000 | register => branch(insn),
+                _ if insn & 0xff00_001f == 0x5400_0001 => branch(insn),
+                _ => continue,
+            };
+            code[at..at + 4].copy_from_slice(&replacement.to_le_bytes());
+            patched += 1;
+            break;
+        }
+    }
+    patched
+}
+
+/// The pixels of a Skia `SkBitmap`: an `sk_sp<SkPixelRef>`, then an
+/// `SkPixmap` (pixels, row bytes, and an `SkImageInfo`: colour space, colour
+/// type, alpha type, width, height). Takes 32-bit RGBA or BGRA.
+fn sk_bitmap_pixels<'a>(bitmap: &[u8], read: impl Fn(u64) -> Option<&'a [u8]>) -> Option<Bitmap> {
+    let pixels = u64_at(bitmap, 8).ok()?;
+    let row_bytes = usize::try_from(u64_at(bitmap, 16).ok()?).ok()?;
+    let bgra = match u32_at(bitmap, 32).ok()? {
+        4 => false,
+        6 => true,
+        _ => return None,
+    };
+    let width = u32_at(bitmap, 40).ok()?;
+    let height = u32_at(bitmap, 44).ok()?;
+    Bitmap::byte_len(width, height)?;
+    let length = row_bytes.checked_mul(height as usize)?;
+    if length > MAX_BITMAP_BYTES {
+        return None;
+    }
+    let input = read(pixels)?.get(..length)?;
+    Bitmap::from_raw(width, height, row_bytes, input, bgra)
+}
+
     // at 0x30, PixelFormat at 0x38: 1 RGBA, 2 BGRA), then the generator.
     let data = read(u64_at(descriptor, 0x28).ok()?)?;
     let size = usize::try_from(u64_at(data, 0x20).ok()?).ok()?;
@@ -4683,18 +4760,23 @@ fn load_library_tree(
         apply_library_rebases(&library.rebases, library.text_base, base, &mut mapped)?;
         let mut library_text = library.text.to_vec();
         // Flutter plays an animated GIF, WebP, or PNG through its
-        // MultiFrameCodec, which without a GPU or Impeller context never
-        // answers. With a frame count of one, the engine takes the
-        // single-frame path that Ycode decodes, so the first frame shows.
-        for address in library.flutter_hooks.frame_count_functions.into_iter().flatten() {
-            let code = address
+        // MultiFrameCodec. On the iOS simulator, its
+        // `GetNextFrameAndInvokeCallback` drops the request when the IO
+        // manager has neither a Skia resource context nor an Impeller
+        // context (a "noop backend"), so the Dart callback never comes.
+        // Ycode has no GPU context, so let the request through: the engine
+        // then decodes and composes the frame itself (disposal and blending)
+        // and hands the bitmap to `UploadTextureToStorage`, which Ycode
+        // answers with a software image.
+        if let Some(address) = library.flutter_hooks.multi_frame_next
+            && let Some(offset) = address
                 .checked_sub(library.text_base)
                 .and_then(|offset| usize::try_from(offset).ok())
-                .and_then(|offset| library_text.get_mut(offset..offset.checked_add(8)?));
-            if let Some(code) = code {
-                code[..4].copy_from_slice(&0x5280_0020_u32.to_le_bytes()); // mov w0, #1
-                code[4..].copy_from_slice(&0xd65f_03c0_u32.to_le_bytes()); // ret
-            }
+        {
+            patch_out_noop_backend_check(&mut library_text, offset);
+        }
+        if let Some(address) = library.flutter_hooks.upload_to_storage {
+            imports.insert(relocate(address, 4)?, UPLOAD_TEXTURE_IMPORT.to_owned());
         }
         text.push((
             relocate(library.text_base, library.text.len())?,
@@ -11495,6 +11577,51 @@ fn execute_with_io(
                     {
                         let msg = format_c_printf(fmt, registers[2], |addr| {
                             guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                UPLOAD_TEXTURE_IMPORT => {
+                    // `std::pair<sk_sp<DlImage>, std::string>
+                    // UploadTextureToStorage(const std::shared_ptr<Context>&,
+                    // std::shared_ptr<SkBitmap>)`: the caller passes the
+                    // bitmap's shared pointer by address in x1 (and releases
+                    // it) and the result's address in x8. The engine has
+                    // composed the frame into the premultiplied bitmap.
+                    let read = |addr| guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data));
+                    let bitmap = read(registers[1])
+                        .and_then(|shared| u64_at(shared, 0).ok())
+                        .and_then(read)
+                        .and_then(|bitmap| sk_bitmap_pixels(bitmap, read));
+                    if trace_flutter {
+                        eprintln!(
+                            "[ycode-trace] UploadTextureToStorage {:?}",
+                            bitmap.as_ref().map(|bitmap| (bitmap.width, bitmap.height))
+                        );
+                    }
+                    let mut image = 0;
+                    if let Some(bitmap) = bitmap {
+                        let bytes = Bitmap::byte_len(bitmap.width, bitmap.height).unwrap_or(usize::MAX);
+                        if bitmap_bytes.saturating_add(bytes) <= MAX_BITMAP_BYTES {
+                            image = heap.alloc(16, 16, true)?;
+                            let object = writable_slice(image, 16, &mut threads, &mut heap, &mut data)
+                                .ok_or("Could not write the Flutter bitmap object.")?;
+                            object[..8].copy_from_slice(&dl_image_vtable_addr.to_le_bytes());
+                            object[8..12].copy_from_slice(&1_u32.to_le_bytes());
+                            bitmaps.insert(image, bitmap);
+                            bitmap_bytes += bytes;
+                        }
+                    }
+                    let result = writable_slice(registers[8], 32, &mut threads, &mut heap, &mut data)
+                        .ok_or("Unwritable UploadTextureToStorage result.")?;
+                    result.fill(0);
+                    result[..8].copy_from_slice(&image.to_le_bytes());
+                    if image == 0 {
+                        // A short libc++ string: the bytes, then the length
+                        // in the last byte.
+                        let message = b"Ycode could not copy it";
+                        let message = &message[..message.len().min(22)];
+                        result[8..8 + message.len()].copy_from_slice(message);
+                        result[31] = message.len() as u8;
+                    }
+                    0
+                }
                         });
                         if console {
                             crate::simulator_console::line(&String::from_utf8_lossy(&msg));
@@ -30784,6 +30911,46 @@ mod tests {
         code.resize(DESCRIPTOR, 0);
         for value in [0_u64, 40, COPY as u64, DISPOSE as u64] {
             code.extend_from_slice(&value.to_le_bytes());
+    #[test]
+    fn lets_the_multi_frame_codec_decode_without_a_gpu_context() {
+        // The first 40 instructions of
+        // `MultiFrameCodec::State::GetNextFrameAndInvokeCallback` in the
+        // Flutter 3.32.8 and 3.50.1 simulator engines.
+        let flutter_332 = "d10303ff a90767fa a9085ff8 a90957f6 a90a4ff4 a90b7bfd 9102c3fd aa0603f3 aa0203f5 \
+            aa0103f4 aa0003f6 b000e668 f9401108 f9400108 f81b83a8 f9400468 b4000428 39401108 f94000e9 \
+            7100011f fa400920 540003c1 f94002b3 f9400295 f900029f 52800200 94730d60 aa0003f4 52800028 \
+            b9000008 f9000415 52800200 94730d5a b000e828 91252108 a9005008 f9002fe0 f9400268 f9400108 910103f4";
+        let flutter_350 = "d10303ff a90767fa a9085ff8 a90957f6 a90a4ff4 a90b7bfd 9102c3fd aa0603f3 aa0203f5 \
+            aa0103f4 aa0003f6 d000d948 f9400908 f9400108 f81b83a8 f9400468 b4000068 39401108 370003c8 \
+            f94000e8 b5000388 f94002b3 f9400295 f900029f 52800200 9410fb09 aa0003f4 52800028 b9000008 \
+            f9000415 52800200 9410fb03 b000db28 9104e108 a9005008 f9002fe0 f9400268 f9400108 910103f4 910103e1";
+        let words = |text: &str| -> Vec<u8> {
+            text.split_whitespace()
+                .flat_map(|word| u32::from_str_radix(word, 16).unwrap().to_le_bytes())
+                .collect()
+        };
+        let word = |code: &[u8], index: usize| u32::from_le_bytes(code[index * 4..index * 4 + 4].try_into().unwrap());
+        // 3.32: `cmp w8, #0; ccmp x9, #0, #0, eq; b.ne work` becomes `b work`
+        // (30 instructions ahead).
+        let mut code = words(flutter_332);
+        let original = code.clone();
+        assert_eq!(patch_out_noop_backend_check(&mut code, 0), 1);
+        assert_eq!(word(&code, 21), 0x1400_001e);
+        assert_eq!(code[..84], original[..84]);
+        assert_eq!(code[88..], original[88..]);
+        // 3.50: `cbnz x8, work` becomes `b work` (28 ahead).
+        let mut code = words(flutter_350);
+        assert_eq!(patch_out_noop_backend_check(&mut code, 0), 1);
+        assert_eq!(word(&code, 20), 0x1400_001c);
+        // `ldr x8, [x7]; cbz x8, noop` falls through instead.
+        let mut code = words("f94000e8 b4000048 d503201f");
+        assert_eq!(patch_out_noop_backend_check(&mut code, 0), 1);
+        assert_eq!(word(&code, 1), 0xd503_201f);
+        // Other code is left alone.
+        let mut code = words("d10303ff a90767fa b4000428");
+        assert_eq!(patch_out_noop_backend_check(&mut code, 0), 0);
+    }
+
         }
         for word in [
             0x9100_0694_u32, // COPY: add x20, x20, #1
