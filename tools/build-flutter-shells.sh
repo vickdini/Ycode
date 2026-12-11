@@ -25,7 +25,7 @@
 set -e
 REPO=${0:A:h:h}
 SRC=$REPO/tools/flutter-shell
-OUT=${1:-$REPO/target/flutter-shells}
+OUT=${${1:-$REPO/target/flutter-shells}:A}
 CLASSIC=${YCODE_FLUTTER_CLASSIC:-${$(command -v flutter):h}}
 SCENE=${YCODE_FLUTTER_SCENE:-$HOME/Developer/flutter-3.50/flutter/bin}
 SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
@@ -50,7 +50,10 @@ plist() {
 # iOS code (ios or darwin), and its plugin class. These are the versions of
 # Ycode's Xcode-built fixtures (tests/fixtures/build-fixtures.sh). Ycode reads
 # them from each shell's YcodeFlutterShell.json and registers only the plugins
-# a project resolves at exactly these versions.
+# a project resolves at exactly these versions. A version written
+# <classic>/<scene> differs between the shells: webview_flutter_wkwebview is
+# what `flutter pub add webview_flutter` resolves with each shell's Flutter
+# (webview_flutter 4.13.1 with Flutter 3.32, 4.14.1 with Flutter 3.50).
 PLUGINS=(
   "connectivity_plus 7.3.2 ios ConnectivityPlusPlugin"
   "device_info_plus 12.4.0 ios FPPDeviceInfoPlusPlugin"
@@ -63,6 +66,7 @@ PLUGINS=(
   "shared_preferences_foundation 2.5.4 darwin SharedPreferencesPlugin"
   "sqflite_darwin 2.4.2 darwin SqflitePlugin"
   "url_launcher_ios 6.3.4 ios URLLauncherPlugin"
+  "webview_flutter_wkwebview 3.23.0/3.27.2 darwin WebViewFlutterPlugin"
 )
 # permission_handler_apple compiles in only the permissions an app enables with
 # PERMISSION_* macros. The shells enable the ones Ycode models (see
@@ -131,6 +135,8 @@ build_shell() {
     plugin_flags=(-F "$app/Frameworks")
     for line in $PLUGINS; do
       local fields=(${=line})
+      local versions=(${(s:/:)fields[2]})
+      fields[2]=${versions[$([[ $kind == scene ]] && print ${#versions} || print 1)]}
       build_plugin "$app" "$slice" $fields
       entries+=("$ENTRY")
       plugin_flags+=(-weak_framework $fields[1])

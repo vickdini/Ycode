@@ -44,7 +44,16 @@ PERMISSION_KEYS = {
     "NSCalendarsFullAccessUsageDescription": "Ycode checks calendar access.",
 }
 
-# name: packages to add, the probe, its test and arguments, and Info.plist keys.
+# webview_flutter_wkwebview is what `flutter pub add webview_flutter` resolves
+# with each shell's Flutter: webview_flutter 4.13.1 needs Flutter 3.32,
+# 4.14.1 Flutter 3.38, and webview_flutter_wkwebview 3.27 Flutter 3.47.
+WEBVIEW_PACKAGES = {
+    "classic": ["webview_flutter:4.13.1", "webview_flutter_wkwebview:3.23.0"],
+    "scene": ["webview_flutter:4.14.1", "webview_flutter_wkwebview:3.27.2"],
+}
+
+# name: packages to add (a list, or one per shell kind), the probe, its test
+# and arguments, and Info.plist keys.
 CASES = {
     "shared-preferences": dict(
         packages=["shared_preferences:2.5.3", "shared_preferences_foundation:2.5.4"],
@@ -107,6 +116,20 @@ CASES = {
             "NSCameraUsageDescription": "Takes photos to show.",
         },
     ),
+    # The page posts to a JavaScript channel, Dart runs JavaScript and reads
+    # its result, and the navigation delegate blocks a navigation.
+    "webview": dict(
+        packages=WEBVIEW_PACKAGES,
+        probe="flutter_webview.dart",
+        test=["flutter_webview.py"],
+    ),
+    # Progress and URL changes through key-value observation, and JavaScript
+    # dialogs through the UI delegate.
+    "webview-more": dict(
+        packages=WEBVIEW_PACKAGES,
+        probe="flutter_webview_more.dart",
+        test=["flutter_webview_more.py"],
+    ),
     # The shells' first two plugins, as docs/testing.md describes.
     "native-plugins": dict(
         packages=[
@@ -123,10 +146,20 @@ CASES = {
 # (their Linux implementations need different dbus versions), so the combined
 # project leaves out geolocator.
 PROBES = [case for case in CASES if case != "location"]
+
+
+def packages(case, kind):
+    """The case's packages for a shell kind, classic or scene."""
+    return case["packages"][kind] if isinstance(case["packages"], dict) else case["packages"]
+
+
 # A project without native plugins, which runs in the plain shell.
 CASES["counter"] = dict(packages=[], probe=None)
 CASES["combined"] = dict(
-    packages=sorted({package for case in PROBES for package in CASES[case]["packages"]}),
+    packages={
+        kind: sorted({package for case in PROBES for package in packages(CASES[case], kind)})
+        for kind in ("classic", "scene")
+    },
     info={key: value for case in PROBES for key, value in CASES[case].get("info", {}).items()},
 )
 
@@ -142,7 +175,7 @@ def run(command, cwd, env=None, timeout=1800, check=True):
     return result
 
 
-def create(flutter, work, name, case):
+def create(flutter, work, name, case, kind):
     # The package_info test checks the app name and version, so every project
     # is named after its fixture.
     project = work / name
@@ -154,8 +187,8 @@ def create(flutter, work, name, case):
         "version: 1.2.3+45" if line.startswith("version:") else line for line in text.splitlines()
     )
     pubspec.write_text(text + "\n")
-    if case["packages"]:
-        run([flutter, "pub", "add", *case["packages"]], project)
+    if packages(case, kind):
+        run([flutter, "pub", "add", *packages(case, kind)], project)
     if case.get("info"):
         info = project / "ios" / "Runner" / "Info.plist"
         info.parent.mkdir(parents=True, exist_ok=True)
@@ -223,7 +256,7 @@ def main():
     for name in args.only or list(CASES):
         case = CASES[name]
         print(f"{name}:", flush=True)
-        project = create(flutter, work, name, case)
+        project = create(flutter, work, name, case, kind)
         if name == "combined":
             for probe in PROBES:
                 print(f" {probe}", flush=True)
