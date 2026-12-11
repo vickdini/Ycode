@@ -698,6 +698,12 @@ fn create(id: u64, width: f64, height: f64, scale: f64, settings: Settings) {
         // without a load event.
         connect(web_view, "notify::uri", std::mem::transmute::<Pointer, GCallback>(notified as Pointer), data);
         connect(web_view, "script-dialog", std::mem::transmute::<Pointer, GCallback>(script_dialog as Pointer), data);
+        connect(
+            web_view,
+            "web-process-terminated",
+            std::mem::transmute::<Pointer, GCallback>(web_process_terminated as Pointer),
+            data,
+        );
         let mut view = View {
             window,
             web_view,
@@ -806,6 +812,15 @@ unsafe extern "C" fn load_failed(
         state: state_of(web_view),
     });
     0
+}
+
+/// WebKit tells the navigation delegate when the web content process ends.
+/// WebKitGTK's reasons: crashed (0), exceeded its memory limit (1), or ended by
+/// the API (2), which only Ycode itself would do.
+unsafe extern "C" fn web_process_terminated(_: Pointer, reason: c_int, data: Pointer) {
+    if reason != 2 {
+        report(Event::Terminated { id: data_of(data).id });
+    }
 }
 
 unsafe extern "C" fn notified(web_view: Pointer, _: Pointer, data: Pointer) {
