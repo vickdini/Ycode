@@ -278,6 +278,14 @@ impl Server {
                 session.control(json!({ "cmd": "open_url", "url": string("url")? }))?;
                 done("Opened the URL.")
             }
+            "set_status_bar" => {
+                let reply = session.control(json!({
+                    "cmd": "status_bar",
+                    "override": arguments["override"],
+                    "clear": arguments["clear"],
+                }))?;
+                done(reply["text"].as_str().unwrap_or_default())
+            }
             "press_home" => {
                 session.control(json!({ "cmd": "home" }))?;
                 done("Pressed Home. Use open_app to return to the app.")
@@ -487,6 +495,18 @@ fn tools() -> Vec<Value> {
             "Open a URL in the app, as tapping a link in another app does (deep links).",
             json!({ "url": { "type": "string" } }),
             &["url"],
+        ),
+        tool(
+            "set_status_bar",
+            "Override what the status bar shows, as `xcrun simctl status_bar override` does, for clean screenshots: the time, network, and battery. With no arguments, reports the overrides in force.",
+            json!({
+                "override": {
+                    "type": "object",
+                    "description": "simctl's flags without dashes: time (\"9:41\" or an ISO date), dataNetwork (hide, wifi, 3g, 4g, lte, lte-a, lte+, 5g, 5g+, 5g-uwb, 5g-uc), wifiMode (searching, failed, active), wifiBars (0-3), cellularMode (notSupported, searching, failed, active), cellularBars (0-4), operatorName, batteryState (charging, charged, discharging), batteryLevel (0-100)."
+                },
+                "clear": { "type": "boolean", "description": "Remove the overrides first, as `simctl status_bar clear` does." }
+            }),
+            &[],
         ),
         tool(
             "start_recording",
@@ -891,7 +911,7 @@ mod tests {
         for name in [
             "run_app", "screenshot", "tap", "swipe", "type_text", "hot_reload", "get_logs", "stop_app",
             "start_recording", "stop_recording", "get_ui_tree", "tap_element", "perform_action", "scroll",
-            "focus", "get_announcements",
+            "focus", "get_announcements", "set_status_bar",
         ] {
             assert!(names.contains(&name), "{name}");
         }

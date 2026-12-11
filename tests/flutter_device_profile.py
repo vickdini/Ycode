@@ -117,8 +117,10 @@ def expected_rows(profile, landscape):
         spec["name"],
         str(spec["status_bar"][landscape]),
         # UIWindowScene.statusBarManager: frame height, isStatusBarHidden, and
-        # statusBarStyle (default).
-        f"s{spec['status_bar'][landscape]},{int(not spec['status_bar'][landscape])},0",
+        # statusBarStyle: default (0) before the first frame, then dark
+        # content (3), which Flutter's Material app asks for through
+        # SystemChrome once it draws.
+        f"s{spec['status_bar'][landscape]},{int(not spec['status_bar'][landscape])},{3 if landscape else 0}",
     ]
 
 

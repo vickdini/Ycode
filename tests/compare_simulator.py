@@ -78,6 +78,14 @@ DEVICES = {
     "ipad-9th-gen": ("iPad (9th generation)", 2, 20, 0),
 }
 
+# Status bar height and bottom inset in landscape, in points: iPhones hide the
+# status bar in landscape and keep a 21-point home indicator inset.
+LANDSCAPE_STRIPS = {
+    "iphone-se": (0, 0),
+    "ipad-pro-11": (24, 25), "ipad-air-11": (24, 25), "ipad-air-13": (24, 25),
+    "ipad-mini": (24, 25), "ipad-9th-gen": (20, 0),
+}
+
 # Ycode YCODE_CONTENT_SIZE values and simctl's content_size names.
 CONTENT_SIZES = {
     "xs": "extra-small", "s": "small", "m": "medium", "l": "large",
@@ -118,9 +126,9 @@ def newest_ios_runtime():
     return max(ios, key=lambda r: [int(p) for p in r["version"].split(".")])["identifier"]
 
 
-def compare_device(type_name):
+def compare_device(type_name, prefix="Ycode compare"):
     """Returns the UDID of the tool's own device of this type, creating it."""
-    name = f"Ycode compare {type_name}"
+    name = f"{prefix} {type_name}"
     devices = json.loads(simctl("list", "devices", "-j").stdout)["devices"]
     for runtime_devices in devices.values():
         for device in runtime_devices:
@@ -137,7 +145,7 @@ def bundle_id(app):
 
 def apple_screenshot(args, out):
     type_name = DEVICES[args.device][0]
-    udid, booted = compare_device(type_name)
+    udid, booted = compare_device(type_name, args.sim_prefix)
     print(f"Apple: {type_name} {udid}")
     try:
         if not booted:
@@ -209,6 +217,8 @@ def ycode_screenshot(args, out):
         # The status bar, home indicator, and screen corners, without the bezel.
         flag = "--screenshot-with-frame"
         env.update(YCODE_PREVIEW_BEZEL="off", YCODE_PREVIEW_STATUS_BAR="on")
+    if args.landscape:
+        env["YCODE_ROTATE_AFTER_FIRST_FRAME"] = "landscape"
     command = [str(args.ycode), "simulate", str(args.app), flag, str(out)]
     # A static app goes idle after its last frame, and Ycode fails when asked
     # for a frame that never comes. Ask for a generous number of frames first;
@@ -298,6 +308,13 @@ def compare(args, apple_png, ycode_png, out):
     apple = Image.open(apple_png).convert("RGB")
     ycode = Image.open(ycode_png).convert("RGB")
     notes = []
+    if apple.size == ycode.size[::-1] and apple.size != ycode.size:
+        # A screenshot of a turned device: try both turns and keep the closer.
+        turns = [apple.transpose(Image.Transpose.ROTATE_90), apple.transpose(Image.Transpose.ROTATE_270)]
+        b = np.asarray(ycode, dtype=np.float64)
+        apple = min(turns, key=lambda im: np.abs(np.asarray(im, dtype=np.float64) - b).mean())
+        notes.append("Apple's screenshot was turned to match Ycode's orientation")
+        apple.save(out / "apple_turned.png")
     if apple.size != ycode.size:
         notes.append(f"sizes differ: Apple {apple.size}, Ycode {ycode.size}; Ycode resized")
         ycode = ycode.resize(apple.size, Image.LANCZOS)
@@ -305,6 +322,8 @@ def compare(args, apple_png, ycode_png, out):
     a = np.asarray(apple, dtype=np.float64)
     b = np.asarray(ycode, dtype=np.float64)
     _, scale, status_pt, bottom_pt = DEVICES[args.device]
+    if args.landscape:
+        status_pt, bottom_pt = LANDSCAPE_STRIPS.get(args.device, (0, 21))
     height = a.shape[0]
     top = int(status_pt * scale)
     bottom = height - int(bottom_pt * scale)
@@ -370,6 +389,11 @@ def main():
     parser.add_argument("--boot-settle", type=float, default=8.0,
                         help="seconds to wait after booting Apple's Simulator")
     parser.add_argument("--ycode-timeout", type=float, default=900)
+    parser.add_argument("--landscape", action="store_true",
+                        help="turn Ycode to landscape after its first frame; the app must ask "
+                        "Apple's Simulator for landscape itself, as the system-ui fixture does")
+    parser.add_argument("--sim-prefix", default="Ycode compare",
+                        help="name prefix of the Apple simulator device the tool creates")
     parser.add_argument("--keep-device", action="store_true",
                         help="leave the comparison simulator booted for the next run")
     parser.add_argument("--system-ui", action="store_true",

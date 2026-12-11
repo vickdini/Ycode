@@ -76,6 +76,11 @@ STEPS = [
     ("network", "network", "network", [["frames/network", "--device-profile", p] for p in BOTH_PHONES]),
     ("photos", "photos", "photos", [["frames/photos", "--device-profile", p] for p in BOTH_PHONES]),
     ("semantics", "semantics", "semantics", [["frames/semantics", "--device-profile", p] for p in BOTH_PHONES]),
+    # Animated GIF, WebP, and APNG through Flutter's MultiFrameCodec.
+    ("animated_images", "animated-images", "animated_images",
+     [["frames/animated-images", "--device-profile", p] for p in BOTH_PHONES]),
+    # The status bar style and a hidden status bar's safe area.
+    ("system_ui", "system-ui", "system_ui", [["frames/system-ui"]]),
     ("platform_views", "platform-views", "platform_views",
      [["frames/platform-views", "--device-profile", p] for p in BOTH_PHONES]),
     # Needs the host's web engine: WebKit on macOS, WebView2 on Windows,
@@ -111,7 +116,7 @@ STEPS = [
 # Rough relative run times, so the slowest runs start first.
 SLOW = {"location_os": 6, "location_os17": 6, "photos_os": 4, "photos_os17": 4, "permissions": 6, "permission_handler": 2, "keyboard": 4, "soft_keyboard": 4, "location": 6, "lifecycle": 4, "network": 4, "photos": 4, "deep_links": 3,
         "shared_preferences": 2, "shared_preferences_async": 2, "secure_storage": 2, "traits": 2,
-        "semantics": 3}
+        "semantics": 3, "system_ui": 4, "animated_images": 2}
 
 
 def default_jobs() -> int:

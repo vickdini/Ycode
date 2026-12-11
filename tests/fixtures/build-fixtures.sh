@@ -380,6 +380,15 @@ semantics() { cp $REPO/tests/fixtures/flutter_semantics.dart lib/main.dart; }
 # Simulator.
 gallery_compare() { cp $REPO/tests/fixtures/flutter_gallery_compare.dart lib/main.dart; cp $REPO/tests/fixtures/flutter_gallery_compare.swift ios/Runner/AppDelegate.swift; }
 text_compare() { cp $REPO/tests/fixtures/flutter_text_compare.dart lib/main.dart; cp $REPO/tests/fixtures/flutter_gallery_compare.swift ios/Runner/AppDelegate.swift; }
+# The status bar, orientation, and safe area probe, and animated images; both
+# take GALLERY_SCENE through the gallery's app delegate.
+# UIRequiresFullScreen lets an iPad app turn to the orientation it asks for.
+system_ui() {
+  cp $REPO/tests/fixtures/flutter_system_ui.dart lib/main.dart
+  cp $REPO/tests/fixtures/flutter_gallery_compare.swift ios/Runner/AppDelegate.swift
+  /usr/libexec/PlistBuddy -c "Add :UIRequiresFullScreen bool true" ios/Runner/Info.plist
+}
+animated_images() { cp $REPO/tests/fixtures/flutter_animated_images.dart lib/main.dart; cp $REPO/tests/fixtures/flutter_gallery_compare.swift ios/Runner/AppDelegate.swift; }
 build_350() {
   local name=$1-350 setup=$2
   export PATH=$FLUTTER_350:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH
@@ -419,6 +428,8 @@ build_fixture() {
     counter) build counter counter ;;
     gallery-compare) build gallery-compare gallery_compare ;;
     text-compare) build text-compare text_compare ;;
+    system-ui) build system-ui system_ui ;;
+    animated-images) build animated-images animated_images ;;
     platform-views) build_platform_views ;;
     webview) build webview webview ;;
     path-provider) build path-provider path_provider ;;
@@ -445,7 +456,7 @@ build_fixture() {
   esac
 }
 
-all=(counter gallery-compare path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity permission-handler traits deep-links permissions location lifecycle network keyboard soft-keyboard semantics photos platform-views webview counter-350 shared-preferences-350 bitmaps-350 semantics-350)
+all=(counter gallery-compare system-ui animated-images path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity permission-handler traits deep-links permissions location lifecycle network keyboard soft-keyboard semantics photos platform-views webview counter-350 shared-preferences-350 bitmaps-350 semantics-350)
 for fixture in ${@:-$all}; do
   (build_fixture $fixture)
 done

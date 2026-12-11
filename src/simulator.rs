@@ -33,7 +33,7 @@ use crate::{
         ServiceScript, Services, ServicesGuest,
     },
     simulator_settings::{self, GuestSettings},
-    simulator_strings,
+    simulator_status_bar, simulator_strings,
     simulator_urls::{self, AppLink, OpenedIn, UrlSchemes},
     simulator_swift::{
         NumberValue, SWIFT_CONTINUATION_RETURN, SWIFT_DATA_BASE, SwiftCall, SwiftHost, SwiftState,
@@ -301,6 +301,17 @@ const SYNC_BLOCK_RETURN: u64 = u64::MAX - 42;
 /// Where a release that ran `-dealloc` returns to, to release the next object
 /// of a popped autorelease pool.
 const RELEASE_QUEUE_RETURN: u64 = u64::MAX - 49;
+/// The root view controller's `preferredStatusBarStyle` and
+/// `prefersStatusBarHidden`, which UIKit asks after
+/// `setNeedsStatusBarAppearanceUpdate`, return here.
+const STATUS_BAR_QUERY_RETURN: u64 = u64::MAX - 60;
+/// A `setNeedsStatusBarAppearanceUpdate` under way: the thread, the view
+/// controller, the return address, and the queries still to make (whether
+/// each asks for the hidden state, and its selector and method).
+type StatusBarQuery = (usize, u64, u64, Vec<(bool, (u64, u64))>);
+/// The notification Flutter's platform plugin posts with the status bar
+/// style `SystemChrome.setSystemUIOverlayStyle` asks for.
+const FLUTTER_OVERLAY_STYLE_NOTIFICATION: &[u8] = b"io.flutter.plugin.platform.SystemChromeOverlayNotificationName";
 const DL_OP_TRAP_COUNT: u64 = 54;
 const DL_OP_TRAP_BASE: u64 = u64::MAX - 512;
 const DL_PATH_TRAP_COUNT: u64 = 12;
@@ -788,6 +799,8 @@ fn run_scripted(
     }
     let screenshot_path = std::env::var("YCODE_SCREENSHOT_PPM").ok();
     let frame1_screenshot_path = std::env::var("YCODE_SCREENSHOT_FRAME1_PPM").ok();
+    // Every frame as `frame-<n>.ppm` in this folder, to follow animations.
+    let every_frame_dir = std::env::var_os("YCODE_SCREENSHOT_EACH_FRAME_DIR").map(PathBuf::from);
     let scripted_orientation = match std::env::var_os("YCODE_ROTATE_AFTER_FIRST_FRAME").as_deref() {
         None => None,
         Some(value) if value == "landscape" => Some(DeviceOrientation::Landscape),
@@ -799,8 +812,6 @@ fn run_scripted(
             let mut settings = initial_settings.clone();
             settings
                 .apply_spec(&spec)
-    // Every frame as `frame-<n>.ppm` in this folder, to follow animations.
-    let every_frame_dir = std::env::var_os("YCODE_SCREENSHOT_EACH_FRAME_DIR").map(PathBuf::from);
                 .map_err(|error| format!("YCODE_SETTINGS_AFTER_FIRST_FRAME: {error}"))?;
             Some(settings)
         }
@@ -880,6 +891,9 @@ fn run_scripted(
                 {
                     let _ = fs::write(out, frame.to_ppm());
                 }
+                if let Some(dir) = &every_frame_dir {
+                    let _ = fs::write(dir.join(format!("frame-{}.ppm", frame.frame_number)), frame.to_ppm());
+                }
                 crate::simulator_record::offer(&frame);
                 let done = frame.frame_number >= target_frames
                     && ((drag_spec.is_none()
@@ -891,9 +905,6 @@ fn run_scripted(
                         && !scripted_lifecycle
                         && !software_keyboard
                         && scripted_settings.is_none())
-                if let Some(dir) = &every_frame_dir {
-                    let _ = fs::write(dir.join(format!("frame-{}.ppm", frame.frame_number)), frame.to_ppm());
-                }
                         || input_complete);
                 rendered = Some(frame);
                 done
@@ -1591,17 +1602,6 @@ fn scan_flutter_hooks(image: &[u8], symbols: Option<&[u8]>) -> Result<FlutterHoo
     Ok(hooks)
 }
 
-fn decode_flutter_bitmap<'a>(
-    descriptor: &[u8],
-    read: impl Fn(u64) -> Option<&'a [u8]>,
-    target_width: u32,
-    target_height: u32,
-    image_api_v2: bool,
-) -> Option<Bitmap> {
-    // ImageDescriptor contains the SkData reference before the image
-    // generator and the image info. Raw descriptors carry an optional stride.
-    // Flutter 3.32 keeps the generator, then an SkImageInfo (color type at
-    // 0x48, size at 0x50). Flutter 3.50 keeps its own ImageInfo first (size
 /// The import name under which Ycode answers Flutter's
 /// `ImageDecoderImpeller::UploadTextureToStorage`.
 const UPLOAD_TEXTURE_IMPORT: &str = "__ycode_flutter_UploadTextureToStorage";
@@ -1671,6 +1671,17 @@ fn sk_bitmap_pixels<'a>(bitmap: &[u8], read: impl Fn(u64) -> Option<&'a [u8]>) -
     Bitmap::from_raw(width, height, row_bytes, input, bgra)
 }
 
+fn decode_flutter_bitmap<'a>(
+    descriptor: &[u8],
+    read: impl Fn(u64) -> Option<&'a [u8]>,
+    target_width: u32,
+    target_height: u32,
+    image_api_v2: bool,
+) -> Option<Bitmap> {
+    // ImageDescriptor contains the SkData reference before the image
+    // generator and the image info. Raw descriptors carry an optional stride.
+    // Flutter 3.32 keeps the generator, then an SkImageInfo (color type at
+    // 0x48, size at 0x50). Flutter 3.50 keeps its own ImageInfo first (size
     // at 0x30, PixelFormat at 0x38: 1 RGBA, 2 BGRA), then the generator.
     let data = read(u64_at(descriptor, 0x28).ok()?)?;
     let size = usize::try_from(u64_at(data, 0x20).ok()?).ok()?;
@@ -6295,6 +6306,7 @@ fn execute_with_io(
     let mut settings = interactive
         .as_ref()
         .map_or_else(GuestSettings::default, |io| io.settings.clone());
+    simulator_status_bar::set_settings(&settings);
     // Observer callbacks (receiver, selector, method) still to run for a
     // settings change.
     let mut settings_calls = VecDeque::<(u64, u64, u64)>::new();
@@ -6302,7 +6314,6 @@ fn execute_with_io(
     let mut waiting_for_orientation_frame = false;
     let display_scale = device_profile.display_scale();
     let mut screen_rect = orientation.screen_rect(device_profile);
-    let mut safe_area_insets = device_profile.safe_area_insets(orientation).map(f64::to_bits);
     let mut threads = vec![GuestThread::new(
         0,
         GUEST_MAIN_THREAD,
@@ -6632,6 +6643,25 @@ fn execute_with_io(
         .map(|dir| dir.join("Info.plist"))
         .and_then(|path| plist::Value::from_file(path).ok())
         .and_then(plist::Value::into_dictionary);
+    // UIKit takes the status bar's style and visibility from the view
+    // controllers unless the Info.plist turns that off; both start from the
+    // Info.plist's UIStatusBarStyle and UIStatusBarHidden.
+    let plist_value = |key: &str| info_plist.as_ref().and_then(|plist| plist.get(key));
+    let status_bar_from_controllers = plist_value("UIViewControllerBasedStatusBarAppearance")
+        .and_then(plist::Value::as_boolean)
+        .unwrap_or(true);
+    simulator_status_bar::reset_app(
+        plist_value("UIStatusBarStyle")
+            .and_then(plist::Value::as_string)
+            .and_then(simulator_status_bar::Style::from_plist)
+            .unwrap_or_default(),
+        plist_value("UIStatusBarHidden").and_then(plist::Value::as_boolean).unwrap_or(false),
+        plist_value("UIRequiresFullScreen").and_then(plist::Value::as_boolean).unwrap_or(false),
+    );
+    let mut safe_area_insets = device_profile
+        .safe_area_insets_with_status_bar(orientation, simulator_status_bar::app_hidden())
+        .map(f64::to_bits);
+    let mut status_bar_queries: Vec<StatusBarQuery> = Vec::new();
     let url_schemes = UrlSchemes::from_info_plist(info_plist.as_ref())
         .with_entitlements(app_entitlements(executable).as_ref());
     let mut binding_libraries = BTreeMap::<u64, PathBuf>::new();
@@ -7837,6 +7867,30 @@ fn execute_with_io(
             pending.reverse();
             release_queues.entry(current_tid).or_default().push((pending, pc, registers[0]));
             pc = RELEASE_QUEUE_RETURN;
+        }
+        if pc == STATUS_BAR_QUERY_RETURN {
+            let index = status_bar_queries
+                .iter()
+                .rposition(|(tid, ..)| *tid == current_tid)
+                .ok_or("Unexpected status bar query return.")?;
+            let (_, controller, return_pc, queries) = &mut status_bar_queries[index];
+            if let Some((hidden, _)) = queries.pop() {
+                if hidden {
+                    simulator_status_bar::set_app_hidden(registers[0] & 0xff != 0);
+                } else {
+                    simulator_status_bar::set_app_style(simulator_status_bar::Style::from_raw(registers[0]));
+                }
+            }
+            if let Some((_, (selector, method))) = queries.last().copied() {
+                registers[0] = *controller;
+                registers[1] = selector;
+                registers[30] = STATUS_BAR_QUERY_RETURN;
+                pc = method;
+            } else {
+                pc = *return_pc;
+                status_bar_queries.remove(index);
+            }
+            continue;
         }
         if pc == FLUTTER_IMAGE_DECODE_RETURN {
             pc = guest_bytes_at(sp + 32, readable_regions(&text, &threads, &heap, &data))
@@ -10180,6 +10234,7 @@ fn execute_with_io(
             {
                 let changes = settings.changes_to(&next);
                 settings = next;
+                simulator_status_bar::set_settings(&settings);
                 if changes.locale
                     && let Some(locale) = foundation.current_locale
                     && let Some(object) = foundation.objects.get_mut(&locale)
@@ -10684,7 +10739,9 @@ fn execute_with_io(
                 .ok_or("The app has no root view layout callback for rotation.")?;
                 orientation = requested;
                 screen_rect = orientation.screen_rect(device_profile);
-                safe_area_insets = device_profile.safe_area_insets(orientation).map(f64::to_bits);
+                safe_area_insets = device_profile
+                    .safe_area_insets_with_status_bar(orientation, simulator_status_bar::app_hidden())
+                    .map(f64::to_bits);
                 if let Some(view) = guest_views.get_mut(&root_controller_view) {
                     view.set_frame(screen_rect);
                 } else if let Some(SyntheticObjectKind::View { frame, bounds, .. }) = foundation
@@ -10702,6 +10759,36 @@ fn execute_with_io(
                 registers[1] = selector;
                 registers[30] = MAIN_EVENT_LOOP_RETURN;
                 pc = method;
+            } else if rendered_frame_count >= 1
+                && !waiting_for_orientation_frame
+                && active_touch.is_none()
+                && let Some(vc_address) = root_view_controller
+                && let Some(&(vc_class, _)) = objects.live.get(&vc_address)
+                && device_profile
+                    .safe_area_insets_with_status_bar(orientation, simulator_status_bar::app_hidden())
+                    .map(f64::to_bits)
+                    != safe_area_insets
+            {
+                // The app hid or showed the status bar, which moves the top
+                // of the safe area on devices without a notch or island:
+                // lay the root view out again, as UIKit does.
+                safe_area_insets = device_profile
+                    .safe_area_insets_with_status_bar(orientation, simulator_status_bar::app_hidden())
+                    .map(f64::to_bits);
+                let memory = |address| {
+                    guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                };
+                let parent_lookup = |class| {
+                    guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+                };
+                if let Some((selector, method)) =
+                    inherited_guest_method(vc_class, b"viewDidLayoutSubviews", &classes, memory, parent_lookup)?
+                {
+                    registers[0] = vc_address;
+                    registers[1] = selector;
+                    registers[30] = MAIN_EVENT_LOOP_RETURN;
+                    pc = method;
+                }
             } else if current_tid == 0
                 && let Some((observer, selector_name, notification)) = keyboard_deliveries.pop_front()
             {
@@ -11490,6 +11577,51 @@ fn execute_with_io(
                     pc = registers[30];
                     continue;
                 }
+                UPLOAD_TEXTURE_IMPORT => {
+                    // `std::pair<sk_sp<DlImage>, std::string>
+                    // UploadTextureToStorage(const std::shared_ptr<Context>&,
+                    // std::shared_ptr<SkBitmap>)`: the caller passes the
+                    // bitmap's shared pointer by address in x1 (and releases
+                    // it) and the result's address in x8. The engine has
+                    // composed the frame into the premultiplied bitmap.
+                    let read = |addr| guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data));
+                    let bitmap = read(registers[1])
+                        .and_then(|shared| u64_at(shared, 0).ok())
+                        .and_then(read)
+                        .and_then(|bitmap| sk_bitmap_pixels(bitmap, read));
+                    if trace_flutter {
+                        eprintln!(
+                            "[ycode-trace] UploadTextureToStorage {:?}",
+                            bitmap.as_ref().map(|bitmap| (bitmap.width, bitmap.height))
+                        );
+                    }
+                    let mut image = 0;
+                    if let Some(bitmap) = bitmap {
+                        let bytes = Bitmap::byte_len(bitmap.width, bitmap.height).unwrap_or(usize::MAX);
+                        if bitmap_bytes.saturating_add(bytes) <= MAX_BITMAP_BYTES {
+                            image = heap.alloc(16, 16, true)?;
+                            let object = writable_slice(image, 16, &mut threads, &mut heap, &mut data)
+                                .ok_or("Could not write the Flutter bitmap object.")?;
+                            object[..8].copy_from_slice(&dl_image_vtable_addr.to_le_bytes());
+                            object[8..12].copy_from_slice(&1_u32.to_le_bytes());
+                            bitmaps.insert(image, bitmap);
+                            bitmap_bytes += bytes;
+                        }
+                    }
+                    let result = writable_slice(registers[8], 32, &mut threads, &mut heap, &mut data)
+                        .ok_or("Unwritable UploadTextureToStorage result.")?;
+                    result.fill(0);
+                    result[..8].copy_from_slice(&image.to_le_bytes());
+                    if image == 0 {
+                        // A short libc++ string: the bytes, then the length
+                        // in the last byte.
+                        let message = b"Ycode could not copy it";
+                        let message = &message[..message.len().min(22)];
+                        result[8..8 + message.len()].copy_from_slice(message);
+                        result[31] = message.len() as u8;
+                    }
+                    0
+                }
                 "___isPlatformVersionAtLeast" => {
                     // Apple ABI: (uint32_t platform, uint32_t major, uint32_t minor, uint32_t subminor)
                     let major = registers[1] as i32;
@@ -11577,51 +11709,6 @@ fn execute_with_io(
                     {
                         let msg = format_c_printf(fmt, registers[2], |addr| {
                             guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
-                UPLOAD_TEXTURE_IMPORT => {
-                    // `std::pair<sk_sp<DlImage>, std::string>
-                    // UploadTextureToStorage(const std::shared_ptr<Context>&,
-                    // std::shared_ptr<SkBitmap>)`: the caller passes the
-                    // bitmap's shared pointer by address in x1 (and releases
-                    // it) and the result's address in x8. The engine has
-                    // composed the frame into the premultiplied bitmap.
-                    let read = |addr| guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data));
-                    let bitmap = read(registers[1])
-                        .and_then(|shared| u64_at(shared, 0).ok())
-                        .and_then(read)
-                        .and_then(|bitmap| sk_bitmap_pixels(bitmap, read));
-                    if trace_flutter {
-                        eprintln!(
-                            "[ycode-trace] UploadTextureToStorage {:?}",
-                            bitmap.as_ref().map(|bitmap| (bitmap.width, bitmap.height))
-                        );
-                    }
-                    let mut image = 0;
-                    if let Some(bitmap) = bitmap {
-                        let bytes = Bitmap::byte_len(bitmap.width, bitmap.height).unwrap_or(usize::MAX);
-                        if bitmap_bytes.saturating_add(bytes) <= MAX_BITMAP_BYTES {
-                            image = heap.alloc(16, 16, true)?;
-                            let object = writable_slice(image, 16, &mut threads, &mut heap, &mut data)
-                                .ok_or("Could not write the Flutter bitmap object.")?;
-                            object[..8].copy_from_slice(&dl_image_vtable_addr.to_le_bytes());
-                            object[8..12].copy_from_slice(&1_u32.to_le_bytes());
-                            bitmaps.insert(image, bitmap);
-                            bitmap_bytes += bytes;
-                        }
-                    }
-                    let result = writable_slice(registers[8], 32, &mut threads, &mut heap, &mut data)
-                        .ok_or("Unwritable UploadTextureToStorage result.")?;
-                    result.fill(0);
-                    result[..8].copy_from_slice(&image.to_le_bytes());
-                    if image == 0 {
-                        // A short libc++ string: the bytes, then the length
-                        // in the last byte.
-                        let message = b"Ycode could not copy it";
-                        let message = &message[..message.len().min(22)];
-                        result[8..8 + message.len()].copy_from_slice(message);
-                        result[31] = message.len() as u8;
-                    }
-                    0
-                }
                         });
                         if console {
                             crate::simulator_console::line(&String::from_utf8_lossy(&msg));
@@ -15506,20 +15593,27 @@ fn execute_with_io(
                                     SyntheticObjectKind::Application
                                     | SyntheticObjectKind::StatusBarManager,
                                     b"isStatusBarHidden",
-                                ) => u64::from(device_profile.status_bar_height(orientation) == 0.0),
-                                // `UIStatusBarStyleDefault`: dark content on
-                                // the light appearance Ycode reports.
+                                ) => u64::from(
+                                    device_profile.status_bar_height(orientation) == 0.0
+                                        || simulator_status_bar::app_hidden(),
+                                ),
+                                // What the app asked for; `UIStatusBarStyleDefault`
+                                // until it does.
                                 (
                                     SyntheticObjectKind::Application
                                     | SyntheticObjectKind::StatusBarManager,
                                     b"statusBarStyle",
-                                ) => 0,
+                                ) => simulator_status_bar::app_style().raw(),
                                 (
                                     SyntheticObjectKind::Application
                                     | SyntheticObjectKind::StatusBarManager,
                                     b"statusBarFrame",
                                 ) => {
-                                    let height = device_profile.status_bar_height(orientation);
+                                    let height = if simulator_status_bar::app_hidden() {
+                                        0.0
+                                    } else {
+                                        device_profile.status_bar_height(orientation)
+                                    };
                                     let width = if height == 0.0 {
                                         0.0
                                     } else {
@@ -15702,13 +15796,28 @@ fn execute_with_io(
                                         continue;
                                     }
                                 }
+                                // UIKit ignores these unless the Info.plist
+                                // turns view controller based appearance off.
                                 (
                                     SyntheticObjectKind::Application,
-                                    b"setStatusBarStyle:"
-                                    | b"setStatusBarStyle:animated:"
-                                    | b"setStatusBarHidden:"
-                                    | b"setStatusBarHidden:withAnimation:",
-                                ) => 0,
+                                    b"setStatusBarStyle:" | b"setStatusBarStyle:animated:",
+                                ) => {
+                                    if !status_bar_from_controllers {
+                                        simulator_status_bar::set_app_style(simulator_status_bar::Style::from_raw(
+                                            registers[2],
+                                        ));
+                                    }
+                                    0
+                                }
+                                (
+                                    SyntheticObjectKind::Application,
+                                    b"setStatusBarHidden:" | b"setStatusBarHidden:withAnimation:",
+                                ) => {
+                                    if !status_bar_from_controllers {
+                                        simulator_status_bar::set_app_hidden(registers[2] & 0xff != 0);
+                                    }
+                                    0
+                                }
                                 (SyntheticObjectKind::Window, b"windowScene") => foundation
                                     .singleton(
                                         |s| &mut s.window_scene,
@@ -17229,6 +17338,47 @@ fn execute_with_io(
                                 ) => {
                                     let target = registers[2];
                                     foundation.observers.retain(|obs| obs.observer != target);
+                                    0
+                                }
+                                (
+                                    SyntheticObjectKind::NotificationCenter,
+                                    b"postNotificationName:object:userInfo:" | b"postNotificationName:object:",
+                                ) if registers[2] != 0 && {
+                                    let memory = |address| {
+                                        guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                                    };
+                                    read_nsstring(registers[2], &object_strings, &pointer_imports, memory)?
+                                        == FLUTTER_OVERLAY_STYLE_NOTIFICATION
+                                } => {
+                                    // Flutter's platform plugin tells its view
+                                    // controller about SystemChrome's overlay
+                                    // style this way; the controller then asks
+                                    // for a status bar appearance update. The
+                                    // observers hear it from the main event
+                                    // loop, as keyboard notifications do.
+                                    // Other posts from the app reach nobody yet.
+                                    let user_info =
+                                        if selector == b"postNotificationName:object:userInfo:" { registers[4] } else { 0 };
+                                    let notification = foundation.alloc(
+                                        SyntheticObjectKind::Service(ServiceObject::AppNotification {
+                                            name: FLUTTER_OVERLAY_STYLE_NOTIFICATION.to_vec(),
+                                            object: registers[3],
+                                            user_info,
+                                        }),
+                                        false,
+                                    )?;
+                                    for observer in &foundation.observers {
+                                        if observer.name == FLUTTER_OVERLAY_STYLE_NOTIFICATION
+                                            && !observer.selector.is_empty()
+                                            && (observer.object == 0 || observer.object == registers[3])
+                                        {
+                                            keyboard_deliveries.push_back((
+                                                observer.observer,
+                                                observer.selector.clone(),
+                                                notification,
+                                            ));
+                                        }
+                                    }
                                     0
                                 }
                                 (
@@ -19059,8 +19209,42 @@ fn execute_with_io(
                                 | b"removeInteraction:"
                                 | b"setNeedsFocusUpdate"
                                 | b"setNeedsUpdateOfSupportedInterfaceOrientations"
-                                | b"setNeedsStatusBarAppearanceUpdate"
                                 | b"setNeedsUpdateOfHomeIndicatorAutoHidden" => 0,
+                                b"setNeedsStatusBarAppearanceUpdate" => {
+                                    // UIKit asks the root view controller for the
+                                    // style and visibility again.
+                                    let controller = root_view_controller.unwrap_or(receiver);
+                                    let memory = |address| {
+                                        guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                                    };
+                                    let parent_lookup = |class| {
+                                        guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries)
+                                    };
+                                    let mut queries = Vec::new();
+                                    if status_bar_from_controllers
+                                        && let Some(&(class, _)) = objects.live.get(&controller)
+                                    {
+                                        // Popped from the end: the style first.
+                                        for (hidden, selector) in
+                                            [(true, b"prefersStatusBarHidden".as_slice()), (false, b"preferredStatusBarStyle")]
+                                        {
+                                            if let Some(found) =
+                                                inherited_guest_method(class, selector, &classes, memory, parent_lookup)?
+                                            {
+                                                queries.push((hidden, found));
+                                            }
+                                        }
+                                    }
+                                    if let Some((_, (selector, method))) = queries.last().copied() {
+                                        status_bar_queries.push((current_tid, controller, registers[30], queries));
+                                        registers[0] = controller;
+                                        registers[1] = selector;
+                                        registers[30] = STATUS_BAR_QUERY_RETURN;
+                                        pc = method;
+                                        continue;
+                                    }
+                                    0
+                                }
                                 b"traitCollection" => foundation.singleton(
                                     |s| &mut s.trait_collection,
                                     SyntheticObjectKind::TraitCollection,
@@ -30728,6 +30912,46 @@ mod tests {
     }
 
     #[test]
+    fn lets_the_multi_frame_codec_decode_without_a_gpu_context() {
+        // The first 40 instructions of
+        // `MultiFrameCodec::State::GetNextFrameAndInvokeCallback` in the
+        // Flutter 3.32.8 and 3.50.1 simulator engines.
+        let flutter_332 = "d10303ff a90767fa a9085ff8 a90957f6 a90a4ff4 a90b7bfd 9102c3fd aa0603f3 aa0203f5 \
+            aa0103f4 aa0003f6 b000e668 f9401108 f9400108 f81b83a8 f9400468 b4000428 39401108 f94000e9 \
+            7100011f fa400920 540003c1 f94002b3 f9400295 f900029f 52800200 94730d60 aa0003f4 52800028 \
+            b9000008 f9000415 52800200 94730d5a b000e828 91252108 a9005008 f9002fe0 f9400268 f9400108 910103f4";
+        let flutter_350 = "d10303ff a90767fa a9085ff8 a90957f6 a90a4ff4 a90b7bfd 9102c3fd aa0603f3 aa0203f5 \
+            aa0103f4 aa0003f6 d000d948 f9400908 f9400108 f81b83a8 f9400468 b4000068 39401108 370003c8 \
+            f94000e8 b5000388 f94002b3 f9400295 f900029f 52800200 9410fb09 aa0003f4 52800028 b9000008 \
+            f9000415 52800200 9410fb03 b000db28 9104e108 a9005008 f9002fe0 f9400268 f9400108 910103f4 910103e1";
+        let words = |text: &str| -> Vec<u8> {
+            text.split_whitespace()
+                .flat_map(|word| u32::from_str_radix(word, 16).unwrap().to_le_bytes())
+                .collect()
+        };
+        let word = |code: &[u8], index: usize| u32::from_le_bytes(code[index * 4..index * 4 + 4].try_into().unwrap());
+        // 3.32: `cmp w8, #0; ccmp x9, #0, #0, eq; b.ne work` becomes `b work`
+        // (30 instructions ahead).
+        let mut code = words(flutter_332);
+        let original = code.clone();
+        assert_eq!(patch_out_noop_backend_check(&mut code, 0), 1);
+        assert_eq!(word(&code, 21), 0x1400_001e);
+        assert_eq!(code[..84], original[..84]);
+        assert_eq!(code[88..], original[88..]);
+        // 3.50: `cbnz x8, work` becomes `b work` (28 ahead).
+        let mut code = words(flutter_350);
+        assert_eq!(patch_out_noop_backend_check(&mut code, 0), 1);
+        assert_eq!(word(&code, 20), 0x1400_001c);
+        // `ldr x8, [x7]; cbz x8, noop` falls through instead.
+        let mut code = words("f94000e8 b4000048 d503201f");
+        assert_eq!(patch_out_noop_backend_check(&mut code, 0), 1);
+        assert_eq!(word(&code, 1), 0xd503_201f);
+        // Other code is left alone.
+        let mut code = words("d10303ff a90767fa b4000428");
+        assert_eq!(patch_out_noop_backend_check(&mut code, 0), 0);
+    }
+
+    #[test]
     fn the_status_bar_manager_is_a_uikit_class() {
         let class = SyntheticClass::from_symbol("_OBJC_CLASS_$_UIStatusBarManager").unwrap();
         assert_eq!(class, SyntheticObjectKind::StatusBarManager.class());
@@ -30911,46 +31135,6 @@ mod tests {
         code.resize(DESCRIPTOR, 0);
         for value in [0_u64, 40, COPY as u64, DISPOSE as u64] {
             code.extend_from_slice(&value.to_le_bytes());
-    #[test]
-    fn lets_the_multi_frame_codec_decode_without_a_gpu_context() {
-        // The first 40 instructions of
-        // `MultiFrameCodec::State::GetNextFrameAndInvokeCallback` in the
-        // Flutter 3.32.8 and 3.50.1 simulator engines.
-        let flutter_332 = "d10303ff a90767fa a9085ff8 a90957f6 a90a4ff4 a90b7bfd 9102c3fd aa0603f3 aa0203f5 \
-            aa0103f4 aa0003f6 b000e668 f9401108 f9400108 f81b83a8 f9400468 b4000428 39401108 f94000e9 \
-            7100011f fa400920 540003c1 f94002b3 f9400295 f900029f 52800200 94730d60 aa0003f4 52800028 \
-            b9000008 f9000415 52800200 94730d5a b000e828 91252108 a9005008 f9002fe0 f9400268 f9400108 910103f4";
-        let flutter_350 = "d10303ff a90767fa a9085ff8 a90957f6 a90a4ff4 a90b7bfd 9102c3fd aa0603f3 aa0203f5 \
-            aa0103f4 aa0003f6 d000d948 f9400908 f9400108 f81b83a8 f9400468 b4000068 39401108 370003c8 \
-            f94000e8 b5000388 f94002b3 f9400295 f900029f 52800200 9410fb09 aa0003f4 52800028 b9000008 \
-            f9000415 52800200 9410fb03 b000db28 9104e108 a9005008 f9002fe0 f9400268 f9400108 910103f4 910103e1";
-        let words = |text: &str| -> Vec<u8> {
-            text.split_whitespace()
-                .flat_map(|word| u32::from_str_radix(word, 16).unwrap().to_le_bytes())
-                .collect()
-        };
-        let word = |code: &[u8], index: usize| u32::from_le_bytes(code[index * 4..index * 4 + 4].try_into().unwrap());
-        // 3.32: `cmp w8, #0; ccmp x9, #0, #0, eq; b.ne work` becomes `b work`
-        // (30 instructions ahead).
-        let mut code = words(flutter_332);
-        let original = code.clone();
-        assert_eq!(patch_out_noop_backend_check(&mut code, 0), 1);
-        assert_eq!(word(&code, 21), 0x1400_001e);
-        assert_eq!(code[..84], original[..84]);
-        assert_eq!(code[88..], original[88..]);
-        // 3.50: `cbnz x8, work` becomes `b work` (28 ahead).
-        let mut code = words(flutter_350);
-        assert_eq!(patch_out_noop_backend_check(&mut code, 0), 1);
-        assert_eq!(word(&code, 20), 0x1400_001c);
-        // `ldr x8, [x7]; cbz x8, noop` falls through instead.
-        let mut code = words("f94000e8 b4000048 d503201f");
-        assert_eq!(patch_out_noop_backend_check(&mut code, 0), 1);
-        assert_eq!(word(&code, 1), 0xd503_201f);
-        // Other code is left alone.
-        let mut code = words("d10303ff a90767fa b4000428");
-        assert_eq!(patch_out_noop_backend_check(&mut code, 0), 0);
-    }
-
         }
         for word in [
             0x9100_0694_u32, // COPY: add x20, x20, #1

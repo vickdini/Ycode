@@ -99,6 +99,35 @@ fn serve(
     Ok(())
 }
 
+/// `xcrun simctl status_bar`: `{"cmd": "status_bar", "clear": true,
+/// "override": {"time": "9:41", "batteryLevel": 50, …}}` clears the
+/// overrides, then adds those given (simctl's flag names), and replies with
+/// the overrides now in force.
+fn status_bar(request: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use crate::simulator_status_bar::{self as status_bar, Overrides};
+    let mut overrides = Overrides::default();
+    match &request["override"] {
+        serde_json::Value::Null => {}
+        serde_json::Value::Object(pairs) => {
+            for (key, value) in pairs {
+                let value = match value {
+                    serde_json::Value::String(text) => text.clone(),
+                    serde_json::Value::Number(number) => number.to_string(),
+                    _ => return Err(format!("override {key} must be a string or a number")),
+                };
+                overrides.set(key, &value)?;
+            }
+        }
+        _ => return Err("override must be an object of simctl status_bar flags and values".into()),
+    }
+    if request["clear"].as_bool().unwrap_or(false) {
+        status_bar::clear_overrides();
+    }
+    status_bar::add_overrides(&overrides);
+    let now = status_bar::overrides();
+    Ok(serde_json::json!({ "ok": true, "overrides": now.to_spec(), "text": now.describe() }))
+}
+
 fn number(request: &serde_json::Value, key: &str) -> Result<f64, String> {
     request[key].as_f64().ok_or_else(|| format!("{key} must be a number"))
 }
@@ -248,6 +277,7 @@ fn run(
             send(SimulatorCommand::OpenUrl(url.to_owned()))?;
             Ok(serde_json::json!({ "ok": true }))
         }
+        "status_bar" => status_bar(request),
         "home" => {
             send(SimulatorCommand::Lifecycle(LifecycleEvent::Home))?;
             Ok(serde_json::json!({ "ok": true }))

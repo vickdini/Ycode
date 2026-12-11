@@ -1370,10 +1370,16 @@ impl AppSimulatorWindow {
     /// when it changes.
     fn chrome_texture(&mut self, ui: &egui::Ui, layout: &FrameLayout, canvas: egui::Rect) -> Option<egui::TextureId> {
         let px_per_pt = canvas.width() / layout.size.x * ui.ctx().pixels_per_point();
+        let look = crate::simulator_bezel::status_bar_look(layout.profile);
+        let light_content = self.springboard.light_status_bar();
         let style = LayerStyle {
             system_ui: self.show_system_ui && self.texture.is_some() && self.springboard.system_ui(),
             background: ui.visuals().panel_fill.to_array(),
-            light_content: self.springboard.light_status_bar(),
+            light_content,
+            // The window doesn't read the frame's pixels: content under a
+            // light status bar is usually dark.
+            indicator_on_dark: light_content || look.light_content,
+            status_bar_key: look.key(),
         };
         let key = ChromeKey {
             layout: *layout,
@@ -1865,7 +1871,7 @@ mod tests {
         );
         assert_eq!(phone.island, None);
         let indicator = phone.home_indicator.unwrap();
-        assert_eq!((indicator.center().x, indicator.width()), (195.0, 134.0));
+        assert_eq!((indicator.center().x, indicator.width()), (195.0, 140.0));
         // The home indicator stays inside the bottom safe-area inset.
         assert!(indicator.min.y >= 844.0 - 34.0 && indicator.max.y <= 844.0);
         let landscape = SystemOverlay::layout(DeviceProfile::StandardPhone, Landscape);

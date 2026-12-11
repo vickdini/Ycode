@@ -58,6 +58,7 @@ mod simulator_services;
 mod simulator_system_libs;
 mod simulator_settings;
 mod simulator_soft_keyboard;
+mod simulator_status_bar;
 mod simulator_strings;
 mod simulator_swift;
 mod simulator_threads;

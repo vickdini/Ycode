@@ -13,8 +13,9 @@
 //!   Sizes", Use Your Loaf (measured in the Xcode 16 simulator).
 //!   <https://useyourloaf.com/blog/iphone-16-screen-sizes/>
 //! - iPhone 14 safe areas and status bar height: "iPhone 14 Screen Sizes", Use
-//!   Your Loaf. The iPhone 16e has the same 390×844 notched screen; no source
-//!   measures it separately, so it reuses the iPhone 14 values.
+//!   Your Loaf. The iPhone 16e has the same 390×844 notched screen and the
+//!   same portrait insets on Xcode 27.2's Simulator (iOS 18.5), measured with
+//!   the system UI fixture.
 //!   <https://useyourloaf.com/blog/iphone-14-screen-sizes/>
 //!   <https://useyourloaf.com/blog/iphone-17-screen-sizes/>
 //! - iPhone SE (2nd and 3rd generation): a 20 pt status bar and no other
@@ -31,7 +32,12 @@
 //!   on Xcode 27.2's Simulator (iPad Pro 11-inch (M4), iPad Air 11-inch and
 //!   13-inch (M3), iPad mini (A17 Pro)) from the safe area that the device
 //!   profile fixture paints. The articles above list 20 pt for earlier iOS
-//!   versions. Landscape wasn't measured and keeps the same insets.
+//!   versions. Landscape, measured the same way with the system UI fixture,
+//!   keeps the portrait insets on all five iPads (24/0/25/0, and 20/0/0/0 on
+//!   the iPad 9th generation).
+//! - A hidden status bar takes its height out of the top inset on devices
+//!   without a notch or Dynamic Island (iPhone SE, every iPad): measured on
+//!   the same Simulator with the system UI fixture's `hidden` scene.
 
 use crate::simulator_canvas::RenderedFrame;
 
@@ -672,6 +678,17 @@ impl DeviceProfile {
         }
     }
 
+    /// The safe-area insets while the app shows or hides the status bar:
+    /// hiding it frees its height at the top unless a notch or Dynamic
+    /// Island keeps the inset.
+    pub fn safe_area_insets_with_status_bar(self, orientation: DeviceOrientation, hidden: bool) -> [f64; 4] {
+        let mut insets = self.safe_area_insets(orientation);
+        if hidden && self.hardware().cutout == ScreenCutout::None {
+            insets[0] = (insets[0] - self.status_bar_height(orientation)).max(0.0);
+        }
+        insets
+    }
+
     /// Status bar height in points; 0 when the status bar is hidden.
     pub fn status_bar_height(self, orientation: DeviceOrientation) -> f64 {
         self.spec().status_bar[usize::from(orientation == DeviceOrientation::Landscape)]
@@ -813,5 +830,21 @@ mod tests {
             phone.environment(b"SIMULATOR_MAINSCREEN_HEIGHT").as_deref(),
             Some("2868")
         );
+    }
+
+    #[test]
+    fn a_hidden_status_bar_frees_the_top_without_a_cutout() {
+        use DeviceOrientation::{Landscape, Portrait};
+        // Measured on Apple's Simulator (iOS 18.5) with the system UI fixture.
+        let pad = DeviceProfile::IpadPro11M4;
+        assert_eq!(pad.safe_area_insets_with_status_bar(Landscape, false), [24.0, 0.0, 25.0, 0.0]);
+        assert_eq!(pad.safe_area_insets_with_status_bar(Landscape, true), [0.0, 0.0, 25.0, 0.0]);
+        let home_button_pad = DeviceProfile::Ipad9thGeneration;
+        assert_eq!(home_button_pad.safe_area_insets_with_status_bar(Landscape, false), [20.0, 0.0, 0.0, 0.0]);
+        assert_eq!(home_button_pad.safe_area_insets_with_status_bar(Portrait, true), [0.0; 4]);
+        assert_eq!(DeviceProfile::IphoneSe.safe_area_insets_with_status_bar(Portrait, true), [0.0; 4]);
+        // The Dynamic Island keeps its inset.
+        let island = DeviceProfile::Iphone16;
+        assert_eq!(island.safe_area_insets_with_status_bar(Portrait, true), island.safe_area_insets(Portrait));
     }
 }
