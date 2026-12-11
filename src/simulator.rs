@@ -17485,17 +17485,12 @@ fn execute_with_io(
                                         }),
                                         false,
                                     )?;
-                                    for observer in &foundation.observers {
-                                        if observer.name == FLUTTER_OVERLAY_STYLE_NOTIFICATION
-                                            && !observer.selector.is_empty()
-                                            && (observer.object == 0 || observer.object == registers[3])
-                                        {
-                                            keyboard_deliveries.push_back((
-                                                observer.observer,
-                                                observer.selector.clone(),
-                                                notification,
-                                            ));
-                                        }
+                                    for target in simulator_darwin::notification_targets(
+                                        &foundation.observers,
+                                        FLUTTER_OVERLAY_STYLE_NOTIFICATION,
+                                        registers[3],
+                                    ) {
+                                        keyboard_deliveries.push_back((target, notification));
                                     }
                                     0
                                 }
