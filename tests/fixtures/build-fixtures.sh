@@ -393,6 +393,25 @@ system_ui() {
   /usr/libexec/PlistBuddy -c "Add :UIRequiresFullScreen bool true" ios/Runner/Info.plist
 }
 animated_images() { cp $REPO/tests/fixtures/flutter_animated_images.dart lib/main.dart; cp $REPO/tests/fixtures/flutter_gallery_compare.swift ios/Runner/AppDelegate.swift; }
+# Firebase (FlutterFire 5.2, Firebase iOS SDK 13.2 through Swift Package
+# Manager) needs Flutter 3.44 or later, so these fixtures build with Flutter
+# 3.50.1. The default app reads tests/fixtures/firebase/GoogleService-Info.plist,
+# a made-up project that reaches no Google server, which add_google_service_info
+# adds to the Runner target's resources.
+add_google_service_info() {
+  cp $REPO/tests/fixtures/firebase/GoogleService-Info.plist ios/Runner/
+  ruby -e 'require "xcodeproj"
+    project = Xcodeproj::Project.open("ios/Runner.xcodeproj")
+    target = project.targets.find { |t| t.name == "Runner" }
+    group = project.main_group.find_subpath("Runner")
+    target.add_resources([group.new_file("GoogleService-Info.plist")])
+    project.save'
+}
+firebase_core() {
+  cp $REPO/tests/fixtures/flutter_firebase_core.dart lib/main.dart
+  flutter pub add firebase_core:5.2.0 >/dev/null
+  add_google_service_info
+}
 build_350() {
   local name=$1-350 setup=$2
   export PATH=$FLUTTER_350:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH
@@ -463,11 +482,14 @@ build_fixture() {
     semantics-350) build_350 semantics semantics ;;
     webview-350) build_350 webview webview ;;
     webview-more-350) build_350 webview-more webview_more ;;
+    firebase-core)
+      export PATH=$FLUTTER_350:$PATH
+      build firebase-core firebase_core ;;
     *) echo "Unknown fixture: $1" >&2; return 2 ;;
   esac
 }
 
-all=(counter gallery-compare system-ui animated-images path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity permission-handler traits deep-links permissions location lifecycle network keyboard soft-keyboard-v2 semantics photos platform-views webview webview-more counter-350 shared-preferences-350 bitmaps-350 semantics-350 soft-keyboard-350 webview-350 webview-more-350)
+all=(counter gallery-compare system-ui animated-images path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity permission-handler traits deep-links permissions location lifecycle network keyboard soft-keyboard-v2 semantics photos platform-views webview webview-more counter-350 shared-preferences-350 bitmaps-350 semantics-350 soft-keyboard-350 webview-350 webview-more-350 firebase-core)
 for fixture in ${@:-$all}; do
   (build_fixture $fixture)
 done

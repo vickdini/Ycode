@@ -108,7 +108,6 @@ const VW_STORE_TAG: u64 = 7;
 const VW_ALIGN_MASK: u32 = 0xff;
 const VW_NON_POD: u32 = 0x1_0000;
 const VW_NON_INLINE: u32 = 0x2_0000;
-const VW_NON_BITWISE_TAKABLE: u32 = 0x10_0000;
 const POINTER_EXTRA_INHABITANTS: u32 = 0x7fff_ffff;
 /// Pointers below this are extra inhabitants (the null page, as for arrays).
 const LEAST_VALID_POINTER: u64 = 0x1000;
@@ -658,9 +657,12 @@ impl Element {
         if element.size > 1 << 16 {
             return Err("Dictionary element type is too large.".into());
         }
-        if element.flags & VW_NON_BITWISE_TAKABLE != 0 {
-            return Err("Dictionary elements that are not bitwise takable are unsupported.".into());
-        }
+        // Elements move between buckets bitwise. Swift types that aren't
+        // bitwise takable hold weak references (`swift_unknownObjectWeak*` on
+        // platforms with Objective-C), which Ycode keeps independent of their
+        // address, so moving them bitwise is safe here; FirebaseCoreInternal's
+        // `[String: WeakContainer<HeartbeatStorage>]` needs it. C++ types that
+        // aren't bitwise movable can't be Swift dictionary elements.
         Ok(element)
     }
 

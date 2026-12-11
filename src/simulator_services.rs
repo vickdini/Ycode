@@ -20,6 +20,7 @@
 //! `YCODE_PUSH` delivers APNs payload files once the app has drawn a frame.
 
 use crate::{
+    simulator_foundation_more::{self, MoreObject},
     simulator_webview,
     simulator_container::Container,
     simulator_darwin::SyntheticClass,
@@ -100,6 +101,7 @@ pub fn is_service_class(class: SyntheticClass) -> bool {
         || simulator_photos::is_photo_class(class)
         || simulator_metal::is_metal_class(class)
         || simulator_webview::is_web_class(class)
+        || simulator_foundation_more::is_more_class(class)
 }
 
 /// `UNNotificationContent`'s properties.
@@ -193,6 +195,8 @@ pub enum ServiceObject {
     Metal(simulator_metal::MetalObject),
     /// WebKit's objects around a web view (simulator_webview.rs).
     Web(simulator_webview::WebObject),
+    /// More Foundation classes (simulator_foundation_more.rs).
+    More(MoreObject),
 }
 
 impl ServiceObject {
@@ -222,6 +226,7 @@ impl ServiceObject {
             Self::Photo(object) => object.class(),
             Self::Metal(object) => object.class(),
             Self::Web(object) => object.class(),
+            Self::More(object) => object.class(),
         }
     }
 }
@@ -1250,6 +1255,11 @@ impl Services {
         {
             return Ok(Some(reply));
         }
+        if simulator_foundation_more::is_more_class(class)
+            && let Some(reply) = simulator_foundation_more::class_message(class, selector, args, guest)?
+        {
+            return Ok(Some(reply));
+        }
         let x = &args.x;
         if simulator_urlsession::is_url_class(class)
             && let Some(reply) = self.url.class_message(class, selector, args, guest)?
@@ -1442,6 +1452,12 @@ impl Services {
         }
         if let Some(ServiceObject::Web(object)) = guest.object(receiver).cloned()
             && let Some(reply) = self.web.instance_message(receiver, &object, selector, args, guest)?
+        {
+            return Ok(Some(reply));
+        }
+        if let Some(ServiceObject::More(object)) = guest.object(receiver).cloned()
+            && let Some(reply) =
+                simulator_foundation_more::instance_message(&object, receiver, selector, args, guest)?
         {
             return Ok(Some(reply));
         }
@@ -2352,6 +2368,8 @@ pub struct Args {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Reply {
     Value(u64),
+    /// Two integers, such as an `NSRange`, returned in x0 and x1.
+    Range(u64, u64),
     Float(f64),
     /// A structure of two doubles, such as `CLLocationCoordinate2D`, returned
     /// in d0 and d1.
@@ -2436,7 +2454,8 @@ fn new_instance(class: SyntheticClass) -> Option<ServiceObject> {
             return simulator_urlsession::new_instance(class)
                 .or_else(|| simulator_photos::new_instance(class).map(ServiceObject::Photo))
                 .or_else(|| simulator_metal::new_instance(class).map(ServiceObject::Metal))
-                .or_else(|| simulator_webview::new_instance(class).map(ServiceObject::Web));
+                .or_else(|| simulator_webview::new_instance(class).map(ServiceObject::Web))
+                .or_else(|| simulator_foundation_more::new_instance(class).map(ServiceObject::More));
         }
     })
 }

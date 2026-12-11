@@ -21,7 +21,7 @@
 //! instance size from `class_ro_t` when it allocates, so realizing the class needs
 //! no further step.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::runtime::{
     POINTER_EXTRA_INHABITANTS, REFERENCE_VWT_FLAGS, RELEASE, RETAIN, VWT_BYTES, VWT_FLAGS_OFFSET,
@@ -112,6 +112,9 @@ const MAX_FIELDS: u64 = 4096;
 pub struct State {
     /// Descriptors whose completion function is running.
     initializing: BTreeSet<u64>,
+    /// Instantiated generic metadata by descriptor and key arguments, with
+    /// whether its completion function has finished.
+    generic: BTreeMap<(u64, Vec<u64>), (u64, bool)>,
 }
 
 pub fn install(_state: &mut SwiftState, data: &mut SwiftData) {
@@ -133,6 +136,29 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
     }
     Some(match call.name {
         "_swift_getSingletonMetadata" => get_singleton_metadata(state, call),
+        "_swift_getGenericMetadata" => get_generic_metadata(state, call),
+        "_swift_allocateGenericValueMetadata" => allocate_generic_value_metadata(call),
+        "_swift_allocateGenericClassMetadata" => allocate_generic_class_metadata(state, call),
+        "_swift_initClassMetadata2" | "_swift_initClassMetadata" => init_class_metadata(call),
+        "_swift_checkMetadataState" => {
+            // Metadata the guest holds is complete once it has it.
+            call.x[0] = call.x[1];
+            call.x[1] = STATE_COMPLETE;
+            Ok(Outcome::Return)
+        }
+        "_swift_getEnumTagSinglePayloadGeneric" => get_enum_tag_single_payload(call),
+        "_swift_storeEnumTagSinglePayloadGeneric" => store_enum_tag_single_payload(call),
+        "_swift_getEnumCaseMultiPayload" => {
+            let (value, metadata) = (call.x[0], call.x[1]);
+            enum_case_multi_payload(call.host, value, metadata).map(|case| {
+                call.x[0] = u64::from(case);
+                Outcome::Return
+            })
+        }
+        "_swift_storeEnumTagMultiPayload" => {
+            let (value, metadata, case) = (call.x[0], call.x[1], call.x[2] as u32);
+            store_enum_tag_multi_payload(call.host, value, metadata, case).map(|()| Outcome::Return)
+        }
         "_swift_initStructMetadata" => init_struct_metadata(call).map(|()| Outcome::Return),
         "_swift_updateClassMetadata2" | "_swift_updateClassMetadata" => {
             let [class, _flags, count, layouts, offsets] =
@@ -309,6 +335,539 @@ fn get_singleton_metadata(
         },
         data: vec![descriptor, metadata, context, cache],
     })
+}
+
+/// `TypeGenericContextDescriptorHeader` after a type descriptor's fixed part:
+/// the instantiation cache, the default pattern, and the generic context
+/// header (parameter, requirement, and key argument counts, flags).
+struct GenericHeader {
+    pattern: u64,
+    num_params: u64,
+    num_requirements: u64,
+    num_key_arguments: u64,
+    /// The address just past the header.
+    end: u64,
+}
+
+fn generic_header(host: &dyn SwiftHost, descriptor: u64) -> Result<GenericHeader, String> {
+    let flags = read_u32(host, descriptor)?;
+    if flags & FLAG_GENERIC == 0 {
+        return Err(format!("Type descriptor {descriptor:#x} is not generic."));
+    }
+    let header = match flags & 0x1f {
+        KIND_CLASS => descriptor + CLASS_DESCRIPTOR_SIZE,
+        KIND_STRUCT | KIND_ENUM => descriptor + VALUE_DESCRIPTOR_SIZE,
+        kind => return Err(format!("Generic type descriptor {descriptor:#x} has kind {kind}.")),
+    };
+    let pattern = relative(host, header + 4)?
+        .ok_or_else(|| format!("Generic type descriptor {descriptor:#x} has no metadata pattern."))?;
+    let counts = host
+        .read(header + 8, 8)
+        .ok_or("Unmapped generic context header.")?;
+    let word = |index: usize| u64::from(u16::from_le_bytes([counts[2 * index], counts[2 * index + 1]]));
+    if word(3) & 7 != 0 {
+        return Err(format!(
+            "Generic type descriptor {descriptor:#x} uses packs, values, or conditional invertible protocols, which Ycode doesn't instantiate."
+        ));
+    }
+    Ok(GenericHeader {
+        pattern,
+        num_params: word(0),
+        num_requirements: word(1),
+        num_key_arguments: word(2),
+        end: header + 16,
+    })
+}
+
+/// The offset in words of the generic arguments in a type's metadata.
+fn generic_argument_offset(host: &dyn SwiftHost, descriptor: u64) -> Result<u64, String> {
+    if read_u32(host, descriptor)? & 0x1f != KIND_CLASS {
+        // Value metadata: kind and description, then the arguments.
+        return Ok(2);
+    }
+    let (_, positive, immediate) = class_bounds(host, descriptor)?;
+    Ok(positive - immediate)
+}
+
+/// A class descriptor's metadata bounds in words: negative size, positive size,
+/// and the number of immediate members.
+fn class_bounds(host: &dyn SwiftHost, descriptor: u64) -> Result<(u64, u64, u64), String> {
+    if read_u32(host, descriptor)? & HAS_RESILIENT_SUPERCLASS != 0 {
+        return Err(format!(
+            "Class descriptor {descriptor:#x} has a resilient superclass, whose metadata the simulator cannot relocate."
+        ));
+    }
+    Ok((
+        u64::from(read_u32(host, descriptor + 24)?),
+        u64::from(read_u32(host, descriptor + 28)?),
+        u64::from(read_u32(host, descriptor + 32)?),
+    ))
+}
+
+/// `swift_getGenericMetadata(request, arguments, descriptor)`: the metadata for
+/// one set of generic arguments, instantiated from the descriptor's pattern and
+/// completed the first time, as `GenericCacheEntry` does.
+fn get_generic_metadata(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let (arguments, descriptor) = (call.x[1], call.x[2]);
+    let header = generic_header(call.host, descriptor)?;
+    let mut key = Vec::with_capacity(header.num_key_arguments as usize);
+    for index in 0..header.num_key_arguments.min(64) {
+        key.push(call.host.read_u64(arguments + 8 * index)?);
+    }
+    if let Some(&(metadata, complete)) = state.metadata.generic.get(&(descriptor, key.clone())) {
+        // A request during its own completion gets the metadata as laid out,
+        // as the runtime answers a blocked request.
+        call.x[0] = metadata;
+        call.x[1] = if complete { STATE_COMPLETE } else { STATE_LAYOUT_COMPLETE };
+        return Ok(Outcome::Return);
+    }
+    let instantiate = relative(call.host, header.pattern)?
+        .ok_or("Generic metadata pattern without an instantiation function.")?;
+    // The key arguments stay in guest memory for the instantiation function.
+    let copied = call.host.alloc(8 * key.len().max(1))?;
+    for (index, &argument) in key.iter().enumerate() {
+        call.host.write_u64(copied + 8 * index as u64, argument)?;
+    }
+    let mut data = vec![descriptor, header.pattern, copied];
+    data.extend(&key);
+    Ok(Outcome::Call {
+        target: instantiate,
+        args: vec![descriptor, copied, header.pattern],
+        context: None,
+        resume: |state, call, data| {
+            let [descriptor, pattern, copied] = [data[0], data[1], data[2]];
+            let key = data[3..].to_vec();
+            let metadata = call.x[0];
+            if metadata == 0 {
+                return Err(format!("Instantiating generic metadata for {descriptor:#x} returned nil."));
+            }
+            call.host.free(copied)?;
+            state.metadata.generic.insert((descriptor, key.clone()), (metadata, false));
+            let Some(completion) = relative(call.host, pattern + 4)? else {
+                state.metadata.generic.insert((descriptor, key), (metadata, true));
+                call.x[0] = metadata;
+                call.x[1] = STATE_COMPLETE;
+                return Ok(Outcome::Return);
+            };
+            let context = call.host.alloc(32)?;
+            let mut data = vec![descriptor, metadata, context];
+            data.extend(key);
+            Ok(Outcome::Call {
+                target: completion,
+                args: vec![metadata, context, pattern],
+                context: None,
+                resume: |state, call, data| {
+                    let [descriptor, metadata, context] = [data[0], data[1], data[2]];
+                    call.host.free(context)?;
+                    if call.x[0] != 0 && call.x[0] != metadata {
+                        // The completion waits on another type's metadata, which
+                        // the guest's own request for it completes; the runtime
+                        // would retry later, and the layout is already done.
+                        if super::trace_swift() {
+                            eprintln!(
+                                "[swift] metadata {metadata:#x} depends on {:#x}; treating it as complete",
+                                call.x[0]
+                            );
+                        }
+                    }
+                    state.metadata.generic.insert((descriptor, data[3..].to_vec()), (metadata, true));
+                    call.x[0] = metadata;
+                    call.x[1] = STATE_COMPLETE;
+                    Ok(Outcome::Return)
+                },
+                data,
+            })
+        },
+        data,
+    })
+}
+
+/// Copies a `GenericMetadataPartialPattern` (pattern, offset and size in words)
+/// to `section`.
+fn copy_partial_pattern(host: &mut dyn SwiftHost, section: u64, partial: u64) -> Result<(), String> {
+    let pattern = relative(host, partial)?.ok_or("Partial metadata pattern without data.")?;
+    let words = host.read(partial + 4, 4).ok_or("Unmapped partial metadata pattern.")?;
+    let offset = u64::from(u16::from_le_bytes([words[0], words[1]]));
+    let size = u64::from(u16::from_le_bytes([words[2], words[3]]));
+    let bytes = host
+        .read(pattern, (size * 8) as usize)
+        .ok_or("Unmapped metadata pattern data.")?;
+    host.write(section + offset * 8, &bytes)
+}
+
+/// The (offset, size) in words of a partial pattern.
+fn partial_extent(host: &dyn SwiftHost, partial: u64) -> Result<(u64, u64), String> {
+    let words = host.read(partial + 4, 4).ok_or("Unmapped partial metadata pattern.")?;
+    Ok((
+        u64::from(u16::from_le_bytes([words[0], words[1]])),
+        u64::from(u16::from_le_bytes([words[2], words[3]])),
+    ))
+}
+
+fn install_generic_arguments(
+    host: &mut dyn SwiftHost,
+    metadata: u64,
+    descriptor: u64,
+    arguments: u64,
+) -> Result<(), String> {
+    let header = generic_header(host, descriptor)?;
+    let offset = generic_argument_offset(host, descriptor)?;
+    for index in 0..header.num_key_arguments {
+        let argument = host.read_u64(arguments + 8 * index)?;
+        host.write_u64(metadata + 8 * (offset + index), argument)?;
+    }
+    Ok(())
+}
+
+/// `swift_allocateGenericValueMetadata(description, arguments, pattern,
+/// extraDataSize)`: struct or enum metadata with a private copy of the pattern's
+/// value witnesses, which the completion function then fills in.
+fn allocate_generic_value_metadata(call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [descriptor, arguments, pattern, extra] = [call.x[0], call.x[1], call.x[2], call.x[3]];
+    let host = &mut *call.host;
+    let flags = read_u32(host, pattern + 8)?;
+    let kind = u64::from((flags >> 21) & 0x7ff);
+    let bytes = host.alloc(24 + extra as usize)?;
+    let metadata = bytes + 8;
+    if flags & 1 != 0 {
+        copy_partial_pattern(host, metadata + 16, pattern + 16)?;
+    }
+    // A relative indirectable pointer: the low bit marks an indirect one.
+    let raw = read_u32(host, pattern + 12)? as i32;
+    let target = (pattern + 12).wrapping_add_signed(i64::from(raw & !1));
+    let witnesses = if raw & 1 != 0 { host.read_u64(target)? } else { target };
+    let is_enum = read_u32(host, descriptor)? & 0x1f == KIND_ENUM;
+    let table_bytes = if is_enum { VWT_BYTES + 24 } else { VWT_BYTES };
+    let table = host.alloc(table_bytes)?;
+    let copied = host
+        .read(witnesses, table_bytes)
+        .ok_or("Unmapped value witness pattern.")?;
+    host.write(table, &copied)?;
+    host.write_u64(bytes, table)?;
+    host.write_u64(metadata, kind)?;
+    host.write_u64(metadata + 8, descriptor)?;
+    install_generic_arguments(host, metadata, descriptor, arguments)?;
+    call.x[0] = metadata;
+    Ok(Outcome::Return)
+}
+
+/// `swift_allocateGenericClassMetadata(description, arguments, pattern)`, as
+/// `initializeClassMetadataFromPattern` lays it out with Objective-C interop.
+fn allocate_generic_class_metadata(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [descriptor, arguments, pattern] = [call.x[0], call.x[1], call.x[2]];
+    let host = &mut *call.host;
+    let (negative, positive, immediate) = class_bounds(host, descriptor)?;
+    let pattern_flags = read_u32(host, pattern + 8)?;
+    let has_extra = pattern_flags & 1 != 0;
+    let has_immediate = pattern_flags & (1 << 31) != 0;
+    let mut partial = pattern + 32;
+    let extra_pattern = has_extra.then(|| {
+        let address = partial;
+        partial += 8;
+        address
+    });
+    let immediate_pattern = has_immediate.then_some(partial);
+    let extra_words = match extra_pattern {
+        Some(address) => {
+            let (offset, size) = partial_extent(host, address)?;
+            offset + size
+        }
+        None => 0,
+    };
+    let total = (negative + positive + extra_words) * 8;
+    let bytes = host.alloc(total as usize)?;
+    let metadata = bytes + negative * 8;
+    let extra_data = metadata + positive * 8;
+    if let Some(address) = extra_pattern {
+        copy_partial_pattern(host, extra_data, address)?;
+    }
+    let immediate_members = metadata + (positive - immediate) * 8;
+    if let Some(address) = immediate_pattern {
+        copy_partial_pattern(host, immediate_members, address)?;
+    }
+    // Header: the heap destroyer, then the value witnesses of a reference.
+    let destroy = relative(host, pattern + 12)?.unwrap_or(0);
+    host.write_u64(metadata - 16, destroy)?;
+    let class_flags = read_u32(host, pattern + 20)?;
+    let witnesses = if class_flags & USES_SWIFT_REFCOUNTING != 0 { "_$sBoWV" } else { "_$sBOWV" };
+    let table = state
+        .data_symbol(witnesses)
+        .ok_or("The Swift runtime has no class value witness table.")?;
+    host.write_u64(metadata - 8, table)?;
+    let offsets = host.read(pattern + 24, 6).ok_or("Unmapped class metadata pattern.")?;
+    let half = |index: usize| u64::from(u16::from_le_bytes([offsets[2 * index], offsets[2 * index + 1]]));
+    let (class_ro, metaclass_object, metaclass_ro) = (half(0), half(1), half(2));
+    let metaclass = extra_data + metaclass_object * 8;
+    host.write_u64(metaclass + CLASS_DATA, extra_data + metaclass_ro * 8)?;
+    host.write_u64(metadata, metaclass)?;
+    host.write_u64(metadata + CLASS_SUPERCLASS, 0)?;
+    host.write_u64(metadata + CLASS_DATA, (extra_data + class_ro * 8) | CLASS_IS_SWIFT)?;
+    write_u32(host, metadata + CLASS_FLAGS, class_flags)?;
+    // Class size and address point, the descriptor, and the ivar destroyer.
+    write_u32(host, metadata + 56, total as u32)?;
+    write_u32(host, metadata + 60, (negative * 8) as u32)?;
+    host.write_u64(metadata + 64, descriptor)?;
+    let ivar_destroyer = relative(host, pattern + 16)?.unwrap_or(0);
+    host.write_u64(metadata + 72, ivar_destroyer)?;
+    install_generic_arguments(host, metadata, descriptor, arguments)?;
+    call.x[0] = metadata;
+    Ok(Outcome::Return)
+}
+
+/// The address of a class descriptor's vtable header, if it has one.
+fn class_vtable(host: &dyn SwiftHost, descriptor: u64) -> Result<Option<u64>, String> {
+    const HAS_VTABLE: u32 = 1 << (16 + 15);
+    let flags = read_u32(host, descriptor)?;
+    if flags & HAS_VTABLE == 0 {
+        return Ok(None);
+    }
+    let mut cursor = descriptor + CLASS_DESCRIPTOR_SIZE;
+    if flags & FLAG_GENERIC != 0 {
+        let header = generic_header(host, descriptor)?;
+        cursor = header.end + header.num_params.next_multiple_of(4) + 12 * header.num_requirements;
+    }
+    if flags & HAS_RESILIENT_SUPERCLASS != 0 {
+        cursor += 4;
+    }
+    match (flags >> INITIALIZATION_SHIFT) & 3 {
+        // Singleton initialization: cache, incomplete metadata, completion.
+        SINGLETON_INITIALIZATION => cursor += 12,
+        // Foreign initialization: the completion function.
+        2 => cursor += 4,
+        _ => {}
+    }
+    Ok(Some(cursor))
+}
+
+/// `swift_initClassMetadata2(self, flags, numFields, fieldTypes, fieldOffsets)`
+/// for a generic class: gives it the root Swift class as its superclass, fills
+/// its vtable from the descriptor's method implementations, and lays out its
+/// fields.
+fn init_class_metadata(call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [class, _flags, count, layouts, offsets] = [call.x[0], call.x[1], call.x[2], call.x[3], call.x[4]];
+    let host = &mut *call.host;
+    let descriptor = host.read_u64(class + 64)?;
+    if super::trace_swift() {
+        eprintln!(
+            "[swift] initClassMetadata class={class:#x} metaclass={:#x} descriptor={descriptor:#x} flags={:#x}",
+            host.read_u64(class)?,
+            read_u32(host, descriptor)?
+        );
+    }
+    let superclass_type = relative(host, descriptor + 20)?;
+    if superclass_type.is_some() {
+        return Err(format!(
+            "Generic class {class:#x} has a superclass, which Ycode doesn't instantiate yet."
+        ));
+    }
+    let root = host
+        .class_named(ROOT_SWIFT_CLASS)
+        .or_else(|| host.class_named(b"NSObject"))
+        .ok_or("The Swift runtime has no root class.")?;
+    host.write_u64(class + CLASS_SUPERCLASS, root)?;
+    let metaclass = host.read_u64(class)?;
+    host.write_u64(metaclass, root)?;
+    host.write_u64(metaclass + CLASS_SUPERCLASS, root)?;
+    if let Some(vtable) = class_vtable(host, descriptor)? {
+        let offset = u64::from(read_u32(host, vtable)?);
+        let size = u64::from(read_u32(host, vtable + 4)?);
+        for index in 0..size.min(MAX_FIELDS) {
+            let method = vtable + 8 + index * 8;
+            let implementation = relative(host, method + 4)?.unwrap_or(0);
+            host.write_u64(class + (offset + index) * 8, implementation)?;
+        }
+    }
+    // Every instantiation shares the pattern's ivar list, which is constant:
+    // give this one its own, with its own offset words, as the runtime's
+    // `initGenericObjCClass` does.
+    let read_only = host.read_u64(class + CLASS_DATA)? & RO_POINTER_MASK;
+    let ivars = host.read_u64(read_only + RO_IVARS)?;
+    if ivars != 0 {
+        let entries = u64::from(read_u32(host, ivars + 4)?).min(MAX_FIELDS);
+        let bytes = 8 + entries * IVAR_ENTRY_SIZE;
+        let list = host
+            .read(ivars, bytes as usize)
+            .ok_or("Unmapped generic class ivar list.")?;
+        let copy = host.alloc(bytes as usize)?;
+        host.write(copy, &list)?;
+        let words = host.alloc(8 * entries.max(1) as usize)?;
+        for index in 0..entries {
+            host.write_u64(copy + 8 + index * IVAR_ENTRY_SIZE + IVAR_OFFSET, words + index * 8)?;
+        }
+        host.write_u64(read_only + RO_IVARS, copy)?;
+    }
+    update_class_metadata(host, class, count, layouts, offsets)?;
+    call.x[0] = 0;
+    call.x[1] = 0;
+    Ok(Outcome::Return)
+}
+
+/// `getEnumTagCounts`: the tag values and bytes an enum needs beyond its
+/// payload.
+fn enum_tag_bytes(payload_size: u64, empty_cases: u32, payload_cases: u32) -> u64 {
+    let mut tags = payload_cases;
+    if empty_cases > 0 {
+        if payload_size >= 4 {
+            tags += 1;
+        } else {
+            let bits = payload_size * 8;
+            tags += ((u64::from(empty_cases) + (1 << bits) - 1) >> bits) as u32;
+        }
+    }
+    match tags {
+        0 | 1 => 0,
+        2..=255 => 1,
+        256..=65535 => 2,
+        _ => 4,
+    }
+}
+
+fn load_element(host: &dyn SwiftHost, address: u64, size: u64) -> Result<u32, String> {
+    let take = size.min(4) as usize;
+    let bytes = host.read(address, take).ok_or("Unmapped enum value.")?;
+    let mut word = [0; 4];
+    word[..take].copy_from_slice(&bytes);
+    Ok(u32::from_le_bytes(word))
+}
+
+fn store_element(host: &mut dyn SwiftHost, address: u64, value: u32, size: u64) -> Result<(), String> {
+    let mut bytes = vec![0; size as usize];
+    let take = (size as usize).min(4);
+    bytes[..take].copy_from_slice(&value.to_le_bytes()[..take]);
+    host.write(address, &bytes)
+}
+
+/// The payload type's size and extra inhabitants from its value witnesses.
+fn payload_layout(host: &dyn SwiftHost, metadata: u64) -> Result<(u64, u32), String> {
+    let table = host.read_u64(metadata - 8)?;
+    Ok((host.read_u64(table + VWT_SIZE_OFFSET)?, read_u32(host, table + VWT_FLAGS_OFFSET + 4)?))
+}
+
+/// `swift_getEnumTagSinglePayloadGeneric(value, emptyCases, payloadType,
+/// getExtraInhabitantTag)`.
+fn get_enum_tag_single_payload(call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [value, empty_cases, payload, get_tag] = [call.x[0], call.x[1], call.x[2], call.x[3]];
+    let empty_cases = empty_cases as u32;
+    let (size, extra_inhabitants) = payload_layout(call.host, payload)?;
+    if empty_cases > extra_inhabitants {
+        let bytes = enum_tag_bytes(size, empty_cases - extra_inhabitants, 1);
+        let extra_tag = load_element(call.host, value + size, bytes)?;
+        if extra_tag > 0 {
+            let from_tag = if size >= 4 { 0 } else { (extra_tag - 1) << (size * 8) };
+            let from_value = load_element(call.host, value, size)?;
+            call.x[0] = u64::from((from_tag | from_value) + extra_inhabitants + 1);
+            return Ok(Outcome::Return);
+        }
+    }
+    if extra_inhabitants > 0 {
+        return Ok(Outcome::Call {
+            target: get_tag,
+            args: vec![value, u64::from(extra_inhabitants), payload],
+            context: None,
+            resume: |_, call, _| {
+                call.x[0] &= 0xffff_ffff;
+                Ok(Outcome::Return)
+            },
+            data: Vec::new(),
+        });
+    }
+    call.x[0] = 0;
+    Ok(Outcome::Return)
+}
+
+/// `swift_storeEnumTagSinglePayloadGeneric(value, whichCase, emptyCases,
+/// payloadType, storeExtraInhabitantTag)`.
+fn store_enum_tag_single_payload(call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [value, which, empty_cases, payload, store_tag] =
+        [call.x[0], call.x[1], call.x[2], call.x[3], call.x[4]];
+    let (which, empty_cases) = (which as u32, empty_cases as u32);
+    let (size, extra_inhabitants) = payload_layout(call.host, payload)?;
+    let tag_bytes = if empty_cases > extra_inhabitants {
+        enum_tag_bytes(size, empty_cases - extra_inhabitants, 1)
+    } else {
+        0
+    };
+    if which <= extra_inhabitants {
+        if tag_bytes != 0 {
+            store_element(call.host, value + size, 0, tag_bytes)?;
+        }
+        if which == 0 {
+            return Ok(Outcome::Return);
+        }
+        return Ok(Outcome::Call {
+            target: store_tag,
+            args: vec![value, u64::from(which), u64::from(extra_inhabitants), payload],
+            context: None,
+            resume: |_, _, _| Ok(Outcome::Return),
+            data: Vec::new(),
+        });
+    }
+    let case_index = which - 1 - extra_inhabitants;
+    let (payload_index, tag_index) = if size >= 4 {
+        (case_index, 1)
+    } else {
+        let bits = size * 8;
+        (case_index & ((1 << bits) - 1), 1 + (case_index >> bits))
+    };
+    if size > 0 {
+        store_element(call.host, value, payload_index, size)?;
+    }
+    if tag_bytes > 0 {
+        store_element(call.host, value + size, tag_index, tag_bytes)?;
+    }
+    Ok(Outcome::Return)
+}
+
+/// An enum's payload size (stored in its metadata) and its number of payload
+/// cases.
+fn multi_payload_layout(host: &dyn SwiftHost, metadata: u64) -> Result<(u64, u64, u32), String> {
+    let descriptor = host.read_u64(metadata + 8)?;
+    let packed = read_u32(host, descriptor + 20)?;
+    let payload_cases = packed & 0x00ff_ffff;
+    let size_offset = u64::from(packed >> 24);
+    let table = host.read_u64(metadata - 8)?;
+    let total = host.read_u64(table + VWT_SIZE_OFFSET)?;
+    let payload_size = if size_offset != 0 {
+        host.read_u64(metadata + size_offset * 8)?
+    } else {
+        return Err(format!("Multi-payload enum metadata {metadata:#x} records no payload size."));
+    };
+    Ok((payload_size, total - payload_size, payload_cases))
+}
+
+fn enum_case_multi_payload(host: &dyn SwiftHost, value: u64, metadata: u64) -> Result<u32, String> {
+    let (payload_size, tag_bytes, payloads) = multi_payload_layout(host, metadata)?;
+    let tag = load_element(host, value + payload_size, tag_bytes)?;
+    if tag < payloads {
+        return Ok(tag);
+    }
+    let payload_value = load_element(host, value, payload_size)?;
+    Ok(if payload_size >= 4 {
+        payloads + payload_value
+    } else {
+        (payload_value | ((tag - payloads) << (payload_size * 8))) + payloads
+    })
+}
+
+fn store_enum_tag_multi_payload(
+    host: &mut dyn SwiftHost,
+    value: u64,
+    metadata: u64,
+    case: u32,
+) -> Result<(), String> {
+    let (payload_size, tag_bytes, payloads) = multi_payload_layout(host, metadata)?;
+    if case < payloads {
+        return store_element(host, value + payload_size, case, tag_bytes);
+    }
+    let empty = case - payloads;
+    let (tag, payload_value) = if payload_size >= 4 {
+        (payloads, empty)
+    } else {
+        let bits = payload_size * 8;
+        (payloads + (empty >> bits), empty & ((1 << bits) - 1))
+    };
+    store_element(host, value + payload_size, tag, tag_bytes)?;
+    store_element(host, value, payload_value, payload_size)
 }
 
 /// `SingletonMetadataInitialization::allocate` for a class template: mark it as
