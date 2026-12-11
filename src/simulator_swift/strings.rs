@@ -1304,6 +1304,18 @@ fn describe(
             metadata,
             fallback: None,
         }),
+        // `Optional<String>`, as `Optional.description` prints it: `nil` (the
+        // String's object word holds extra inhabitant 0) or `Optional("…")`.
+        KIND_OPTIONAL if host.read_u64(metadata + 16)? == strings.string_metadata => {
+            if host.read_u64(value + 8)? == 0 {
+                return Ok(Described::Text(b"nil".to_vec()));
+            }
+            let text = load_string(host, value)?;
+            let mut out = b"Optional(".to_vec();
+            super::collections::debug_quote(&String::from_utf8_lossy(&text), &mut out);
+            out.push(b')');
+            Ok(Described::Text(out))
+        }
         KIND_OBJC_CLASS_WRAPPER => describe_object(host, value),
         kind if kind > KIND_LAST_NON_CLASS => describe_object(host, value),
         KIND_METATYPE | KIND_EXISTENTIAL_METATYPE => {

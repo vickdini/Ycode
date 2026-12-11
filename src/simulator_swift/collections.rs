@@ -128,7 +128,7 @@ const GENERIC_REQ_PROTOCOL_KEY: u32 = 0x80;
 
 /// Collection witness table slots after the conformance descriptor. Guest code only
 /// hands the table to host functions such as `first`, so the entries report a gap.
-const COLLECTION_WITNESS_SLOTS: u64 = 40;
+pub(super) const COLLECTION_WITNESS_SLOTS: u64 = 40;
 /// Slots in Array's Sequence witness table, which only host functions use.
 pub(super) const SEQUENCE_WITNESS_SLOTS: u64 = 16;
 
@@ -618,6 +618,25 @@ pub fn array_metadata(
     host.write(metadata + 24, &0_u32.to_le_bytes())?;
     state.collections.metadata.insert(element, metadata);
     Ok(metadata)
+}
+
+/// The element addresses of the native Array (or ContiguousArray) `buffer`
+/// whose type is `metadata`.
+pub(super) fn array_items(
+    state: &SwiftState,
+    host: &dyn SwiftHost,
+    metadata: u64,
+    buffer: u64,
+) -> Result<Vec<u64>, String> {
+    let element = array_element(&state.collections.layout, host, metadata)?;
+    let layout = TypeLayout::read(host, element)?;
+    let buffer = native_buffer(buffer)?;
+    let count = host.read_u64(buffer + abi::ARRAY_COUNT_OFFSET)?;
+    if count > 1 << 24 {
+        return Err(format!("Swift array at {buffer:#x} is corrupt."));
+    }
+    let first = buffer + elements_offset(&layout);
+    Ok((0..count).map(|index| first + index * layout.stride).collect())
 }
 
 // MARK: - Data layout
@@ -1492,7 +1511,7 @@ fn description(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outco
 }
 
 /// `String.debugDescription`.
-fn debug_quote(text: &str, out: &mut Vec<u8>) {
+pub(super) fn debug_quote(text: &str, out: &mut Vec<u8>) {
     out.push(b'"');
     for scalar in text.chars() {
         match scalar {

@@ -433,7 +433,7 @@ fn run_reference(parts: &mut Parts, state: &State, budget: u64, extras: bool) ->
         let executed = super::run(
             &mut interpreter,
             budget,
-            [u64::MAX; 3],
+            [u64::MAX; 4],
             &mut pc,
             &mut sp,
             &mut x,
@@ -451,7 +451,7 @@ fn run_reference(parts: &mut Parts, state: &State, budget: u64, extras: bool) ->
     }
     let executed = fastpath::run(
         budget,
-        [u64::MAX; 3],
+        [u64::MAX; 4],
         &mut pc,
         &mut sp,
         &mut x,
@@ -534,7 +534,7 @@ fn run_translated_with_pages(
 }
 
 fn scan(world: &World) -> Vec<Insn> {
-    translate::scan(TEXT, [u64::MAX; 3], |address| {
+    translate::scan(TEXT, [u64::MAX; 4], |address| {
         let offset = usize::try_from(address - TEXT).ok()?;
         let bytes = world.text.get(offset..offset + 4)?;
         Some(u32::from_le_bytes(bytes.try_into().unwrap()))
@@ -771,7 +771,7 @@ fn dispatcher_matches_the_fast_loop_across_budgets() {
                 let ran = super::run(
                     &mut jit,
                     expected_count - total,
-                    [u64::MAX; 3],
+                    [u64::MAX; 4],
                     &mut cpu.pc,
                     &mut cpu.sp,
                     &mut cpu.x,
@@ -1141,7 +1141,7 @@ fn dispatcher_answers_thread_local_lookups() {
         let ran = super::run(
             &mut jit,
             2,
-            [u64::MAX; 3],
+            [u64::MAX; 4],
             &mut cpu.pc,
             &mut cpu.sp,
             &mut cpu.x,

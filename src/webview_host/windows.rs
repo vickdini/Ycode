@@ -9,8 +9,9 @@
 //! handlers are WebKit's `window.webkit.messageHandlers.<name>.postMessage`,
 //! which a document-start script forwards to `chrome.webview.postMessage`.
 //! A navigation's `NavigationStarting` is deferred until the app's
-//! navigation delegate decides. Taps, scrolling, and typing go into the
-//! page as DOM events through JavaScript.
+//! navigation delegate decides, and a JavaScript dialog's
+//! `ScriptDialogOpening` until the app's UI delegate answers it. Taps,
+//! scrolling, and typing go into the page as DOM events through JavaScript.
 //!
 //! The WebView2 runtime ships with Windows 11 and current Windows 10. Ycode
 //! doesn't link Microsoft's loader: it loads `WebView2Loader.dll` (next to
@@ -32,7 +33,8 @@ use webview2_com::{
     ContentLoadingEventHandler, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
     ExecuteScriptCompletedHandler, Microsoft::Web::WebView2::Win32::*,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler, ProcessFailedEventHandler,
+    HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    ProcessFailedEventHandler, ScriptDialogOpeningEventHandler, SourceChangedEventHandler,
     WebMessageReceivedEventHandler,
 };
 use windows::{
@@ -54,7 +56,7 @@ use windows::{
 };
 
 use super::{
-    Command, Engine, Event, LoadError, NavigationType, PageState, Request, Settings, TouchPhase,
+    Command, DialogKind, Engine, Event, LoadError, NavigationType, PageState, Request, Settings, TouchPhase,
     report,
 };
 
@@ -83,6 +85,9 @@ struct View {
     /// Loads the app started itself, which WebKit also asks the delegate
     /// about; WebView2 goes ahead with them.
     own_loads: usize,
+    /// JavaScript dialogs waiting for the app's answer, by token, with the
+    /// deferral that holds the page.
+    dialogs: BTreeMap<u64, (ICoreWebView2ScriptDialogOpeningEventArgs, ICoreWebView2Deferral)>,
     snapshot_in_flight: bool,
     snapshot_again: bool,
     touch: Option<(f64, f64, bool)>,
@@ -260,6 +265,9 @@ fn run(command: Command) {
             WAITING.with(|waiting| waiting.borrow_mut().remove(&id));
             if let Some(view) = VIEWS.with(|views| views.borrow_mut().remove(&id)) {
                 unsafe {
+                    for (_, deferral) in view.dialogs.values() {
+                        let _ = deferral.Complete();
+                    }
                     let _ = view.controller.Close();
                     let _ = DestroyWindow(view.window);
                 }
@@ -349,6 +357,17 @@ fn command_for(view: &mut View, id: u64, command: Command) {
                 {
                     view.approved.push(url.clone());
                     let _ = web_view.Navigate(&HSTRING::from(url));
+                }
+            }
+            Command::AnswerDialog { token, accept, text, .. } => {
+                if let Some((args, deferral)) = view.dialogs.remove(&token) {
+                    if accept {
+                        if let Some(text) = text {
+                            let _ = args.SetResultText(&HSTRING::from(text));
+                        }
+                        let _ = args.Accept();
+                    }
+                    let _ = deferral.Complete();
                 }
             }
             Command::Scripts { scripts, handlers, .. } => {
@@ -583,6 +602,7 @@ fn create(id: u64, width: f64, height: f64, scale: f64, settings: Settings) -> R
                 settings,
                 script_ids: Vec::new(),
                 decisions: BTreeMap::new(),
+                dialogs: BTreeMap::new(),
                 approved: Vec::new(),
                 own_loads: 0,
                 snapshot_in_flight: false,
@@ -720,6 +740,22 @@ fn connect(web_view: &ICoreWebView2, id: u64) -> windows::core::Result<()> {
             })),
             &mut token,
         )?;
+        // Same-document changes such as `location.hash` move the source
+        // and the history without a navigation.
+        web_view.add_SourceChanged(
+            &SourceChangedEventHandler::create(Box::new(move |_, _| {
+                report(Event::State { id, state: view_state(id) });
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        web_view.add_HistoryChanged(
+            &HistoryChangedEventHandler::create(Box::new(move |_, _| {
+                report(Event::State { id, state: view_state(id) });
+                Ok(())
+            })),
+            &mut token,
+        )?;
         web_view.add_DocumentTitleChanged(
             &DocumentTitleChangedEventHandler::create(Box::new(move |_, _| {
                 report(Event::State { id, state: view_state(id) });
@@ -745,6 +781,50 @@ fn connect(web_view: &ICoreWebView2, id: u64) -> windows::core::Result<()> {
                     });
                     with_view(id, |view| request_snapshot(view, id));
                 }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        // With the default dialogs off, `alert`, `confirm`, and `prompt`
+        // raise ScriptDialogOpening; a deferral holds the page until the
+        // app answers. A dialog that isn't accepted is cancelled.
+        web_view.add_ScriptDialogOpening(
+            &ScriptDialogOpeningEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_SCRIPT_DIALOG_KIND::default();
+                args.Kind(&mut kind)?;
+                let kind = match kind {
+                    COREWEBVIEW2_SCRIPT_DIALOG_KIND_ALERT => DialogKind::Alert,
+                    COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM => DialogKind::Confirm,
+                    COREWEBVIEW2_SCRIPT_DIALOG_KIND_PROMPT => DialogKind::Prompt,
+                    // iOS has no "leave this page?" dialog: the page leaves.
+                    _ => return args.Accept(),
+                };
+                let mut message = PWSTR::null();
+                args.Message(&mut message)?;
+                let mut uri = PWSTR::null();
+                args.Uri(&mut uri)?;
+                let default_text = if kind == DialogKind::Prompt {
+                    let mut text = PWSTR::null();
+                    args.DefaultText(&mut text)?;
+                    take_string(text)
+                } else {
+                    None
+                };
+                let deferral = args.GetDeferral()?;
+                let token = NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if with_view(id, |view| view.dialogs.insert(token, (args.clone(), deferral.clone()))).is_none() {
+                    return deferral.Complete();
+                }
+                report(Event::Dialog {
+                    id,
+                    token,
+                    kind,
+                    message: take_string(message).unwrap_or_default(),
+                    default_text,
+                    url: take_string(uri).unwrap_or_default(),
+                    main_frame: true,
+                });
                 Ok(())
             })),
             &mut token,

@@ -25,7 +25,7 @@
 //!
 //! Native Set storage shares the header and key fields, with the bitmap at +56.
 //!
-//! Keys must be `String` or `Int`. Mutation always builds a new table: a unique table's
+//! Keys must be `String`, `Int`, objects, or trivial enums. Mutation always builds a new table: a unique table's
 //! entries move bitwise, a shared one's are copied with value witnesses. Released
 //! storage frees its memory without destroying its elements, which leak.
 
@@ -61,9 +61,14 @@ const LITERAL: &str = "_$sSD17dictionaryLiteralSDyxq_Gx_q_td_tcfC";
 const MAKE_ITERATOR: &str = "_$sSD12makeIteratorSD0B0Vyxq__GyF";
 const ITERATOR_NEXT: &str = "_$sSD8IteratorV4nextx3key_q_5valuetSgyF";
 const SUBSCRIPT_SET: &str = "_$sSDyq_Sgxcis";
+const UNIQUE_KEYS_WITH_VALUES: &str =
+    "_$sSD20uniqueKeysWithValuesSDyxq_Gqd__n_tcSTRd__x_q_t7ElementRtd__lufC";
 const SUBSCRIPT_GET: &str = "_$sSDyq_Sgxcig";
 const FILTER: &str = "_$sSD6filterySDyxq_GSbx3key_q_5valuet_tKXEKF";
 const STORAGE_DESTROY: &str = "_ycode$ss18_DictionaryStorageCfD";
+const COLLECTION_CONFORMANCE: &str = "_$sSDyxq_GSlsMc";
+const SEQUENCE_CONFORMANCE: &str = "_$sSDyxq_GSTsMc";
+const COLLECTION_WITNESS: &str = "_ycode$sSDyxq_GSlsWP.unsupported";
 const SWIFT_RETAIN: &str = "_swift_retain";
 const SWIFT_RELEASE: &str = "_swift_release";
 
@@ -147,6 +152,10 @@ struct Layout {
     empty_set: u64,
     retain: u64,
     release: u64,
+    collection_conformance: u64,
+    collection_table: u64,
+    sequence_conformance: u64,
+    sequence_table: u64,
 }
 
 /// A handler waiting for a guest call.
@@ -259,6 +268,37 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         keys_descriptor,
         keys_table,
     );
+    // Dictionary: Collection and Sequence, for generic code such as the
+    // `map` Swift emits into clients; the tables only reach host functions.
+    let collection = data
+        .existing("_$sSlMp")
+        .expect("collections installs Collection first");
+    let collection_slots = super::collections::COLLECTION_WITNESS_SLOTS;
+    let collection_table = data.anonymous(8 * (collection_slots as usize + 1));
+    let sequence_table = data.anonymous(8 * (slots as usize + 1));
+    let unsupported = data.stub(COLLECTION_WITNESS);
+    for slot in 1..=collection_slots {
+        data.set_u64(collection_table + 8 * slot, unsupported);
+    }
+    for slot in 1..=slots {
+        data.set_u64(sequence_table + 8 * slot, unsupported);
+    }
+    let collection_conformance = super::collections::conformance(
+        data,
+        COLLECTION_CONFORMANCE,
+        collection,
+        dictionary_descriptor,
+        collection_table,
+    );
+    let sequence_conformance = super::collections::conformance(
+        data,
+        SEQUENCE_CONFORMANCE,
+        sequence,
+        dictionary_descriptor,
+        sequence_table,
+    );
+    // Collection's base conformance to Sequence, where `Element` is found.
+    data.set_u64(collection_table + 8, sequence_table);
     let set_descriptor = generic_descriptor(data, SET_DESCRIPTOR, module, b"Set", SET_ACCESSOR, 1);
     let native_descriptor = native::install(data, dictionary_descriptor);
 
@@ -286,6 +326,10 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         empty_set,
         retain: data.stub(SWIFT_RETAIN),
         release: data.stub(SWIFT_RELEASE),
+        collection_conformance,
+        collection_table,
+        sequence_conformance,
+        sequence_table,
     };
 }
 
@@ -345,6 +389,7 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
             literal(state, call)
         }
         SUBSCRIPT_GET => lookup(state, call),
+        UNIQUE_KEYS_WITH_VALUES => unique_keys_with_values(state, call),
         KEYS_ACCESSOR | KEYS_ITERATOR_ACCESSOR => {
             let view = if call.name == KEYS_ACCESSOR {
                 DictionaryKind::Keys
@@ -366,6 +411,10 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         ARRAY_FROM_SEQUENCE => super::collections::array_from_contiguous(state, call)
             .unwrap_or_else(|| array_from_keys(state, call)),
         KEYS_WITNESS => Err("Dictionary.Keys requires a native sequence operation.".into()),
+        COLLECTION_WITNESS => Err(
+            "Dictionary's Collection and Sequence witnesses are only available through host functions."
+                .into(),
+        ),
         SET_FROM_SEQUENCE => set_from_array(state, call),
         SET_CONTAINS => set_contains(state, call),
         MAKE_ITERATOR => make_iterator(state, call),
@@ -501,6 +550,82 @@ pub fn dictionary_types(
     )))
 }
 
+// MARK: - Collection
+
+/// Whether `table` is Dictionary's `Collection` or `Sequence` witness table.
+/// Generic code sees its indices as bucket offsets (`Int`): the start index
+/// is the first occupied bucket and the end index the bucket count.
+pub(super) fn is_collection(state: &SwiftState, host: &dyn SwiftHost, table: u64) -> Result<bool, String> {
+    let layout = &state.hashed.layout;
+    if table == 0 {
+        return Ok(false);
+    }
+    if table == layout.collection_table || table == layout.sequence_table {
+        return Ok(true);
+    }
+    let conformance = host.read_u64(table)?;
+    Ok(conformance != 0
+        && (conformance == layout.collection_conformance
+            || conformance == layout.sequence_conformance))
+}
+
+/// `Element`, `(key: Key, value: Value)`, of `Dictionary<Key, Value>` metadata.
+pub(super) fn element_metadata(
+    state: &mut SwiftState,
+    host: &mut dyn SwiftHost,
+    metadata: u64,
+) -> Result<u64, String> {
+    let (key, value) = dictionary_types(state, host, metadata)?
+        .ok_or("Dictionary's Collection conformance was used with another type.")?;
+    casts::tuple_metadata(&mut state.casts, host, &[key, value], Some(b"key value "))
+}
+
+pub(super) fn collection_count(host: &dyn SwiftHost, storage: u64) -> Result<u64, String> {
+    Table::read(host, storage)?.count(host)
+}
+
+/// The first occupied bucket at or after `from`, or the bucket count.
+pub(super) fn occupied_from(host: &dyn SwiftHost, storage: u64, from: u64) -> Result<u64, String> {
+    let table = Table::read(host, storage)?;
+    let mut bucket = from;
+    while bucket < table.buckets && !table.occupied(host, bucket)? {
+        bucket += 1;
+    }
+    Ok(bucket.min(table.buckets))
+}
+
+pub(super) fn end_index(host: &dyn SwiftHost, storage: u64) -> Result<u64, String> {
+    Ok(Table::read(host, storage)?.buckets)
+}
+
+/// Lays the entry at `bucket` out as a `(key: Key, value: Value)` tuple in new
+/// memory, without retaining it: the caller copies it out and then frees it.
+pub(super) fn borrow_element(
+    state: &SwiftState,
+    host: &mut dyn SwiftHost,
+    metadata: u64,
+    storage: u64,
+    bucket: u64,
+) -> Result<u64, String> {
+    let (key, value) = dictionary_types(state, host, metadata)?
+        .ok_or("Dictionary's Collection conformance was used with another type.")?;
+    let key = Element::read(host, key)?;
+    let value = Element::read(host, value)?;
+    let table = Table::read(host, storage)?;
+    if bucket >= table.buckets || !table.occupied(host, bucket)? {
+        return Err(format!(
+            "Fatal error: Attempting to access Dictionary elements using an invalid index (bucket {bucket})."
+        ));
+    }
+    let (value_offset, size, _) = pair_layout(&key, &value);
+    let element = host.alloc(size.max(1) as usize)?;
+    let key_bytes = read_bytes(host, table.key(&key, bucket), key.size)?;
+    host.write(element, &key_bytes)?;
+    let value_bytes = read_bytes(host, table.value(&value, bucket), value.size)?;
+    host.write(element + value_offset, &value_bytes)?;
+    Ok(element)
+}
+
 // MARK: - Element types
 
 /// Layout of a key or value type from its value witness table.
@@ -560,10 +685,14 @@ enum KeyKind {
     /// A Core Foundation or Objective-C object, such as the `CFString` keys of a
     /// Security framework query (`[CFString: Any]`).
     Object,
+    /// A trivial enum of this many bytes, such as a Pigeon enum with an `Int`
+    /// raw value (`[KeyValueChangeKey: Any]`): equal cases have equal bytes.
+    Trivial(u64),
 }
 
 /// Metadata kinds of object keys: foreign (Core Foundation) classes, Objective-C
 /// class wrappers, and class metadata (any kind word above the enumerated kinds).
+const KIND_ENUM: u64 = 0x201;
 const KIND_FOREIGN_CLASS: u64 = 0x203;
 const KIND_OBJC_WRAPPER: u64 = 0x305;
 const LAST_ENUMERATED_KIND: u64 = 0x7ff;
@@ -575,6 +704,8 @@ fn key_kind(state: &SwiftState, host: &dyn SwiftHost, key: &Element) -> Result<K
         Ok(KeyKind::Int)
     } else if is_object_key(host, key.metadata) {
         Ok(KeyKind::Object)
+    } else if host.read_u64(key.metadata)? == KIND_ENUM && key.is_pod() && key.size <= 8 {
+        Ok(KeyKind::Trivial(key.size))
     } else {
         Err(format!(
             "Dictionary keys of the type with metadata {:#x} are unsupported; use String, Int, or an object.",
@@ -604,6 +735,7 @@ enum KeyValue {
     Int(u64),
     ObjectText(Vec<u8>),
     Object(u64),
+    Bytes(Vec<u8>),
 }
 
 fn read_key(host: &dyn SwiftHost, kind: KeyKind, address: u64) -> Result<KeyValue, String> {
@@ -613,6 +745,7 @@ fn read_key(host: &dyn SwiftHost, kind: KeyKind, address: u64) -> Result<KeyValu
             [host.read_u64(address)?, host.read_u64(address + 8)?],
         )?),
         KeyKind::Int => KeyValue::Int(host.read_u64(address)?),
+        KeyKind::Trivial(size) => KeyValue::Bytes(read_bytes(host, address, size)?),
         KeyKind::Object => {
             let object = host.read_u64(address)?;
             match host.nsstring_bytes(object) {
@@ -627,7 +760,9 @@ fn read_key(host: &dyn SwiftHost, kind: KeyKind, address: u64) -> Result<KeyValu
 /// are only probed through host entry points, so the hash need not match `CFHash`.
 fn hash(key: &KeyValue, seed: i64) -> u64 {
     (match key {
-        KeyValue::String(bytes) | KeyValue::ObjectText(bytes) => string_hash(seed, bytes),
+        KeyValue::String(bytes) | KeyValue::ObjectText(bytes) | KeyValue::Bytes(bytes) => {
+            string_hash(seed, bytes)
+        }
         KeyValue::Int(value) | KeyValue::Object(value) => abi::Hasher::hash_u64(seed, *value),
     }) as u64
 }
@@ -862,6 +997,39 @@ pub fn build(
         host.write(table.value(&value, bucket), value_bytes)?;
     }
     Ok(table.storage)
+}
+
+/// `Dictionary(uniqueKeysWithValues:)` from an Array of `(Key, Value)`: x0 the
+/// owned array by address, x1 Key, x2 Value, x3 the sequence type, x4 `Key:
+/// Hashable`, x5 its `Sequence` conformance. The entries move into the new
+/// table, which takes over the array's references; its buffer leaks.
+fn unique_keys_with_values(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let [source, key_metadata, value_metadata, source_type] = [call.x[0], call.x[1], call.x[2], call.x[3]];
+    let host = &mut *call.host;
+    let buffer = host.read_u64(source)?;
+    let items = super::collections::array_items(state, host, source_type, buffer)
+        .map_err(|error| format!("Dictionary(uniqueKeysWithValues:) needs an Array of pairs: {error}"))?;
+    let key = Element::read(host, key_metadata)?;
+    let value = Element::read(host, value_metadata)?;
+    let (value_offset, _, _) = pair_layout(&key, &value);
+    let kind = key_kind(state, host, &key)?;
+    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(items.len());
+    for item in items {
+        let key_bytes = read_bytes(host, item, key.size)?;
+        let wanted = read_key(host, kind, item)?;
+        for (existing, _) in &entries {
+            let scratch = host.alloc(existing.len().max(1))?;
+            host.write(scratch, existing)?;
+            let same = read_key(host, kind, scratch)? == wanted;
+            host.free(scratch)?;
+            if same {
+                return Err("Fatal error: Duplicate values for key in Dictionary(uniqueKeysWithValues:).".into());
+            }
+        }
+        entries.push((key_bytes, read_bytes(host, item + value_offset, value.size)?));
+    }
+    call.x[0] = build(state, host, key_metadata, value_metadata, &entries)?;
+    Ok(Outcome::Return)
 }
 
 /// The key and value addresses of each entry, in iteration order.

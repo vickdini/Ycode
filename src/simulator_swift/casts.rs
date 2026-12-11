@@ -3033,6 +3033,14 @@ fn bridge_from_object(
         }
         return Ok(true);
     }
+    // A URL is one NSURL reference (see foundation.rs), so an NSURL becomes
+    // a URL holding it.
+    if is_module_type(host, target, "Foundation", "URL").unwrap_or(false)
+        && host.nsurl_string(object).is_ok()
+    {
+        move_reference(casts, host, dest, src, take, steps)?;
+        return Ok(true);
+    }
     // Fixed-width integers take an NSNumber whose value they hold exactly.
     for (symbol, bytes, signed) in [("_$ss5Int64VN", 8, true), ("_$ss4Int8VN", 1, true), ("_$sSuN", 8, false)] {
         if Some(target) == casts.standard_type(symbol) && inherits_named(host, class, b"NSNumber")? {
@@ -3426,8 +3434,11 @@ fn bridge_value(
                 ARRAY_TO_NSARRAY,
                 vec![host.read_u64(value)?, host.read_u64(metadata + 16)?],
             )
-        } else if is_object_newtype(host, metadata)? {
-            // `_SwiftNewtypeWrapper._bridgeToObjectiveC()` returns the raw value.
+        } else if is_object_newtype(host, metadata)?
+            || is_module_type(host, metadata, "Foundation", "URL")?
+        {
+            // `_SwiftNewtypeWrapper._bridgeToObjectiveC()` returns the raw value,
+            // and a URL its NSURL.
             let object = host.read_u64(value)?;
             steps.push(Step::call(casts.stub(UNKNOWN_RETAIN)?, vec![object]));
             return Ok(Some(object));

@@ -81,6 +81,9 @@ STEPS = [
     # Needs the host's web engine: WebKit on macOS, WebView2 on Windows,
     # WebKitGTK on Linux.
     ("webview", "webview", "webview", [["frames/webview", "--device-profile", p] for p in BOTH_PHONES]),
+    # Progress and URL changes (key-value observing) and JavaScript dialogs.
+    ("webview_more", "webview-more", "webview_more",
+     [["frames/webview-more", "--device-profile", p] for p in BOTH_PHONES]),
     # Flutter 3.50.1, built by Xcode and by xcross (see build-fixtures.sh).
     ("counter_350", "counter-350", "counter", [["frames/counter-350"]]),
     ("counter_350_xcross", "counter-350-xcross", "counter", [["frames/counter-350-xcross"]]),
@@ -91,6 +94,10 @@ STEPS = [
     ("bitmaps_350_xcross", "bitmaps-350-xcross", "bitmaps", [["frames/bitmaps-350-xcross.ppm"]]),
     ("semantics_350", "semantics-350", "semantics", [["frames/semantics-350"]]),
     ("semantics_350_xcross", "semantics-350-xcross", "semantics", [["frames/semantics-350-xcross"]]),
+    ("webview_350", "webview-350", "webview", [["frames/webview-350"]]),
+    ("webview_350_xcross", "webview-350-xcross", "webview", [["frames/webview-350-xcross"]]),
+    ("webview_more_350", "webview-more-350", "webview_more", [["frames/webview-more-350"]]),
+    ("webview_more_350_xcross", "webview-more-350-xcross", "webview_more", [["frames/webview-more-350-xcross"]]),
     # Built with optimized Objective-C and Swift, as in a Release build, for
     # iOS 15 (<name>-os) and iOS 17 (<name>-os17), which calls the runtime's
     # newer ARC entry points (see build-fixtures.sh).

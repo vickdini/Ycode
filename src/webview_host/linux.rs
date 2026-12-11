@@ -23,7 +23,7 @@ use std::{
 };
 
 use super::{
-    Command, Engine, Event, LoadError, NavigationType, PageState, Request, Settings, TouchPhase,
+    Command, DialogKind, Engine, Event, LoadError, NavigationType, PageState, Request, Settings, TouchPhase,
     report,
 };
 
@@ -97,6 +97,14 @@ struct Api {
     webkit_navigation_action_get_navigation_type: unsafe extern "C" fn(Pointer) -> c_int,
     webkit_uri_request_get_uri: unsafe extern "C" fn(Pointer) -> *const c_char,
     webkit_uri_request_get_http_method: unsafe extern "C" fn(Pointer) -> *const c_char,
+    webkit_script_dialog_ref: unsafe extern "C" fn(Pointer) -> Pointer,
+    webkit_script_dialog_unref: unsafe extern "C" fn(Pointer),
+    webkit_script_dialog_close: unsafe extern "C" fn(Pointer),
+    webkit_script_dialog_get_dialog_type: unsafe extern "C" fn(Pointer) -> c_int,
+    webkit_script_dialog_get_message: unsafe extern "C" fn(Pointer) -> *const c_char,
+    webkit_script_dialog_confirm_set_confirmed: unsafe extern "C" fn(Pointer, c_int),
+    webkit_script_dialog_prompt_get_default_text: unsafe extern "C" fn(Pointer) -> *const c_char,
+    webkit_script_dialog_prompt_set_text: unsafe extern "C" fn(Pointer, *const c_char),
     cairo_surface_flush: unsafe extern "C" fn(Pointer),
     cairo_image_surface_get_data: unsafe extern "C" fn(Pointer) -> *mut u8,
     cairo_image_surface_get_width: unsafe extern "C" fn(Pointer) -> c_int,
@@ -219,6 +227,20 @@ impl Api {
             ),
             webkit_uri_request_get_uri: load!(webkit, webkit_uri_request_get_uri),
             webkit_uri_request_get_http_method: load!(webkit, webkit_uri_request_get_http_method),
+            webkit_script_dialog_ref: load!(webkit, webkit_script_dialog_ref),
+            webkit_script_dialog_unref: load!(webkit, webkit_script_dialog_unref),
+            webkit_script_dialog_close: load!(webkit, webkit_script_dialog_close),
+            webkit_script_dialog_get_dialog_type: load!(webkit, webkit_script_dialog_get_dialog_type),
+            webkit_script_dialog_get_message: load!(webkit, webkit_script_dialog_get_message),
+            webkit_script_dialog_confirm_set_confirmed: load!(
+                webkit,
+                webkit_script_dialog_confirm_set_confirmed
+            ),
+            webkit_script_dialog_prompt_get_default_text: load!(
+                webkit,
+                webkit_script_dialog_prompt_get_default_text
+            ),
+            webkit_script_dialog_prompt_set_text: load!(webkit, webkit_script_dialog_prompt_set_text),
             cairo_surface_flush: load!(cairo, cairo_surface_flush),
             cairo_image_surface_get_data: load!(cairo, cairo_image_surface_get_data),
             cairo_image_surface_get_width: load!(cairo, cairo_image_surface_get_width),
@@ -245,6 +267,9 @@ struct View {
     scale: f64,
     settings: Settings,
     decisions: BTreeMap<u64, Pointer>,
+    /// JavaScript dialogs (`WebKitScriptDialog`s, referenced) waiting for
+    /// the app's answer, by token, with their kind.
+    dialogs: BTreeMap<u64, (Pointer, DialogKind)>,
     snapshot_in_flight: bool,
     snapshot_again: bool,
     touch: Option<(f64, f64, bool)>,
@@ -360,6 +385,10 @@ fn run(command: Command) {
                         (api.webkit_policy_decision_ignore)(*decision);
                         (api.g_object_unref)(*decision);
                     }
+                    for &(dialog, _) in view.dialogs.values() {
+                        (api.webkit_script_dialog_close)(dialog);
+                        (api.webkit_script_dialog_unref)(dialog);
+                    }
                     (api.gtk_widget_destroy)(view.window);
                 }
             }
@@ -432,6 +461,25 @@ fn command_for(view: &mut View, id: u64, command: Command) {
                         (api.webkit_policy_decision_ignore)(decision);
                     }
                     (api.g_object_unref)(decision);
+                }
+            }
+            Command::AnswerDialog { token, accept, text, .. } => {
+                if let Some((dialog, kind)) = view.dialogs.remove(&token) {
+                    match kind {
+                        DialogKind::Alert => {}
+                        DialogKind::Confirm => {
+                            (api.webkit_script_dialog_confirm_set_confirmed)(dialog, c_int::from(accept));
+                        }
+                        // Without text, prompt() returns null.
+                        DialogKind::Prompt => {
+                            if let Some(text) = text.filter(|_| accept) {
+                                let text = c_string(&text);
+                                (api.webkit_script_dialog_prompt_set_text)(dialog, text.as_ptr());
+                            }
+                        }
+                    }
+                    (api.webkit_script_dialog_close)(dialog);
+                    (api.webkit_script_dialog_unref)(dialog);
                 }
             }
             Command::Scripts { scripts, handlers, .. } => {
@@ -646,6 +694,10 @@ fn create(id: u64, width: f64, height: f64, scale: f64, settings: Settings) {
         connect(web_view, "load-failed", std::mem::transmute::<Pointer, GCallback>(load_failed as Pointer), data);
         connect(web_view, "decide-policy", std::mem::transmute::<Pointer, GCallback>(decide_policy as Pointer), data);
         connect(web_view, "notify::title", std::mem::transmute::<Pointer, GCallback>(notified as Pointer), data);
+        // Same-document changes such as `location.hash` move the URI
+        // without a load event.
+        connect(web_view, "notify::uri", std::mem::transmute::<Pointer, GCallback>(notified as Pointer), data);
+        connect(web_view, "script-dialog", std::mem::transmute::<Pointer, GCallback>(script_dialog as Pointer), data);
         let mut view = View {
             window,
             web_view,
@@ -655,6 +707,7 @@ fn create(id: u64, width: f64, height: f64, scale: f64, settings: Settings) {
             scale,
             settings,
             decisions: BTreeMap::new(),
+            dialogs: BTreeMap::new(),
             snapshot_in_flight: false,
             snapshot_again: false,
             touch: None,
@@ -825,6 +878,53 @@ unsafe extern "C" fn decide_policy(_: Pointer, decision: Pointer, kind: c_int, d
             body: None,
         },
         navigation_type,
+        main_frame: true,
+    });
+    1
+}
+
+/// `alert`, `confirm`, and `prompt` (WebKitScriptDialogType 0 to 2) wait
+/// for the app's answer: the dialog is kept and closed later, which WebKitGTK
+/// allows once the handler returns TRUE. "Leave this page?" (3) has no iOS
+/// counterpart, so the page leaves.
+unsafe extern "C" fn script_dialog(web_view: Pointer, dialog: Pointer, data: Pointer) -> c_int {
+    let api = api();
+    let id = data_of(data).id;
+    let kind = match unsafe { (api.webkit_script_dialog_get_dialog_type)(dialog) } {
+        0 => DialogKind::Alert,
+        1 => DialogKind::Confirm,
+        2 => DialogKind::Prompt,
+        _ => {
+            unsafe { (api.webkit_script_dialog_confirm_set_confirmed)(dialog, 1) };
+            return 1;
+        }
+    };
+    let (message, default_text) = unsafe {
+        (
+            rust_string((api.webkit_script_dialog_get_message)(dialog)).unwrap_or_default(),
+            if kind == DialogKind::Prompt {
+                rust_string((api.webkit_script_dialog_prompt_get_default_text)(dialog))
+            } else {
+                None
+            },
+        )
+    };
+    let token = NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let kept = with_view(id, |view| {
+        view.dialogs.insert(token, (unsafe { (api.webkit_script_dialog_ref)(dialog) }, kind));
+    });
+    if kept.is_none() {
+        // Handled: the dialog closes when the handler returns.
+        return 1;
+    }
+    let url = state_of(web_view).url.unwrap_or_default();
+    report(Event::Dialog {
+        id,
+        token,
+        kind,
+        message,
+        default_text,
+        url,
         main_frame: true,
     });
     1

@@ -1235,6 +1235,12 @@ pub const SYNTHETIC_STRING_GLOBALS: &[(&str, &[u8])] = &[
     ("_NSPOSIXErrorDomain", b"NSPOSIXErrorDomain"),
     ("_NSOSStatusErrorDomain", b"NSOSStatusErrorDomain"),
     ("_NSMachErrorDomain", b"NSMachErrorDomain"),
+    // Key-value observing change dictionary keys.
+    ("_NSKeyValueChangeKindKey", b"kind"),
+    ("_NSKeyValueChangeNewKey", b"new"),
+    ("_NSKeyValueChangeOldKey", b"old"),
+    ("_NSKeyValueChangeIndexesKey", b"indexes"),
+    ("_NSKeyValueChangeNotificationIsPriorKey", b"notificationIsPrior"),
     ("_NSLocaleLanguageCode", b"kCFLocaleLanguageCode"),
     ("_NSLocaleCountryCode", b"kCFLocaleCountryCode"),
     ("_NSLocaleScriptCode", b"kCFLocaleScriptCode"),
