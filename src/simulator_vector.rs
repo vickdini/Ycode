@@ -661,17 +661,38 @@ pub(super) fn execute(
             }
             vectors[destination] = out;
         }
-        // Vector FP narrow/widen: FCVTN/FCVTN2 (2d -> 2s), FCVTL/FCVTL2 (2s -> 2d).
+        // Vector FP narrow/widen: FCVTN/FCVTN2 (2d -> 2s, 4s -> 4h), FCVTL/FCVTL2
+        // (2s -> 2d, 4h -> 4s).
         Opcode::SimdFloatResize => {
             let wide = instruction & (1 << 30) != 0;
             let sz = instruction & (1 << 22) != 0;
             let widen = instruction & (1 << 12) != 0;
-            if !sz {
-                return Err(format!(
-                    "Unsupported ARM64 half-precision FCVT opcode {instruction:#010x} at guest address {current_pc:#x}."
-                ));
-            }
             let src = vectors[source];
+            if !sz {
+                // FCVTL/FCVTL2 (4h -> 4s) and FCVTN/FCVTN2 (4s -> 4h).
+                let half = if wide { 8 } else { 0 };
+                if widen {
+                    let mut out = [0_u8; 16];
+                    for lane in 0..4 {
+                        let at = half + lane * 2;
+                        let v = u16::from_le_bytes([src[at], src[at + 1]]);
+                        out[lane * 4..lane * 4 + 4].copy_from_slice(
+                            &crate::simulator_neon::f16_to_f32(v).to_le_bytes(),
+                        );
+                    }
+                    vectors[destination] = out;
+                } else {
+                    let mut out = if wide { vectors[destination] } else { [0_u8; 16] };
+                    for lane in 0..4 {
+                        let v = f32::from_le_bytes(src[lane * 4..lane * 4 + 4].try_into().unwrap());
+                        out[half + lane * 2..half + lane * 2 + 2].copy_from_slice(
+                            &crate::simulator_neon::f32_to_f16(v).to_le_bytes(),
+                        );
+                    }
+                    vectors[destination] = out;
+                }
+                return Ok(true);
+            }
             if widen {
                 let base = if wide { 8 } else { 0 };
                 let mut out = [0_u8; 16];
@@ -1786,4 +1807,27 @@ pub(super) fn execute(
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_single_lanes_to_and_from_half_precision() {
+        let mut vectors = [[0_u8; 16]; 32];
+        let mut registers = [0_u64; 32];
+        let mut flags = Flags::default();
+        for (lane, value) in [1.0_f32, -2.0, 0.5, 65504.0].iter().enumerate() {
+            vectors[1][lane * 4..lane * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut run = |word, vectors: &mut [[u8; 16]; 32]| {
+            assert!(execute(Opcode::SimdFloatResize, word, 0, vectors, &mut registers, &mut flags).unwrap());
+        };
+        run(0x0e21_6820, &mut vectors); // fcvtn v0.4h, v1.4s
+        assert_eq!(&vectors[0][..8], &[0x00, 0x3c, 0x00, 0xc0, 0x00, 0x38, 0xff, 0x7b]);
+        assert_eq!(&vectors[0][8..], &[0; 8]);
+        run(0x0e21_7802, &mut vectors); // fcvtl v2.4s, v0.4h
+        assert_eq!(vectors[2], vectors[1]);
+    }
 }
