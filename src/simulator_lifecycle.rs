@@ -465,8 +465,9 @@ impl Lifecycle {
                 // Observers registered when the notification is posted
                 // receive it, in registration order. Ycode keeps no
                 // object filter for its synthetic application and scene.
+                // Observers registered without a name hear every notification.
                 for observer in observers {
-                    if observer.name != name.as_bytes() {
+                    if !observer.name.is_empty() && observer.name != name.as_bytes() {
                         continue;
                     }
                     let (receiver, selector) = if observer.block != 0 {

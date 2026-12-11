@@ -43,9 +43,19 @@ pub(super) const ANY_HASHABLE_METADATA: &str = "_$ss11AnyHashableVN";
 const ANY_HASHABLE_DESCRIPTOR: &str = "_$ss11AnyHashableVMn";
 const ANY_HASHABLE_ACCESSOR: &str = "_$ss11AnyHashableVMa";
 const ANY_HASHABLE_INIT: &str = "_$ss11AnyHashableVyABxcSHRzlufC";
+/// `_convertToAnyHashable(_:)`, which `[AnyHashable: Any]` literals call: as the
+/// initializer, but the value stays the caller's.
+const CONVERT_TO_ANY_HASHABLE: &str = "_$ss21_convertToAnyHashableys0cD0VxSHRzlF";
 const ANY_HASHABLE_EQUALS: &str = "_$ss11AnyHashableV2eeoiySbAB_ABtFZ";
 const ANY_HASHABLE_HASH_VALUE: &str = "_$ss11AnyHashableV9hashValueSivg";
 const ANY_HASHABLE_BASE: &str = "_$ss11AnyHashableV4baseypvg";
+const ANY_HASHABLE_HASH_INTO: &str = "_$ss11AnyHashableV4hash4intoys6HasherVz_tF";
+/// `AnyHashable: Equatable` and `AnyHashable: Hashable`, which `[AnyHashable: Any]`
+/// literals pass to `Dictionary`.
+const ANY_HASHABLE_EQUATABLE: &str = "_$ss11AnyHashableVSQsWP";
+const ANY_HASHABLE_EQUATABLE_CONFORMANCE: &str = "_$ss11AnyHashableVSQsMc";
+const ANY_HASHABLE_HASHABLE: &str = "_$ss11AnyHashableVSHsWP";
+const ANY_HASHABLE_HASHABLE_CONFORMANCE: &str = "_$ss11AnyHashableVSHsMc";
 /// `AnyHashable._rawHashValue(seed:)`, which inlined dictionary lookups call.
 const ANY_HASHABLE_RAW_HASH_VALUE: &str = "_$ss11AnyHashableV13_rawHashValue4seedS2i_tF";
 /// `Hashable._rawHashValue(seed:)`'s slot after the protocol descriptor.
@@ -57,6 +67,7 @@ pub(super) const ERROR_BOX_DESTROY: &str = "__ycode_swift_error_box_destroy";
 const HASHABLE_PROTOCOL: &str = "_$sSHMp";
 const EQUATABLE_SLOT: u64 = 1;
 const HASH_VALUE_SLOT: u64 = 2;
+const HASH_INTO_SLOT: u64 = 3;
 
 /// Swift protocols that mangled names spell by name in the `Swift` module.
 const SWIFT_PROTOCOLS: [(&[u8], &str); 9] = [
@@ -78,9 +89,12 @@ pub(super) fn stubs() -> impl Iterator<Item = &'static str> {
     THUNKS.into_iter().map(|(name, ..)| name).chain([
         ANY_HASHABLE_ACCESSOR,
         ANY_HASHABLE_INIT,
+        CONVERT_TO_ANY_HASHABLE,
         ANY_HASHABLE_EQUALS,
         ANY_HASHABLE_HASH_VALUE,
         ANY_HASHABLE_BASE,
+        ANY_HASHABLE_HASH_INTO,
+        ANY_HASHABLE_RAW_HASH_VALUE,
         ALLOC_ERROR,
         ERROR_BOX_DESTROY,
     ])
@@ -124,6 +138,40 @@ pub(super) fn install(casts: &mut State, data: &mut SwiftData, module: u64) {
     data.set_u64(metadata, KIND_STRUCT);
     data.set_u64(metadata + 8, descriptor);
     casts.any_hashable = metadata;
+
+    // Its Equatable and Hashable witness tables: each starts with its
+    // conformance descriptor, then the requirements in protocol order.
+    let mut conformance = |table: &'static str, symbol: &'static str, protocol: &str, witnesses: &[u64]| {
+        let table = data.symbol(table, 8 * (witnesses.len() + 1));
+        let conformance = data.symbol(symbol, 16);
+        if let Some(protocol) = data.existing(protocol) {
+            data.set_relative(conformance, protocol);
+        }
+        data.set_relative(conformance + 4, descriptor);
+        data.set_relative(conformance + 8, table);
+        data.set_u64(table, conformance);
+        for (index, &witness) in witnesses.iter().enumerate() {
+            data.set_u64(table + 8 * (index as u64 + 1), witness);
+        }
+        table
+    };
+    let equatable = conformance(
+        ANY_HASHABLE_EQUATABLE,
+        ANY_HASHABLE_EQUATABLE_CONFORMANCE,
+        "_$sSQMp",
+        &[casts.stubs[ANY_HASHABLE_EQUALS]],
+    );
+    conformance(
+        ANY_HASHABLE_HASHABLE,
+        ANY_HASHABLE_HASHABLE_CONFORMANCE,
+        HASHABLE_PROTOCOL,
+        &[
+            equatable,
+            casts.stubs[ANY_HASHABLE_HASH_VALUE],
+            casts.stubs[ANY_HASHABLE_HASH_INTO],
+            casts.stubs[ANY_HASHABLE_RAW_HASH_VALUE],
+        ],
+    );
 }
 
 /// A Swift protocol of the standard library, by name.
@@ -145,7 +193,8 @@ pub(super) fn call(
             [call.x[0], call.x[1]] = [state.casts.any_hashable, 0];
             Ok(Outcome::Return)
         }
-        ANY_HASHABLE_INIT => any_hashable_init(&mut state.casts, call),
+        ANY_HASHABLE_INIT => any_hashable_init(&mut state.casts, call, true),
+        CONVERT_TO_ANY_HASHABLE => any_hashable_init(&mut state.casts, call, false),
         ANY_HASHABLE_EQUALS => any_hashable_equals(call),
         ANY_HASHABLE_HASH_VALUE => (|| {
             let (value, metadata, table) = open_any_hashable(call.host, call.x[20])?;
@@ -163,6 +212,17 @@ pub(super) fn call(
             let (value, metadata, table) = open_any_hashable(call.host, call.x[20])?;
             Ok(Outcome::Call {
                 target: call.host.read_u64(table + 8 * RAW_HASH_VALUE_SLOT)?,
+                args: vec![call.x[0], metadata, table],
+                context: Some(value),
+                resume: restore_x20,
+                data: vec![call.x[20]],
+            })
+        })(),
+        // x0 the inout Hasher, x20 self: the base's own `hash(into:)`.
+        ANY_HASHABLE_HASH_INTO => (|| {
+            let (value, metadata, table) = open_any_hashable(call.host, call.x[20])?;
+            Ok(Outcome::Call {
+                target: call.host.read_u64(table + 8 * HASH_INTO_SLOT)?,
                 args: vec![call.x[0], metadata, table],
                 context: Some(value),
                 resume: restore_x20,
@@ -258,16 +318,17 @@ pub(super) fn store_any_hashable(
     Ok(true)
 }
 
-/// `AnyHashable.init<H: Hashable>(_:)`: x0 the value to take, x1 H, x2 H: Hashable,
+/// `AnyHashable.init<H: Hashable>(_:)` (`take`) and `_convertToAnyHashable(_:)`: x0
+/// the value, taken or copied, x1 H, x2 H: Hashable,
 /// x8 the result. An `AnyHashable` argument is not wrapped again.
-fn any_hashable_init(casts: &mut State, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+fn any_hashable_init(casts: &mut State, call: &mut SwiftCall<'_>, take: bool) -> Result<Outcome, String> {
     let [value, metadata, table, dest] = [call.x[0], call.x[1], call.x[2], call.x[8]];
     let mut steps = Vec::new();
     if metadata == casts.any_hashable {
-        transfer(call.host, dest, value, metadata, true, &mut steps)?;
+        transfer(call.host, dest, value, metadata, take, &mut steps)?;
     } else {
         conformances::store_opaque_value(
-            casts, call.host, dest, value, metadata, true, &mut steps,
+            casts, call.host, dest, value, metadata, take, &mut steps,
         )?;
         call.host.write_u64(dest + BUFFER_BYTES + 8, table)?;
     }

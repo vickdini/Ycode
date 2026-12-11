@@ -69,6 +69,8 @@ STEPS = [
     ("location", "location", "location", [["frames/location", "--device-profile", p] for p in BOTH_PHONES]),
     ("pinch", "pinch", "pinch", [["frames/pinch", "--device-profile", p] for p in BOTH_PHONES]),
     ("lifecycle", "lifecycle", "lifecycle", [["frames/lifecycle", "--device-profile", p] for p in BOTH_PHONES]),
+    # The app's own NSNotificationCenter posts, from Objective-C and Swift.
+    ("app_notifications", "app-notifications", "app_notifications", [["frames/app-notifications"]]),
     ("keyboard", "keyboard", "keyboard", [["frames/keyboard", "--device-profile", p] for p in BOTH_PHONES]),
     # soft-keyboard-v2 adds block observers to the soft-keyboard fixture.
     ("soft_keyboard", "soft-keyboard-v2", "soft_keyboard",
