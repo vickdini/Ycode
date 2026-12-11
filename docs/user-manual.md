@@ -298,6 +298,24 @@ To start with other settings, set these variables before running `preview` or `s
 
 To change settings while a headless `simulate` run is going, set `YCODE_SETTINGS_AFTER_FIRST_FRAME` to `key=value` pairs separated by semicolons, using the variable names above in lowercase without the `YCODE_` prefix and with hyphens, such as `appearance=dark;content-size=xxl;locale=ja_JP;time-zone=Asia/Tokyo`. Ycode applies them after the first frame.
 
+### Status bar
+
+Ycode draws the status bar over the app as Apple's Simulator does: the time, the cellular signal (four faint dots for the simulator's missing SIM), Wi-Fi, and the battery beside the Dynamic Island or notch; on an iPhone SE the signal, carrier, and Wi-Fi on the left, `9:41 AM` in the middle, and the battery on the right; on an iPad the time and date on the left, the multitasking dots in the middle (unless the app sets `UIRequiresFullScreen`), and Wi-Fi and the battery on the right. iPhones hide it in landscape. Ycode draws these itself; it uses none of Apple's images.
+
+The app chooses dark or light content and whether the status bar shows, as on iOS: with `SystemChrome.setSystemUIOverlayStyle` or an `AnnotatedRegion` and `SystemChrome.setEnabledSystemUIMode` in Flutter, `preferredStatusBarStyle` and `prefersStatusBarHidden` in a view controller, or the Info.plist's `UIStatusBarStyle` and `UIStatusBarHidden`. In Dark Mode the default style is light content. Hiding the status bar gives its height back to the safe area on devices without a notch or Dynamic Island (the iPhone SE and every iPad).
+
+To make screenshots that don't change with the time, override what it shows with `xcrun simctl status_bar`'s flag names, in `YCODE_STATUS_BAR` for one run:
+
+```sh
+YCODE_STATUS_BAR="time=9:41,dataNetwork=wifi,wifiBars=3,cellularMode=active,cellularBars=4,batteryState=charged,batteryLevel=100" \
+  ycode simulate build/ycode/Runner.app --screenshot-with-frame shot.png
+ycode device status-bar "Work Phone" override --time 9:41 --batteryLevel 100 --cellularBars 4
+ycode device status-bar "Work Phone" list
+ycode device status-bar "Work Phone" clear
+```
+
+The keys are `time` (any text, or an ISO 8601 date such as `2026-01-09T09:41:00Z`, which also sets an iPad's date), `dataNetwork` (`hide`, `wifi`, `3g`, `4g`, `lte`, `lte-a`, `lte+`, `5g`, `5g+`, `5g-uwb`, `5g-uc`), `wifiMode` (`searching`, `failed`, `active`), `wifiBars` (0–3), `cellularMode` (`notSupported`, `searching`, `failed`, `active`), `cellularBars` (0–4), `operatorName`, `batteryState` (`charging`, `charged`, `discharging`), and `batteryLevel` (0–100). Without overrides the status bar shows the time in the device's time zone and a full battery.
+
 ## Manage devices
 
 Like Xcode's Simulator, Ycode can keep named devices, each with its own device model, settings, and installed apps. An app's data (its files, user defaults, keychain, privacy answers, and `identifierForVendor`) stays with the app on that device between runs, as on an iPhone, and other devices don't see it. Without a device, Ycode behaves as before: every run starts with an empty container unless you set `YCODE_APP_CONTAINER`.
@@ -325,6 +343,7 @@ The commands are:
 | `ycode device erase <device> [--keep-apps]` | Erases all content and settings: apps, their data and keychains, and settings. With `--keep-apps` the apps stay installed with empty data. |
 | `ycode device delete <device>` | Deletes the device and everything on it. |
 | `ycode device set <device> <key>=<value>...` | Changes settings that apply when an app starts on the device. An empty value (`locale=`) restores the default. |
+| `ycode device status-bar <device> override --<key> <value>...`, `clear`, or `list` | Overrides what the status bar shows, as `xcrun simctl status_bar` does (see [Status bar](#status-bar)). An app running on the device shows the change within a second. |
 | `ycode device install <device> <app-bundle>` | Copies a simulator `.app` onto the device. Installing a new build of the same bundle identifier updates the app and keeps its data. |
 | `ycode device uninstall <device> <bundle-id>` | Removes the app and its data. As on iOS, its keychain items stay on the device and come back if you install it again, until you erase the device. |
 | `ycode device apps <device>` | Lists the installed apps: bundle identifier, name, version, bundle path, and whether it's running. |
@@ -344,6 +363,7 @@ The settings are those of [Appearance, text size, language, and time zone](#appe
 | `permissions` | `YCODE_PERMISSIONS` (see [Permissions and notifications](#permissions-and-notifications)) | `"permissions=camera=deny;default=allow"` |
 | `photos` | `YCODE_PHOTOS` (see [Photos](#photos)) | `photos=C:\Pictures\Samples` or `photos=none` |
 | `network` | `YCODE_NETWORK` (see [Network](#network)) | `network=offline` |
+| `status-bar` | `YCODE_STATUS_BAR` (see [Status bar](#status-bar)) | `status-bar=time=9:41,batteryLevel=100` |
 
 A variable set in the environment wins over the device's setting for that run. Changes made in the preview window's side panel last for that window only; use `ycode device set` to keep them.
 
@@ -519,6 +539,7 @@ The agent then has these tools:
 | `get_logs` | `flutter run`'s output: `print` output, exceptions, build errors. |
 | `set_keyboard` | **I/O** > **Keyboard**: connects or disconnects the hardware keyboard or shows the on-screen keyboard, and lists the on-screen keyboard's keys with the points to tap them. |
 | `open_url`, `press_home`, `open_app` | Deep links and the home screen. |
+| `set_status_bar` | Overrides the status bar's time, network, and battery for clean screenshots, as `xcrun simctl status_bar override` does (`clear: true` removes the overrides first), and reports the overrides. See [Status bar](#status-bar). |
 | `start_recording`, `stop_recording` | Records the screen to an MP4 or GIF (a path relative to the project, optionally with the device frame) and, when stopped, returns the file's path, length, frame count, and size. See [Record the screen](#record-the-screen). |
 | `stop_app` | Quits the app and `flutter run`. |
 

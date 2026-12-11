@@ -8,6 +8,7 @@
 
 use crate::{
     simulator_canvas::RenderedFrame,
+    simulator_status_bar::{self, Cellular, Look},
     simulator_device::{ButtonEdge, DeviceOrientation, DeviceProfile, FrontCamera, IDIOM_PAD, ScreenCutout},
 };
 use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
@@ -205,6 +206,11 @@ pub struct LayerStyle {
     pub background: Rgba,
     /// Light status bar content, for the dark home screen wallpaper.
     pub light_content: bool,
+    /// Whether the content behind the home indicator is dark.
+    pub indicator_on_dark: bool,
+    /// [`simulator_status_bar::Look::key`] of the status bar to draw, so
+    /// that a cached layer is drawn again when it changes.
+    pub status_bar_key: u64,
 }
 
 /// Rasterizes everything drawn over the app's frame: the device body and
@@ -238,11 +244,14 @@ pub fn render_layer(layout: &FrameLayout, px_per_pt: f32, style: &LayerStyle) ->
     if style.system_ui {
         let overlay = Transform::from_translate(layout.screen.min.x, layout.screen.min.y)
             .post_scale(px_per_pt, px_per_pt);
+        let mut look = status_bar_look(layout.profile);
+        look.light_content |= style.light_content;
         SystemOverlay::layout(layout.profile, layout.orientation).paint(
             &mut pixmap,
             overlay,
             layout.profile,
-            style.light_content,
+            &look,
+            style.indicator_on_dark,
         );
     }
     Some(pixmap)
@@ -387,10 +396,17 @@ fn stroke(pixmap: &mut Pixmap, path: &Path, color: Rgba, width: f32, transform: 
     pixmap.stroke_path(path, &paint(color), &stroke, transform, None);
 }
 
+/// The status bar's look now on `profile`: iPads in the simulator have no
+/// cellular radio unless an override turns it on.
+pub fn status_bar_look(profile: DeviceProfile) -> Look {
+    let pad = profile.idiom() == IDIOM_PAD;
+    let radio = !pad || simulator_status_bar::overrides().cellular_mode.is_some_and(|mode| mode != "notSupported");
+    simulator_status_bar::look_now(radio)
+}
+
 /// How [`fill_text`] places text horizontally.
 #[derive(Clone, Copy)]
 pub(crate) enum TextAlign {
-    Left,
     Center,
 }
 
@@ -441,7 +457,6 @@ pub(crate) fn fill_text(
         .sum();
     let cap_height = f32::from(face.capital_height().unwrap_or(face.ascender())) * k;
     let mut x = match align {
-        TextAlign::Left => anchor.x,
         TextAlign::Center => anchor.x - advance / 2.0,
     };
     let baseline = anchor.y + cap_height / 2.0;
@@ -478,17 +493,20 @@ impl SystemOverlay {
                 DeviceOrientation::Portrait => rect,
                 DeviceOrientation::Landscape => rotate_rect(rect, height),
             });
-        // An approximation of the home indicator: 5 points tall, 8 points
-        // above the bottom edge, and wider in landscape and on iPad.
+        // The home indicator as Apple's Simulator draws it (iOS 18.5): 140
+        // by 5 points on an iPhone in portrait and 219 in landscape, 8
+        // points above the bottom edge; 273 by 5.5 points on an iPad in
+        // portrait and 315 in landscape, 7.5 above the edge.
         let home_indicator = profile.has_home_indicator().then(|| {
-            let length = if profile.idiom() == IDIOM_PAD {
-                315.0
+            let (length, thickness, gap) = if profile.idiom() == IDIOM_PAD {
+                let length = if orientation == DeviceOrientation::Landscape { 315.0 } else { 273.0 };
+                (length, 5.5, 7.5)
             } else if orientation == DeviceOrientation::Landscape {
-                214.0
+                (219.0, 5.0, 8.0)
             } else {
-                134.0
+                (140.0, 5.0, 8.0)
             };
-            Rect::from_center_size(pos2(width / 2.0, height - 10.5), vec2(length, 5.0))
+            Rect::from_center_size(pos2(width / 2.0, height - gap - thickness / 2.0), vec2(length, thickness))
         });
         Self {
             status_bar,
@@ -498,93 +516,469 @@ impl SystemOverlay {
     }
 
     /// Paints the status bar and home indicator; `transform` maps logical
-    /// points to image pixels.
-    fn paint(&self, pixmap: &mut Pixmap, transform: Transform, profile: DeviceProfile, light: bool) {
-        // Dark content, the default style on the light appearance Ycode
-        // reports, or light content over the home screen.
-        let shade = if light { 255 } else { 10 };
-        let ink: Rgba = [shade, shade, shade.saturating_add(2), 255];
-        let faint: Rgba = [shade, shade, shade.saturating_add(2), 115];
-        if let Some(bar) = self.status_bar {
-            let center_y = self.island.map_or(bar.height() / 2.0, |island| island.center().y);
-            let pad = profile.idiom() == IDIOM_PAD;
-            // The time and indicators sit in the "ears" beside the island or
-            // notch, centered on a home-button iPhone, and at the edges of an
-            // iPad's status bar.
-            let cutout_half = cutout_rect(profile).map_or(63.0, |rect| rect.width() / 2.0);
-            let notched = bar.height() > 40.0;
-            let font = (bar.height() * 0.6).min(17.0);
-            let (time_pos, time_align, right_edge) = if pad {
-                (pos2(20.0, center_y), TextAlign::Left, bar.width() - 20.0)
-            } else if notched {
-                let ear = (bar.width() / 2.0 - cutout_half) / 2.0;
-                (pos2(ear, center_y), TextAlign::Center, bar.width() - ear + 36.0)
-            } else {
-                (pos2(bar.width() / 2.0, center_y), TextAlign::Center, bar.width() - 6.0)
-            };
-            fill_text(pixmap, "9:41", time_pos, time_align, font, ink, transform);
-            let scale = font / 17.0;
-            // Battery: a rounded outline with a full charge and a nub.
-            let battery = Rect::from_min_size(
-                pos2(right_edge - 27.0 * scale, center_y - 6.5 * scale),
-                vec2(25.0 * scale, 13.0 * scale),
-            );
-            if let Some(path) = round_rect_path(battery.shrink(scale / 2.0), 3.5 * scale) {
-                stroke(pixmap, &path, faint, scale, transform);
-            }
-            if let Some(path) = round_rect_path(battery.shrink(2.0 * scale), 2.5 * scale) {
-                fill(pixmap, &path, ink, FillRule::Winding, transform);
-            }
-            let nub = Rect::from_min_size(
-                pos2(battery.max.x + scale, center_y - 2.0 * scale),
-                vec2(1.5 * scale, 4.0 * scale),
-            );
-            if let Some(path) = round_rect_path(nub, 0.75 * scale) {
-                fill(pixmap, &path, faint, FillRule::Winding, transform);
-            }
-            // Wi-Fi: three arcs above a dot, opening upward.
-            let wifi = pos2(battery.min.x - 13.0 * scale, center_y + 5.0 * scale);
-            if let Some(path) = PathBuilder::from_circle(wifi.x, wifi.y, 1.6 * scale) {
-                fill(pixmap, &path, ink, FillRule::Winding, transform);
-            }
-            for ring in 1..=3 {
-                let radius = (1.6 + 3.3 * ring as f32) * scale;
-                let mut arc = PathBuilder::new();
-                for step in 0..=12 {
-                    let angle = std::f32::consts::PI * (1.25 + 0.5 * step as f32 / 12.0);
-                    let point = wifi + Vec2::angled(angle) * radius;
-                    if step == 0 {
-                        arc.move_to(point.x, point.y);
-                    } else {
-                        arc.line_to(point.x, point.y);
-                    }
-                }
-                if let Some(path) = arc.finish() {
-                    stroke(pixmap, &path, ink, 2.0 * scale, transform);
-                }
-            }
-            // Cellular signal: four bars of increasing height. iPads show
-            // only Wi-Fi.
-            if !pad {
-                for bar_index in 0..4 {
-                    let bar_height = (4.0 + 2.6 * bar_index as f32) * scale;
-                    let x = wifi.x - 30.0 * scale + 4.8 * scale * bar_index as f32;
-                    let rect = Rect::from_min_max(
-                        pos2(x, center_y + 5.5 * scale - bar_height),
-                        pos2(x + 3.2 * scale, center_y + 5.5 * scale),
-                    );
-                    if let Some(path) = round_rect_path(rect, scale) {
-                        fill(pixmap, &path, ink, FillRule::Winding, transform);
-                    }
-                }
+    /// points to image pixels. `indicator_on_dark` says whether the app's
+    /// content behind the home indicator is dark.
+    fn paint(
+        &self,
+        pixmap: &mut Pixmap,
+        transform: Transform,
+        profile: DeviceProfile,
+        look: &Look,
+        indicator_on_dark: bool,
+    ) {
+        if let Some(bar) = self.status_bar
+            && !look.hidden
+        {
+            let shade = if look.light_content { 255 } else { 0 };
+            let ink: Rgba = [shade, shade, shade, 255];
+            let painter = BarPainter { pixmap, transform, ink };
+            match BarKind::of(profile) {
+                BarKind::Ears => painter.ears(bar, profile, self.island, look),
+                BarKind::Classic => painter.classic(bar, look),
+                BarKind::Pad => painter.pad(bar, profile, look),
             }
         }
         if let Some(indicator) = self.home_indicator
             && let Some(path) = round_rect_path(indicator, indicator.height() / 2.0)
         {
-            fill(pixmap, &path, ink, FillRule::Winding, transform);
+            // Black over light content; over dark content, white at 30%,
+            // as Apple's Simulator shows it over black.
+            let color = if indicator_on_dark { [255, 255, 255, 77] } else { [0, 0, 0, 255] };
+            fill(pixmap, &path, color, FillRule::Winding, transform);
         }
     }
+}
+
+/// The three status bar layouts of iOS 18.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarKind {
+    /// iPhones with a Dynamic Island or a notch: the time in the left ear,
+    /// the icons in the right one.
+    Ears,
+    /// Home button iPhones: signal, carrier, and Wi-Fi on the left, the time
+    /// with AM or PM in the middle, and the battery on the right.
+    Classic,
+    /// iPads: the time and date on the left, the multitasking dots in the
+    /// middle, and the icons on the right.
+    Pad,
+}
+
+impl BarKind {
+    fn of(profile: DeviceProfile) -> Self {
+        if profile.idiom() == IDIOM_PAD {
+            Self::Pad
+        } else if profile.status_bar_height(DeviceOrientation::Portrait) > 20.0 {
+            Self::Ears
+        } else {
+            Self::Classic
+        }
+    }
+}
+
+/// The sizes of a status bar's icons, in points, measured on Apple's
+/// Simulator (iOS 18.5) screenshots: Ycode draws its own shapes to them.
+struct IconMetrics {
+    /// Signal bars: width, pitch, and heights, standing on the baseline.
+    bar_width: f32,
+    bar_pitch: f32,
+    bar_heights: [f32; 4],
+    /// The Wi-Fi fan's width and height, standing on the baseline.
+    wifi: [f32; 2],
+    /// The battery's body (without the nub), and its corner radius.
+    battery: [f32; 2],
+    battery_radius: f32,
+    /// The nub's width and height, and its gap from the body.
+    nub: [f32; 3],
+    /// The space between icons.
+    gap: f32,
+    /// The time's digit height and weight, and its letter spacing.
+    time_height: f32,
+    time_weight: f32,
+    tracking: f32,
+}
+
+/// iPhone 16 (and the other Dynamic Island and notched iPhones).
+const EARS_ICONS: IconMetrics = IconMetrics {
+    bar_width: 3.33,
+    bar_pitch: 5.33,
+    bar_heights: [4.67, 7.0, 9.67, 12.33],
+    wifi: [17.0, 12.33],
+    battery: [25.0, 13.0],
+    battery_radius: 4.3,
+    nub: [1.33, 3.67, 1.0],
+    gap: 7.33,
+    time_height: 12.0,
+    time_weight: 600.0,
+    tracking: 0.0,
+};
+
+/// iPhone SE.
+const CLASSIC_ICONS: IconMetrics = IconMetrics {
+    bar_width: 3.0,
+    bar_pitch: 4.5,
+    bar_heights: [4.0, 6.0, 8.5, 10.5],
+    wifi: [14.5, 10.5],
+    battery: [22.5, 11.0],
+    battery_radius: 3.3,
+    nub: [1.0, 3.5, 1.0],
+    gap: 4.5,
+    time_height: 8.5,
+    time_weight: 600.0,
+    tracking: 0.0,
+};
+
+/// iPads.
+const PAD_ICONS: IconMetrics = IconMetrics {
+    bar_width: 3.0,
+    bar_pitch: 4.5,
+    bar_heights: [4.5, 6.0, 8.0, 10.0],
+    wifi: [14.0, 10.0],
+    battery: [23.5, 12.0],
+    battery_radius: 3.6,
+    nub: [1.5, 4.0, 1.5],
+    gap: 4.0,
+    time_height: 8.5,
+    time_weight: 560.0,
+    tracking: 0.0,
+};
+
+/// Draws status bar items in one ink.
+struct BarPainter<'a> {
+    pixmap: &'a mut Pixmap,
+    transform: Transform,
+    ink: Rgba,
+}
+
+impl BarPainter<'_> {
+    fn faded(&self, alpha: f32) -> Rgba {
+        let [r, g, b, a] = self.ink;
+        [r, g, b, (f32::from(a) * alpha).round() as u8]
+    }
+
+    fn fill_path(&mut self, path: Option<Path>, color: Rgba) {
+        if let Some(path) = path {
+            fill(self.pixmap, &path, color, FillRule::Winding, self.transform);
+        }
+    }
+
+    /// The four signal bars standing on `baseline` from `x`; returns the
+    /// right edge.
+    fn signal(&mut self, m: &IconMetrics, x: f32, baseline: f32, filled: u8) -> f32 {
+        for (index, height) in m.bar_heights.iter().enumerate() {
+            let left = x + m.bar_pitch * index as f32;
+            let rect = Rect::from_min_max(pos2(left, baseline - height), pos2(left + m.bar_width, baseline));
+            let color = if index < usize::from(filled) { self.ink } else { self.faded(0.3) };
+            self.fill_path(round_rect_path(rect, m.bar_width * 0.3), color);
+        }
+        x + m.bar_pitch * 3.0 + m.bar_width
+    }
+
+    /// No SIM: four faint round dots on the bars' baseline.
+    fn no_sim(&mut self, m: &IconMetrics, x: f32, baseline: f32) -> f32 {
+        let color = self.faded(0.2);
+        for index in 0..4 {
+            let left = x + m.bar_pitch * index as f32;
+            let rect = Rect::from_min_max(pos2(left, baseline - m.bar_width), pos2(left + m.bar_width, baseline));
+            self.fill_path(round_rect_path(rect, m.bar_width / 2.0), color);
+        }
+        x + m.bar_pitch * 3.0 + m.bar_width
+    }
+
+    /// The Wi-Fi fan, three bands and a wedge opening upward from a point
+    /// on `baseline`, from `x`; returns the right edge.
+    fn wifi(&mut self, m: &IconMetrics, x: f32, baseline: f32, bars: u8) -> f32 {
+        let [width, height] = m.wifi;
+        // The fan opens 45 degrees each side of upright, and is rounded by
+        // a thin stroke, so the shapes are inset by half of it.
+        let rounding = height * 0.05;
+        let apex = pos2(x + width / 2.0, baseline - rounding / 2.0);
+        let height = height - rounding;
+        // Radii as fractions of the height, from Apple's iPhone 16 icon.
+        let bands = [(0.0, 0.31), (0.47, 0.665), (0.81, 1.0)];
+        let spread = std::f32::consts::FRAC_PI_4 * 0.98;
+        for (index, (inner, outer)) in bands.into_iter().enumerate() {
+            let (inner, outer) = (inner * height, outer * height);
+            let mut path = PathBuilder::new();
+            let steps = 16;
+            for step in 0..=steps {
+                let angle = -std::f32::consts::FRAC_PI_2 - spread + 2.0 * spread * step as f32 / steps as f32;
+                let point = apex + Vec2::angled(angle) * outer;
+                if step == 0 {
+                    path.move_to(point.x, point.y);
+                } else {
+                    path.line_to(point.x, point.y);
+                }
+            }
+            for step in (0..=steps).rev() {
+                let angle = -std::f32::consts::FRAC_PI_2 - spread + 2.0 * spread * step as f32 / steps as f32;
+                let point = apex + Vec2::angled(angle) * inner;
+                path.line_to(point.x, point.y);
+                if inner == 0.0 {
+                    break;
+                }
+            }
+            path.close();
+            let color = if index < usize::from(bars) { self.ink } else { self.faded(0.3) };
+            if let Some(path) = path.finish() {
+                fill(self.pixmap, &path, color, FillRule::Winding, self.transform);
+                // Round the bands' corners a little.
+                stroke(self.pixmap, &path, color, rounding, self.transform);
+            }
+        }
+        x + width
+    }
+
+    /// The battery: a faint outline, the charge, and the nub, its body's
+    /// left edge at `x`, centred on `center_y`; returns the nub's right edge.
+    fn battery(&mut self, m: &IconMetrics, x: f32, center_y: f32, level: u8, charging: bool) -> f32 {
+        let [width, height] = m.battery;
+        let body = Rect::from_min_size(pos2(x, center_y - height / 2.0), vec2(width, height));
+        let outline = self.faded(0.4);
+        if let Some(path) = round_rect_path(body.shrink(0.5), m.battery_radius - 0.5) {
+            stroke(self.pixmap, &path, outline, 1.0, self.transform);
+        }
+        let inner = body.shrink(2.0);
+        let charge = Rect::from_min_size(inner.min, vec2(inner.width() * f32::from(level.min(100)) / 100.0, inner.height()));
+        let color = if charging {
+            [52, 199, 89, 255]
+        } else if level <= 20 {
+            [255, 59, 48, 255]
+        } else {
+            self.ink
+        };
+        if charge.width() > 0.0 {
+            self.fill_path(round_rect_path(charge, (m.battery_radius - 2.0).max(1.0)), color);
+        }
+        let [nub_width, nub_height, nub_gap] = m.nub;
+        let nub = Rect::from_min_size(
+            pos2(body.max.x + nub_gap, center_y - nub_height / 2.0),
+            vec2(nub_width, nub_height),
+        );
+        let faint = self.faded(0.5);
+        self.fill_path(round_rect_path(nub, nub_width / 2.0), faint);
+        if charging {
+            // A bolt across the middle of the body.
+            let c = body.center();
+            let h = height * 0.42;
+            let mut bolt = PathBuilder::new();
+            bolt.move_to(c.x + h * 0.15, c.y - h);
+            bolt.line_to(c.x - h * 0.45, c.y + h * 0.12);
+            bolt.line_to(c.x - h * 0.02, c.y + h * 0.12);
+            bolt.line_to(c.x - h * 0.15, c.y + h);
+            bolt.line_to(c.x + h * 0.45, c.y - h * 0.12);
+            bolt.line_to(c.x + h * 0.02, c.y - h * 0.12);
+            bolt.close();
+            let shade = 255 - self.ink[0];
+            self.fill_path(bolt.finish(), [shade, shade, shade, 255]);
+        }
+        nub.max.x
+    }
+
+    fn text(&mut self, text: &str, x: f32, baseline: f32, digit_height: f32, weight: f32, tracking: f32) -> f32 {
+        fill_inter(self.pixmap, text, x, baseline, digit_height, weight, tracking, self.ink, self.transform)
+    }
+
+    /// The right-hand icons ending at `right` (the battery nub's edge):
+    /// cellular bars or text, a network type or Wi-Fi, and the battery.
+    fn icons_width(&self, m: &IconMetrics, look: &Look) -> f32 {
+        let mut width = m.battery[0] + m.nub[2] + m.nub[0];
+        if look.wifi_bars.is_some() {
+            width += m.wifi[0] + m.gap;
+        }
+        if let Some(label) = &look.data_label {
+            width += inter_width(label, m.time_height, m.time_weight, 0.0) + m.gap;
+        }
+        match &look.cellular {
+            Cellular::Bars { .. } | Cellular::NoSim => width += m.bar_pitch * 3.0 + m.bar_width + m.gap,
+            Cellular::Text(text) => width += inter_width(text, m.time_height, 400.0, 0.0) + m.gap,
+            Cellular::None => {}
+        }
+        width
+    }
+
+    fn icons(&mut self, m: &IconMetrics, x: f32, center_y: f32, baseline: f32, look: &Look) {
+        let mut x = x;
+        match &look.cellular {
+            Cellular::Bars { filled } => x = self.signal(m, x, baseline, *filled) + m.gap,
+            Cellular::NoSim => x = self.no_sim(m, x, baseline) + m.gap,
+            Cellular::Text(text) => x = self.text(text, x, baseline, m.time_height, 400.0, 0.0) + m.gap,
+            Cellular::None => {}
+        }
+        if let Some(label) = &look.data_label {
+            x = self.text(label, x, baseline, m.time_height, m.time_weight, 0.0) + m.gap;
+        }
+        if let Some(bars) = look.wifi_bars {
+            x = self.wifi(m, x, baseline, bars) + m.gap;
+        }
+        self.battery(m, x, center_y, look.battery_level, look.charging);
+    }
+
+    fn ears(mut self, bar: Rect, profile: DeviceProfile, island: Option<Rect>, look: &Look) {
+        let m = &EARS_ICONS;
+        // On the iPhone 16 the items' centre is 29.17 points down a 54-point
+        // bar, beside the 37-point island 11 points from the top; on notched
+        // phones, centre them on the notch.
+        let center_y = match island {
+            Some(island) => island.center().y - 0.33,
+            None => cutout_rect(profile).map_or(bar.height() / 2.0, |notch| notch.center().y + 1.5),
+        };
+        let baseline = center_y + 6.17;
+        let cutout_half = cutout_rect(profile).map_or(63.0, |rect| rect.width() / 2.0);
+        let ear = (bar.width() / 2.0 - cutout_half) / 2.0;
+        // The time sits 3.6 points right of the left ear's centre, and the
+        // icons' middle 5.1 points left of the right ear's.
+        let time_width = inter_width(&look.time, m.time_height, m.time_weight, m.tracking);
+        self.text(&look.time, ear + 3.58 - time_width / 2.0, baseline, m.time_height, m.time_weight, m.tracking);
+        let icons = self.icons_width(m, look);
+        let start = bar.width() - ear - 5.08 - icons / 2.0;
+        self.icons(m, start, center_y, baseline, look);
+    }
+
+    fn classic(mut self, bar: Rect, look: &Look) {
+        let m = &CLASSIC_ICONS;
+        let center_y = 9.75;
+        let baseline = 14.75;
+        let mut x = 6.5;
+        match &look.cellular {
+            Cellular::Bars { filled } => x = self.signal(m, x, baseline, *filled) + m.gap,
+            Cellular::NoSim => x = self.no_sim(m, x, baseline) + m.gap,
+            Cellular::Text(text) => x = self.text(text, x, baseline, m.time_height, 400.0, 0.0) + m.gap,
+            Cellular::None => {}
+        }
+        if matches!(look.cellular, Cellular::Bars { .. }) {
+            let operator = look.operator.as_deref().unwrap_or("Carrier");
+            x = self.text(operator, x, baseline, m.time_height, 400.0, 0.0) + m.gap;
+        }
+        if let Some(label) = &look.data_label {
+            x = self.text(label, x, baseline, m.time_height, m.time_weight, 0.0) + m.gap;
+        }
+        if let Some(bars) = look.wifi_bars {
+            self.wifi(m, x, baseline + 0.5, bars);
+        }
+        let time = twelve_hour_suffix(&look.time);
+        let width = inter_width(&time, m.time_height, m.time_weight, m.tracking);
+        self.text(&time, (bar.width() - width) / 2.0, baseline - 0.25, m.time_height, m.time_weight, m.tracking);
+        let right = bar.width() - 5.0;
+        let battery = m.battery[0] + m.nub[2] + m.nub[0];
+        self.battery(m, right - battery, center_y, look.battery_level, look.charging);
+    }
+
+    fn pad(mut self, bar: Rect, profile: DeviceProfile, look: &Look) {
+        let m = &PAD_ICONS;
+        // The items' centre, 12 points down the 24-point bar (10 down the
+        // 20-point bar of the home button iPad), and their distance from the
+        // screen's sides, which follows the screen's corner radius.
+        let center_y = bar.height() / 2.0;
+        let baseline = center_y + 5.0;
+        let (left, right) = match profile {
+            DeviceProfile::IpadPro11M4 => (25.0, 26.0),
+            DeviceProfile::Ipad9thGeneration => (6.0, 5.0),
+            _ => (16.0, 15.0),
+        };
+        let time = twelve_hour_suffix(&look.time);
+        let x = self.text(&time, left, center_y + 4.0, m.time_height, m.time_weight, m.tracking);
+        self.text(&look.date, x + 11.0, center_y + 4.0, m.time_height, m.time_weight, m.tracking);
+        // The multitasking dots: three 5-point dots, 8 points apart, unless
+        // the app requires full screen and so can't multitask.
+        if look.multitasking {
+            let dots = self.faded(0.36);
+            for index in -1..=1 {
+                let center = pos2(bar.width() / 2.0 + 8.0 * index as f32, center_y);
+                self.fill_path(PathBuilder::from_circle(center.x, center.y, 2.5), dots);
+            }
+        }
+        let icons = self.icons_width(m, look);
+        self.icons(m, bar.width() - right - icons, center_y, baseline, look);
+    }
+}
+
+/// `9:41` as an iPad or a home button iPhone shows it, `9:41 AM`; other
+/// times as they are.
+fn twelve_hour_suffix(time: &str) -> String {
+    let twelve_hour = time
+        .split_once(':')
+        .and_then(|(hour, minute)| Some((hour.parse::<u32>().ok()?, minute.len() == 2 && minute.parse::<u32>().is_ok())))
+        .is_some_and(|(hour, minute)| (1..=12).contains(&hour) && minute && !time.starts_with('0'));
+    if twelve_hour { format!("{time} AM") } else { time.to_owned() }
+}
+
+/// Inter at `weight`, scaled so that its digits are `digit_height` points
+/// tall, as the system font's are in the status bar.
+fn inter_face(weight: f32) -> Option<ttf_parser::Face<'static>> {
+    let mut face = ttf_parser::Face::parse(crate::simulator_fonts::inter_variable(), 0).ok()?;
+    face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight);
+    Some(face)
+}
+
+fn inter_scale(face: &ttf_parser::Face<'_>, digit_height: f32) -> f32 {
+    let digits = face
+        .glyph_index('4')
+        .and_then(|glyph| face.glyph_bounding_box(glyph))
+        .map_or(f32::from(face.capital_height().unwrap_or(1490)), |bounds| f32::from(bounds.y_max - bounds.y_min));
+    digit_height / digits
+}
+
+/// The advance width of `text` in points.
+pub(crate) fn inter_width(text: &str, digit_height: f32, weight: f32, tracking: f32) -> f32 {
+    let Some(face) = inter_face(weight) else { return 0.0 };
+    let k = inter_scale(&face, digit_height);
+    let count = text.chars().count();
+    text.chars()
+        .filter_map(|ch| face.glyph_index(ch))
+        .map(|glyph| f32::from(face.glyph_hor_advance(glyph).unwrap_or(0)) * k)
+        .sum::<f32>()
+        + tracking * count.saturating_sub(1) as f32
+}
+
+/// Fills `text` in Inter from `x` on `baseline`; returns where it ends.
+#[allow(clippy::too_many_arguments)]
+fn fill_inter(
+    pixmap: &mut Pixmap,
+    text: &str,
+    x: f32,
+    baseline: f32,
+    digit_height: f32,
+    weight: f32,
+    tracking: f32,
+    color: Rgba,
+    transform: Transform,
+) -> f32 {
+    struct Outline<'a>(&'a mut PathBuilder, f32, f32, f32);
+    impl ttf_parser::OutlineBuilder for Outline<'_> {
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.0.move_to(self.1 + x * self.3, self.2 - y * self.3);
+        }
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.0.line_to(self.1 + x * self.3, self.2 - y * self.3);
+        }
+        fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+            let Self(path, ox, oy, k) = self;
+            path.quad_to(*ox + x1 * *k, *oy - y1 * *k, *ox + x * *k, *oy - y * *k);
+        }
+        fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+            let Self(path, ox, oy, k) = self;
+            path.cubic_to(*ox + x1 * *k, *oy - y1 * *k, *ox + x2 * *k, *oy - y2 * *k, *ox + x * *k, *oy - y * *k);
+        }
+        fn close(&mut self) {
+            self.0.close();
+        }
+    }
+    let Some(face) = inter_face(weight) else { return x };
+    let k = inter_scale(&face, digit_height);
+    let mut pen = x;
+    let mut path = PathBuilder::new();
+    for (index, ch) in text.chars().enumerate() {
+        if index > 0 {
+            pen += tracking;
+        }
+        let Some(glyph) = face.glyph_index(ch) else { continue };
+        face.outline_glyph(glyph, &mut Outline(&mut path, pen, baseline, k));
+        pen += f32::from(face.glyph_hor_advance(glyph).unwrap_or(0)) * k;
+    }
+    if let Some(path) = path.finish() {
+        fill(pixmap, &path, color, FillRule::Winding, transform);
+    }
+    pen
 }
 
 /// The app's frame inside the device, as the preview shows it, at the
@@ -610,10 +1004,15 @@ pub fn compose_styled(
     let orientation = DeviceOrientation::from_frame(frame);
     let layout = FrameLayout::new(profile, orientation, bezel);
     let px_per_pt = (f64::from(frame.width) / orientation.logical_size(profile)[0]) as f32;
+    let indicator_on_dark = SystemOverlay::layout(profile, orientation)
+        .home_indicator
+        .is_some_and(|rect| frame_is_dark(frame, rect.expand(2.0), px_per_pt));
     let style = LayerStyle {
         system_ui,
         background: [0; 4],
         light_content,
+        indicator_on_dark,
+        status_bar_key: 0,
     };
     let layer = render_layer(&layout, px_per_pt, &style).ok_or_else(failed)?;
     let mut canvas = Pixmap::new(layer.width(), layer.height()).ok_or_else(failed)?;
@@ -661,6 +1060,24 @@ pub fn compose_styled(
         draw_ops: frame.draw_ops,
         text_glyphs: frame.text_glyphs,
     })
+}
+
+/// Whether the frame's pixels in `rect` (in points) are dark on average.
+fn frame_is_dark(frame: &RenderedFrame, rect: Rect, px_per_pt: f32) -> bool {
+    let clamp = |value: f32, max: u32| ((value * px_per_pt).round().max(0.0) as u32).min(max);
+    let (x0, x1) = (clamp(rect.min.x, frame.width), clamp(rect.max.x, frame.width));
+    let (y0, y1) = (clamp(rect.min.y, frame.height), clamp(rect.max.y, frame.height));
+    let (mut sum, mut count) = (0.0, 0.0);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let at = 4 * (y as usize * frame.width as usize + x as usize);
+            if let Some([r, g, b, _]) = frame.pixels.get(at..at + 4).map(|p| [p[0], p[1], p[2], p[3]]) {
+                sum += 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
+                count += 1.0;
+            }
+        }
+    }
+    count > 0.0 && sum / count < 128.0
 }
 
 /// Whether an environment switch such as `YCODE_PREVIEW_BEZEL` is on; it is

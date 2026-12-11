@@ -70,6 +70,10 @@ pub const OPTICAL_SIZE_AXIS: u32 = u32::from_be_bytes(*b"opsz");
 /// data, which made the binary 2.6 MB larger.
 static INTER_VARIABLE: &[u8] = include_bytes!("../assets/fonts/InterVariable.ttf");
 static INTER_VARIABLE_ITALIC: &[u8] = include_bytes!("../assets/fonts/InterVariable-Italic.ttf");
+/// Inter's upright variable face, which the status bar also draws with.
+pub(crate) fn inter_variable() -> &'static [u8] {
+    INTER_VARIABLE
+}
 /// Catalog index of the system font's upright face.
 pub const SYSTEM_FONT: usize = 0;
 

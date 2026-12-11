@@ -65,6 +65,7 @@ pub const USAGE: &str = "Usage: ycode device create <name> [--profile <profile>]
        ycode device erase <device> [--keep-apps]
        ycode device delete <device>
        ycode device set <device> <key>=<value>...   (an empty value resets the key)
+       ycode device status-bar <device> override --<key> <value>... | clear | list
        ycode device install <device> <app-bundle>
        ycode device uninstall <device> <bundle-id>
        ycode device apps <device>
@@ -87,7 +88,7 @@ const SESSIONS: &str = "Sessions";
 
 /// Device settings and the variables that carry them to the simulator. The
 /// first nine are [`GuestSettings`] keys.
-pub const SETTINGS: [(&str, &str); 13] = [
+pub const SETTINGS: [(&str, &str); 14] = [
     ("appearance", "YCODE_APPEARANCE"),
     ("content-size", "YCODE_CONTENT_SIZE"),
     ("increase-contrast", "YCODE_INCREASE_CONTRAST"),
@@ -101,6 +102,7 @@ pub const SETTINGS: [(&str, &str); 13] = [
     ("permissions", "YCODE_PERMISSIONS"),
     ("photos", "YCODE_PHOTOS"),
     ("network", "YCODE_NETWORK"),
+    ("status-bar", "YCODE_STATUS_BAR"),
 ];
 const GUEST_SETTINGS: usize = 9;
 
@@ -324,6 +326,7 @@ pub fn validate_setting(key: &str, value: &str) -> Result<String, String> {
                 .ok_or_else(|| format!("photos must be none, samples, or a folder of images; {value:?} is not a folder."))?;
             Ok(folder.to_string_lossy().into_owned())
         }
+        "status-bar" => Ok(crate::simulator_status_bar::Overrides::parse(value)?.to_spec()),
         "network" => match value.to_ascii_lowercase().as_str() {
             "online" | "on" => Ok("online".into()),
             "offline" | "off" => Ok("offline".into()),
@@ -895,6 +898,16 @@ pub fn activate_from_env() -> Result<(), String> {
     }
 }
 
+/// The active device's `name` setting as its manifest holds it now, so a
+/// running app sees `ycode device set` and `ycode device status-bar`
+/// changes; `None` without an active device.
+pub fn active_setting(name: &str) -> Option<Option<String>> {
+    let active = ACTIVE.get()?;
+    let text = fs::read_to_string(active.store.root.join(&active.uuid).join(MANIFEST)).ok()?;
+    let device = Device::from_json(&serde_json::from_str(&text).ok()?).ok()?;
+    Some(device.settings.get(name).cloned())
+}
+
 /// The active device's name, as `UIDevice.name` reports it.
 pub fn active_name() -> Option<&'static str> {
     ACTIVE.get().map(|active| active.name.as_str())
@@ -1080,6 +1093,25 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
                 .collect::<Result<Vec<_>, _>>()?;
             let device = store.set(key, &pairs)?;
             writeln!(out, "{}", settings_text(&device)).map_err(write_error)?;
+        }
+        ("status-bar", [key, action, flags @ ..]) => {
+            use crate::simulator_status_bar::Overrides;
+            let device = store.find(key)?;
+            let current = Overrides::parse(device.settings.get("status-bar").map_or("", String::as_str))?;
+            match (*action, flags) {
+                ("override", flags) => {
+                    let mut overrides = current;
+                    overrides.merge(&Overrides::parse_flags(flags)?);
+                    store.set(key, &[("status-bar".to_owned(), overrides.to_spec())])?;
+                    writeln!(out, "{}", overrides.describe()).map_err(write_error)?;
+                }
+                ("clear", []) => {
+                    store.set(key, &[("status-bar".to_owned(), String::new())])?;
+                    eprintln!("Cleared the status bar overrides of {:?}.", device.name);
+                }
+                ("list", []) => writeln!(out, "{}", current.describe()).map_err(write_error)?,
+                _ => return Err(USAGE.into()),
+            }
         }
         ("install", [key, app]) => {
             let (device, app) = store.install(key, Path::new(app))?;
@@ -1276,6 +1308,11 @@ mod tests {
         assert_eq!(validate_setting("appearance", "dark").unwrap(), "dark");
         assert_eq!(validate_setting("locale", "fr_FR").unwrap(), "fr_FR");
         assert_eq!(validate_setting("network", "OFF").unwrap(), "offline");
+        assert_eq!(
+            validate_setting("status-bar", "batterylevel=50, time=9:41").unwrap(),
+            "time=9:41,batteryLevel=50"
+        );
+        assert!(validate_setting("status-bar", "wifiBars=7").is_err());
         assert_eq!(validate_setting("location", "48.85,2.35").unwrap(), "48.85,2.35");
         assert!(validate_setting("permissions", "camera=deny;default=allow").is_ok());
         assert!(validate_setting("appearance", "blue").is_err());
