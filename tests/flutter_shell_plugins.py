@@ -242,7 +242,9 @@ def main():
     if args.flutter:
         os.environ["PATH"] = str(args.flutter.resolve()) + os.pathsep + os.environ["PATH"]
         os.environ["FLUTTER_ROOT"] = str(args.flutter.resolve().parent)
-    flutter = shutil.which("flutter")
+    # On Windows, Flutter's bin folder also holds its extensionless Unix script,
+    # which shutil.which can return but Windows can't run.
+    flutter = shutil.which("flutter.bat" if os.name == "nt" else "flutter")
     if not flutter:
         parser.error("Flutter was not found; add its bin folder to PATH or pass --flutter")
     version = json.loads(run([flutter, "--version", "--machine"], REPO).stdout)["frameworkVersion"]

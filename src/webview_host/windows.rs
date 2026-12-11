@@ -35,13 +35,13 @@ use webview2_com::{
     ExecuteScriptCompletedHandler, Microsoft::Web::WebView2::Win32::*,
     HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
     ProcessFailedEventHandler, ScriptDialogOpeningEventHandler, SourceChangedEventHandler,
-    WebMessageReceivedEventHandler,
+    WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
 };
 use windows::{
     Win32::{
         Foundation::{HGLOBAL, HWND, LPARAM, RECT, WPARAM},
         System::{
-            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, IStream, StructuredStorage::CreateStreamOnHGlobal},
+            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, IStream, STREAM_SEEK_SET, StructuredStorage::CreateStreamOnHGlobal},
             LibraryLoader::{GetProcAddress, LoadLibraryW},
             Memory::{GlobalLock, GlobalSize, GlobalUnlock},
             Threading::GetCurrentThreadId,
@@ -92,6 +92,10 @@ struct View {
     snapshot_again: bool,
     touch: Option<(f64, f64, bool)>,
     progress: f64,
+    /// HTML the app loaded with an http(s) base URL, by that URL without its
+    /// fragment: WebView2 navigates to the URL and answers its request with
+    /// the HTML, so the page has the base URL as WebKit gives it.
+    html_pages: Vec<(String, String)>,
 }
 
 thread_local! {
@@ -228,6 +232,11 @@ fn with_view<R>(id: u64, f: impl FnOnce(&mut View) -> R) -> Option<R> {
     VIEWS.with(|views| views.borrow_mut().get_mut(&id).map(f))
 }
 
+/// A URL without its `#fragment`, which requests don't carry.
+fn without_fragment(url: &str) -> &str {
+    url.split_once('#').map_or(url, |(page, _)| page)
+}
+
 fn view_state(id: u64) -> PageState {
     with_view(id, |view| state_of(&view.web_view, view.progress)).unwrap_or_default()
 }
@@ -312,12 +321,26 @@ fn command_for(view: &mut View, id: u64, command: Command) {
                 let _ = view.controller.SetZoomFactor(scale);
                 request_snapshot(view, id);
             }
-            Command::LoadHtml { html, .. } => {
-                // A base URL isn't passed on: NavigateToString pages are
-                // about:blank documents.
+            Command::LoadHtml { html, base_url, .. } => {
                 view.own_loads += 1;
-                let result = web_view.NavigateToString(&HSTRING::from(html));
-                super::trace(format_args!("NavigateToString {result:?}"));
+                match base_url.filter(|url| url.starts_with("http://") || url.starts_with("https://")) {
+                    // NavigateToString pages are about:blank documents, so
+                    // an http(s) base URL is navigated to instead and its
+                    // request answered with the HTML.
+                    Some(url) => {
+                        let page = without_fragment(&url).to_owned();
+                        let _ = web_view
+                            .AddWebResourceRequestedFilter(&HSTRING::from(page.as_str()), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT);
+                        view.html_pages.retain(|(known, _)| *known != page);
+                        view.html_pages.push((page, html));
+                        let result = web_view.Navigate(&HSTRING::from(url));
+                        super::trace(format_args!("Navigate to the HTML's base URL {result:?}"));
+                    }
+                    None => {
+                        let result = web_view.NavigateToString(&HSTRING::from(html));
+                        super::trace(format_args!("NavigateToString {result:?}"));
+                    }
+                }
             }
             Command::LoadRequest { request, .. } => {
                 if !view.settings.network && super::needs_network(&request.url) {
@@ -609,6 +632,7 @@ fn create(id: u64, width: f64, height: f64, scale: f64, settings: Settings) -> R
                 snapshot_again: false,
                 touch: None,
                 progress: 0.0,
+                html_pages: Vec::new(),
             };
             install_scripts(&mut view, id);
             VIEWS.with(|views| views.borrow_mut().insert(id, view));
@@ -632,8 +656,12 @@ fn connect(web_view: &ICoreWebView2, id: u64) -> windows::core::Result<()> {
                 let mut uri = PWSTR::null();
                 args.Uri(&mut uri)?;
                 let url = take_string(uri).unwrap_or_default();
-                let network = with_view(id, |view| view.settings.network).unwrap_or(true);
-                if !network && super::needs_network(&url) {
+                let (network, own_html) = with_view(id, |view| {
+                    let page = without_fragment(&url);
+                    (view.settings.network, view.html_pages.iter().any(|(known, _)| known == page))
+                })
+                .unwrap_or((true, false));
+                if !network && !own_html && super::needs_network(&url) {
                     args.SetCancel(true)?;
                     report(Event::Failed {
                         id,
@@ -742,6 +770,37 @@ fn connect(web_view: &ICoreWebView2, id: u64) -> windows::core::Result<()> {
         )?;
         // Same-document changes such as `location.hash` move the source
         // and the history without a navigation.
+        web_view.add_WebResourceRequested(
+            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut uri = PWSTR::null();
+                args.Request()?.Uri(&mut uri)?;
+                let url = take_string(uri).unwrap_or_default();
+                let page = without_fragment(&url).to_owned();
+                let Some(html) = with_view(id, |view| {
+                    view.html_pages.iter().find(|(known, _)| *known == page).map(|(_, html)| html.clone())
+                })
+                .flatten() else {
+                    return Ok(());
+                };
+                let Some(environment) = ENVIRONMENT.with(|slot| slot.borrow().clone()) else {
+                    return Ok(());
+                };
+                let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
+                let bytes = html.as_bytes();
+                stream.Write(bytes.as_ptr().cast(), bytes.len() as u32, None).ok()?;
+                stream.Seek(0, STREAM_SEEK_SET, None)?;
+                let response = environment.CreateWebResourceResponse(
+                    &stream,
+                    200,
+                    w!("OK"),
+                    w!("Content-Type: text/html; charset=utf-8"),
+                )?;
+                args.SetResponse(&response)?;
+                Ok(())
+            })),
+            &mut token,
+        )?;
         web_view.add_SourceChanged(
             &SourceChangedEventHandler::create(Box::new(move |_, _| {
                 report(Event::State { id, state: view_state(id) });
