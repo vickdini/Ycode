@@ -205,9 +205,34 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     data.set_u64(isa_mask, ISA_MASK);
     state.runtime.native_vwt = reference_vwt(data, "_$sBoWV", &NATIVE_WITNESSES);
     reference_vwt(data, "_$sBOWV", &UNKNOWN_WITNESSES);
+    raw_pointer_vwt(data);
     state.runtime.box_destroy = data.stub(BOX_DESTROY);
     state.runtime.unknown_retain = data.stub(UNKNOWN_RETAIN);
     state.runtime.unknown_release = data.stub(UNKNOWN_RELEASE);
+}
+
+/// `Builtin.RawPointer`'s value witnesses: a plain word copied like an `Int`,
+/// with a pointer's extra inhabitants.
+fn raw_pointer_vwt(data: &mut SwiftData) {
+    const COPIES: [&str; 6] = [
+        "_$sSiWV.initializeBufferWithCopyOfBuffer",
+        "_$sSiWV.destroy",
+        "_$sSiWV.initializeWithCopy",
+        "_$sSiWV.assignWithCopy",
+        "_$sSiWV.initializeWithTake",
+        "_$sSiWV.assignWithTake",
+    ];
+    let table = data.symbol("_$sBpWV", VWT_BYTES);
+    let tags = &NATIVE_WITNESSES[6..];
+    for (index, witness) in COPIES.iter().chain(tags).enumerate() {
+        let stub = data.stub(witness);
+        data.set_u64(table + index as u64 * 8, stub);
+    }
+    data.set_u64(table + VWT_SIZE_OFFSET, 8);
+    data.set_u64(table + VWT_SIZE_OFFSET + 8, 8);
+    // Alignment mask 7, POD, inline, bitwise takable.
+    data.set_u32(table + VWT_FLAGS_OFFSET, 7);
+    data.set_u32(table + VWT_FLAGS_OFFSET + 4, POINTER_EXTRA_INHABITANTS);
 }
 
 fn reference_vwt(data: &mut SwiftData, name: &'static str, witnesses: &[&'static str; 8]) -> u64 {
@@ -254,6 +279,19 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
     }
     Some(match name {
         "_swift_allocObject" => alloc_object(state, call),
+        // static UnsafeMutablePointer<T>.allocate(capacity:): x0 count, x1 T.
+        "_$sSp8allocate8capacitySpyxGSi_tFZ" => (|| {
+            let table = call.host.read_u64(call.x[1] - 8)?;
+            let stride = call.host.read_u64(table + VWT_SIZE_OFFSET + 8)?.max(1);
+            let bytes = stride
+                .checked_mul(call.x[0])
+                .filter(|bytes| *bytes <= 1 << 30)
+                .ok_or("UnsafeMutablePointer.allocate(capacity:) is too large.")?;
+            call.x[0] = call.host.alloc(bytes.max(1) as usize)?;
+            Ok(Outcome::Return)
+        })(),
+        // UnsafeMutablePointer<T>.deallocate(): x0 self, x1 T.
+        "_$sSp10deallocateyyF" => call.host.free(call.x[0]).map(|()| Outcome::Return),
         // (metadata, object): a class instance the compiler promoted to the
         // stack. As the runtime's `initForNotFreeing`, it starts with an extra
         // unowned reference, so its final release runs deinit but never frees

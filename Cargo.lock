@@ -6937,6 +6937,7 @@ dependencies = [
  "pem",
  "plist",
  "rand 0.8.8",
+ "regex",
  "rfd",
  "ring",
  "rsa",

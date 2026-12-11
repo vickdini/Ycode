@@ -170,6 +170,12 @@ pub enum SyntheticClass {
     NsUrlCredential = 141,
     NsUrlProtectionSpace = 142,
     WkWebsiteDataRecord = 143,
+    // More Foundation classes (simulator_foundation_more.rs).
+    NsRegularExpression = 144,
+    NsCharacterSet = 145,
+    NsScanner = 146,
+    NsCalendar = 147,
+    NsException = 148,
 }
 
 impl SyntheticClass {
@@ -230,6 +236,15 @@ impl SyntheticClass {
             "_OBJC_CLASS_$_NSURLCredential" => Some(Self::NsUrlCredential),
             "_OBJC_CLASS_$_NSURLProtectionSpace" => Some(Self::NsUrlProtectionSpace),
             "_OBJC_CLASS_$_WKWebsiteDataRecord" => Some(Self::WkWebsiteDataRecord),
+            "_OBJC_CLASS_$_NSRegularExpression" => Some(Self::NsRegularExpression),
+            "_OBJC_CLASS_$_NSCharacterSet" | "_OBJC_CLASS_$_NSMutableCharacterSet" => {
+                Some(Self::NsCharacterSet)
+            }
+            "_OBJC_CLASS_$_NSScanner" => Some(Self::NsScanner),
+            "_OBJC_CLASS_$_NSCalendar" => Some(Self::NsCalendar),
+            "_OBJC_CLASS_$_NSException" => Some(Self::NsException),
+            // An NSCache is a dictionary that never evicts.
+            "_OBJC_CLASS_$_NSCache" => Some(Self::NsMutableDictionary),
             "_OBJC_CLASS_$_MTLCaptureManager" => Some(Self::MtlCaptureManager),
             "_OBJC_CLASS_$_MTLCommandBufferDescriptor" => Some(Self::MtlCommandBufferDescriptor),
             "_OBJC_CLASS_$_MTLComputePipelineDescriptor" => Some(Self::MtlComputePipelineDescriptor),
@@ -338,7 +353,6 @@ impl SyntheticClass {
             | "_OBJC_CLASS_$_UIAccessibilityCustomAction"
             | "_OBJC_CLASS_$_CATransaction"
             | "_OBJC_CLASS_$_CASpringAnimation"
-            | "_OBJC_CLASS_$_NSCharacterSet"
             | "_OBJC_CLASS_$_NSPredicate"
             // Swift's `DispatchQueue`, `DispatchGroup`, and `DispatchSource`; the
             // overlay's entry points create the objects.
@@ -515,6 +529,11 @@ impl SyntheticClass {
             141 => Some(Self::NsUrlCredential),
             142 => Some(Self::NsUrlProtectionSpace),
             143 => Some(Self::WkWebsiteDataRecord),
+            144 => Some(Self::NsRegularExpression),
+            145 => Some(Self::NsCharacterSet),
+            146 => Some(Self::NsScanner),
+            147 => Some(Self::NsCalendar),
+            148 => Some(Self::NsException),
             _ => None,
         }
     }
@@ -2435,6 +2454,15 @@ impl GuestVfs {
         };
         info.write_darwin(out);
         Ok(())
+    }
+
+    /// The contents of the regular file at a guest path, in the container or the
+    /// bundle, as Foundation's `...WithContentsOfFile:` methods read it.
+    pub fn read_path(&mut self, requested: &str, bundle_root: Option<&Path>) -> Result<Vec<u8>, i32> {
+        let fd = self.open_with(-2, requested, O_RDONLY, 0, bundle_root)?;
+        let bytes = self.fd_contents(fd).map(<[u8]>::to_vec);
+        self.close_fd(fd);
+        bytes.ok_or(EISDIR)
     }
 
     /// Bytes an open regular file currently holds, for `mmap`.

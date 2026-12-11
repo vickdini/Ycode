@@ -67,6 +67,7 @@ mod simulator_urlsession;
 mod simulator_uuid;
 mod simulator_views;
 mod simulator_webview;
+mod simulator_foundation_more;
 mod webview_host;
 mod zip_archive;
 

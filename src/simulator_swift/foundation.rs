@@ -175,7 +175,11 @@ const REQUEST_FROM_OBJC: &str =
 const URL_ABSOLUTE_STRING: &str = "_$s10Foundation3URLV14absoluteStringSSvg";
 const URL_FILE_PATH: &str = "_$s10Foundation3URLV15fileURLWithPath11isDirectoryACSSh_SbtcfC";
 const URL_DELETING_LAST: &str = "_$s10Foundation3URLV25deletingLastPathComponentACyF";
-const REQUEST_FUNCTIONS: [&str; 15] = [
+const URL_FILE_PATH_PLAIN: &str = "_$s10Foundation3URLV15fileURLWithPathACSSh_tcfC";
+const URL_APPENDING: &str = "_$s10Foundation3URLV22appendingPathComponentyACSSF";
+const URL_APPENDING_DIRECTORY: &str =
+    "_$s10Foundation3URLV22appendingPathComponent_11isDirectoryACSS_SbtF";
+const REQUEST_FUNCTIONS: [&str; 18] = [
     REQUEST_INIT,
     REQUEST_URL,
     REQUEST_SET_URL,
@@ -189,9 +193,16 @@ const REQUEST_FUNCTIONS: [&str; 15] = [
     REQUEST_FROM_OBJC,
     URL_ABSOLUTE_STRING,
     URL_FILE_PATH,
+    URL_FILE_PATH_PLAIN,
     URL_DELETING_LAST,
+    URL_APPENDING,
+    URL_APPENDING_DIRECTORY,
     REQUEST_METADATA_ACCESSOR,
 ];
+
+/// `StringProtocol.replacingOccurrences(of:with:options:range:)` from the
+/// Foundation overlay.
+const REPLACING_OCCURRENCES: &str = "_$sSy10FoundationE20replacingOccurrences2of4with7options5rangeSSqd___qd_0_So22NSStringCompareOptionsVSnySS5IndexVGSgtSyRd__SyRd_0_r0_lF";
 
 /// `static NSObject.== (NSObject, NSObject) -> Bool` from the ObjectiveC overlay.
 const NSOBJECT_EQUALS: &str = "_$sSo8NSObjectC10ObjectiveCE2eeoiySbAB_ABtFZ";
@@ -360,6 +371,7 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         return Some(data_witness(state, call, index));
     }
     match call.name {
+        REPLACING_OCCURRENCES => return Some(replacing_occurrences(state, call)),
         ANIMATED_IMAGES_ENABLED | PREFERS_NON_BLINKING_CURSOR => {
             call.x[0] = u64::from(call.name == ANIMATED_IMAGES_ENABLED);
             return Some(Ok(Outcome::Return));
@@ -538,7 +550,10 @@ fn nsarray_to_array(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<
             }
         }
         (16, bytes)
-    } else if is_single_object_reference(call.host, element)? {
+    } else if element == state.foundation.url_metadata
+        || is_single_object_reference(call.host, element)?
+    {
+        // `URL` is one `NSURL` reference here, so `[URL]` bridges as `[NSURL]`.
         for item in &items {
             call.host.foundation_retain(*item)?;
         }
@@ -768,6 +783,42 @@ fn holds_any(state: &SwiftState, host: &dyn SwiftHost, metadata: u64) -> Result<
 
 /// Whether `metadata` is `Swift.String`: the strings group's `$sSSN`, or any struct
 /// metadata whose descriptor names `String` in module `Swift`.
+/// `replacingOccurrences(of:with:options:range:)` on Strings: x0 and x1 the
+/// target and replacement, x2 the options, x3 to x5 the optional range, x20
+/// self, x6 and x7 the Self and target types; the replacement's type is on
+/// the stack. Ycode replaces literally over the whole string, as with no
+/// options and no range.
+fn replacing_occurrences(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    let host = &mut *call.host;
+    let replacement_type = host.read_u64(call.sp)?;
+    for metadata in [call.x[6], call.x[7], replacement_type] {
+        if !is_swift_string(state, host, metadata)? {
+            return Err("replacingOccurrences(of:with:) is only supported on Strings.".into());
+        }
+    }
+    if call.x[2] != 0 || call.x[5] & 1 == 0 {
+        return Err("replacingOccurrences(of:with:) with options or a range is not supported.".into());
+    }
+    let text = abi::read_string(host, [host.read_u64(call.x[20])?, host.read_u64(call.x[20] + 8)?])?;
+    let target = abi::read_string(host, [host.read_u64(call.x[0])?, host.read_u64(call.x[0] + 8)?])?;
+    let replacement = abi::read_string(host, [host.read_u64(call.x[1])?, host.read_u64(call.x[1] + 8)?])?;
+    let result = if target.is_empty() {
+        text
+    } else {
+        let mut out = Vec::with_capacity(text.len());
+        let mut rest = &text[..];
+        while let Some(index) = rest.windows(target.len()).position(|window| window == target) {
+            out.extend_from_slice(&rest[..index]);
+            out.extend_from_slice(&replacement);
+            rest = &rest[index + target.len()..];
+        }
+        out.extend_from_slice(rest);
+        out
+    };
+    [call.x[0], call.x[1]] = abi::make_string(host, &result)?;
+    Ok(Outcome::Return)
+}
+
 fn is_swift_string(
     state: &SwiftState,
     host: &dyn SwiftHost,
@@ -1064,9 +1115,13 @@ fn request_function(state: &SwiftState, call: &mut SwiftCall<'_>) -> Result<(), 
             [call.x[0], call.x[1]] = abi::make_string(host, &text)?;
             Ok(())
         }
-        URL_FILE_PATH => {
+        URL_FILE_PATH | URL_FILE_PATH_PLAIN => {
             let mut path = abi::read_string(host, [call.x[0], call.x[1]])?;
-            if call.x[2] & 1 != 0 && !path.ends_with(b"/") {
+            // `URL(fileURLWithPath:)` marks a path ending in a slash as a
+            // directory; it would also check the file system, where Ycode's
+            // callers so far name files.
+            let directory = call.name == URL_FILE_PATH && call.x[2] & 1 != 0;
+            if directory && !path.ends_with(b"/") {
                 path.push(b'/');
             }
             let mut text = b"file://".to_vec();
@@ -1076,6 +1131,27 @@ fn request_function(state: &SwiftState, call: &mut SwiftCall<'_>) -> Result<(), 
                 } else {
                     text.extend_from_slice(format!("%{byte:02X}").as_bytes());
                 }
+            }
+            let url = host.make_nsurl(&text)?;
+            host.write_u64(call.x[8], url)
+        }
+        URL_APPENDING | URL_APPENDING_DIRECTORY => {
+            let url = host.read_u64(call.x[20])?;
+            let mut text = host.nsurl_string(url)?;
+            let component = abi::read_string(host, [call.x[0], call.x[1]])?;
+            if !text.ends_with(b"/") {
+                text.push(b'/');
+            }
+            let component = component.strip_prefix(b"/").unwrap_or(&component);
+            for &byte in component {
+                if byte.is_ascii_alphanumeric() || b"-._~/!$&'()*+,;=:@".contains(&byte) {
+                    text.push(byte);
+                } else {
+                    text.extend_from_slice(format!("%{byte:02X}").as_bytes());
+                }
+            }
+            if call.name == URL_APPENDING_DIRECTORY && call.x[2] & 1 != 0 && !text.ends_with(b"/") {
+                text.push(b'/');
             }
             let url = host.make_nsurl(&text)?;
             host.write_u64(call.x[8], url)

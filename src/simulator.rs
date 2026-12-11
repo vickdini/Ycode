@@ -3816,6 +3816,11 @@ fn synthetic_class_name(class: SyntheticClass) -> &'static str {
         SyntheticClass::NsUrlCredential => "NSURLCredential",
         SyntheticClass::NsUrlProtectionSpace => "NSURLProtectionSpace",
         SyntheticClass::WkWebsiteDataRecord => "WKWebsiteDataRecord",
+        SyntheticClass::NsRegularExpression => "NSRegularExpression",
+        SyntheticClass::NsCharacterSet => "NSCharacterSet",
+        SyntheticClass::NsScanner => "NSScanner",
+        SyntheticClass::NsCalendar => "NSCalendar",
+        SyntheticClass::NsException => "NSException",
         SyntheticClass::PhPickerConfiguration => "PHPickerConfiguration",
         SyntheticClass::PhPickerFilter => "PHPickerFilter",
         SyntheticClass::PhPickerViewController => "PHPickerViewController",
@@ -12132,6 +12137,59 @@ fn execute_with_io(
                     }
                     foundation.alloc(SyntheticObjectKind::Array { items }, false)?
                 }
+                "_NSSelectorFromString" | "_sel_registerName" | "_sel_getUid" => {
+                    if registers[0] == 0 {
+                        0
+                    } else {
+                        let selector_name = if name == "_NSSelectorFromString" {
+                            read_nsstring(registers[0], &object_strings, &pointer_imports, |addr| {
+                                guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                            })?
+                        } else {
+                            guest_string(registers[0])?.to_vec()
+                        };
+                        guest_selector(&selector_name, &mut foundation, &mut object_strings, &mut data)?
+                    }
+                }
+                "_NSStringFromSelector" | "_NSStringFromProtocol" => {
+                    // A selector points at its name; a protocol_t has its name
+                    // at +8.
+                    let address = if name == "_NSStringFromProtocol" && registers[0] != 0 {
+                        guest_bytes_at(registers[0] + 8, readable_regions(&text, &threads, &heap, &data))
+                            .and_then(|bytes| u64_at(bytes, 0).ok())
+                            .unwrap_or(0)
+                    } else {
+                        registers[0]
+                    };
+                    if address == 0 {
+                        0
+                    } else {
+                        let text_bytes = guest_string(address)?.to_vec();
+                        intern_nsstring(&text_bytes, &mut object_strings, &mut data)?
+                    }
+                }
+                "_NSClassFromString" => {
+                    if registers[0] == 0 {
+                        0
+                    } else {
+                        let class_name = read_nsstring(registers[0], &object_strings, &pointer_imports, |addr| {
+                            guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                        })?;
+                        classes
+                            .iter()
+                            .find_map(|(&address, class)| (class.name == class_name).then_some(address))
+                            .or_else(|| {
+                                SyntheticClass::from_symbol(&format!(
+                                    "_OBJC_CLASS_$_{}",
+                                    String::from_utf8_lossy(&class_name)
+                                ))
+                                .filter(|_| !class_name.is_empty() && class_name != b"NSObject")
+                                .map(|class| class.address(GUEST_SYNTHETIC_CLASS_BASE))
+                            })
+                            .or_else(|| (class_name == b"NSObject").then(|| SyntheticClass::NsObject.address(GUEST_SYNTHETIC_CLASS_BASE)))
+                            .unwrap_or(0)
+                    }
+                }
                 "_NSStringFromClass" => {
                     if registers[0] == 0 {
                         0
@@ -12535,6 +12593,9 @@ fn execute_with_io(
                         // The main queue is a static object, as in libdispatch, and
                         // created queues, groups, and semaphores are immortal handles.
                         && !(GUEST_SEMAPHORE_BASE..GUEST_HEAP_BASE).contains(&value)
+                        // `os_log_create` handles live as long as the app, as
+                        // os_log objects do once created.
+                        && !(LOG_HANDLE_BASE..LOG_HANDLE_BASE + MAX_LOG_HANDLES as u64 * 8).contains(&value)
                         && value != synthetic_globals["__dispatch_main_q"]
                         && !object_strings.contains_key(&value)
                         && !is_cfstring(value, &pointer_imports)
@@ -13297,6 +13358,10 @@ fn execute_with_io(
                                     vectors[0][..8].copy_from_slice(&value.to_le_bytes());
                                     Some(0)
                                 }
+                                Some(ServiceReply::Range(first, second)) => {
+                                    registers[1] = second;
+                                    Some(first)
+                                }
                                 Some(ServiceReply::Pair(first, second)) => {
                                     for (vector, value) in vectors.iter_mut().zip([first, second]) {
                                         *vector = [0; 16];
@@ -13443,6 +13508,35 @@ fn execute_with_io(
                                 (SyntheticClass::NsString, b"stringWithUTF8String:") => {
                                     let utf8 = guest_string(registers[2])?.to_vec();
                                     intern_nsstring(&utf8, &mut object_strings, &mut data)?
+                                }
+                                (SyntheticClass::NsString, b"stringWithCString:encoding:") => {
+                                    let bytes = guest_string(registers[2])?.to_vec();
+                                    intern_nsstring(&bytes, &mut object_strings, &mut data)?
+                                }
+                                // Ycode doesn't unwind Objective-C exceptions; a
+                                // raised one ends the run with its reason.
+                                (SyntheticClass::NsException, b"raise:format:") => {
+                                    let memory = |addr| {
+                                        guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                                    };
+                                    let exception = read_nsstring(registers[2], &object_strings, &pointer_imports, memory)?;
+                                    let fmt = read_nsstring(registers[3], &object_strings, &pointer_imports, memory)?;
+                                    let reason = simulator_format::format(
+                                        &fmt,
+                                        0,
+                                        &mut GuestFormatArgs {
+                                            sp,
+                                            memory: &memory,
+                                            object_strings: &object_strings,
+                                            pointer_imports: &pointer_imports,
+                                            foundation: &foundation,
+                                        },
+                                    );
+                                    return Err(format!(
+                                        "Guest raised {}: {}",
+                                        String::from_utf8_lossy(&exception),
+                                        String::from_utf8_lossy(&reason)
+                                    ));
                                 }
                                 (SyntheticClass::NsString, b"stringWithFormat:") => {
                                     let memory = |addr| {
@@ -14632,6 +14726,64 @@ fn execute_with_io(
                                         }
                                     }
                                     0
+                                }
+                                // Property lists and data read from a file in the
+                                // bundle or the container; nil when the file is
+                                // missing or isn't a property list of that type.
+                                (
+                                    SyntheticClass::NsDictionary
+                                    | SyntheticClass::NsMutableDictionary
+                                    | SyntheticClass::NsArray
+                                    | SyntheticClass::NsMutableArray
+                                    | SyntheticClass::NsData,
+                                    b"dictionaryWithContentsOfFile:"
+                                    | b"arrayWithContentsOfFile:"
+                                    | b"dataWithContentsOfFile:"
+                                    | b"dictionaryWithContentsOfURL:"
+                                    | b"arrayWithContentsOfURL:"
+                                    | b"dataWithContentsOfURL:",
+                                ) => {
+                                    let path = if selector.ends_with(b"URL:") {
+                                        match foundation.objects.get(&registers[2]).map(|o| &o.kind) {
+                                            Some(SyntheticObjectKind::Url { path }) => path.clone(),
+                                            _ => Vec::new(),
+                                        }
+                                    } else if registers[2] != 0 {
+                                        read_nsstring(registers[2], &object_strings, &pointer_imports, |addr| {
+                                            guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                                        })?
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let contents = vfs
+                                        .read_path(&String::from_utf8_lossy(&path), app_bundle_dir.as_deref())
+                                        .ok();
+                                    let mut guest = SwiftGuest {
+                                        text: &text,
+                                        threads: &mut threads,
+                                        heap: &mut heap,
+                                        data: &mut data,
+                                        object_strings: &mut object_strings,
+                                        pointer_imports: &pointer_imports,
+                                        classes: &classes,
+                                        foundation: &mut foundation,
+                                    };
+                                    match contents {
+                                        None => 0,
+                                        Some(bytes) if selector.starts_with(b"data") => guest.make_nsdata(&bytes)?,
+                                        Some(bytes) => {
+                                            let value = plist::Value::from_reader(std::io::Cursor::new(bytes)).ok();
+                                            let wanted = if selector.starts_with(b"dictionary") {
+                                                value.filter(|value| value.as_dictionary().is_some())
+                                            } else {
+                                                value.filter(|value| value.as_array().is_some())
+                                            };
+                                            match wanted {
+                                                Some(value) => guest.plist_object(&value)?,
+                                                None => 0,
+                                            }
+                                        }
+                                    }
                                 }
                                 _ => {
                                     return Err(format!(
@@ -17060,7 +17212,8 @@ fn execute_with_io(
                                     SyntheticObjectKind::MutableDictionary { .. },
                                     b"setObject:forKey:"
                                     | b"setObject:forKeyedSubscript:"
-                                    | b"setValue:forKey:",
+                                    | b"setValue:forKey:"
+                                    | b"setObject:forKey:cost:",
                                 ) => {
                                     let val = registers[2];
                                     let key = dict_key_bytes(
@@ -17096,6 +17249,16 @@ fn execute_with_io(
                                     }
                                     0
                                 }
+                                // NSCache, which Ycode keeps as a dictionary that
+                                // never evicts: its limits and name.
+                                (
+                                    SyntheticObjectKind::MutableDictionary { .. },
+                                    b"setCountLimit:"
+                                    | b"setTotalCostLimit:"
+                                    | b"setName:"
+                                    | b"setEvictsObjectsWithDiscardedContent:"
+                                    | b"setDelegate:",
+                                ) => 0,
                                 (
                                     SyntheticObjectKind::MutableDictionary { .. },
                                     b"removeObjectForKey:",
@@ -18879,6 +19042,89 @@ fn execute_with_io(
                                     )?;
                                     let idx = usize::try_from(registers[2]).unwrap_or(usize::MAX);
                                     u64::from(String::from_utf8_lossy(&bytes).encode_utf16().nth(idx).unwrap_or(0))
+                                }
+                                // Formatting initializers: the variadic forms read
+                                // their arguments from the stack, the `arguments:`
+                                // forms from a `va_list`, which on arm64 Darwin
+                                // points at the same 8-byte slots.
+                                b"initWithFormat:"
+                                | b"initWithFormat:locale:"
+                                | b"initWithFormat:arguments:"
+                                | b"initWithFormat:locale:arguments:"
+                                | b"appendFormat:" => {
+                                    let memory = |addr| {
+                                        guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                                    };
+                                    let fmt = read_nsstring(registers[2], &object_strings, &pointer_imports, memory)?;
+                                    let args_base = match selector.as_slice() {
+                                        b"initWithFormat:arguments:" => registers[3],
+                                        b"initWithFormat:locale:arguments:" => registers[4],
+                                        _ => sp,
+                                    };
+                                    let out = simulator_format::format(
+                                        &fmt,
+                                        0,
+                                        &mut GuestFormatArgs {
+                                            sp: args_base,
+                                            memory: &memory,
+                                            object_strings: &object_strings,
+                                            pointer_imports: &pointer_imports,
+                                            foundation: &foundation,
+                                        },
+                                    );
+                                    if selector.as_slice() == b"appendFormat:" {
+                                        if !mutable {
+                                            return Err("Guest raised NSInvalidArgumentException: appendFormat: sent to an immutable string".into());
+                                        }
+                                        let mut value = object_strings[&receiver].clone();
+                                        value.extend_from_slice(&out);
+                                        replace_nsstring(receiver, value, &mut object_strings, &mut data)?;
+                                        0
+                                    } else {
+                                        intern_nsstring(&out, &mut object_strings, &mut data)?
+                                    }
+                                }
+                                // Methods that build strings and arrays or take
+                                // character sets (simulator_foundation_more.rs).
+                                _ if crate::simulator_foundation_more::is_string_selector(&selector) => {
+                                    let receiver_text = read_nsstring(receiver, &object_strings, &pointer_imports, |addr| {
+                                        guest_bytes_at(addr, readable_regions(&text, &threads, &heap, &data))
+                                    })?;
+                                    let mut x = [0_u64; 8];
+                                    x.copy_from_slice(&registers[..8]);
+                                    let args = simulator_services::Args { x, d0: 0.0, d: [0.0; 8], now: guest_time_ns };
+                                    let mut host = ServicesHost {
+                                        guest: SwiftGuest {
+                                            text: &text,
+                                            threads: &mut threads,
+                                            heap: &mut heap,
+                                            data: &mut data,
+                                            object_strings: &mut object_strings,
+                                            pointer_imports: &pointer_imports,
+                                            classes: &classes,
+                                            foundation: &mut foundation,
+                                        },
+                                        global_block_isa: synthetic_globals["__NSConcreteGlobalBlock"],
+                                        stub: services_stub,
+                                    };
+                                    match crate::simulator_foundation_more::string_message(&receiver_text, &selector, &args, &mut host)? {
+                                        Some(ServiceReply::Range(location, length)) => {
+                                            registers[1] = length;
+                                            location
+                                        }
+                                        Some(ServiceReply::Float(value)) => {
+                                            vectors[0] = [0; 16];
+                                            vectors[0][..8].copy_from_slice(&value.to_le_bytes());
+                                            0
+                                        }
+                                        Some(ServiceReply::Value(value)) => value,
+                                        _ => {
+                                            return Err(format!(
+                                                "Unimplemented NSString selector {}.",
+                                                String::from_utf8_lossy(&selector)
+                                            ));
+                                        }
+                                    }
                                 }
                                 _ => {
                                     return Err(format!(
