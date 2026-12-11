@@ -3380,6 +3380,12 @@ fn bridge_value(
     steps: &mut Vec<Step>,
 ) -> Result<Option<u64>, String> {
     for _ in 0..64 {
+        // An `AnyHashable`, such as an `[AnyHashable: Any]` key, bridges its base.
+        if metadata == casts.any_hashable && metadata != 0 {
+            let (base, base_type, _) = stdlib::open_any_hashable(host, value)?;
+            [value, metadata] = [base, base_type];
+            continue;
+        }
         let value_kind = kind(host, metadata)?;
         if value_kind.is_class() {
             let object = host.read_u64(value)?;
