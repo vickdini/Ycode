@@ -170,6 +170,7 @@ pub enum SyntheticClass {
     NsUrlCredential = 141,
     NsUrlProtectionSpace = 142,
     WkWebsiteDataRecord = 143,
+    NsNotificationQueue = 144,
 }
 
 impl SyntheticClass {
@@ -193,6 +194,7 @@ impl SyntheticClass {
                 Some(Self::NsDictionary)
             }
             "_OBJC_CLASS_$_NSNotificationCenter" => Some(Self::NsNotificationCenter),
+            "_OBJC_CLASS_$_NSNotificationQueue" => Some(Self::NsNotificationQueue),
             "_OBJC_CLASS_$_NSPointerArray" => Some(Self::NsPointerArray),
             "_OBJC_CLASS_$_UIApplication" => Some(Self::UiApplication),
             "_OBJC_CLASS_$_NSArray" | "_OBJC_CLASS_$_NSConstantArray" => Some(Self::NsArray),
@@ -388,6 +390,7 @@ impl SyntheticClass {
             6 => Some(Self::NsBundle),
             7 => Some(Self::NsDictionary),
             8 => Some(Self::NsNotificationCenter),
+            144 => Some(Self::NsNotificationQueue),
             9 => Some(Self::NsPointerArray),
             10 => Some(Self::UiApplication),
             11 => Some(Self::NsArray),
@@ -662,6 +665,9 @@ pub enum SyntheticObjectKind {
         tid: usize,
     },
     NotificationCenter,
+    /// `NSNotificationQueue`'s default queue; the queued notifications are the
+    /// simulator's.
+    NotificationQueue,
     PointerArray {
         items: Vec<u64>,
     },
@@ -768,6 +774,7 @@ impl SyntheticObjectKind {
             Self::RunLoopTimer { .. } => SyntheticClass::CfRunLoopTimer,
             Self::Thread { .. } => SyntheticClass::NsThread,
             Self::NotificationCenter => SyntheticClass::NsNotificationCenter,
+            Self::NotificationQueue => SyntheticClass::NsNotificationQueue,
             Self::PointerArray { .. } => SyntheticClass::NsPointerArray,
             Self::Array { .. } => SyntheticClass::NsArray,
             Self::Application => SyntheticClass::UiApplication,
@@ -992,9 +999,25 @@ pub enum NotificationTarget {
 }
 
 impl NotificationObserver {
-    /// Whether a notification with this name and object reaches the observer.
+    /// Whether a notification with this name and object reaches the observer:
+    /// an observer registered without a name hears every notification, and
+    /// one without an object hears every sender's.
     pub fn receives(&self, name: &[u8], object: u64) -> bool {
-        self.name == name && (self.object == 0 || self.object == object) && (self.block != 0 || !self.selector.is_empty())
+        (self.name.is_empty() || self.name == name)
+            && (self.object == 0 || self.object == object)
+            && (self.block != 0 || !self.selector.is_empty())
+    }
+
+    /// Whether this registration is `target`'s and still hears the
+    /// notification: one removed during a post hears nothing more of it.
+    pub fn delivers(&self, target: &NotificationTarget, name: &[u8], object: u64) -> bool {
+        let same = match target {
+            NotificationTarget::Block(block) => self.block == *block,
+            NotificationTarget::Selector { observer, selector } => {
+                self.block == 0 && self.observer == *observer && self.selector == *selector
+            }
+        };
+        same && self.receives(name, object)
     }
 
     pub fn target(&self) -> NotificationTarget {
@@ -1023,6 +1046,7 @@ pub struct FoundationState {
     pub file_manager: Option<u64>,
     pub main_bundle: Option<u64>,
     pub notification_center: Option<u64>,
+    pub notification_queue: Option<u64>,
     pub shared_application: Option<u64>,
     pub process_info: Option<u64>,
     pub main_screen: Option<u64>,
@@ -1082,6 +1106,7 @@ impl FoundationState {
             file_manager: None,
             main_bundle: None,
             notification_center: None,
+            notification_queue: None,
             shared_application: None,
             process_info: None,
             main_screen: None,
@@ -1148,6 +1173,34 @@ impl FoundationState {
             },
             false,
         )
+    }
+
+    /// A new `NSNotification` the app makes or posts, at +1. As Foundation's,
+    /// it keeps its name, object, and userInfo; Ycode retains those that are
+    /// Foundation objects and releases them when the notification goes.
+    pub fn new_notification(&mut self, name: Vec<u8>, name_string: u64, object: u64, user_info: u64) -> Result<u64, String> {
+        self.retain_notification_parts([name_string, object, user_info]);
+        self.alloc(
+            SyntheticObjectKind::Service(crate::simulator_services::ServiceObject::AppNotification {
+                name,
+                name_string,
+                object,
+                user_info,
+            }),
+            false,
+        )
+    }
+
+    /// Retains a notification's name, object, and userInfo where they are
+    /// Foundation objects (the app's own objects are not retained).
+    pub fn retain_notification_parts(&mut self, parts: [u64; 3]) {
+        let mut parts = parts;
+        parts.sort_unstable();
+        for (index, &part) in parts.iter().enumerate() {
+            if part != 0 && (index == 0 || parts[index - 1] != part) {
+                self.retain(part);
+            }
+        }
     }
 
     pub fn retain(&mut self, address: u64) -> bool {
@@ -1222,6 +1275,17 @@ impl FoundationState {
                         ..
                     } => vec![layer.unwrap_or(0), background_color],
                     SyntheticObjectKind::ViewController { view } => vec![view],
+                    // A notification owns its Foundation name, object, and
+                    // userInfo (see `retain_notification_parts`).
+                    SyntheticObjectKind::Service(crate::simulator_services::ServiceObject::AppNotification {
+                        name_string,
+                        object,
+                        user_info,
+                        ..
+                    }) => [name_string, object, user_info]
+                        .into_iter()
+                        .filter(|part| self.objects.contains_key(part))
+                        .collect(),
                     ref kind => members(kind)
                         .into_iter()
                         .filter(|member| self.adopted.contains(member))
@@ -2994,6 +3058,34 @@ impl GuestHeap {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn notification_observers_match_names_and_senders() {
+        use super::{NotificationObserver, NotificationTarget, notification_targets};
+        let observer = |observer, name: &[u8], object, block| NotificationObserver {
+            observer,
+            selector: if block == 0 { b"heard:".to_vec() } else { Vec::new() },
+            name: name.to_vec(),
+            object,
+            block,
+        };
+        let observers = [
+            observer(1, b"A", 0, 0),
+            observer(2, b"A", 7, 0),
+            observer(3, b"", 0, 0),
+            observer(4, b"", 8, 0),
+            observer(5, b"A", 0, 9),
+        ];
+        let heard = |name: &[u8], object| -> Vec<NotificationTarget> { notification_targets(&observers, name, object) };
+        let selector = |observer| NotificationTarget::Selector { observer, selector: b"heard:".to_vec() };
+        assert_eq!(heard(b"A", 0), [selector(1), selector(3), NotificationTarget::Block(9)]);
+        assert_eq!(heard(b"A", 7), [selector(1), selector(2), selector(3), NotificationTarget::Block(9)]);
+        assert_eq!(heard(b"B", 8), [selector(3), selector(4)]);
+        assert!(observers[0].delivers(&selector(1), b"A", 0));
+        assert!(!observers[0].delivers(&selector(1), b"B", 0));
+        assert!(!observers[1].delivers(&selector(1), b"A", 0));
+        assert!(observers[4].delivers(&NotificationTarget::Block(9), b"A", 3));
+    }
+
     #[test]
     fn containers_hand_back_the_app_objects_they_held_last() {
         use super::*;

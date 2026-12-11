@@ -178,9 +178,13 @@ pub enum ServiceObject {
         code: i64,
         description: Vec<u8>,
     },
-    /// An `NSNotification` that UIKit posts, such as a lifecycle change.
+    /// An `NSNotification`: one UIKit posts, such as a lifecycle change, or
+    /// one the app makes or posts.
     AppNotification {
         name: Vec<u8>,
+        /// The `NSString` the app named it with, which `name` returns, or 0
+        /// for a new string with `name`'s text.
+        name_string: u64,
         object: u64,
         /// The `userInfo` dictionary, or 0.
         user_info: u64,
@@ -1471,6 +1475,7 @@ impl Services {
                 b"copy" | b"copyWithZone:" | b"mutableCopy" | b"mutableCopyWithZone:",
             ) => guest.alloc(ServiceObject::Content(content.clone()))?,
             (_, b"copy" | b"copyWithZone:") => receiver,
+            (ServiceObject::AppNotification { name_string, .. }, b"name") if *name_string != 0 => *name_string,
             (ServiceObject::AppNotification { name, .. }, b"name") => guest.string(name)?,
             (ServiceObject::AppNotification { object, .. }, b"object") => *object,
             (ServiceObject::AppNotification { user_info, .. }, b"userInfo") => *user_info,

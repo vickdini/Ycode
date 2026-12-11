@@ -322,6 +322,33 @@ build_soft_keyboard() {
   echo "built $name$SUFFIX"
 }
 
+# The app notifications fixture posts and observes the app's own notifications
+# from an Objective-C plugin registrant (flutter_app_notifications.m) and a
+# Swift app delegate (flutter_app_notifications.swift), so it replaces the
+# registrant after Flutter generates the Xcode project, as the soft keyboard
+# fixture does.
+build_app_notifications() {
+  local work=$(mktemp -d ${TMPDIR:-/private/tmp}/ycode-app-notifications.XXXXXX)
+  cd $work && flutter create --platforms=ios --project-name ycode_app_notifications_fixture app >/dev/null
+  cd $work/app
+  cp $REPO/tests/fixtures/flutter_app_notifications.dart lib/main.dart
+  cp $REPO/tests/fixtures/flutter_app_notifications.swift ios/Runner/AppDelegate.swift
+  flutter build ios --simulator --debug --config-only >/dev/null
+  cp $REPO/tests/fixtures/flutter_app_notifications.m ios/Runner/GeneratedPluginRegistrant.m
+  xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
+    -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+    -derivedDataPath build/DerivedData ARCHS=arm64 "${XCODE_SETTINGS[@]}" IPHONEOS_DEPLOYMENT_TARGET=$DEPLOYMENT_TARGET \
+    CODE_SIGN_IDENTITY=- >$work/xcodebuild.log 2>&1 \
+    || { tail -20 $work/xcodebuild.log >&2; return 1; }
+  cp -R build/DerivedData/Build/Products/Debug-iphonesimulator/Runner.app $work/
+  rm -f $work/Runner.app/Frameworks/libswift*.dylib(N)
+  cd $work && ditto -c -k --keepParent Runner.app flutter-app-notifications$SUFFIX.zip
+  rm -rf $OUT/app-notifications$SUFFIX && mkdir -p $OUT/app-notifications$SUFFIX
+  cp -R Runner.app flutter-app-notifications$SUFFIX.zip $OUT/app-notifications$SUFFIX/
+  cd / && rm -rf $work
+  echo "built app-notifications$SUFFIX"
+}
+
 # The semantics fixture has no plugins; agents read its accessibility tree
 # (tests/flutter_semantics.py). It builds like the keyboard fixture.
 build_semantics() {
@@ -456,6 +483,7 @@ build_fixture() {
     permissions) build_permissions ;;
     location) build_location ;;
     lifecycle) build_lifecycle ;;
+    app-notifications) build_app_notifications ;;
     photos) build_photos ;;
     counter-350) build_350 counter counter ;;
     shared-preferences-350) build_350 shared-preferences prefs ;;
@@ -467,7 +495,7 @@ build_fixture() {
   esac
 }
 
-all=(counter gallery-compare system-ui animated-images path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity permission-handler traits deep-links permissions location lifecycle network keyboard soft-keyboard-v2 semantics photos platform-views webview webview-more counter-350 shared-preferences-350 bitmaps-350 semantics-350 soft-keyboard-350 webview-350 webview-more-350)
+all=(counter gallery-compare system-ui animated-images path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity permission-handler traits deep-links permissions location lifecycle app-notifications network keyboard soft-keyboard-v2 semantics photos platform-views webview webview-more counter-350 shared-preferences-350 bitmaps-350 semantics-350 soft-keyboard-350 webview-350 webview-more-350)
 for fixture in ${@:-$all}; do
   (build_fixture $fixture)
 done

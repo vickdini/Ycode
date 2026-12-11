@@ -309,9 +309,6 @@ const STATUS_BAR_QUERY_RETURN: u64 = u64::MAX - 60;
 /// controller, the return address, and the queries still to make (whether
 /// each asks for the hidden state, and its selector and method).
 type StatusBarQuery = (usize, u64, u64, Vec<(bool, (u64, u64))>);
-/// The notification Flutter's platform plugin posts with the status bar
-/// style `SystemChrome.setSystemUIOverlayStyle` asks for.
-const FLUTTER_OVERLAY_STYLE_NOTIFICATION: &[u8] = b"io.flutter.plugin.platform.SystemChromeOverlayNotificationName";
 const DL_OP_TRAP_COUNT: u64 = 54;
 const DL_OP_TRAP_BASE: u64 = u64::MAX - 512;
 const DL_PATH_TRAP_COUNT: u64 = 12;
@@ -3709,6 +3706,7 @@ fn synthetic_class_name(class: SyntheticClass) -> &'static str {
         SyntheticClass::NsBundle => "NSBundle",
         SyntheticClass::NsDictionary => "NSDictionary",
         SyntheticClass::NsNotificationCenter => "NSNotificationCenter",
+        SyntheticClass::NsNotificationQueue => "NSNotificationQueue",
         SyntheticClass::NsPointerArray => "NSPointerArray",
         SyntheticClass::UiApplication => "UIApplication",
         SyntheticClass::NsArray => "NSArray",
@@ -5221,14 +5219,33 @@ enum SyncBlockKind {
     /// Blocks to call one after another, each with its `BOOL` argument if
     /// any, before the call returns 0 (`animateWithDuration:…`).
     Blocks(Vec<(u64, Option<u64>)>),
-    /// `filteredArrayUsingPredicate:` with a block predicate: the items, the
-    /// next index, and the items the block kept.
+    /// `filteredArrayUsingPredicate:` (or `filteredSetUsingPredicate:`, for
+    /// `set`) with a block predicate: the items, the next index, and the items
+    /// the block kept.
     Filter {
         block: u64,
         items: Vec<u64>,
         next: usize,
         kept: Vec<u64>,
+        set: bool,
     },
+    /// A notification the app posts, delivered to its observers one after
+    /// another before the post returns.
+    Notification(NotificationPost),
+}
+
+/// A post under way: as `NSNotificationCenter` does, it reaches the observers
+/// registered when it began, in registration order, skipping any removed
+/// since.
+struct NotificationPost {
+    notification: u64,
+    name: Vec<u8>,
+    object: u64,
+    targets: VecDeque<NotificationTarget>,
+    /// The block observer that is running, which the post keeps alive while
+    /// it runs, as Foundation retains it: the block may remove its own
+    /// observer.
+    running: Option<u64>,
 }
 
 /// A pending `CFArrayApplyFunction` or `CFDictionaryApplyFunction`: the callback gets
@@ -6043,6 +6060,58 @@ fn notification_call<'a>(
     }
 }
 
+/// The name and object of an `NSNotification` the app posts or queues.
+fn posted_notification(foundation: &FoundationState, notification: u64) -> Option<(Vec<u8>, u64)> {
+    match foundation.objects.get(&notification).map(|object| &object.kind) {
+        Some(SyntheticObjectKind::Service(ServiceObject::AppNotification { name, object, .. })) => {
+            Some((name.clone(), *object))
+        }
+        _ => None,
+    }
+}
+
+/// A notification `NSNotificationQueue` holds for the main run loop.
+struct QueuedNotification {
+    notification: u64,
+    name: Vec<u8>,
+    object: u64,
+    /// `NSPostWhenIdle` rather than `NSPostASAP`.
+    idle: bool,
+}
+
+/// Takes the queued notifications that match `name` (coalesce mask bit 1,
+/// `NSNotificationCoalescingOnName`) and `object` (bit 2,
+/// `NSNotificationCoalescingOnSender`) off the queue. A mask of 0 takes none.
+fn coalesce_notifications(queue: &mut VecDeque<QueuedNotification>, name: &[u8], object: u64, mask: u64) -> Vec<u64> {
+    if mask & 3 == 0 {
+        return Vec::new();
+    }
+    let matches = |queued: &QueuedNotification| {
+        (mask & 1 == 0 || queued.name == name) && (mask & 2 == 0 || queued.object == object)
+    };
+    let removed = queue.iter().filter(|queued| matches(queued)).map(|queued| queued.notification).collect();
+    queue.retain(|queued| !matches(queued));
+    removed
+}
+
+/// A post of `notification` to the observers it reaches now, or `None` when
+/// it reaches nobody.
+fn notification_post(
+    observers: &[NotificationObserver],
+    notification: u64,
+    name: Vec<u8>,
+    object: u64,
+) -> Option<NotificationPost> {
+    let targets: VecDeque<_> = notification_targets(observers, &name, object).into();
+    (!targets.is_empty()).then_some(NotificationPost {
+        notification,
+        name,
+        object,
+        targets,
+        running: None,
+    })
+}
+
 /// `_Block_copy` without running the copy helper, which the caller runs from guest
 /// code when [`CopiedBlock::helper`] is set.
 fn copy_guest_block(
@@ -6820,6 +6889,9 @@ fn execute_with_io(
     // Keyboard notifications waiting for their observers: the observer, its
     // selector's name, and the notification.
     let mut keyboard_deliveries: VecDeque<(NotificationTarget, u64)> = VecDeque::new();
+    // Notifications the app queued with NSNotificationQueue for the main run
+    // loop to post.
+    let mut queued_notifications: VecDeque<QueuedNotification> = VecDeque::new();
     let mut nested_run_loops: BTreeMap<usize, Vec<NestedRunLoop>> = BTreeMap::new();
     // The exclusive monitor: the thread and address of the last LDXR. A
     // switch to another thread clears it, so a store-exclusive after one fails
@@ -9264,6 +9336,7 @@ fn execute_with_io(
                     items,
                     next,
                     mut kept,
+                    set,
                 } => {
                     if registers[0] & 0xff != 0 {
                         kept.push(items[next - 1]);
@@ -9283,13 +9356,73 @@ fn execute_with_io(
                                 items,
                                 next: next + 1,
                                 kept,
+                                set,
                             },
                         });
                         pc = invoke;
                     } else {
-                        registers[0] =
-                            foundation.alloc(SyntheticObjectKind::Array { items: kept }, false)?;
+                        registers[0] = foundation.alloc(
+                            if set {
+                                SyntheticObjectKind::MutableSet { items: kept }
+                            } else {
+                                SyntheticObjectKind::Array { items: kept }
+                            },
+                            false,
+                        )?;
                         pc = frame.return_pc;
+                    }
+                }
+                SyncBlockKind::Notification(mut post) => {
+                    if let Some(block) = post.running.take() {
+                        // The block observer returned: drop the post's
+                        // reference to it, then go on with the next one.
+                        sync_blocks.entry(current_tid).or_default().push(SyncBlockFrame {
+                            return_pc: frame.return_pc,
+                            kind: SyncBlockKind::Notification(post),
+                        });
+                        pc = SYNC_BLOCK_RETURN;
+                        release_block!(block, SYNC_BLOCK_RETURN);
+                        continue;
+                    }
+                    let memory = |address| guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data));
+                    let parent_lookup =
+                        |class| guest_superclass(class, memory, &pointer_imports, &binding_libraries, &libraries);
+                    let mut call = None;
+                    while let Some(target) = post.targets.pop_front() {
+                        if !foundation
+                            .observers
+                            .iter()
+                            .any(|observer| observer.delivers(&target, &post.name, post.object))
+                        {
+                            continue;
+                        }
+                        call = notification_call(&target, post.notification, &objects, &classes, memory, parent_lookup)?;
+                        if call.is_some() {
+                            if let NotificationTarget::Block(block) = target
+                                && let Some(count) = block_references.get_mut(&block)
+                            {
+                                *count += 1;
+                                post.running = Some(block);
+                            }
+                            break;
+                        }
+                    }
+                    match call {
+                        Some((x0, x1, method, x2)) => {
+                            sync_blocks.entry(current_tid).or_default().push(SyncBlockFrame {
+                                return_pc: frame.return_pc,
+                                kind: SyncBlockKind::Notification(post),
+                            });
+                            registers[0] = x0;
+                            registers[1] = x1;
+                            registers[2] = x2;
+                            registers[30] = SYNC_BLOCK_RETURN;
+                            pc = method;
+                        }
+                        None => {
+                            registers[0] = 0;
+                            pc = frame.return_pc;
+                        }
                     }
                 }
             }
@@ -10370,6 +10503,7 @@ fn execute_with_io(
                     let notification = foundation.alloc(
                         SyntheticObjectKind::Service(ServiceObject::AppNotification {
                             name: name.to_vec(),
+                            name_string: 0,
                             object: 0,
                             user_info: 0,
                         }),
@@ -10473,6 +10607,7 @@ fn execute_with_io(
                         foundation.alloc(
                             SyntheticObjectKind::Service(ServiceObject::AppNotification {
                                 name: name.as_bytes().to_vec(),
+                                name_string: 0,
                                 object,
                                 user_info: 0,
                             }),
@@ -10508,6 +10643,31 @@ fn execute_with_io(
                     pc = method;
                 } else {
                     pc = MAIN_EVENT_LOOP_RETURN;
+                }
+            } else if current_tid == 0
+                // NSPostASAP: at the end of this pass of the run loop, before
+                // its next sources and timers. NSPostWhenIdle comes after the
+                // ASAP ones: Ycode's main run loop seldom waits, as guest time
+                // moves on while other threads run, so it would rarely see
+                // an idle moment.
+                && let Some(index) = queued_notifications
+                    .iter()
+                    .position(|queued| !queued.idle)
+                    .or((!queued_notifications.is_empty()).then_some(0))
+            {
+                // A notification the app queued with NSNotificationQueue. The
+                // queue's reference goes into the pool the run loop drains
+                // after the post.
+                let queued = queued_notifications.remove(index).ok_or("Lost a queued notification.")?;
+                arc.autorelease(current_tid, queued.notification);
+                if let Some(post) =
+                    notification_post(&foundation.observers, queued.notification, queued.name, queued.object)
+                {
+                    sync_blocks.entry(current_tid).or_default().push(SyncBlockFrame {
+                        return_pc: MAIN_EVENT_LOOP_RETURN,
+                        kind: SyncBlockKind::Notification(post),
+                    });
+                    pc = SYNC_BLOCK_RETURN;
                 }
             } else if !finish_touch
                 && let Some(idx) = dispatch_queue.iter().position(|item| item.deadline <= guest_time_ns)
@@ -10938,6 +11098,7 @@ fn execute_with_io(
                 let notification = foundation.alloc(
                     SyntheticObjectKind::Service(ServiceObject::AppNotification {
                         name: post.name.as_bytes().to_vec(),
+                        name_string: 0,
                         object: 0,
                         user_info,
                     }),
@@ -12960,6 +13121,8 @@ fn execute_with_io(
                             SyntheticClass::NsNetService => {
                                 foundation.alloc(SyntheticObjectKind::PlainObject, false)?
                             }
+                            // `initWithName:object:userInfo:` sets its parts.
+                            SyntheticClass::NsNotification => foundation.new_notification(Vec::new(), 0, 0, 0)?,
                             SyntheticClass::UiViewController => foundation
                                 .alloc(SyntheticObjectKind::ViewController { view: 0 }, false)?,
                             SyntheticClass::NsUserActivity => foundation.alloc(
@@ -13186,7 +13349,54 @@ fn execute_with_io(
                             SyntheticObjectKind::OperationQueue => 3,
                             _ => 0,
                         });
-                        let service_reply = if service_class
+                        // NSNotifications the app makes, which own their
+                        // parts, as Foundation's do.
+                        let made_notification = match (service_class, selector.as_slice()) {
+                            (
+                                Some(SyntheticClass::NsNotification),
+                                b"notificationWithName:object:" | b"notificationWithName:object:userInfo:",
+                            ) => {
+                                let memory = |address| {
+                                    guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                                };
+                                let name = read_nsstring(registers[2], &object_strings, &pointer_imports, memory)?;
+                                let user_info =
+                                    if selector == b"notificationWithName:object:userInfo:" { registers[4] } else { 0 };
+                                let notification =
+                                    foundation.new_notification(name, registers[2], registers[3], user_info)?;
+                                arc.autorelease(current_tid, notification);
+                                Some(notification)
+                            }
+                            (Some(SyntheticClass::NsNotification), b"alloc" | b"allocWithZone:") => {
+                                Some(foundation.new_notification(Vec::new(), 0, 0, 0)?)
+                            }
+                            (None, b"initWithName:object:userInfo:")
+                                if service_kind == Some(1)
+                                    && matches!(
+                                        foundation.objects.get(&receiver).map(|object| &object.kind),
+                                        Some(SyntheticObjectKind::Service(ServiceObject::AppNotification { .. }))
+                                    ) =>
+                            {
+                                let memory = |address| {
+                                    guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                                };
+                                let text_name = read_nsstring(registers[2], &object_strings, &pointer_imports, memory)?;
+                                foundation.retain_notification_parts([registers[2], registers[3], registers[4]]);
+                                if let Some(object) = foundation.objects.get_mut(&receiver) {
+                                    object.kind = SyntheticObjectKind::Service(ServiceObject::AppNotification {
+                                        name: text_name,
+                                        name_string: registers[2],
+                                        object: registers[3],
+                                        user_info: registers[4],
+                                    });
+                                }
+                                Some(receiver)
+                            }
+                            _ => None,
+                        };
+                        let service_reply = if made_notification.is_some() {
+                            made_notification
+                        } else if service_class
                             .is_some_and(simulator_services::is_service_class)
                             || service_kind == Some(1)
                             || (service_kind == Some(2)
@@ -14214,6 +14424,10 @@ fn execute_with_io(
                                 // Ycode has no symbolicated guest stack to report.
                                 (SyntheticClass::NsThread, b"callStackSymbols") => foundation
                                     .alloc(SyntheticObjectKind::Array { items: Vec::new() }, false)?,
+                                (SyntheticClass::NsNotificationQueue, b"defaultQueue") => foundation.singleton(
+                                    |s| &mut s.notification_queue,
+                                    SyntheticObjectKind::NotificationQueue,
+                                )?,
                                 (SyntheticClass::NsNotificationCenter, b"defaultCenter") => {
                                     foundation.singleton(
                                         |s| &mut s.notification_center,
@@ -14822,6 +15036,7 @@ fn execute_with_io(
                                             let notification = foundation.alloc(
                                                 SyntheticObjectKind::Service(ServiceObject::AppNotification {
                                                     name: name.to_vec(),
+                                                    name_string: 0,
                                                     object: receiver,
                                                     user_info: 0,
                                                 }),
@@ -16687,13 +16902,25 @@ fn execute_with_io(
                                     }
                                     intern_nsstring(&joined, &mut object_strings, &mut data)?
                                 }
-                                (SyntheticObjectKind::Array { items }, b"filteredArrayUsingPredicate:") => {
+                                (SyntheticObjectKind::Array { items }, b"filteredArrayUsingPredicate:")
+                                | (SyntheticObjectKind::MutableSet { items }, b"filteredSetUsingPredicate:") => {
+                                    // UIKit's `connectedScenes` is a set: Flutter
+                                    // filters it for a window scene when the app's
+                                    // preferred orientations change.
+                                    let set = selector == b"filteredSetUsingPredicate:";
                                     let block = match foundation.objects.get(&registers[2]).map(|object| &object.kind) {
                                         Some(SyntheticObjectKind::Predicate { block }) => *block,
-                                        _ => return Err("filteredArrayUsingPredicate: needs a block predicate.".into()),
+                                        _ => return Err("Filtering a collection needs a block predicate.".into()),
                                     };
                                     if items.is_empty() {
-                                        foundation.alloc(SyntheticObjectKind::Array { items }, false)?
+                                        foundation.alloc(
+                                            if set {
+                                                SyntheticObjectKind::MutableSet { items }
+                                            } else {
+                                                SyntheticObjectKind::Array { items }
+                                            },
+                                            false,
+                                        )?
                                     } else {
                                         let invoke = guest_bytes_at(
                                             block,
@@ -16709,6 +16936,7 @@ fn execute_with_io(
                                                 items,
                                                 next: 1,
                                                 kept: Vec::new(),
+                                                set,
                                             },
                                         });
                                         registers[0] = block;
@@ -17434,6 +17662,13 @@ fn execute_with_io(
                                         .alloc(SyntheticObjectKind::PlainObject, false)?;
                                     let copied = if block == 0 {
                                         None
+                                    } else if pointer_imports
+                                        .get(&block)
+                                        .is_some_and(|s| s == "__NSConcreteGlobalBlock")
+                                    {
+                                        // A global block in the image, whose
+                                        // isa the loader binds: no copy.
+                                        Some(CopiedBlock { address: block, helper: None })
                                     } else {
                                         let memory = |address| {
                                             guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
@@ -17523,38 +17758,51 @@ fn execute_with_io(
                                     0
                                 }
                                 (
-                                    SyntheticObjectKind::NotificationCenter,
-                                    b"postNotificationName:object:userInfo:" | b"postNotificationName:object:",
-                                ) if registers[2] != 0 && {
-                                    let memory = |address| {
-                                        guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                                    SyntheticObjectKind::NotificationQueue,
+                                    b"enqueueNotification:postingStyle:"
+                                    | b"enqueueNotification:postingStyle:coalesceMask:forModes:"
+                                    | b"dequeueNotificationsMatching:coalesceMask:",
+                                ) => {
+                                    // Coalescing drops the queued notifications that
+                                    // match the new one's name or sender (or both),
+                                    // as the mask says; the new one goes to the end.
+                                    let (style, mask) = match selector.as_slice() {
+                                        b"enqueueNotification:postingStyle:" => (registers[3], 3),
+                                        b"dequeueNotificationsMatching:coalesceMask:" => (0, registers[3]),
+                                        _ => (registers[3], registers[4]),
                                     };
-                                    read_nsstring(registers[2], &object_strings, &pointer_imports, memory)?
-                                        == FLUTTER_OVERLAY_STYLE_NOTIFICATION
-                                } => {
-                                    // Flutter's platform plugin tells its view
-                                    // controller about SystemChrome's overlay
-                                    // style this way; the controller then asks
-                                    // for a status bar appearance update. The
-                                    // observers hear it from the main event
-                                    // loop, as keyboard notifications do.
-                                    // Other posts from the app reach nobody yet.
-                                    let user_info =
-                                        if selector == b"postNotificationName:object:userInfo:" { registers[4] } else { 0 };
-                                    let notification = foundation.alloc(
-                                        SyntheticObjectKind::Service(ServiceObject::AppNotification {
-                                            name: FLUTTER_OVERLAY_STYLE_NOTIFICATION.to_vec(),
-                                            object: registers[3],
-                                            user_info,
-                                        }),
-                                        false,
-                                    )?;
-                                    for target in simulator_darwin::notification_targets(
-                                        &foundation.observers,
-                                        FLUTTER_OVERLAY_STYLE_NOTIFICATION,
-                                        registers[3],
-                                    ) {
-                                        keyboard_deliveries.push_back((target, notification));
+                                    let Some((name, object)) = posted_notification(&foundation, registers[2]) else {
+                                        return Err("NSNotificationQueue needs an NSNotification.".into());
+                                    };
+                                    for removed in coalesce_notifications(&mut queued_notifications, &name, object, mask) {
+                                        foundation.release(removed);
+                                    }
+                                    match style {
+                                        // NSPostWhenIdle and NSPostASAP: the main run
+                                        // loop posts it, keeping it until then.
+                                        1 | 2 => {
+                                            foundation.retain(registers[2]);
+                                            queued_notifications.push_back(QueuedNotification {
+                                                notification: registers[2],
+                                                name,
+                                                object,
+                                                idle: style == 1,
+                                            });
+                                        }
+                                        // NSPostNow posts it before returning.
+                                        3 => {
+                                            if let Some(post) =
+                                                notification_post(&foundation.observers, registers[2], name, object)
+                                            {
+                                                sync_blocks.entry(current_tid).or_default().push(SyncBlockFrame {
+                                                    return_pc: registers[30],
+                                                    kind: SyncBlockKind::Notification(post),
+                                                });
+                                                pc = SYNC_BLOCK_RETURN;
+                                                continue;
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                     0
                                 }
@@ -17563,7 +17811,42 @@ fn execute_with_io(
                                     b"postNotificationName:object:userInfo:"
                                     | b"postNotificationName:object:"
                                     | b"postNotification:",
-                                ) => 0,
+                                ) => {
+                                    // The observers run before the post returns
+                                    // (see SyncBlockKind::Notification), such as
+                                    // Flutter's view controller hearing the
+                                    // overlay style its platform plugin posts.
+                                    let posted = if selector == b"postNotification:" {
+                                        posted_notification(&foundation, registers[2])
+                                            .map(|(name, object)| (registers[2], name, object))
+                                    } else if registers[2] != 0 {
+                                        let memory = |address| {
+                                            guest_bytes_at(address, readable_regions(&text, &threads, &heap, &data))
+                                        };
+                                        let name = read_nsstring(registers[2], &object_strings, &pointer_imports, memory)?;
+                                        let user_info =
+                                            if selector == b"postNotificationName:object:userInfo:" { registers[4] } else { 0 };
+                                        // Autoreleased, as Foundation makes it;
+                                        // its name is the string posted.
+                                        let notification =
+                                            foundation.new_notification(name.clone(), registers[2], registers[3], user_info)?;
+                                        arc.autorelease(current_tid, notification);
+                                        Some((notification, name, registers[3]))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(post) = posted.and_then(|(notification, name, object)| {
+                                        notification_post(&foundation.observers, notification, name, object)
+                                    }) {
+                                        sync_blocks.entry(current_tid).or_default().push(SyncBlockFrame {
+                                            return_pc: registers[30],
+                                            kind: SyncBlockKind::Notification(post),
+                                        });
+                                        pc = SYNC_BLOCK_RETURN;
+                                        continue;
+                                    }
+                                    0
+                                }
                                 (
                                     SyntheticObjectKind::GestureRecognizer,
                                     b"init" | b"initWithTarget:action:",
