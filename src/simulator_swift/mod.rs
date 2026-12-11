@@ -13,6 +13,7 @@
 
 pub mod abi;
 mod calendar;
+mod numbers;
 mod casts;
 pub use calendar::set_guest_time;
 mod codable;
@@ -195,6 +196,17 @@ pub trait SwiftHost {
     /// The domain and code of an `NSError`, or `None` for other objects.
     fn nserror_parts(&self, _object: u64) -> Option<(Vec<u8>, i64)> {
         None
+    }
+
+    /// The seconds since 1970 of an `NSDate`, or `None` for other objects.
+    fn nsdate_unix(&self, _object: u64) -> Option<f64> {
+        None
+    }
+
+    /// A new `NSDate`, returned +1.
+    fn make_nsdate(&mut self, unix: f64) -> Result<u64, String> {
+        let _ = unix;
+        Err("Swift cannot create NSDate objects here.".into())
     }
 
     /// A new `NSError` with a localized description, returned +1.
@@ -483,6 +495,7 @@ impl SwiftState {
         codable::install(&mut state, &mut data);
         calendar::install(&mut state, &mut data);
         files::install(&mut state, &mut data);
+        numbers::install(&mut state, &mut data);
         casts::finish_install(&mut state, &data);
         if data.bytes.len() > SWIFT_DATA_LIMIT {
             return Err("Swift data symbols exceed the simulator budget.".into());
@@ -545,7 +558,8 @@ impl SwiftState {
             .or_else(|| option_sets::call(self, call))
             .or_else(|| codable::call(self, call))
             .or_else(|| calendar::call(self, call))
-            .or_else(|| files::call(self, call))?;
+            .or_else(|| files::call(self, call))
+            .or_else(|| numbers::call(self, call))?;
         if let Err(error) = &outcome
             && trace_swift()
         {

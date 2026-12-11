@@ -412,6 +412,12 @@ firebase_core() {
   flutter pub add firebase_core:5.2.0 >/dev/null
   add_google_service_info
 }
+# Remote Config with in-app defaults only: the fixture never fetches.
+firebase_remote_config() {
+  firebase_core
+  cp $REPO/tests/fixtures/flutter_firebase_remote_config.dart lib/main.dart
+  flutter pub add firebase_remote_config:7.1.0 >/dev/null
+}
 build_350() {
   local name=$1-350 setup=$2
   export PATH=$FLUTTER_350:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH
@@ -485,11 +491,14 @@ build_fixture() {
     firebase-core)
       export PATH=$FLUTTER_350:$PATH
       build firebase-core firebase_core ;;
+    firebase-remote-config)
+      export PATH=$FLUTTER_350:$PATH
+      build firebase-remote-config firebase_remote_config ;;
     *) echo "Unknown fixture: $1" >&2; return 2 ;;
   esac
 }
 
-all=(counter gallery-compare system-ui animated-images path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity permission-handler traits deep-links permissions location lifecycle network keyboard soft-keyboard-v2 semantics photos platform-views webview webview-more counter-350 shared-preferences-350 bitmaps-350 semantics-350 soft-keyboard-350 webview-350 webview-more-350 firebase-core)
+all=(counter gallery-compare system-ui animated-images path-provider swift-lifetimes url-launcher shared-preferences secure-storage sqflite device-info package-info connectivity permission-handler traits deep-links permissions location lifecycle network keyboard soft-keyboard-v2 semantics photos platform-views webview webview-more counter-350 shared-preferences-350 bitmaps-350 semantics-350 soft-keyboard-350 webview-350 webview-more-350 firebase-core firebase-remote-config)
 for fixture in ${@:-$all}; do
   (build_fixture $fixture)
 done

@@ -32,6 +32,7 @@
 use std::collections::HashMap;
 
 mod native;
+mod sets;
 
 use super::casts::{self, Finish, Step};
 use super::strings::string_hash;
@@ -138,6 +139,7 @@ pub struct State {
     natives: HashMap<(u64, u64), u64>,
     /// `Set<Element>` metadata by Element.
     sets: HashMap<u64, u64>,
+    set_iterators: HashMap<u64, u64>,
     jobs: HashMap<u64, Job>,
     next_job: u64,
 }
@@ -154,6 +156,7 @@ struct Layout {
     keys_iterator_descriptor: u64,
     native_descriptor: u64,
     set_descriptor: u64,
+    set_iterator_descriptor: u64,
     empty_set: u64,
     retain: u64,
     release: u64,
@@ -342,6 +345,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
     data.set_u64(values_collection_table + 8, values_sequence_table);
     let set_descriptor = generic_descriptor(data, SET_DESCRIPTOR, module, b"Set", SET_ACCESSOR, 1);
     let native_descriptor = native::install(data, dictionary_descriptor);
+    let set_iterator_descriptor = sets::install(data, set_descriptor);
 
     let iterator_vwt = data.anonymous(VWT_BYTES);
     for (index, name) in ITERATOR_WITNESSES.into_iter().enumerate() {
@@ -364,6 +368,7 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         keys_iterator_descriptor,
         native_descriptor,
         set_descriptor,
+        set_iterator_descriptor,
         empty_set,
         retain: data.stub(SWIFT_RETAIN),
         release: data.stub(SWIFT_RELEASE),
@@ -461,6 +466,7 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         ),
         SET_FROM_SEQUENCE => set_from_array(state, call),
         SET_CONTAINS => set_contains(state, call),
+        name if sets::NAMES.contains(&name) => sets::call(state, call),
         MAKE_ITERATOR => make_iterator(state, call),
         ITERATOR_NEXT => next(state, call),
         SUBSCRIPT_SET => update(state, call),
@@ -828,7 +834,7 @@ pub(super) fn is_object_key(host: &dyn SwiftHost, metadata: u64) -> bool {
 
 /// A key's identity: its UTF-8 bytes, its integer value, or, for object keys, the
 /// text of a string object (which `CFEqual` compares) or else the object's address.
-#[derive(PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum KeyValue {
     String(Vec<u8>),
     Int(u64),
@@ -1232,28 +1238,10 @@ fn set_from_array(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Ou
         state.hashed.layout.empty_set
     } else {
         let element = Element::read(host, metadata)?;
-        let kind = key_kind(state, &*host, &element)?;
-        let table = alloc_hash_storage(state, host, &element, None, count)?;
         let start =
             (buffer + abi::ARRAY_ELEMENTS_OFFSET).next_multiple_of(element.align_mask() + 1);
-        for index in 0..count {
-            let address = start + index * element.stride;
-            let wanted = read_key(host, kind, address)?;
-            if table.find(host, kind, &element, &wanted)?.is_none() {
-                let bucket = table.claim(host, &wanted)?;
-                let dest = table.key(&element, bucket);
-                if element.is_pod() {
-                    let bytes = read_bytes(host, address, element.size)?;
-                    host.write(dest, &bytes)?;
-                } else {
-                    steps.push(Step::call(
-                        element.witness(host, VW_INIT_COPY)?,
-                        vec![dest, address, metadata],
-                    ));
-                }
-            }
-        }
-        table.storage
+        let sources: Vec<u64> = (0..count).map(|index| start + index * element.stride).collect();
+        sets::build(state, host, &element, &sources, &mut steps)?
     };
     steps.push(Step::call(state.hashed.layout.release, vec![buffer]));
     casts::run(&mut state.casts, call, steps, Finish::Value(storage))
@@ -1381,10 +1369,17 @@ fn next(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, Str
 /// `Dictionary.Keys.Iterator.next()` uses the same cursor layout as the
 /// dictionary iterator and returns an optional Key without the associated Value.
 fn next_key(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Result<Outcome, String> {
+    next_member(state, call, BITMAP)
+}
+
+/// The next key of a dictionary or member of a set (whose bitmap is at `bitmap`)
+/// from an iterator at x20 whose metadata (x0) has the element type first; x8 the
+/// `Element?` result.
+fn next_member(state: &mut SwiftState, call: &mut SwiftCall<'_>, bitmap: u64) -> Result<Outcome, String> {
     let [iterator, metadata, dest] = [call.x[20], call.x[0], call.x[8]];
     let host = &mut *call.host;
     let key = Element::read(host, host.read_u64(metadata + 16)?)?;
-    let table = Table::read(host, host.read_u64(iterator)?)?;
+    let table = Table::read_with_bitmap(host, host.read_u64(iterator)?, bitmap)?;
     let mut bucket = host.read_u64(iterator + 24)?;
     while bucket < table.buckets && !table.occupied(host, bucket)? {
         bucket += 1;
@@ -2214,6 +2209,75 @@ mod tests {
                 .unwrap();
             assert_eq!(result[0], expected);
         }
+    }
+
+    #[test]
+    fn sets_insert_form_unions_and_iterate_their_members() {
+        let mut f = fixture();
+        let int = f.int;
+        let array_metadata =
+            super::super::collections::array_metadata(&mut f.state, &mut f.host, int).unwrap();
+        let set_metadata = set_metadata(&mut f.state, &mut f.host, int).unwrap();
+        let array = |f: &mut Fixture, values: &[u64]| {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let buffer = abi::alloc_array(
+                &mut f.host,
+                f.state.hashed.layout.storage_metadata,
+                8,
+                values.len() as u64,
+                &bytes,
+            )
+            .unwrap();
+            f.words(&[buffer])
+        };
+        let source = array(&mut f, &[17, 29, 17]);
+        let storage = f
+            .run(SET_FROM_SEQUENCE, &[source, int, array_metadata], &mut no_guest)
+            .unwrap()[0];
+        let target = f.words(&[storage]);
+        // insert(_:) reports whether the value was new and returns the member.
+        for (value, inserted, count) in [(31, 1, 3), (17, 0, 3)] {
+            let new = f.words(&[value]);
+            let result = f.words(&[0, 0]);
+            let mut x = [0; 32];
+            x[..2].copy_from_slice(&[new, int]);
+            x[8] = result;
+            x[20] = target;
+            run_guest(&mut f.state, &mut f.host, sets::INSERT, &mut x, &mut no_guest).unwrap();
+            assert_eq!(f.host.read(result, 1).unwrap()[0], inserted);
+            assert_eq!(f.host.read_u64(result + 8).unwrap(), value);
+            assert_eq!(f.count(f.host.read_u64(target).unwrap()), count);
+        }
+        // formUnion(_:) with an Array, which Set methods name by Set metadata.
+        let other = array(&mut f, &[29, 40]);
+        let mut x = [0; 32];
+        x[..3].copy_from_slice(&[other, set_metadata, array_metadata]);
+        x[20] = target;
+        run_guest(&mut f.state, &mut f.host, sets::FORM_UNION, &mut x, &mut no_guest).unwrap();
+        let storage = f.host.read_u64(target).unwrap();
+        assert_eq!(f.count(storage), 4);
+        // Iteration visits each member once, then returns nil.
+        let iterator_metadata = f.run(sets::ITERATOR_ACCESSOR, &[0, int], &mut no_guest).unwrap()[0];
+        let iterator = f.words(&[0; 5]);
+        let mut x = [0; 32];
+        x[0] = storage;
+        x[8] = iterator;
+        run_guest(&mut f.state, &mut f.host, sets::MAKE_ITERATOR, &mut x, &mut no_guest).unwrap();
+        let mut members = Vec::new();
+        loop {
+            let slot = f.words(&[0, 0]);
+            let mut x = [0; 32];
+            x[0] = iterator_metadata;
+            x[8] = slot;
+            x[20] = iterator;
+            run_guest(&mut f.state, &mut f.host, sets::ITERATOR_NEXT, &mut x, &mut no_guest).unwrap();
+            if f.host.read(slot + 8, 1).unwrap()[0] != 0 {
+                break;
+            }
+            members.push(f.host.read_u64(slot).unwrap());
+        }
+        members.sort_unstable();
+        assert_eq!(members, [17, 29, 31, 40]);
     }
 
     #[test]

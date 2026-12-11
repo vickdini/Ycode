@@ -109,6 +109,8 @@ STEPS = [
     ("webview_more_350_xcross", "webview-more-350-xcross", "webview_more", [["frames/webview-more-350-xcross"]]),
     ("firebase_core", "firebase-core", "firebase_core",
      [["frames/firebase-core", "--device-profile", p] for p in BOTH_PHONES]),
+    ("firebase_remote_config", "firebase-remote-config", "firebase_remote_config",
+     [["frames/firebase-remote-config", "--device-profile", p] for p in BOTH_PHONES]),
     # Built with optimized Objective-C and Swift, as in a Release build, for
     # iOS 15 (<name>-os) and iOS 17 (<name>-os17), which calls the runtime's
     # newer ARC entry points (see build-fixtures.sh).

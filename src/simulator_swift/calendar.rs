@@ -41,8 +41,12 @@ const DATE_DISTANT_FUTURE: &str = "_$s10Foundation4DateV14distantFutureACvgZ";
 const DATE_INTERVAL_SINCE: &str = "_$s10Foundation4DateV17timeIntervalSinceySdACF";
 const DATE_EQUALS: &str = "_$s10Foundation4DateV2eeoiySbAC_ACtFZ";
 const DATE_LESS: &str = "_$s10Foundation4DateV1loiySbAC_ACtFZ";
-const DATE_SINCE_1970: &str = "_$s10Foundation4DateV19timeIntervalSince1970Sdvg";
-const DATE_SINCE_REFERENCE: &str = "_$s10Foundation4DateV31timeIntervalSinceReferenceDateSdvg";
+const DATE_SINCE_1970: &str = "_$s10Foundation4DateV21timeIntervalSince1970Sdvg";
+const DATE_SINCE_REFERENCE: &str = "_$s10Foundation4DateV30timeIntervalSinceReferenceDateSdvg";
+const DATE_FROM_1970: &str = "_$s10Foundation4DateV21timeIntervalSince1970ACSd_tcfC";
+const DATE_TO_NSDATE: &str = "_$s10Foundation4DateV19_bridgeToObjectiveCSo6NSDateCyF";
+const DATE_FROM_NSDATE: &str =
+    "_$s10Foundation4DateV36_unconditionallyBridgeFromObjectiveCyACSo6NSDateCSgFZ";
 const DATE_EQUATABLE_WITNESS: &str = "_ycode$s10Foundation4DateVSQAASQ2eeoiySbx_xtFZTW";
 
 const CALENDAR_ACCESSOR: &str = "_$s10Foundation8CalendarVMa";
@@ -245,6 +249,9 @@ pub fn install(state: &mut SwiftState, data: &mut SwiftData) {
         DATE_LESS,
         DATE_SINCE_1970,
         DATE_SINCE_REFERENCE,
+        DATE_FROM_1970,
+        DATE_TO_NSDATE,
+        DATE_FROM_NSDATE,
         CALENDAR_INIT,
         CALENDAR_SET_LOCALE,
         CALENDAR_SET_TIME_ZONE,
@@ -324,6 +331,25 @@ pub fn call(state: &mut SwiftState, call: &mut SwiftCall<'_>) -> Option<Result<O
         DATE_INIT => write_date(call, call.x[8], now()),
         DATE_DISTANT_PAST => write_date(call, call.x[8], DISTANT_PAST),
         DATE_DISTANT_FUTURE => write_date(call, call.x[8], DISTANT_FUTURE),
+        // d0 the interval, x8 the result.
+        DATE_FROM_1970 => {
+            let seconds = f64::from_le_bytes(call.v[0][..8].try_into().unwrap());
+            write_date(call, call.x[8], seconds - REFERENCE_DATE_UNIX)
+        }
+        // x20 self by address; returns a +1 NSDate.
+        DATE_TO_NSDATE => (|| {
+            let date = read_date(call, call.x[20])?;
+            call.x[0] = call.host.make_nsdate(date + REFERENCE_DATE_UNIX)?;
+            Ok(Outcome::Return)
+        })(),
+        // x0 the NSDate, x8 the result.
+        DATE_FROM_NSDATE => (|| {
+            let unix = call
+                .host
+                .nsdate_unix(call.x[0])
+                .ok_or_else(|| format!("Date bridging received {:#x}, which is not an NSDate.", call.x[0]))?;
+            write_date(call, call.x[8], unix - REFERENCE_DATE_UNIX)
+        })(),
         // x0 the other date, x20 self, both by address.
         DATE_INTERVAL_SINCE => (|| {
             let value = read_date(call, call.x[20])? - read_date(call, call.x[0])?;

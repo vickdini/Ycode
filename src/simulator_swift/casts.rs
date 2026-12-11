@@ -3416,6 +3416,12 @@ fn bridge_value(
             }
             _ => {}
         }
+        // `AnyHashable` bridges as its base value.
+        if metadata == casts.any_hashable && metadata != 0 {
+            let (base, base_type, _) = stdlib::open_any_hashable(host, value)?;
+            [value, metadata] = [base, base_type];
+            continue;
+        }
         let (function, args) = if Some(metadata) == casts.standard_type("_$sSSN") {
             (
                 STRING_TO_NSSTRING,
@@ -3457,6 +3463,9 @@ fn bridge_value(
             return Ok(Some(object));
         } else {
             // Values without a Foundation counterpart travel in a __SwiftValue box.
+            if super::trace_swift() {
+                eprintln!("[swift] box {} in __SwiftValue", describe(casts, host, metadata));
+            }
             let witnesses = Witnesses::of(host, metadata)?;
             let size = usize::try_from(witnesses.size.max(1))
                 .map_err(|_| "Swift value is too large to box.")?;

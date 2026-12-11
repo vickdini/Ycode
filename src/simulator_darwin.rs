@@ -747,6 +747,8 @@ pub enum SyntheticObjectKind {
     },
     /// A time zone by IANA name, or the device's time zone when `None`.
     TimeZone { name: Option<String> },
+    /// An `NSDateFormatter`, which keeps its format; it does not format yet.
+    DateFormatter { format: Vec<u8> },
     /// Notifications and privacy-protected services.
     Service(crate::simulator_services::ServiceObject),
 }
@@ -814,6 +816,7 @@ impl SyntheticObjectKind {
             Self::SwiftValue { .. } => SyntheticClass::SwiftValue,
             Self::UserDefaults { .. } => SyntheticClass::NsUserDefaults,
             Self::TimeZone { .. } => SyntheticClass::NsTimeZone,
+            Self::DateFormatter { .. } => SyntheticClass::NsDateFormatter,
             Self::Pasteboard { .. } => SyntheticClass::UiPasteboard,
             Self::Service(object) => object.class(),
         }
