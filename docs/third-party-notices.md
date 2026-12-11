@@ -60,6 +60,7 @@ from pub.dev, compiled from their sources:
 | [`url_launcher_ios` 6.3.4](https://pub.dev/packages/url_launcher_ios/versions/6.3.4) | BSD 3-Clause | the Flutter Authors |
 | [`shared_preferences_foundation` 2.5.4](https://pub.dev/packages/shared_preferences_foundation/versions/2.5.4) | BSD 3-Clause | the Flutter Authors |
 | [`image_picker_ios` 0.8.13](https://pub.dev/packages/image_picker_ios/versions/0.8.13) | BSD 3-Clause | the Flutter Authors |
+| [`webview_flutter_wkwebview` 3.23.0](https://pub.dev/packages/webview_flutter_wkwebview/versions/3.23.0) (classic shell) and [3.27.2](https://pub.dev/packages/webview_flutter_wkwebview/versions/3.27.2) (scene shell) | BSD 3-Clause | the Flutter Authors |
 | [`device_info_plus` 12.4.0](https://pub.dev/packages/device_info_plus/versions/12.4.0) | BSD 3-Clause | the Chromium Authors |
 | [`package_info_plus` 9.0.1](https://pub.dev/packages/package_info_plus/versions/9.0.1) | BSD 3-Clause | the Chromium Authors |
 | [`connectivity_plus` 7.3.2](https://pub.dev/packages/connectivity_plus/versions/7.3.2) | BSD 3-Clause | the Chromium Authors |
@@ -71,7 +72,7 @@ from pub.dev, compiled from their sources:
 Each shell includes the upstream license texts in `Runner.app/PluginLicenses/`
 (`<package>.txt`, and `sqflite_darwin-FMDB.txt`). The licenses:
 
-The Flutter Authors (`path_provider_foundation`, `url_launcher_ios`, `shared_preferences_foundation`; `image_picker_ios` has the same text under the heading "image_picker", followed by the Apache 2.0 license of aFileChooser, Android code that the shells don't include):
+The Flutter Authors (`path_provider_foundation`, `url_launcher_ios`, `shared_preferences_foundation`, `webview_flutter_wkwebview`, whose 3.27.2 omits "All rights reserved."; `image_picker_ios` has the same text under the heading "image_picker", followed by the Apache 2.0 license of aFileChooser, Android code that the shells don't include):
 
 ```
 Copyright 2013 The Flutter Authors. All rights reserved.

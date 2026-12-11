@@ -59,7 +59,10 @@ the Xcode-built fixture. Two tests take an option for such apps:
 `flutter_secure_storage.py --no-entitlements`, since the shells embed no
 entitlements and the keychain's default access group is then the bundle
 identifier, and `flutter_location.py --geolocator-only`, since the app has no
-native Core Location probe. The `counter` case checks that an app without
+native Core Location probe. The `webview` and `webview-more` cases add
+`webview_flutter` with the shell's `webview_flutter_wkwebview` (4.13.1 with
+3.23.0 on Flutter 3.32.8, 4.14.1 with 3.27.2 on Flutter 3.50.1) and run the web
+view fixtures' tests. The `counter` case checks that an app without
 native plugins gets the plain shell, `native-plugins` is the test above, and
 `combined` adds every plugin but `geolocator` (whose 14.0.2 can't be resolved
 together with `connectivity_plus` 7.3.2) to one project and runs each probe in
